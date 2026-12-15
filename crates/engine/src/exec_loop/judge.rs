@@ -329,15 +329,31 @@ pub async fn execute_run_command(
         (Some(NetworkSpec::None), _) => Some(NetworkSpec::None),
         (Some(NetworkSpec::Open), _) => Some(NetworkSpec::Open),
         (Some(NetworkSpec::Hosts(node_hosts)), def_hosts) => {
-            let mut combined = node_hosts.clone();
-            for h in def_hosts {
-                if !combined.contains(h) {
-                    combined.push(h.clone());
+            if def_hosts
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case("open"))
+            {
+                Some(NetworkSpec::Open)
+            } else {
+                let mut combined = node_hosts.clone();
+                for h in def_hosts {
+                    if !combined.contains(h) {
+                        combined.push(h.clone());
+                    }
                 }
+                Some(NetworkSpec::Hosts(combined))
             }
-            Some(NetworkSpec::Hosts(combined))
         }
-        (None, def_hosts) if !def_hosts.is_empty() => Some(NetworkSpec::Hosts(def_hosts.to_vec())),
+        (None, def_hosts) if !def_hosts.is_empty() => {
+            if def_hosts
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case("open"))
+            {
+                Some(NetworkSpec::Open)
+            } else {
+                Some(NetworkSpec::Hosts(def_hosts.to_vec()))
+            }
+        }
         (None, _) => None,
     };
     let mut merged_secrets = cmd_node.map(|c| c.secrets.clone()).unwrap_or_default();
@@ -657,6 +673,7 @@ pub struct OpenGateRequest<'a> {
     pub expires_at: Option<Timestamp>,
     pub auto_answer: Option<(OptionId, DecisionResolutionHow)>,
     pub discarded_auto: Option<String>,
+    pub allowed_approvers: Option<Vec<String>>,
 }
 
 /// Builds the deterministic event sequence for opening a gate node (and resolving/finishing it
@@ -674,6 +691,7 @@ pub(crate) fn build_open_gate_events(
     expires_at: Option<Timestamp>,
     auto_answer: Option<(OptionId, DecisionResolutionHow)>,
     discarded_auto: Option<String>,
+    allowed_approvers: Option<Vec<String>>,
 ) -> (Vec<(Actor, EventBody)>, bool) {
     let mut batch = Vec::with_capacity(if auto_answer.is_some() { 4 } else { 2 });
     batch.push((
@@ -698,6 +716,7 @@ pub(crate) fn build_open_gate_events(
             expires_at,
             parked_session: None,
             discarded_auto,
+            allowed_approvers,
         },
     ));
     let waited = if let Some((opt, how)) = auto_answer {
@@ -738,6 +757,7 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         expires_at,
         auto_answer,
         discarded_auto,
+        allowed_approvers,
     } = req;
     let base_commit = state.head_commit.clone();
     let diff_digest = if state.last_seq > 1 || state.has_changes() {
@@ -778,6 +798,7 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         expires_at,
         auto_answer,
         discarded_auto,
+        allowed_approvers,
     );
     engine.append_next_events(run_id, batch)?;
     Ok(waited)
@@ -1248,6 +1269,7 @@ pub async fn execute_delivery_judge(
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         )?;
         return Ok(true);
@@ -2680,6 +2702,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .expect("seed run created");
@@ -2802,6 +2827,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                     config: Box::new(yunta_domain::config::Config::default()),
                 },
             })

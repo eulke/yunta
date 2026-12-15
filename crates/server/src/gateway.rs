@@ -191,13 +191,25 @@ struct RunTokenBudgetGuard {
     run_id: String,
     reserved: u64,
     observed: u64,
+    durable_reserved: bool,
     settled: bool,
 }
 
 impl RunTokenBudgetGuard {
     fn cancel(mut self) {
         if self.reserved > 0 {
-            if let Ok(mut g) = self.tracker.lock() {
+            if self.durable_reserved {
+                let now_ms = jiff::Timestamp::now().as_millisecond();
+                if let Some(ref db) = self.store {
+                    if let Ok(total) =
+                        db.settle_gateway_run_usage(&self.run_id, self.reserved, 0, now_ms)
+                    {
+                        if let Ok(mut g) = self.tracker.lock() {
+                            g.entry(self.run_id.clone()).or_default().used = total;
+                        }
+                    }
+                }
+            } else if let Ok(mut g) = self.tracker.lock() {
                 if let Some(entry) = g.get_mut(&self.run_id) {
                     entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
                 }
@@ -208,21 +220,36 @@ impl RunTokenBudgetGuard {
 
     fn settle(mut self, observed: u64) {
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        let store_total = if observed > 0 {
-            self.store.as_ref().and_then(|db| {
-                db.add_gateway_run_usage(&self.run_id, observed, now_ms, None)
+        if self.durable_reserved {
+            let store_total = self.store.as_ref().and_then(|db| {
+                db.settle_gateway_run_usage(&self.run_id, self.reserved, observed, now_ms)
                     .ok()
-                    .map(|(total, _)| total)
-            })
+            });
+            if let Ok(mut g) = self.tracker.lock() {
+                let entry = g.entry(self.run_id.clone()).or_default();
+                if let Some(total) = store_total {
+                    entry.used = total;
+                } else {
+                    entry.used = entry.used.saturating_add(observed);
+                }
+            }
         } else {
-            None
-        };
-        if let Ok(mut g) = self.tracker.lock() {
-            let entry = g.entry(self.run_id.clone()).or_default();
-            entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
-            entry.used = entry.used.saturating_add(observed);
-            if let Some(total) = store_total {
-                entry.used = entry.used.max(total);
+            let store_total = if observed > 0 {
+                self.store.as_ref().and_then(|db| {
+                    db.add_gateway_run_usage(&self.run_id, observed, now_ms, None)
+                        .ok()
+                        .map(|(total, _)| total)
+                })
+            } else {
+                None
+            };
+            if let Ok(mut g) = self.tracker.lock() {
+                let entry = g.entry(self.run_id.clone()).or_default();
+                entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
+                entry.used = entry.used.saturating_add(observed);
+                if let Some(total) = store_total {
+                    entry.used = entry.used.max(total);
+                }
             }
         }
         self.settled = true;
@@ -242,21 +269,36 @@ impl Drop for RunTokenBudgetGuard {
         // so early client disconnects can never bypass the run's token cap.
         let charge = self.reserved.max(self.observed);
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        let store_total = if charge > 0 {
-            self.store.as_ref().and_then(|db| {
-                db.add_gateway_run_usage(&self.run_id, charge, now_ms, None)
+        if self.durable_reserved {
+            let store_total = self.store.as_ref().and_then(|db| {
+                db.settle_gateway_run_usage(&self.run_id, self.reserved, charge, now_ms)
                     .ok()
-                    .map(|(total, _)| total)
-            })
+            });
+            if let Ok(mut g) = self.tracker.lock() {
+                let entry = g.entry(self.run_id.clone()).or_default();
+                if let Some(total) = store_total {
+                    entry.used = total;
+                } else {
+                    entry.used = entry.used.saturating_add(charge);
+                }
+            }
         } else {
-            None
-        };
-        if let Ok(mut g) = self.tracker.lock() {
-            let entry = g.entry(self.run_id.clone()).or_default();
-            entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
-            entry.used = entry.used.saturating_add(charge);
-            if let Some(total) = store_total {
-                entry.used = entry.used.max(total);
+            let store_total = if charge > 0 {
+                self.store.as_ref().and_then(|db| {
+                    db.add_gateway_run_usage(&self.run_id, charge, now_ms, None)
+                        .ok()
+                        .map(|(total, _)| total)
+                })
+            } else {
+                None
+            };
+            if let Ok(mut g) = self.tracker.lock() {
+                let entry = g.entry(self.run_id.clone()).or_default();
+                entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
+                entry.used = entry.used.saturating_add(charge);
+                if let Some(total) = store_total {
+                    entry.used = entry.used.max(total);
+                }
             }
         }
         self.settled = true;
@@ -571,9 +613,17 @@ impl GatewayState {
             .is_some_and(|g| g.contains_key(run_id))
     }
 
-    /// Seeds `usage_by_run` for `run_id` from durable persisted run spend on first access
-    /// after startup so daemon restarts never reset per-run token caps.
+    /// Seeds `usage_by_run` (and the durable control store floor when attached) for `run_id`
+    /// from durable persisted run spend on first access after startup so daemon restarts never
+    /// reset per-run token caps.
     pub fn seed_run_usage_if_absent(&self, run_id: &str, persisted_used: u64) {
+        if persisted_used > 0 {
+            if let Some(db) = self.attached_store() {
+                let now_ms = jiff::Timestamp::now().as_millisecond();
+                // best-effort: lift durable floor atomically to cover prior non-gateway event spend.
+                let _ = db.seed_gateway_run_usage_floor(run_id, persisted_used, now_ms);
+            }
+        }
         if let Ok(mut guard) = self.usage_by_run.lock() {
             guard.entry(run_id.to_string()).or_insert(RunTokenBudget {
                 used: persisted_used,
@@ -900,10 +950,69 @@ impl GatewayState {
         }
 
         let attached_store = self.attached_store();
-        let durable_used = attached_store
-            .as_ref()
-            .and_then(|db| db.get_gateway_run_usage(&claims.run_id).ok())
-            .unwrap_or(0);
+        if let Some(ref db) = attached_store {
+            let now_ms = jiff::Timestamp::now().as_millisecond();
+            let durable_used = db.get_gateway_run_usage(&claims.run_id).map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("gateway_budget_store_unavailable"),
+                    format!("failed reading durable gateway run token usage: {err}"),
+                )
+            })?;
+            if durable_used >= claims.max_tokens {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("gateway_token_cap_exceeded"),
+                    format!(
+                        "run `{}` reached its gateway token cap ({durable_used} / {})",
+                        claims.run_id, claims.max_tokens
+                    ),
+                ));
+            }
+            let remaining = claims.max_tokens.saturating_sub(durable_used);
+            if let Some(req_max) = requested_max {
+                if req_max > remaining {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("gateway_token_cap_exceeded"),
+                        format!(
+                            "requested max_tokens ({req_max}) exceeds remaining run token cap ({remaining} / {})",
+                            claims.max_tokens
+                        ),
+                    ));
+                }
+            }
+            let reserve = requested_max.unwrap_or(remaining);
+            let (after_total, allowed) = db
+                .add_gateway_run_usage(&claims.run_id, reserve, now_ms, Some(claims.max_tokens))
+                .map_err(|err| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("gateway_budget_store_unavailable"),
+                        format!("failed reserving durable gateway run token budget: {err}"),
+                    )
+                })?;
+            if !allowed {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("gateway_token_cap_exceeded"),
+                    format!(
+                        "run `{}` reached its gateway token cap ({after_total} / {})",
+                        claims.run_id, claims.max_tokens
+                    ),
+                ));
+            }
+            return Ok(RunTokenBudgetGuard {
+                tracker: Arc::clone(&self.usage_by_run),
+                store: attached_store,
+                run_id: claims.run_id.clone(),
+                reserved: reserve,
+                observed: 0,
+                durable_reserved: true,
+                settled: false,
+            });
+        }
+
         let reserved = {
             let mut guard = self.usage_by_run.lock().map_err(|_| {
                 ProtocolError::new(
@@ -913,7 +1022,6 @@ impl GatewayState {
                 )
             })?;
             let entry = guard.entry(claims.run_id.clone()).or_default();
-            entry.used = entry.used.max(durable_used);
             let committed = entry.used.saturating_add(entry.in_flight);
             if committed >= claims.max_tokens {
                 return Err(ProtocolError::new(
@@ -945,10 +1053,11 @@ impl GatewayState {
 
         Ok(RunTokenBudgetGuard {
             tracker: Arc::clone(&self.usage_by_run),
-            store: attached_store,
+            store: None,
             run_id: claims.run_id.clone(),
             reserved,
             observed: 0,
+            durable_reserved: false,
             settled: false,
         })
     }
@@ -1224,6 +1333,7 @@ mod tests {
             run_id: "run-sse".into(),
             reserved: 100,
             observed: 0,
+            durable_reserved: false,
             settled: false,
         };
         {
@@ -1278,6 +1388,7 @@ mod tests {
             run_id: "run-oversize".into(),
             reserved: 250,
             observed: 0,
+            durable_reserved: false,
             settled: false,
         };
         tracker.lock().unwrap().insert(

@@ -539,13 +539,16 @@ export type Event = {
 };
 
 export type EventBody = {
+  ask_always?: boolean | undefined;
   base_sha: string;
   config: Config;
   effective_level?: number | null | undefined;
   given_gates?: Record<string, OptionId> | undefined;
   inputs?: Record<string, string> | undefined;
   kind: "run_created";
+  merge_repair_item_id?: string | null | undefined;
   project: ProjectId;
+  runner_overrides?: Record<string, RunnerName> | undefined;
   spend_project?: string | null | undefined;
   work_item_fingerprint?: string | null | undefined;
   workflow: WorkflowName;
@@ -729,6 +732,7 @@ export type EventBody = {
   id: FindingId;
   kind: "finding_settled";
 } | {
+  allowed_approvers?: Array<string> | null | undefined;
   commit?: string | null | undefined;
   decision: DecisionId;
   decision_kind: DecisionKind;
@@ -1430,6 +1434,8 @@ export type MergeQueueItem = {
   project_id: string;
   rejudgment_receipt?: Digest | null | undefined;
   repair_count?: number | undefined;
+  repair_expected_sha?: string | null | undefined;
+  repair_run_id?: string | null | undefined;
   requires_human_reapproval?: boolean | undefined;
   run_id: string;
   state: MergeQueueItemState;
@@ -1724,6 +1730,7 @@ export type PendingMigrationView = {
 export type PermissionsConfig = {
   commands_allow?: Array<string> | undefined;
   commands_deny?: Array<string> | undefined;
+  org_paths_deny?: Array<string> | undefined;
   paths_deny?: Array<string> | undefined;
   read_allow?: Array<string> | undefined;
   read_deny?: Array<string> | undefined;

@@ -1461,7 +1461,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     const_hex::encode(Sha256::digest(bytes))
 }
 
-fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
+/// Validates a single workflow filename stem (no path separators or traversal components).
+pub fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
     if name.is_empty()
         || name.contains('/')
         || name.contains('\\')

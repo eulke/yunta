@@ -46,7 +46,7 @@ const KEY_ID_FINGERPRINT_HEX_LEN: usize = 16;
 
 /// Default weighted tokens corresponding to 1 USD cent (`1_000` weighted tokens ≈ $0.01)
 /// when converting realized run token usage into spend ceiling accounting.
-pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
+pub use yunta_domain::config::DEFAULT_WEIGHTED_TOKENS_PER_CENT;
 
 /// Restrictive POSIX permission mode (`0600`) applied to persisted Ed25519 signing keys.
 #[cfg(unix)]
@@ -443,27 +443,15 @@ impl PolicyManager {
     }
 
     /// Converts realized cost-weighted token usage into USD cents using configured `pricing:`
-    /// (per-model rate when `model` matches, else global `weighted_tokens_per_cent`, else default).
+    /// (per-model cents-per-1M-weighted-tokens rate when `model` matches, else global
+    /// `weighted_tokens_per_cent`, else default).
     #[must_use]
     pub fn estimate_spend_cents_with_pricing(
         weighted_tokens: u64,
         model: Option<&str>,
         pricing: &PricingConfig,
     ) -> u64 {
-        let tokens_per_cent = model
-            .and_then(|m| {
-                pricing.models.get(m).copied().or_else(|| {
-                    pricing
-                        .models
-                        .iter()
-                        .find(|(k, _)| m.starts_with(k.as_str()))
-                        .map(|(_, v)| *v)
-                })
-            })
-            .or(pricing.weighted_tokens_per_cent)
-            .filter(|v| *v > 0)
-            .unwrap_or(DEFAULT_WEIGHTED_TOKENS_PER_CENT);
-        weighted_tokens.div_ceil(tokens_per_cent)
+        pricing.estimate_spend_cents(weighted_tokens, model)
     }
 
     /// Records realized project spend in USD cents for `"default"` at the current UTC time.
@@ -516,8 +504,8 @@ impl PolicyManager {
     }
 
     /// Checks per-actor rate limiting when `policy.rate_limit_per_minute` is configured,
-    /// using durable PostgreSQL rate-limit windows across multi-pod clusters and local
-    /// `governor` GCRA state for standalone SQLite daemons.
+    /// using durable control-store rate-limit windows whenever a store is attached (SQLite or
+    /// PostgreSQL) and local in-memory `governor` GCRA state only when operating detached.
     pub fn check_rate_limit(&self, actor_id: &str, now_ms: i64) -> Result<(), ProtocolError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(limit) = guard
@@ -538,24 +526,22 @@ impl PolicyManager {
             ));
         };
         if let Some(ref db) = guard.store {
-            if db.is_postgres() {
-                let db_clone = Arc::clone(db);
-                drop(guard);
-                let window_minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
-                let allowed = db_clone
-                    .check_and_increment_rate_limit(actor_id, window_minute, limit)
-                    .map_err(store_err)?;
-                if !allowed {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Refused,
-                        Some("rate_limited"),
-                        format!(
-                            "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
-                        ),
-                    ));
-                }
-                return Ok(());
+            let db_clone = Arc::clone(db);
+            drop(guard);
+            let window_minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
+            let allowed = db_clone
+                .check_and_increment_rate_limit(actor_id, window_minute, limit)
+                .map_err(store_err)?;
+            if !allowed {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("rate_limited"),
+                    format!(
+                        "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
+                    ),
+                ));
             }
+            return Ok(());
         }
         let needs_rebuild = guard
             .rate_limiter

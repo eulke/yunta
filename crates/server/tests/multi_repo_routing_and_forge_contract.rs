@@ -520,6 +520,9 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: Some("proj-b".into()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         })
         .unwrap();
@@ -1150,6 +1153,9 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("proj-b".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();
@@ -1268,6 +1274,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now,
         })
         .unwrap();
@@ -1289,6 +1297,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now + 1,
         })
         .unwrap();
@@ -1480,6 +1490,9 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("alpha-repo".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();
@@ -1568,6 +1581,9 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("alpha-repo".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();
@@ -2463,6 +2479,8 @@ server:
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now_evict,
         })
         .unwrap();
@@ -2484,6 +2502,8 @@ server:
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now_evict + 1,
         })
         .unwrap();

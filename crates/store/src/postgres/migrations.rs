@@ -493,6 +493,18 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
     ON web_sessions(expires_at_ms);
 
+CREATE TABLE IF NOT EXISTS oidc_pending_logins (
+    state_hash TEXT PRIMARY KEY,
+    code_verifier TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    next_path TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oidc_pending_logins_expires_at
+    ON oidc_pending_logins(expires_at_ms);
+
 CREATE TABLE IF NOT EXISTS gateway_run_usage (
     run_id TEXT PRIMARY KEY,
     weighted_tokens BIGINT NOT NULL DEFAULT 0,
@@ -514,6 +526,7 @@ CREATE TABLE IF NOT EXISTS workflow_draft_prs (
     workflow_name TEXT NOT NULL,
     branch_name TEXT NOT NULL,
     pr_number BIGINT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
     updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (project_id, workflow_name)
 );
@@ -965,7 +978,7 @@ mod tests {
             ),
             (
                 5u32,
-                "3dfab0bb425de60e14c143428b5d2f0a3f37e5328caf4528f481f0de3b236116",
+                "63737ca0b74fc36ff38be8b45967c604856bb661549b2fe7aab109bf87901f97",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

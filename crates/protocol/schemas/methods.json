@@ -12567,6 +12567,10 @@
             "oneOf": [
               {
                 "properties": {
+                  "ask_always": {
+                    "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
+                    "type": "boolean"
+                  },
                   "base_sha": {
                     "type": "string"
                   },
@@ -12601,8 +12605,22 @@
                     "const": "run_created",
                     "type": "string"
                   },
+                  "merge_repair_item_id": {
+                    "description": "Engine-assigned merge-queue item identifier when spawned as an internal repair child run.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "runner_overrides": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerName"
+                    },
+                    "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
+                    "type": "object"
                   },
                   "spend_project": {
                     "description": "Spend-accounting project key active when this run started.",
@@ -13605,6 +13623,16 @@
               },
               {
                 "properties": {
+                  "allowed_approvers": {
+                    "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means legacy event that must recover approver rules from the workflow).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
                   "commit": {
                     "default": null,
                     "type": [
@@ -15617,6 +15645,13 @@
               },
               "commands_deny": {
                 "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "org_paths_deny": {
+                "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
                 "items": {
                   "type": "string"
                 },
@@ -23478,6 +23513,13 @@
                 },
                 "type": "array"
               },
+              "org_paths_deny": {
+                "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "paths_deny": {
                 "default": [],
                 "items": {
@@ -30032,6 +30074,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requires_human_reapproval": {
             "default": false,
             "type": "boolean"
@@ -30163,6 +30219,20 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "repair_expected_sha": {
+                "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_run_id": {
+                "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "requires_human_reapproval": {
                 "default": false,
@@ -30370,6 +30440,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requires_human_reapproval": {
             "default": false,
             "type": "boolean"
@@ -30516,6 +30600,20 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "requires_human_reapproval": {
             "default": false,
@@ -30667,6 +30765,20 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "requires_human_reapproval": {
             "default": false,
@@ -30862,6 +30974,20 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "repair_expected_sha": {
+                "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_run_id": {
+                "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "requires_human_reapproval": {
                 "default": false,
@@ -33436,6 +33562,10 @@
             "oneOf": [
               {
                 "properties": {
+                  "ask_always": {
+                    "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
+                    "type": "boolean"
+                  },
                   "base_sha": {
                     "type": "string"
                   },
@@ -33470,8 +33600,22 @@
                     "const": "run_created",
                     "type": "string"
                   },
+                  "merge_repair_item_id": {
+                    "description": "Engine-assigned merge-queue item identifier when spawned as an internal repair child run.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "runner_overrides": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerName"
+                    },
+                    "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
+                    "type": "object"
                   },
                   "spend_project": {
                     "description": "Spend-accounting project key active when this run started.",
@@ -34474,6 +34618,16 @@
               },
               {
                 "properties": {
+                  "allowed_approvers": {
+                    "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means legacy event that must recover approver rules from the workflow).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
                   "commit": {
                     "default": null,
                     "type": [
@@ -36491,6 +36645,13 @@
                 },
                 "type": "array"
               },
+              "org_paths_deny": {
+                "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "paths_deny": {
                 "default": [],
                 "items": {
@@ -37950,6 +38111,20 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "repair_expected_sha": {
+                "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_run_id": {
+                "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "requires_human_reapproval": {
                 "default": false,

@@ -307,6 +307,8 @@ pub struct Dispatcher {
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<SecretRedactorCache>>,
     config_write_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    workflow_draft_locks: Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    merge_queue_rr_cursor: AtomicUsize,
     is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
     exe_path: Mutex<Option<String>>,
@@ -485,7 +487,7 @@ impl Dispatcher {
             let spend_policy = Arc::clone(&policy);
             let spend_engine = Arc::downgrade(&engine);
             let spend_proj_engines = Arc::clone(&project_engines);
-            engine.set_spend_hook(Arc::new(move |project_id, delta_weighted_tokens| {
+            engine.set_spend_hook(Arc::new(move |project_id, delta_weighted_tokens, model| {
                 let bucket = canonical_spend_project(project_id);
                 let now = now_epoch_ms();
                 if delta_weighted_tokens > 0 {
@@ -498,7 +500,7 @@ impl Dispatcher {
                         .unwrap_or_default();
                     let cents = PolicyManager::estimate_spend_cents_with_pricing(
                         delta_weighted_tokens,
-                        None,
+                        model,
                         &pricing,
                     );
                     spend_policy.record_spend_cents_for_project(bucket, cents, now)?;
@@ -598,6 +600,8 @@ impl Dispatcher {
             daemon_log: Mutex::new(Vec::new()),
             secrets,
             config_write_locks: Mutex::new(BTreeMap::new()),
+            workflow_draft_locks: Mutex::new(BTreeMap::new()),
+            merge_queue_rr_cursor: AtomicUsize::new(0),
             is_remote_server: AtomicBool::new(false),
             build_id: Mutex::new(None),
             exe_path: Mutex::new(None),
@@ -1234,17 +1238,32 @@ impl Dispatcher {
         });
     }
 
+    /// Fans out a revoked web session hash to peer PostgreSQL pods so their in-memory caches evict immediately.
+    pub(crate) fn notify_web_session_revoked(&self, session_hash: String) {
+        self.notify_control_sync(ControlSyncKind::SessionRevoked { session_hash });
+    }
+
     /// Handles PostgreSQL `LISTEN` broadcast lag by invalidating local caches and instructing
     /// subscribed clients to resync their views.
     pub(crate) async fn on_pg_pubsub_lagged(&self) {
+        self.on_pg_pubsub_disruption("pg_pubsub_lagged").await;
+    }
+
+    /// Handles PostgreSQL `LISTEN` reconnect after a transient drop by reloading durable state
+    /// and instructing subscribed clients to resync views that may have missed notifications.
+    pub(crate) async fn on_pg_pubsub_reconnected(&self) {
+        self.on_pg_pubsub_disruption("pubsub_reconnected").await;
+    }
+
+    async fn on_pg_pubsub_disruption(&self, reason: &str) {
         self.reload_policy_from_store_async().await;
         self.invalidate_all_adoption_caches();
         let notif = yunta_protocol::views::SubscriptionEvent::ResyncRequired {
             topic: "*".to_string(),
-            reason: "pg_pubsub_lagged".to_string(),
+            reason: reason.to_string(),
         }
         .into_notification();
-        // best-effort: instruct local subscribers to resync after cross-pod notification lag.
+        // best-effort: instruct local subscribers to resync after cross-pod notification gap.
         let _ = self.shared.events_tx.send(notif);
     }
 
@@ -2299,6 +2318,7 @@ impl Dispatcher {
             "workflow.save" => {
                 let p: WorkflowSaveParams = parse_params(params)?;
                 if auth.remote {
+                    yunta_engine::workflows::validate_workflow_filename(&p.name)?;
                     if p.place == WorkflowPlace::Person {
                         return Err(ProtocolError::new(
                             ErrorCode::Refused,
@@ -2568,9 +2588,15 @@ impl Dispatcher {
             }
             "run.resume" => {
                 let p: RunResumeParams = parse_params(params)?;
-                let (effective_actor, _, replay) =
+                let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
+                if p.grant_tokens.is_some() {
+                    auth.authorize(yunta_protocol::methods::Method::RunGrant)?;
+                    let starter = self.resolve_run_starter(&p.run_id)?;
+                    self.policy
+                        .check_decision_approver(starter.as_deref(), &approver_id)?;
+                }
                 let cfg = eng.load_config();
                 let existing = eng.get_run(&p.run_id).ok();
                 let project_id = self
@@ -3049,6 +3075,12 @@ impl Dispatcher {
                             Some(_) => {}
                         }
                     }
+                    eng.check_decision_gate_approvers(
+                        &p.run_id,
+                        &p.decision_id,
+                        &effective_actor.id,
+                        &auth.groups,
+                    )?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
                 let run = eng
@@ -3170,7 +3202,11 @@ impl Dispatcher {
                     && yunta_engine::packs::PackManager::bundled_pack_slugs()
                         .contains(&bundled_name)
                 {
-                    if (is_update || existing_names.contains(bundled_name)) && !p.yes {
+                    let dir_occupied =
+                        target_engine.packs().has_pack_dir(bundled_name, p.global)?;
+                    if (is_update || existing_names.contains(bundled_name) || dir_occupied)
+                        && !p.yes
+                    {
                         return Err(ProtocolError::refused(
                             "pack_confirmation_required",
                             format!(
@@ -3181,10 +3217,16 @@ impl Dispatcher {
                     target_engine.packs().install_bundled_pack(
                         bundled_name,
                         p.global,
-                        true,
+                        p.yes,
                         active_policy.as_ref(),
                     )?
                 } else {
+                    if is_update && !p.yes {
+                        return Err(ProtocolError::refused(
+                            "pack_confirmation_required",
+                            "updating an installed pack requires `--yes` (`yes: true`) confirmation",
+                        ));
+                    }
                     if !p.yes {
                         let manifest_path = src_path.join("pack.yaml");
                         if let Ok(raw_manifest) = tokio::fs::read_to_string(&manifest_path).await {
@@ -3195,7 +3237,10 @@ impl Dispatcher {
                                             ref pack_name,
                                         ) = name_node.value
                                         {
-                                            if is_update || existing_names.contains(pack_name) {
+                                            let dir_occupied = target_engine
+                                                .packs()
+                                                .has_pack_dir(pack_name, p.global)?;
+                                            if existing_names.contains(pack_name) || dir_occupied {
                                                 return Err(ProtocolError::refused(
                                                     "pack_confirmation_required",
                                                     format!(
@@ -3209,9 +3254,10 @@ impl Dispatcher {
                             }
                         }
                     }
-                    target_engine.packs().add_from_dir_with_policy(
+                    target_engine.packs().add_from_dir_with_policy_opts(
                         src_path,
                         p.global,
+                        p.yes,
                         active_policy.as_ref(),
                     )?
                 };
@@ -3285,16 +3331,33 @@ impl Dispatcher {
                     .packs()
                     .audit_with_policy(p.global, active_policy.as_ref())?;
                 if let Some(wf_name) = run_workflow {
-                    if let Some((pub_or_pack, _)) = wf_name.split_once('/') {
-                        let matching: Vec<String> = findings
-                            .iter()
-                            .filter(|f| f.contains(pub_or_pack))
-                            .cloned()
-                            .collect();
-                        if !matching.is_empty() {
-                            findings = matching;
+                    let installed = target_engine.packs().list(p.global).unwrap_or_default();
+                    let mut owning_packs: BTreeSet<String> = BTreeSet::new();
+                    if let Ok((_, _, wf_path)) =
+                        target_engine
+                            .workflows()
+                            .get_with_path_scoped(&wf_name, None, !auth.remote)
+                    {
+                        for pack in &installed {
+                            if wf_path.starts_with(Path::new(&pack.source)) {
+                                owning_packs.insert(pack.name.clone());
+                            }
+                        }
+                    } else if let Some((prefix, _)) = wf_name.split_once('/') {
+                        for pack in &installed {
+                            if pack.name == prefix || pack.publisher == prefix {
+                                owning_packs.insert(pack.name.clone());
+                            }
+                        }
+                        if owning_packs.is_empty() {
+                            owning_packs.insert(prefix.to_string());
                         }
                     }
+                    findings.retain(|f| {
+                        owning_packs
+                            .iter()
+                            .any(|pack_name| f.starts_with(&format!("{pack_name}: ")))
+                    });
                 }
                 to_val(AckResult {
                     ok: findings.is_empty(),
@@ -4289,9 +4352,8 @@ impl Dispatcher {
             }
             "schedule.set" => {
                 let mut p: ScheduleSetParams = parse_params(params)?;
-                if let Some(existing) = self.schedules.get(&p.name)? {
-                    let existing_proj = existing.project.as_deref().unwrap_or("default");
-                    require_project_access(auth, existing_proj, "modify schedule for project")?;
+                if let Some(existing_proj) = self.schedules.get_owner(&p.name)? {
+                    require_project_access(auth, &existing_proj, "modify schedule for project")?;
                 }
                 let (proj, _) = self.resolve_project_override_engine(
                     auth,
@@ -4301,19 +4363,21 @@ impl Dispatcher {
                     "manage schedules for project",
                 )?;
                 p.project = Some(proj.clone());
-                let entry = self.schedules.set_for_project(&p, &proj)?;
+                let entry =
+                    self.schedules
+                        .set_for_project_scoped(&p, &proj, auth.project.as_deref())?;
                 to_val(entry)
             }
             "schedule.remove" => {
                 let p: ScheduleNameParams = parse_params(params)?;
                 let target_proj = self
                     .schedules
-                    .get(&p.name)?
-                    .and_then(|e| e.project)
+                    .get_owner(&p.name)?
                     .or(p.project)
                     .unwrap_or_else(|| "default".to_string());
                 require_project_access(auth, &target_proj, "remove schedule for project")?;
-                self.schedules.remove(&p.name)?;
+                self.schedules
+                    .remove_scoped(&p.name, auth.project.as_deref())?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(p.name),
@@ -4323,8 +4387,7 @@ impl Dispatcher {
                 let p: ScheduleFireParams = parse_params(params)?;
                 let target_proj = self
                     .schedules
-                    .get(&p.name)?
-                    .and_then(|e| e.project)
+                    .get_owner(&p.name)?
                     .or(p.project)
                     .unwrap_or_else(|| "default".to_string());
                 require_project_access(auth, &target_proj, "fire schedule for project")?;
@@ -4606,11 +4669,12 @@ impl Dispatcher {
             "metrics.summary" => {
                 let mut p: MetricsSummaryParams = parse_params(params)?;
                 let explicit_proj = normalize_optional_project_id(&mut p.project);
-                if let Some(ref exp) = explicit_proj {
+                let (_, target_engine) = if let Some(ref exp) = explicit_proj {
                     require_project_access(auth, exp, "read metrics summary for project")?;
-                }
-                let (_, target_engine) =
-                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+                    (exp.clone(), self.engine_for_project(exp)?)
+                } else {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                };
                 let active_policy = self.policy.active_policy();
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
                 to_val(target_engine.metrics_summary_for_project_since(
@@ -5260,12 +5324,72 @@ impl Dispatcher {
         source: &str,
         expected: &ExpectedRevision,
     ) -> Result<String, ProtocolError> {
+        let lock_arc = {
+            let mut locks = self.workflow_draft_locks.lock().map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("lock"),
+                    "workflow draft lock map poisoned",
+                )
+            })?;
+            Arc::clone(
+                locks
+                    .entry((project_id.to_string(), workflow_name.to_string()))
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _draft_guard = lock_arc.lock().await;
+
         let store = self.engine.store_arc();
-        let existing_draft = store
+        let mut existing_draft = store
             .get_workflow_draft_pr(project_id, workflow_name)
             .map_err(store_err)?;
+        let forge = target_engine.forge_arc();
+        if let Some(ref draft) = existing_draft {
+            let pr_num = draft.pr_number;
+            let forge_check = Arc::clone(&forge);
+            let live_res =
+                tokio::task::spawn_blocking(move || forge_check.get_pull_request(pr_num))
+                    .await
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
+                    })?;
+            match live_res {
+                Ok(live_pr)
+                    if matches!(
+                        live_pr.state,
+                        yunta_forge::port::PullRequestState::Closed
+                            | yunta_forge::port::PullRequestState::Merged
+                    ) =>
+                {
+                    store
+                        .delete_workflow_draft_pr(project_id, workflow_name)
+                        .map_err(store_err)?;
+                    existing_draft = None;
+                }
+                Ok(_) => {}
+                Err(yunta_forge::port::ForgeError::NotFound { .. }) => {
+                    store
+                        .delete_workflow_draft_pr(project_id, workflow_name)
+                        .map_err(store_err)?;
+                    existing_draft = None;
+                }
+                Err(err) => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("forge"),
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+
         let current_rev = if let Some(ref draft) = existing_draft {
-            Some(format!("draft-pr#{}", draft.pr_number))
+            if draft.revision.is_empty() {
+                Some(format!("draft-pr#{}", draft.pr_number))
+            } else {
+                Some(draft.revision.clone())
+            }
         } else {
             target_engine
                 .workflows()
@@ -5303,15 +5427,16 @@ impl Dispatcher {
             "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
         );
         let head_sha = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
+        let short_sha: String = head_sha.chars().take(12).collect();
         let existing_num = existing_draft.as_ref().map(|d| d.pr_number);
 
-        let forge = target_engine.forge_arc();
         let pr = if let Some(num) = existing_num {
             let title_owned = title.clone();
             let body_owned = body.clone();
             let head_sha_owned = head_sha.clone();
+            let forge_upd = Arc::clone(&forge);
             tokio::task::spawn_blocking(move || {
-                forge.update_pull_request(
+                forge_upd.update_pull_request(
                     num,
                     Some(&title_owned),
                     Some(&body_owned),
@@ -5325,8 +5450,9 @@ impl Dispatcher {
             let base_branch = target_engine.resolve_default_base_branch_async(None).await;
             let branch_for_pr = branch.clone();
             let head_sha_owned = head_sha.clone();
+            let forge_open = Arc::clone(&forge);
             tokio::task::spawn_blocking(move || {
-                forge.open_pull_request(
+                forge_open.open_pull_request(
                     &PullRequestSpec {
                         head_branch: branch_for_pr,
                         base_branch,
@@ -5341,16 +5467,31 @@ impl Dispatcher {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
         };
-        let rev = format!("draft-pr#{}", pr.number);
-        store
-            .upsert_workflow_draft_pr(
+        let rev = format!("draft-pr#{}:{short_sha}", pr.number);
+        let expected_db_rev = existing_draft.as_ref().map(|d| d.revision.as_str());
+        let saved = store
+            .cas_upsert_workflow_draft_pr(
                 project_id,
                 workflow_name,
+                expected_db_rev,
                 &branch,
                 pr.number,
+                &rev,
                 now_epoch_ms(),
             )
             .map_err(store_err)?;
+        if !saved {
+            let found = store
+                .get_workflow_draft_pr(project_id, workflow_name)
+                .ok()
+                .flatten()
+                .map(|d| d.revision);
+            return Err(ProtocolError::conflict(
+                "stale_revision",
+                json!({ "found": found }),
+                "workflow draft pull request changed concurrently; reload and retry save",
+            ));
+        }
         Ok(rev)
     }
 
@@ -6410,7 +6551,7 @@ impl Dispatcher {
             .store_arc()
             .list_merge_queue_items(None)
             .unwrap_or_default();
-        let mut queued_projects: Vec<String> = Vec::new();
+        let mut candidate_projects: BTreeSet<String> = BTreeSet::new();
         for item in all_items {
             if matches!(
                 item.state,
@@ -6418,48 +6559,54 @@ impl Dispatcher {
                     | yunta_domain::merge_queue::MergeQueueItemState::Repairing
                     | yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
             ) {
-                queued_projects.push(item.project_id);
+                candidate_projects.insert(item.project_id);
             }
         }
-        if queued_projects.is_empty() {
+        if candidate_projects.is_empty() {
             return None;
         }
-        let mut checked_projects: BTreeSet<String> = BTreeSet::new();
-        let mut selected: Option<(Arc<yunta_engine::engine::Engine>, String)> = None;
-        for proj in queued_projects {
-            if !checked_projects.insert(proj.clone()) {
+        let projects: Vec<String> = candidate_projects.into_iter().collect();
+        let len = projects.len();
+        let start = self.merge_queue_rr_cursor.load(Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let Some(proj) = projects.get(idx) else {
                 continue;
-            }
-            match self.engine_for_project(&proj) {
-                Ok(eng) => {
-                    selected = Some((eng, proj));
-                    break;
-                }
+            };
+            let target_engine = match self.engine_for_project(proj) {
+                Ok(eng) => eng,
                 Err(err) => {
                     tracing::warn!(
                         project_id = %proj,
                         error = %err,
                         "skipping unavailable merge queue project; continuing to next queued project"
                     );
+                    continue;
+                }
+            };
+            match target_engine
+                .merge_queue_reconcile_next(Some(proj.as_str()))
+                .await
+            {
+                Ok(Some(item)) => {
+                    self.merge_queue_rr_cursor
+                        .store((idx + 1) % len, Ordering::Relaxed);
+                    self.publish_merge_queue_change(Some(&item.project_id));
+                    return Some(item);
+                }
+                Ok(None) => {
+                    // This project's queue is waiting (e.g. Repairing or AwaitingReapproval) or locked;
+                    // continue round-robin to the next candidate project so one project never starves others.
+                    continue;
+                }
+                Err(_) => {
+                    // Wake outbox deliveries in case reconciliation recorded an eviction public event before returning an error.
+                    self.outbox.notify_deliveries();
+                    continue;
                 }
             }
         }
-        let (target_engine, filter_project) = selected?;
-        match target_engine
-            .merge_queue_reconcile_next(Some(filter_project.as_str()))
-            .await
-        {
-            Ok(Some(item)) => {
-                self.publish_merge_queue_change(Some(&item.project_id));
-                Some(item)
-            }
-            Ok(None) => None,
-            Err(_) => {
-                // Wake outbox deliveries in case reconciliation recorded an eviction public event before returning an error.
-                self.outbox.notify_deliveries();
-                None
-            }
-        }
+        None
     }
 
     /// Verifies caller holds at least `Role::Runner` for every project targeted by initiative `id`,

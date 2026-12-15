@@ -583,6 +583,15 @@ pub enum EventBody {
         /// Spend-accounting project key active when this run started.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spend_project: Option<String>,
+        /// Whether the run was started with `--ask-always` (`RunRequest.ask_always`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask_always: bool,
+        /// Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        runner_overrides: BTreeMap<String, RunnerName>,
+        /// Engine-assigned merge-queue item identifier when spawned as an internal repair child run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge_repair_item_id: Option<String>,
     },
     RunStopped {
         reason: StopReason,
@@ -793,6 +802,10 @@ pub enum EventBody {
         parked_session: Option<SessionId>,
         #[serde(default)]
         discarded_auto: Option<String>,
+        /// Persisted gate approver authorization list (`Some(vec![])` means unrestricted;
+        /// `None` means legacy event that must recover approver rules from the workflow).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_approvers: Option<Vec<String>>,
     },
     DecisionNoted {
         decision: DecisionId,

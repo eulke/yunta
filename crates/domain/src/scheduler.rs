@@ -180,6 +180,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                             };
                             if eligible {
                                 let auto_by_fit = !state.has_changes()
+                                    && g.approvers.is_empty()
                                     && g.ask != Some(crate::config::AskPolicy::Always)
                                     && plan.workflow.defaults.ask
                                         != Some(crate::config::AskPolicy::Always)
@@ -1095,6 +1096,7 @@ fn step_for_node(
             let ask_always = g.ask == Some(crate::config::AskPolicy::Always)
                 || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
                 || state.config.default_ask == crate::config::AskPolicy::Always;
+            let has_approvers = !g.approvers.is_empty();
             let settles_findings = g.shows.iter().any(|r| r.kind == ReadKind::Findings)
                 && !state.open_findings.is_empty();
 
@@ -1112,7 +1114,11 @@ fn step_for_node(
             let mut auto_answer = None;
             let mut discarded_auto = None;
             if let Some((cand_opt, how)) = candidate {
-                if ask_always {
+                if has_approvers {
+                    discarded_auto = Some(format!(
+                        "auto option `{cand_opt}` discarded because gate `{nid}` requires authorized approver confirmation"
+                    ));
+                } else if ask_always {
                     discarded_auto = Some(format!(
                         "auto option `{cand_opt}` discarded because `ask: always` requires person confirmation"
                     ));
@@ -1232,6 +1238,9 @@ pub fn run_pure_driver(
             work_item_fingerprint: None,
             effective_level: None,
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
         },
         &mut state,
         &mut events,
@@ -1323,6 +1332,7 @@ pub fn run_pure_driver(
                         expires_at: None,
                         parked_session: None,
                         discarded_auto,
+                        allowed_approvers: None,
                     },
                     &mut state,
                     &mut events,
@@ -1382,6 +1392,7 @@ pub fn run_pure_driver(
                         expires_at: None,
                         parked_session: None,
                         discarded_auto: None,
+                        allowed_approvers: None,
                     },
                     &mut state,
                     &mut events,
@@ -1430,6 +1441,7 @@ pub fn run_pure_driver(
                         expires_at: None,
                         parked_session: None,
                         discarded_auto: None,
+                        allowed_approvers: None,
                     },
                     &mut state,
                     &mut events,
@@ -1540,6 +1552,9 @@ mod tests {
             work_item_fingerprint: None,
             effective_level: None,
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
         }
     }
 
@@ -1637,6 +1652,7 @@ nodes:
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -1694,6 +1710,7 @@ nodes:
                     expires_at: None,
                     parked_session: Some(sess),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -1745,6 +1762,7 @@ nodes:
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         ));
         events.push(mk_ev(
@@ -1869,6 +1887,7 @@ nodes:
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -2079,6 +2098,7 @@ nodes:
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(

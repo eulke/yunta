@@ -595,6 +595,9 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         };
         let finished = Event {

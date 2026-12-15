@@ -1126,6 +1126,8 @@ struct GhReview {
     #[serde(default)]
     state: String,
     #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
     user: Option<GhUser>,
 }
 
@@ -1142,7 +1144,13 @@ struct GhMergeResponse {
 
 impl GhPullRequest {
     fn into_record(self, reviews: &[GhReview]) -> PullRequestRecord {
-        let state = derive_pr_state(&self.state, self.merged, self.draft, reviews);
+        let (state, approved_head_sha) = derive_pr_state_and_approved_sha(
+            &self.state,
+            self.merged,
+            self.draft,
+            &self.head.sha,
+            reviews,
+        );
         PullRequestRecord {
             number: self.number,
             url: self.html_url,
@@ -1153,26 +1161,28 @@ impl GhPullRequest {
             body: self.body.unwrap_or_default(),
             state,
             draft: self.draft,
+            approved_head_sha,
         }
     }
 }
 
-fn derive_pr_state(
+fn derive_pr_state_and_approved_sha(
     state: &str,
     merged: bool,
     draft: bool,
+    head_sha: &str,
     reviews: &[GhReview],
-) -> PullRequestState {
+) -> (PullRequestState, Option<String>) {
     if merged {
-        return PullRequestState::Merged;
+        return (PullRequestState::Merged, None);
     }
     if state.eq_ignore_ascii_case("closed") {
-        return PullRequestState::Closed;
+        return (PullRequestState::Closed, None);
     }
 
     // Track the latest decisive review (`APPROVED` / `CHANGES_REQUESTED` / `DISMISSED`)
-    // per reviewer login so an approval after requested changes clears the block.
-    let mut latest_by_reviewer: BTreeMap<String, &str> = BTreeMap::new();
+    // per reviewer login together with the reviewed `commit_id`.
+    let mut latest_by_reviewer: BTreeMap<String, (&str, Option<&str>)> = BTreeMap::new();
     for (idx, rev) in reviews.iter().enumerate() {
         let s = rev.state.as_str();
         if !matches!(s, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
@@ -1184,20 +1194,34 @@ fn derive_pr_state(
             .map(|u| u.login.clone())
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| format!("anon-{idx}"));
-        latest_by_reviewer.insert(reviewer, s);
+        let cid = rev
+            .commit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        latest_by_reviewer.insert(reviewer, (s, cid));
     }
 
     if latest_by_reviewer
         .values()
-        .any(|s| *s == "CHANGES_REQUESTED")
+        .any(|(s, _)| *s == "CHANGES_REQUESTED")
     {
-        return PullRequestState::ChangesRequested;
+        return (PullRequestState::ChangesRequested, None);
     }
     // A draft pull request cannot satisfy approval gates until marked ready for review.
-    if !draft && latest_by_reviewer.values().any(|s| *s == "APPROVED") {
-        return PullRequestState::Approved;
+    if !draft && latest_by_reviewer.values().any(|(s, _)| *s == "APPROVED") {
+        let head_approved = !head_sha.is_empty()
+            && latest_by_reviewer
+                .values()
+                .any(|(s, cid)| *s == "APPROVED" && *cid == Some(head_sha));
+        let approved_sha = if head_approved {
+            Some(head_sha.to_string())
+        } else {
+            None
+        };
+        return (PullRequestState::Approved, approved_sha);
     }
-    PullRequestState::Open
+    (PullRequestState::Open, None)
 }
 
 fn header_str(headers: &HeaderMap, key: reqwest::header::HeaderName) -> Option<String> {
@@ -1376,44 +1400,78 @@ mod tests {
 
     #[test]
     fn derives_pr_state_from_latest_reviewer_verdicts() {
-        let rev = |login: &str, state: &str| GhReview {
+        let rev = |login: &str, state: &str, commit_id: Option<&str>| GhReview {
             state: state.to_string(),
+            commit_id: commit_id.map(String::from),
             user: Some(GhUser {
                 login: login.to_string(),
             }),
         };
         assert_eq!(
-            derive_pr_state("open", false, false, &[rev("alice", "CHANGES_REQUESTED")]),
-            PullRequestState::ChangesRequested
-        );
-        // Alice later approves -> clears her earlier request-changes.
-        assert_eq!(
-            derive_pr_state(
+            derive_pr_state_and_approved_sha(
                 "open",
                 false,
                 false,
-                &[rev("alice", "CHANGES_REQUESTED"), rev("alice", "APPROVED"),]
+                "sha-cur",
+                &[rev("alice", "CHANGES_REQUESTED", Some("sha-cur"))]
             ),
-            PullRequestState::Approved
+            (PullRequestState::ChangesRequested, None)
+        );
+        // Alice later approves current head -> Approved with approved_head_sha = Some("sha-cur").
+        assert_eq!(
+            derive_pr_state_and_approved_sha(
+                "open",
+                false,
+                false,
+                "sha-cur",
+                &[
+                    rev("alice", "CHANGES_REQUESTED", Some("sha-old")),
+                    rev("alice", "APPROVED", Some("sha-cur")),
+                ]
+            ),
+            (PullRequestState::Approved, Some("sha-cur".to_string()))
+        );
+        // Stale approval on an earlier commit yields approved_head_sha = None so require_reapproval rejects it.
+        assert_eq!(
+            derive_pr_state_and_approved_sha(
+                "open",
+                false,
+                false,
+                "sha-new",
+                &[rev("alice", "APPROVED", Some("sha-old"))]
+            ),
+            (PullRequestState::Approved, None)
         );
         // Draft PR with approval review stays Open (never satisfies approval gates while draft).
         assert_eq!(
-            derive_pr_state("open", false, true, &[rev("alice", "APPROVED")]),
-            PullRequestState::Open
+            derive_pr_state_and_approved_sha(
+                "open",
+                false,
+                true,
+                "sha-cur",
+                &[rev("alice", "APPROVED", Some("sha-cur"))]
+            ),
+            (PullRequestState::Open, None)
         );
         // Draft PR with requested changes still surfaces ChangesRequested.
         assert_eq!(
-            derive_pr_state("open", false, true, &[rev("alice", "CHANGES_REQUESTED")]),
-            PullRequestState::ChangesRequested
+            derive_pr_state_and_approved_sha(
+                "open",
+                false,
+                true,
+                "sha-cur",
+                &[rev("alice", "CHANGES_REQUESTED", Some("sha-cur"))]
+            ),
+            (PullRequestState::ChangesRequested, None)
         );
         // Merged wins over closed and draft.
         assert_eq!(
-            derive_pr_state("closed", true, true, &[]),
-            PullRequestState::Merged
+            derive_pr_state_and_approved_sha("closed", true, true, "sha-cur", &[]),
+            (PullRequestState::Merged, None)
         );
         assert_eq!(
-            derive_pr_state("closed", false, true, &[]),
-            PullRequestState::Closed
+            derive_pr_state_and_approved_sha("closed", false, true, "sha-cur", &[]),
+            (PullRequestState::Closed, None)
         );
     }
 

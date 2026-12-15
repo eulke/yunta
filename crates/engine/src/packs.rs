@@ -131,12 +131,40 @@ impl PackManager {
         self.add_from_dir_with_policy(source_dir, global, None)
     }
 
+    /// Returns `true` when the target directory for pack `name` already exists on disk
+    /// (even if its `pack.yaml` manifest is missing or corrupt).
+    pub fn has_pack_dir(&self, name: &str, global: bool) -> Result<bool, ProtocolError> {
+        validate_pack_slug(name)?;
+        let Some(packs_root) = self.resolve_safe_path(global, &["packs"], false)? else {
+            return Ok(false);
+        };
+        if !packs_root.exists() {
+            return Ok(false);
+        }
+        let Some(target) = self.resolve_safe_path(global, &["packs", name], false)? else {
+            return Ok(false);
+        };
+        Ok(std::fs::symlink_metadata(&target).is_ok())
+    }
+
     /// Installs or updates a pack from a local directory path, enforcing any active
     /// organization policy (`packs.publishers.allow`) before writing to disk.
     pub fn add_from_dir_with_policy(
         &self,
         source_dir: &Path,
         global: bool,
+        policy: Option<&yunta_domain::policy::OrgPolicy>,
+    ) -> Result<PackSummary, ProtocolError> {
+        self.add_from_dir_with_policy_opts(source_dir, global, true, policy)
+    }
+
+    /// Installs or updates a pack from a local directory path, refusing to overwrite an
+    /// occupied destination unless `force` is `true`, and staging/validating before swapping.
+    pub fn add_from_dir_with_policy_opts(
+        &self,
+        source_dir: &Path,
+        global: bool,
+        force: bool,
         policy: Option<&yunta_domain::policy::OrgPolicy>,
     ) -> Result<PackSummary, ProtocolError> {
         if let Ok(meta) = std::fs::symlink_metadata(source_dir) {
@@ -195,20 +223,38 @@ impl PackManager {
         }
 
         let dst = self.resolve_pack_target_dir(&manifest.name, global, true)?;
-        if std::fs::symlink_metadata(&dst).is_ok() {
-            std::fs::remove_dir_all(&dst).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("io"),
-                    format!("replace pack: {e}"),
-                )
-            })?;
+        if std::fs::symlink_metadata(&dst).is_ok() && !force {
+            return Err(ProtocolError::refused(
+                "pack_confirmation_required",
+                format!(
+                    "pack `{}` destination already exists; pass `--yes` (`yes: true`) to confirm replacing it",
+                    manifest.name
+                ),
+            ));
         }
-        copy_dir_recursive_strict(source_dir, &dst)?;
-
-        let digest_hex = hash_directory(&dst)?;
+        let parent_dir = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let stage_dir = tempfile::Builder::new()
+            .prefix(&format!(".pack-stage-{}-", manifest.name))
+            .tempdir_in(parent_dir)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        copy_dir_recursive_strict(source_dir, stage_dir.path())?;
+        let staged_manifest = load_manifest(&stage_dir.path().join("pack.yaml"))?;
+        let staged_files = collect_relative_files(stage_dir.path())?;
+        let staged_actual: BTreeSet<String> = staged_files.into_iter().collect();
+        if let Err(issues) = check_pack_contents(&staged_manifest, &staged_actual, &[]) {
+            let msg = issues
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ProtocolError::refused("pack_contents", msg));
+        }
+        let digest_hex = hash_directory(stage_dir.path())?;
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
+        swap_staged_pack_dir(stage_dir.keep(), &dst)?;
 
         self.write_lock_entry(
             global,
@@ -339,8 +385,7 @@ impl PackManager {
         };
         let raw = serde_json::to_string_pretty(&lock)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        std::fs::write(&lock_path, raw)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        write_lock_file_atomic(&lock_path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -570,27 +615,34 @@ impl PackManager {
             }
         }
         let dst = self.resolve_pack_target_dir(slug, global, true)?;
-        if dst.join("pack.yaml").is_file() && !force {
-            let manifest = load_manifest(&dst.join("pack.yaml"))?;
-            return Ok(PackSummary {
-                name: manifest.name.clone(),
-                publisher: manifest.publisher.clone(),
-                version: manifest.version.clone(),
-                source: dst.to_string_lossy().into_owned(),
-                manifest,
-            });
+        if std::fs::symlink_metadata(&dst).is_ok() && !force {
+            if dst.join("pack.yaml").is_file() {
+                if let Ok(manifest) = load_manifest(&dst.join("pack.yaml")) {
+                    return Ok(PackSummary {
+                        name: manifest.name.clone(),
+                        publisher: manifest.publisher.clone(),
+                        version: manifest.version.clone(),
+                        source: dst.to_string_lossy().into_owned(),
+                        manifest,
+                    });
+                }
+            }
+            return Err(ProtocolError::refused(
+                "pack_confirmation_required",
+                format!(
+                    "pack `{slug}` destination already exists; pass `--yes` (`yes: true`) to confirm replacing it"
+                ),
+            ));
         }
-        if std::fs::symlink_metadata(&dst).is_ok() {
-            std::fs::remove_dir_all(&dst).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("io"),
-                    format!("replace bundled pack `{slug}`: {e}"),
-                )
-            })?;
-        }
+        let parent_dir = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let stage_dir = tempfile::Builder::new()
+            .prefix(&format!(".pack-stage-{slug}-"))
+            .tempdir_in(parent_dir)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         for (rel, content) in files {
-            let target = dst.join(rel);
+            let target = stage_dir.path().join(rel);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
@@ -600,8 +652,8 @@ impl PackManager {
                 .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         }
 
-        let manifest = load_manifest(&dst.join("pack.yaml"))?;
-        let rel_files = collect_relative_files(&dst)?;
+        let manifest = load_manifest(&stage_dir.path().join("pack.yaml"))?;
+        let rel_files = collect_relative_files(stage_dir.path())?;
         let actual: BTreeSet<String> = rel_files.into_iter().collect();
         if let Err(issues) = check_pack_contents(&manifest, &actual, &[]) {
             let msg = issues
@@ -612,7 +664,8 @@ impl PackManager {
             return Err(ProtocolError::refused("pack_contents", msg));
         }
 
-        let digest_hex = hash_directory(&dst)?;
+        let digest_hex = hash_directory(stage_dir.path())?;
+        swap_staged_pack_dir(stage_dir.keep(), &dst)?;
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
         let pack_ref = manifest
@@ -867,6 +920,54 @@ fn write_lock_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProtocolError
     }
     tmp.persist(path)
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.error.to_string()))?;
+    Ok(())
+}
+
+/// Replaces `dst` with an already-validated `staged` sibling directory, keeping a backup
+/// and rolling back if moving the staged directory into place fails.
+fn swap_staged_pack_dir(staged: PathBuf, dst: &Path) -> Result<(), ProtocolError> {
+    let existed = std::fs::symlink_metadata(dst).is_ok();
+    let backup = if existed {
+        let parent = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("pack");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let backup_path = parent.join(format!(".pack-bak-{fname}-{nonce}"));
+        if let Err(err) = std::fs::rename(dst, &backup_path) {
+            // best-effort: clean up staged pack directory when backup rename fails.
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                format!("backup existing pack before replace: {err}"),
+            ));
+        }
+        Some(backup_path)
+    } else {
+        None
+    };
+
+    if let Err(err) = std::fs::rename(&staged, dst) {
+        // best-effort: remove staged directory and restore prior pack directory on swap failure.
+        let _ = std::fs::remove_dir_all(&staged);
+        if let Some(ref bak) = backup {
+            // best-effort: roll back previous pack installation after swap error.
+            let _ = std::fs::rename(bak, dst);
+        }
+        return Err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("io"),
+            format!("install staged pack: {err}"),
+        ));
+    }
+
+    if let Some(bak) = backup {
+        // best-effort: remove old backup directory after staged swap succeeded.
+        let _ = std::fs::remove_dir_all(&bak);
+    }
     Ok(())
 }
 

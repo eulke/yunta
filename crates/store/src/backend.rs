@@ -625,6 +625,18 @@ impl ControlStore {
         dispatch_store!(self, force_release_worker_lease(run_id, expected_epoch))
     }
 
+    pub fn force_release_stale_worker_lease(
+        &self,
+        run_id: &str,
+        expected_epoch: u64,
+        stale_cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            force_release_stale_worker_lease(run_id, expected_epoch, stale_cutoff_ms)
+        )
+    }
+
     pub fn upsert_initiative(
         &self,
         spec: &InitiativeSpec,
@@ -780,6 +792,10 @@ impl ControlStore {
         dispatch_store!(self, list_schedules_with_project())
     }
 
+    pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, get_schedule_owner(name))
+    }
+
     pub fn upsert_schedule(
         &self,
         name: &str,
@@ -789,8 +805,29 @@ impl ControlStore {
         dispatch_store!(self, upsert_schedule(name, project_id, spec_json))
     }
 
+    pub fn upsert_schedule_scoped(
+        &self,
+        name: &str,
+        project_id: &str,
+        allowed_project: Option<&str>,
+        spec_json: &str,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            upsert_schedule_scoped(name, project_id, allowed_project, spec_json)
+        )
+    }
+
     pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
         dispatch_store!(self, remove_schedule(name))
+    }
+
+    pub fn remove_schedule_scoped(
+        &self,
+        name: &str,
+        allowed_project: Option<&str>,
+    ) -> Result<Result<bool, String>, StoreError> {
+        dispatch_store!(self, remove_schedule_scoped(name, allowed_project))
     }
 
     pub fn claim_schedule_slot(
@@ -1016,12 +1053,40 @@ impl ControlStore {
         &self,
         session_hash: &str,
         last_active_ms: i64,
-    ) -> Result<(), StoreError> {
-        dispatch_store!(self, touch_web_session(session_hash, last_active_ms))
+        new_expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            touch_web_session(session_hash, last_active_ms, new_expires_at_ms)
+        )
     }
 
     pub fn delete_web_session(&self, session_hash: &str) -> Result<bool, StoreError> {
         dispatch_store!(self, delete_web_session(session_hash))
+    }
+
+    pub fn delete_web_session_if_expired(
+        &self,
+        session_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, delete_web_session_if_expired(session_hash, now_ms))
+    }
+
+    pub fn insert_oidc_pending_login(
+        &self,
+        row: &crate::server_state::PersistedOidcPendingLogin,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, insert_oidc_pending_login(row, now_ms))
+    }
+
+    pub fn take_oidc_pending_login(
+        &self,
+        state_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<crate::server_state::PersistedOidcPendingLogin>, StoreError> {
+        dispatch_store!(self, take_oidc_pending_login(state_hash, now_ms))
     }
 
     pub fn prune_expired_web_sessions(
@@ -1045,8 +1110,33 @@ impl ControlStore {
         )
     }
 
+    pub fn settle_gateway_run_usage(
+        &self,
+        run_id: &str,
+        reserved_tokens: u64,
+        observed_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        dispatch_store!(
+            self,
+            settle_gateway_run_usage(run_id, reserved_tokens, observed_tokens, now_ms)
+        )
+    }
+
     pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
         dispatch_store!(self, get_gateway_run_usage(run_id))
+    }
+
+    pub fn seed_gateway_run_usage_floor(
+        &self,
+        run_id: &str,
+        floor_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        dispatch_store!(
+            self,
+            seed_gateway_run_usage_floor(run_id, floor_tokens, now_ms)
+        )
     }
 
     pub fn check_and_increment_rate_limit(
@@ -1075,6 +1165,7 @@ impl ControlStore {
         workflow_name: &str,
         branch_name: &str,
         pr_number: u64,
+        revision: &str,
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         dispatch_store!(
@@ -1084,6 +1175,32 @@ impl ControlStore {
                 workflow_name,
                 branch_name,
                 pr_number,
+                revision,
+                updated_at_ms
+            )
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cas_upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: Option<&str>,
+        branch_name: &str,
+        pr_number: u64,
+        new_revision: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            cas_upsert_workflow_draft_pr(
+                project_id,
+                workflow_name,
+                expected_revision,
+                branch_name,
+                pr_number,
+                new_revision,
                 updated_at_ms
             )
         )
@@ -1118,6 +1235,18 @@ impl ControlStore {
         dispatch_store!(
             self,
             release_merge_queue_reconcile_lock(project_id, holder_id)
+        )
+    }
+
+    pub fn is_merge_queue_reconcile_lock_held(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            is_merge_queue_reconcile_lock_held(project_id, holder_id, now_ms)
         )
     }
 }

@@ -2359,6 +2359,29 @@ impl SqliteStore {
         Ok(affected > 0)
     }
 
+    /// Atomically force-releases an active worker lease only if its latest heartbeat/lease time
+    /// is still at or before `stale_cutoff_ms`, preventing a race with a concurrent heartbeat.
+    pub fn force_release_stale_worker_lease(
+        &self,
+        run_id: &str,
+        expected_epoch: u64,
+        stale_cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let affected = conn
+            .prepare_cached(
+                "UPDATE worker_leases SET active = 0
+                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1
+                   AND MAX(last_heartbeat_ms, leased_at_ms) <= ?3",
+            )?
+            .execute(params![
+                run_id,
+                i64::try_from(expected_epoch).unwrap_or(i64::MAX),
+                stale_cutoff_ms,
+            ])?;
+        Ok(affected > 0)
+    }
+
     /// Persists an initiative specification and runtime view in `initiatives`.
     pub fn upsert_initiative(
         &self,
@@ -3339,6 +3362,17 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
         }
+        EventBody::TreeLeased { tree, .. } => {
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO active_worktrees (worktree_rel_path, run_id)
+                 VALUES (?1, ?2)",
+            )?
+            .execute(params![tree, run_id])?;
+            tx.prepare_cached(
+                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
         EventBody::BranchBound { branch_name, .. } => {
             let project_id: String = tx
                 .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
@@ -3682,6 +3716,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             },
             Event {
@@ -3718,6 +3755,7 @@ mod tests {
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             },
         ];
@@ -3846,6 +3884,9 @@ mod tests {
                 work_item_fingerprint: Some("fp-shared".to_string()),
                 effective_level: Some(1),
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         };
 
@@ -3867,6 +3908,7 @@ mod tests {
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         )];
 
@@ -3968,6 +4010,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();
@@ -4030,6 +4075,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();
@@ -4057,6 +4105,7 @@ mod tests {
                         expires_at: None,
                         parked_session: None,
                         discarded_auto: None,
+                        allowed_approvers: None,
                     },
                 )],
             )
@@ -4133,6 +4182,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("alpha-spend".to_string()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();
@@ -4157,6 +4209,9 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             })
             .unwrap();

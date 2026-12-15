@@ -39,7 +39,7 @@ use yunta_domain::config::{parse_config, resolve_layers, ConfigScope, PricingCon
 use yunta_domain::document::{PacksLock, Part};
 use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
-use yunta_domain::id::{OptionId, PackRef, RunId, SessionId, Timestamp};
+use yunta_domain::id::{OptionId, PackRef, RunId, RunnerName, SessionId, Timestamp};
 use yunta_domain::learning::{LearningSignal, LearningSignalKind};
 use yunta_domain::merge_queue::MergeQueueItemState;
 use yunta_domain::naming::NamingContext;
@@ -51,9 +51,9 @@ use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     BoxRunParams, ConfigSaveParams, DecisionListParams, DecisionMarkOpenedParams,
     DecisionNoteParams, DecisionResolveParams, MergeQueueEnqueueParams, MetricsSummaryParams,
-    PackParams, ProjectParams, Role, RunListParams, RunPruneResult, RunRequest, ScheduleCatchup,
-    ScheduleEntry, ScheduleListParams, ScheduleOverlap, ScheduleSetParams, TokenCreateParams,
-    TokenPurpose, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
+    PackParams, ProjectParams, Role, RunListParams, RunPruneResult, RunRequest, RunResumeParams,
+    ScheduleCatchup, ScheduleEntry, ScheduleListParams, ScheduleOverlap, ScheduleSetParams,
+    TokenCreateParams, TokenPurpose, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
     WorkflowCheckParams, WorkflowGetParams, WorkflowListParams, WorkflowSaveParams,
     WorkflowSaveResult, WorkspacePreviewParams,
 };
@@ -185,7 +185,7 @@ nodes:
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn slice1_fail_closed_unwired_features_and_prompt_templates_contract() {
+async fn fail_closed_unwired_features_and_prompt_templates_contract() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -195,6 +195,8 @@ async fn slice1_fail_closed_unwired_features_and_prompt_templates_contract() {
 
     let call_wf = r#"version: 1
 description: Unsupported call node
+defaults:
+  on_failure: { "*": ask }
 nodes:
   sub:
     kind: call
@@ -202,15 +204,67 @@ nodes:
 "#;
     let bad_prompt_file_wf = r#"version: 1
 description: Prompt file with invalid template variable
+defaults:
+  on_failure: { "*": ask }
 nodes:
   work:
     kind: agent
     runner: builder
     permissions: read
     prompt: { file: "prompts/bad.md" }
+  review:
+    kind: gate
+    after: [work]
+    shows: [findings]
+    message: Done?
+    options:
+      - { id: accept, label: Accept }
+"#;
+    let good_prompt_file_wf = r#"version: 1
+description: Prompt file with valid template variable
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  request: { type: text, request: true }
+nodes:
+  work:
+    kind: agent
+    runner: builder
+    permissions: read
+    prompt: { file: "prompts/good.md" }
+  review:
+    kind: gate
+    after: [work]
+    shows: [findings]
+    message: Done?
+    options:
+      - { id: accept, label: Accept }
+"#;
+    let bad_dag_order_file_wf = r#"version: 1
+description: Prompt file references node output without DAG edge
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  producer:
+    kind: command
+    run: ok
+  consumer:
+    kind: agent
+    runner: builder
+    permissions: read
+    prompt: { file: "prompts/dag-order.md" }
+  review:
+    kind: gate
+    after: [consumer]
+    shows: [findings]
+    message: Done?
+    options:
+      - { id: accept, label: Accept }
 "#;
     let bad_pr_title_wf = r#"version: 1
 description: PR title with unknown template variable
+defaults:
+  on_failure: { "*": ask }
 nodes:
   step:
     kind: command
@@ -219,6 +273,18 @@ nodes:
     kind: pull_request
     after: [step]
     title: "Fix ${inputs.nonexistent}"
+"#;
+    let bad_pr_order_wf = r#"version: 1
+description: PR title references node output without DAG dependency
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: command
+    run: ok
+  ship:
+    kind: pull_request
+    title: "Ship ${step.output}"
 "#;
     let opt_template_wf = r#"version: 1
 description: Optional template variable renders empty cleanly
@@ -248,19 +314,32 @@ nodes:
             ("simple", SIMPLE_CMD_WF),
             ("caller", call_wf),
             ("bad-prompt-file", bad_prompt_file_wf),
+            ("good-prompt-file", good_prompt_file_wf),
+            ("bad-dag-order-file", bad_dag_order_file_wf),
             ("bad-pr-title", bad_pr_title_wf),
+            ("bad-pr-order", bad_pr_order_wf),
             ("opt-template", opt_template_wf),
         ],
     );
-    std::fs::create_dir_all(repo.join(".yunta/workflows/prompts")).unwrap();
+    std::fs::create_dir_all(repo.join(".yunta/prompts")).unwrap();
     std::fs::write(
-        repo.join(".yunta/workflows/prompts/bad.md"),
+        repo.join(".yunta/prompts/bad.md"),
         "Broken template ${inputs.does_not_exist}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/prompts/good.md"),
+        "Valid template ${inputs.request}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/prompts/dag-order.md"),
+        "Reads ${producer.output} without after edge\n",
     )
     .unwrap();
     let scratch = TempDir::new().unwrap();
     let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
-    git.commit_all(&repo, "add prompt file").unwrap();
+    git.commit_all(&repo, "add prompt files").unwrap();
 
     // 1. Unwired configuration features fail closed in `parse_config`.
     let invalid_configs: &[(&str, &str)] = &[
@@ -343,7 +422,7 @@ nodes:
     .expect_err("run.start on kind: call must fail closed");
     assert_eq!(call_start_err.code, ErrorCode::Invalid);
 
-    // 3. Prompt file `${...}` and PR title `${...}` templates are checked statically.
+    // 3. Prompt file `${...}`, DAG ordering, and PR title `${...}` templates are checked statically.
     let bad_file_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
         &disp,
         &admin,
@@ -351,9 +430,44 @@ nodes:
         json!({ "name": "bad-prompt-file" }),
     )
     .await;
+    assert!(!bad_file_check.ok);
     assert!(
-        !bad_file_check.ok,
-        "prompt file with unknown template variable must fail workflow.check"
+        bad_file_check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("does_not_exist")),
+        "prompt file failure must point specifically to unknown input `does_not_exist`, got {:?}",
+        bad_file_check.diagnostics
+    );
+
+    let good_file_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "good-prompt-file" }),
+    )
+    .await;
+    assert!(
+        good_file_check.ok,
+        "valid prompt file positive control must pass check: {:?}",
+        good_file_check.diagnostics
+    );
+
+    let bad_dag_file_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "bad-dag-order-file" }),
+    )
+    .await;
+    assert!(!bad_dag_file_check.ok);
+    assert!(
+        bad_dag_file_check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("producer")),
+        "prompt file referencing unordered node output must fail DAG check, got {:?}",
+        bad_dag_file_check.diagnostics
     );
 
     let bad_pr_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
@@ -363,9 +477,31 @@ nodes:
         json!({ "name": "bad-pr-title" }),
     )
     .await;
+    assert!(!bad_pr_check.ok);
     assert!(
-        !bad_pr_check.ok,
-        "pull_request title with unknown template variable must fail workflow.check"
+        bad_pr_check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("nonexistent")),
+        "pull_request title failure must point specifically to `nonexistent`, got {:?}",
+        bad_pr_check.diagnostics
+    );
+
+    let bad_pr_order_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "bad-pr-order" }),
+    )
+    .await;
+    assert!(!bad_pr_order_check.ok);
+    assert!(
+        bad_pr_order_check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("step")),
+        "pull_request title referencing unordered node output must fail DAG check, got {:?}",
+        bad_pr_order_check.diagnostics
     );
 
     // Positive control: optional `?` template variable passes static check cleanly.
@@ -388,7 +524,7 @@ nodes:
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn slice2_voice_isolation_resync_run_deleted_and_topics_contract() {
+async fn voice_isolation_resync_run_deleted_and_topics_contract() {
     let tmp = TempDir::new().unwrap();
     let repo_a = tmp.path().join("repo-a");
     let repo_b = tmp.path().join("repo-b");
@@ -657,7 +793,7 @@ async fn slice2_voice_isolation_resync_run_deleted_and_topics_contract() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn slice3_migration_9_durable_opened_places_web_sessions_and_storage_hardening_contract() {
+async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_contract() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -793,9 +929,62 @@ async fn slice3_migration_9_durable_opened_places_web_sessions_and_storage_harde
     let restarted_web_store = WebSessionStore::new(WEB_SESSION_IDLE_MS);
     restarted_web_store.attach_store(engine2.store_arc());
     let (_, authed_after_restart) = restarted_web_store
-        .authenticate_session_id(&maint_cookie, FIXED_NOW_MS + 2000)
-        .expect("persisted web session cookie must survive daemon restart");
+        .authenticate_session_id_for_listener(&maint_cookie, FIXED_NOW_MS + 2000, false)
+        .expect("persisted local web session cookie must survive daemon restart");
     assert_eq!(authed_after_restart.actor_id, "web-maint");
+
+    // Cross-listener isolation: local loopback cookie (`remote: false`) must be refused on Remote listener,
+    // and remote OIDC/gate cookie (`remote: true`) must be refused on LocalWeb listener.
+    let remote_replay_err = restarted_web_store
+        .authenticate_session_id_for_listener(&maint_cookie, FIXED_NOW_MS + 2500, true)
+        .expect_err("local web cookie must never authenticate on remote listener");
+    assert_eq!(
+        remote_replay_err.rule.as_deref(),
+        Some("session_listener_mismatch")
+    );
+    let remote_cookie = restarted_web_store
+        .create_session(
+            AuthContext::remote_principal("remote-viewer".into(), Role::Viewer, None),
+            FIXED_NOW_MS + 3000,
+        )
+        .unwrap();
+    let local_replay_err = restarted_web_store
+        .authenticate_session_id_for_listener(&remote_cookie, FIXED_NOW_MS + 3500, false)
+        .expect_err("remote web cookie must never authenticate on local loopback listener");
+    assert_eq!(
+        local_replay_err.rule.as_deref(),
+        Some("session_listener_mismatch")
+    );
+
+    // Sliding expiry extension + stale-pod protection:
+    // Refresh on `restarted_web_store` at +250s (within 300s timeout) -> must stay valid at +400s
+    // AND stale local cache on `web_store` must NOT delete the active durable row!
+    let _ = restarted_web_store
+        .authenticate_session_id_for_listener(
+            &maint_cookie,
+            FIXED_NOW_MS + WEB_SESSION_IDLE_MS - 50_000,
+            false,
+        )
+        .expect("session refresh before idle expiry must succeed");
+    let (_, extended_via_stale_pod) = web_store
+        .authenticate_session_id_for_listener(
+            &maint_cookie,
+            FIXED_NOW_MS + WEB_SESSION_IDLE_MS + 100_000,
+            false,
+        )
+        .expect("stale pod must reload peer-refreshed sliding session instead of deleting it");
+    assert_eq!(extended_via_stale_pod.actor_id, "web-maint");
+
+    // Multi-pod logout revocation: revoking on `web_store` invalidates `restarted_web_store`'s RAM cache immediately.
+    let _ = web_store.revoke_session_id(&maint_cookie);
+    let revoked_err = restarted_web_store
+        .authenticate_session_id_for_listener(
+            &maint_cookie,
+            FIXED_NOW_MS + WEB_SESSION_IDLE_MS + 101_000,
+            false,
+        )
+        .expect_err("revocation on peer pod must immediately reject cached session");
+    assert_eq!(revoked_err.rule.as_deref(), Some("session_expired"));
 
     // 3. `LocalBlobStore::put` dedup refreshes mtime & unconditional GC grace protects fresh blobs.
     let fresh_digest = engine2
@@ -1056,7 +1245,7 @@ fn sign_ed25519_jwt(kp: &Ed25519KeyPair, kid: &str, claims: &Value) -> String {
 }
 
 #[tokio::test]
-async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract() {
+async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract() {
     let tmp = TempDir::new().unwrap();
     let repo_a = tmp.path().join("repo-a");
     let repo_b = tmp.path().join("repo-b");
@@ -1114,7 +1303,7 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
     let idp_state = MockIdpState {
         issuer: issuer.clone(),
         jwks: vec![jwk],
-        issued_jwt: id_jwt,
+        issued_jwt: id_jwt.clone(),
         expected_code: "browser-code-99".into(),
         expected_challenge: Arc::new(Mutex::new(None)),
     };
@@ -1185,12 +1374,22 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
         let _ = axum::serve(idp_listener, idp_app).await;
     });
 
-    let mut oidc_cfg = OidcConfig::new(&issuer, "yunta-web-client");
+    let mut oidc_cfg = OidcConfig::new(&issuer, "https://api.yunta.example");
     oidc_cfg.client_id = Some("yunta-web-client".into());
     oidc_cfg
         .role_map
         .insert("eng-approvers".into(), Role::Approver);
     let verifier = Arc::new(OidcVerifier::new(oidc_cfg).unwrap());
+    // Distinct `client_id` vs API `audience`: the browser `id_token` (aud = `yunta-web-client`)
+    // must be rejected as an API bearer token while succeeding in the `/auth/callback` flow below.
+    let id_token_as_bearer_err = verifier
+        .verify_bearer(&id_jwt, jiff::Timestamp::now().as_millisecond())
+        .await
+        .expect_err("browser id_token with aud=client_id must be rejected as API bearer token");
+    assert_eq!(
+        id_token_as_bearer_err.rule.as_deref(),
+        Some("invalid_audience")
+    );
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
@@ -1387,7 +1586,88 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
     .await;
     assert!(list_a_scheds.items.is_empty());
 
-    // 6. Remote `workflow.save` persists `workflow_draft_prs` in ControlStore across restart.
+    // Scoped `proj-a` token cannot overwrite or delete `sched-b` owned by `proj-b`.
+    let cross_sched_set = rpc_call(
+        &disp,
+        &scoped_a,
+        "schedule.set",
+        json!(ScheduleSetParams {
+            name: "sched-b".into(),
+            workflow: "wf-a".into(),
+            cron: "0 1 * * *".into(),
+            overlap: ScheduleOverlap::Skip,
+            catchup: ScheduleCatchup::Skip,
+            project: Some("proj-a".into()),
+        }),
+    )
+    .await
+    .expect_err("proj-a token must not overwrite proj-b schedule");
+    assert_eq!(
+        cross_sched_set.rule.as_deref(),
+        Some("project_scope_denied")
+    );
+    let cross_sched_rm = rpc_call(
+        &disp,
+        &scoped_a,
+        "schedule.remove",
+        json!({ "name": "sched-b" }),
+    )
+    .await
+    .expect_err("proj-a token must not delete proj-b schedule");
+    assert_eq!(cross_sched_rm.rule.as_deref(), Some("project_scope_denied"));
+
+    // Explicit `project` on `metrics.summary` honors that target project's own `metrics.enabled: false`.
+    let repo_c = tmp.path().join("repo-c");
+    init_git_repo(
+        &repo_c,
+        "version: 1\ncommands:\n  ok: { cmd: \"true\" }\nmetrics:\n  enabled: false\n",
+        &[("wf-c", SIMPLE_CMD_WF)],
+    );
+    let _: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "project.add",
+        json!(ProjectParams {
+            name: Some("proj-c".into()),
+            path: Some(repo_c.to_string_lossy().to_string()),
+            force: false,
+        }),
+    )
+    .await;
+    let disabled_metrics_err = rpc_call(
+        &disp,
+        &unscoped_admin,
+        "metrics.summary",
+        json!(MetricsSummaryParams {
+            since_ms: None,
+            project: Some("proj-c".into()),
+        }),
+    )
+    .await
+    .expect_err("metrics.summary(project=proj-c) must honor proj-c metrics.enabled=false");
+    assert_eq!(
+        disabled_metrics_err.rule.as_deref(),
+        Some("feature_disabled")
+    );
+
+    // 6. Remote `workflow.save` validates filenames, persists content-addressed revisions,
+    //    and recovers cleanly when a previously tracked draft PR is closed or merged on the forge.
+    let traversal_err = rpc_call(
+        &disp,
+        &unscoped_admin,
+        "workflow.save",
+        json!(WorkflowSaveParams {
+            name: "../escape".into(),
+            place: WorkflowPlace::Project,
+            source: SIMPLE_CMD_WF.into(),
+            expected: ExpectedRevision::Absent,
+        }),
+    )
+    .await
+    .expect_err("remote workflow.save must reject path traversal workflow names");
+    assert_eq!(traversal_err.code, ErrorCode::Invalid);
+    assert_eq!(traversal_err.rule.as_deref(), Some("workflow_name"));
+
     let wf_src: WorkflowSourceView = rpc_ok(
         &disp,
         &unscoped_admin,
@@ -1407,12 +1687,16 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
             place: WorkflowPlace::Project,
             source: SIMPLE_CMD_WF.into(),
             expected: ExpectedRevision::Revision {
-                sha256: wf_src.revision,
+                sha256: wf_src.revision.clone(),
             },
         }),
     )
     .await;
-    assert_eq!(saved.revision, "draft-pr#1");
+    assert!(
+        saved.revision.starts_with("draft-pr#1:"),
+        "expected content-addressed draft PR revision, got {}",
+        saved.revision
+    );
     let persisted_draft = disp
         .engine()
         .store_arc()
@@ -1420,6 +1704,31 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
         .unwrap()
         .expect("workflow draft PR must be persisted in ControlStore");
     assert_eq!(persisted_draft.pr_number, 1);
+    assert_eq!(persisted_draft.revision, saved.revision);
+
+    // Closing PR #1 on the forge must make the next remote `workflow.save` drop the stale row and open PR #2.
+    forge
+        .set_state(1, yunta_forge::port::PullRequestState::Closed)
+        .unwrap();
+    let reopened: WorkflowSaveResult = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "workflow.save",
+        json!(WorkflowSaveParams {
+            name: "wf-a".into(),
+            place: WorkflowPlace::Project,
+            source: SIMPLE_CMD_WF.replace("Simple command workflow", "Fresh draft workflow"),
+            expected: ExpectedRevision::Revision {
+                sha256: wf_src.revision,
+            },
+        }),
+    )
+    .await;
+    assert!(
+        reopened.revision.starts_with("draft-pr#2:"),
+        "closed draft PR must be retired and replaced by draft-pr#2, got {}",
+        reopened.revision
+    );
 
     // 7. Interactive browser OIDC login (`/auth/login` -> IdP -> `/auth/callback` -> cookie -> `/rpc` -> `/auth/logout`).
     let no_redirect_client = reqwest::Client::builder()
@@ -1481,7 +1790,7 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
         .unwrap()
         .to_string();
 
-    // Step 3: Hit `/auth/callback` with the CSRF cookie -> issues `yunta_session` HttpOnly; SameSite=Strict cookie.
+    // Step 3: Hit `/auth/callback` with the CSRF cookie -> issues `yunta_session` HttpOnly; SameSite=Lax cookie.
     let cb_resp = no_redirect_client
         .get(&callback_url)
         .header(reqwest::header::COOKIE, &state_cookie)
@@ -1500,8 +1809,21 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
         .find(|c| c.starts_with("yunta_session="))
         .expect("callback must issue yunta_session cookie");
     assert!(session_set.contains("HttpOnly"));
-    assert!(session_set.contains("SameSite=Strict"));
+    assert!(session_set.contains("SameSite=Lax"));
     let session_cookie = session_set.split(';').next().unwrap().to_string();
+
+    // Step 3b: Replaying the consumed OIDC callback state must fail 401 (atomic consume-once in ControlStore).
+    let replay_cb = no_redirect_client
+        .get(&callback_url)
+        .header(reqwest::header::COOKIE, &state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_cb.status(),
+        StatusCode::UNAUTHORIZED,
+        "replaying a consumed OIDC callback state must fail closed with 401"
+    );
 
     // Step 4: Same-origin `POST /rpc` with the session cookie authenticates as `dana@acme.dev` (`Approver`)
     // (and missing `Origin` header is rejected 403 by CSRF protection).
@@ -1607,6 +1929,25 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
         "GET /metrics must enforce policy.rate_limit_per_minute and return HTTP 429"
     );
 
+    // Rate-limit windows persist in the attached SQLite control store across restarts.
+    let fresh_policy = PolicyManager::from_keypair(disp.policy().keypair().clone());
+    fresh_policy
+        .attach_store(disp.engine().store_arc())
+        .unwrap();
+    let persisted_rl = fresh_policy.check_rate_limit(
+        "rate-limited-viewer",
+        jiff::Timestamp::now().as_millisecond(),
+    );
+    assert_eq!(
+        persisted_rl
+            .expect_err(
+                "persisted SQLite rate-limit window must block exhausted actor after restart"
+            )
+            .rule
+            .as_deref(),
+        Some("rate_limited")
+    );
+
     remote_srv.stop().await;
     idp_handle.abort();
 }
@@ -1616,7 +1957,7 @@ async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_con
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn slice5_core_wiring_merge_repair_gates_limits_and_packs_contract() {
+async fn core_wiring_merge_repair_gates_limits_and_packs_contract() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -1641,7 +1982,7 @@ async fn slice5_core_wiring_merge_repair_gates_limits_and_packs_contract() {
     // Organization layer config at `<data_dir>/org-config.yaml` with wildcard network host ceiling & pricing.
     std::fs::write(
         data.join("org-config.yaml"),
-        "version: 1\nnetwork:\n  hosts:\n    - \"*.crates.io\"\npricing:\n  weighted_tokens_per_cent: 500\n  models:\n    claude/auto: 250\nmerge_queue:\n  max_repairs: 2\n",
+        "version: 1\nnetwork:\n  hosts:\n    - \"*.crates.io\"\npricing:\n  weighted_tokens_per_cent: 500\n  models:\n    claude-opus: 2500\n    claude-opus-4-6: 4000\nmerge_queue:\n  max_repairs: 2\n",
     )
     .unwrap();
 
@@ -1677,7 +2018,7 @@ limits:
   visits: 3
   object_size: 256B
 "#;
-    parse_config(cfg_yaml, ConfigScope::Project).expect("slice5 project config must parse");
+    parse_config(cfg_yaml, ConfigScope::Project).expect("core project config must parse");
 
     let typed_inputs_wf = r#"version: 1
 description: Typed inputs and built-in expression roots
@@ -1773,7 +2114,7 @@ nodes:
     let disp = Arc::new(
         Dispatcher::new(
             Arc::clone(&engine),
-            tmp.path().join("slice5.sock"),
+            tmp.path().join("core-wiring.sock"),
             "alice".into(),
         )
         .unwrap(),
@@ -1978,7 +2319,62 @@ nodes:
         "typed inputs + vars.team + workflow.name must make `step` `when` evaluate true"
     );
 
-    // `pack.audit --run` validates the run ID cleanly.
+    // Occupied pack directory with a missing/corrupt `pack.yaml` must STILL require `--yes`.
+    let orphan_dir = repo.join(".yunta/packs/corrupt-orphan");
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    std::fs::write(orphan_dir.join("README.md"), "leftover\n").unwrap();
+    let src_orphan = tmp.path().join("src-corrupt-orphan");
+    std::fs::create_dir_all(&src_orphan).unwrap();
+    std::fs::write(
+        src_orphan.join("pack.yaml"),
+        "version: 1\nname: corrupt-orphan\npublisher: acme\npack_version: \"1.0.0\"\nworkflows: []\n",
+    )
+    .unwrap();
+    let occupied_err = rpc_call(
+        &disp,
+        &admin,
+        "pack.add",
+        json!(PackParams {
+            source: Some(src_orphan.to_string_lossy().to_string()),
+            name: None,
+            global: false,
+            yes: false,
+            run_id: None,
+            project: None,
+        }),
+    )
+    .await
+    .expect_err("pack.add into occupied dir with missing pack.yaml must require confirmation");
+    assert_eq!(
+        occupied_err.rule.as_deref(),
+        Some("pack_confirmation_required")
+    );
+    std::fs::remove_dir_all(&orphan_dir).unwrap();
+
+    // `pack.audit --run` must isolate findings strictly to the run's owning pack (never leaking unrelated dirty packs).
+    std::fs::write(
+        repo.join(".yunta/packs/starter/TAMPERED.txt"),
+        "tampered file\n",
+    )
+    .unwrap();
+    let full_audit: Value = rpc_ok(
+        &disp,
+        &admin,
+        "pack.audit",
+        json!(PackParams {
+            source: None,
+            name: None,
+            global: false,
+            yes: false,
+            run_id: None,
+            project: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        full_audit["ok"], false,
+        "project-wide pack.audit must detect tampered starter pack"
+    );
     let audit_run: Value = rpc_ok(
         &disp,
         &admin,
@@ -1993,7 +2389,11 @@ nodes:
         }),
     )
     .await;
-    assert_eq!(audit_run["ok"], true);
+    assert_eq!(
+        audit_run["ok"], true,
+        "pack.audit --run on a non-pack workflow must stay clean despite unrelated tampered pack: {audit_run:?}"
+    );
+    std::fs::remove_file(repo.join(".yunta/packs/starter/TAMPERED.txt")).unwrap();
 
     // 5. `limits.visits: 3` allows initial 2-visit walk + 1 reroute visit, then caps on visit 4!
     let visits_run: RunView = rpc_ok(
@@ -2086,7 +2486,79 @@ nodes:
         visit_events.iter().map(|e| &e.body).collect::<Vec<_>>()
     );
 
-    // 6. `GateNode.approvers` rejects unauthorized actor & `GateNode.expires` fires `DeadlineReached`.
+    // 6. `GateNode.approvers` cannot be bypassed by `given_gates`, rejects unauthorized actors,
+    //    and `GateNode.expires` fires `DeadlineReached`.
+    let given_bypass_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "approver-wf".into(),
+            gates: BTreeMap::from([(
+                yunta_domain::id::GateId::parse("approval").unwrap(),
+                OptionId::parse("approve").unwrap(),
+            )]),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        given_bypass_run.status,
+        RunStatus::Waiting,
+        "given_gates must NEVER auto-approve a gate declaring explicit approvers"
+    );
+
+    // `ask_always` and `runner_overrides` persist in `RunCreated` and survive workflow replay.
+    let override_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "two-node".into(),
+            ask_always: true,
+            runners: BTreeMap::from([("default".to_string(), RunnerName::parse("alt").unwrap(),)]),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let override_created = engine
+        .events_for_run(&override_run.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.body {
+            EventBody::RunCreated {
+                ask_always,
+                runner_overrides,
+                ..
+            } => Some((ask_always, runner_overrides)),
+            _ => None,
+        })
+        .expect("RunCreated must persist ask_always and runner_overrides");
+    assert!(override_created.0);
+    assert_eq!(
+        override_created.1.get("default").map(RunnerName::as_str),
+        Some("alt")
+    );
+
+    // Reserved merge-repair input keys must fail closed on user `run.start`.
+    let forged_repair_err = rpc_call(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "typed-wf".into(),
+            inputs: BTreeMap::from([
+                ("enabled".into(), "true".into()),
+                ("mode".into(), "fast".into()),
+                ("merge-repair-item-id".into(), "mq-forged".into()),
+            ]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("user run.start must reject reserved merge-repair-item-id input");
+    assert_eq!(forged_repair_err.rule.as_deref(), Some("reserved_input"));
+
     let gate_run: RunView = rpc_ok(
         &disp,
         &admin,
@@ -2164,11 +2636,12 @@ nodes:
     .expect_err("decision note exceeding limits.object_size must fail");
     assert_eq!(oversized_err.code, ErrorCode::Invalid);
 
-    // Advance past `expires_at` via `tick_expired_decisions_at` -> appends `DeadlineReached` and executes `on_expiry`.
+    // Advance past `expires_at` via `tick_expired_decisions_at` -> appends `DeadlineReached`
+    // for both `given_bypass_run` (unbypassed `approver-wf` gate) and `gate_run`.
     let expired_count = disp
         .tick_expired_decisions_at(FIXED_NOW_MS + (SECS_PER_MINUTE + 5) * MS_PER_SEC)
         .await;
-    assert_eq!(expired_count, 1);
+    assert_eq!(expired_count, 2);
     let after_exp_events = engine.events_for_run(&gate_run.id).unwrap();
     assert!(
         after_exp_events
@@ -2190,19 +2663,33 @@ nodes:
     .expect_err("box.run must enforce permissions.commands.deny");
     assert_eq!(box_err.code, ErrorCode::Refused);
 
-    // 8. `OrgPolicy`: `pricing`, `no_self_approval` on `run.grant`, `learning_raw_comments_allowed`, `clamp_lower`.
+    // 8. `OrgPolicy`: `pricing` (cents per 1M weighted tokens + longest prefix match),
+    //    `no_self_approval` on `run.grant` AND `run.resume --grant-tokens`,
+    //    `learning_raw_comments_allowed` redaction, and `clamp_lower` argument direction.
     let custom_pricing = PricingConfig {
         weighted_tokens_per_cent: Some(500),
-        models: BTreeMap::from([("claude/auto".to_string(), 250)]),
+        models: BTreeMap::from([
+            ("claude-opus".to_string(), 2_500),
+            ("claude-opus-4-6".to_string(), 4_000),
+        ]),
     };
-    let est = PolicyManager::estimate_spend_cents_with_pricing(
-        10_000,
-        Some("claude/auto"),
-        &custom_pricing,
+    assert_eq!(
+        PolicyManager::estimate_spend_cents_with_pricing(
+            10_000,
+            Some("claude-opus-4-6-20260101"),
+            &custom_pricing,
+        ),
+        40,
+        "longest-prefix per-model pricing (4,000 cents / 1M weighted tokens) must yield 40 cents for 10,000 tokens"
     );
     assert_eq!(
-        est, 40,
-        "custom per-model pricing (250 weighted tokens per cent) must yield 40 cents for 10,000 tokens"
+        PolicyManager::estimate_spend_cents_with_pricing(
+            10_000,
+            Some("claude-opus-legacy"),
+            &custom_pricing,
+        ),
+        25,
+        "shorter-prefix per-model pricing (2,500 cents / 1M weighted tokens) must yield 25 cents for 10,000 tokens"
     );
 
     let upper_pol = OrgPolicy {
@@ -2215,7 +2702,7 @@ nodes:
         no_self_approval: false,
         ..Default::default()
     };
-    let clamped = lower_pol.clamp_lower(&upper_pol);
+    let clamped = upper_pol.clamp_lower(&lower_pol);
     assert!(clamped.no_self_approval);
     assert_eq!(clamped.network_ceiling, NetworkCeiling::Allowlist);
 
@@ -2241,6 +2728,68 @@ nodes:
     .expect_err("policy.no_self_approval must reject self-grant on run.grant");
     assert_eq!(self_grant_err.rule.as_deref(), Some("no_self_approval"));
 
+    // `run.resume` with `grant_tokens` enforces both `Role::Approver` and `policy.no_self_approval`.
+    let runner_auth = AuthContext::remote_principal("bob-runner".into(), Role::Runner, None);
+    let runner_resume_grant_err = rpc_call(
+        &disp,
+        &runner_auth,
+        "run.resume",
+        json!(RunResumeParams {
+            run_id: visits_run.id.clone(),
+            grant_tokens: Some(500),
+            runner_override: None,
+            delegated_actor: None,
+        }),
+    )
+    .await
+    .expect_err("Role::Runner must not be allowed to grant tokens via run.resume");
+    assert_eq!(runner_resume_grant_err.rule.as_deref(), Some("role_denied"));
+
+    let self_resume_grant_err = rpc_call(
+        &disp,
+        &admin,
+        "run.resume",
+        json!(RunResumeParams {
+            run_id: visits_run.id.clone(),
+            grant_tokens: Some(500),
+            runner_override: None,
+            delegated_actor: None,
+        }),
+    )
+    .await
+    .expect_err("policy.no_self_approval must reject self-grant via run.resume --grant-tokens");
+    assert_eq!(
+        self_resume_grant_err.rule.as_deref(),
+        Some("no_self_approval")
+    );
+
+    // `learning_raw_comments_allowed: false` strips free-form review text in `failure_kind` to structured slug.
+    engine
+        .record_learning_signal(
+            LearningSignal {
+                signal_seq: 0,
+                at_ms: FIXED_NOW_MS,
+                kind: LearningSignalKind::PrHumanRework,
+                run_id: typed_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                actor_id: Some("alice".into()),
+                area: "auth".into(),
+                failure_kind: Some("Free-form raw review comment text".into()),
+                stack: None,
+                file_pattern: None,
+            },
+            Some(&pol),
+        )
+        .unwrap();
+    let redacted_sigs = engine.store_arc().list_learning_signals(0, 50).unwrap();
+    assert!(
+        redacted_sigs.iter().any(|s| {
+            s.kind == LearningSignalKind::PrHumanRework
+                && s.failure_kind.as_deref() == Some("human_rework")
+        }),
+        "learning_raw_comments_allowed=false must replace raw comment text with structured slug: {redacted_sigs:?}"
+    );
+
     // 9. `worker_release("parked")` re-enqueues repeatable running runs & per-lease heartbeat reaping works.
     let worker_run_id = RunId::parse("01JABCDEFGHJKMNPQRSTVWXY88").unwrap();
     let wf_blob = engine
@@ -2265,6 +2814,9 @@ nodes:
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: Some("default".into()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         },
     )
@@ -2393,6 +2945,9 @@ nodes:
     );
 
     // 11. Merge queue `on_stale_approval: require_reapproval` moves synced items into AwaitingReapproval.
+    let mq_git_scratch = TempDir::new().unwrap();
+    let mq_git = HermeticGit::new(mq_git_scratch.path().to_path_buf()).unwrap();
+    mq_git.run(&repo, &["branch", "team/core/mq-1"]).unwrap();
     let pr = forge
         .open_pull_request(
             &yunta_forge::port::PullRequestSpec {
@@ -2426,4 +2981,218 @@ nodes:
         MergeQueueItemState::AwaitingReapproval,
         "merge_queue.on_stale_approval=require_reapproval must pause synced SHA changes in AwaitingReapproval"
     );
+
+    // Stale approval covering an OLD SHA must NOT release `AwaitingReapproval`!
+    let updated_pr_head = forge.get_pull_request(pr.number).unwrap().head_sha;
+    forge
+        .set_state(pr.number, yunta_forge::port::PullRequestState::Approved)
+        .unwrap();
+    forge
+        .set_approved_head_sha(pr.number, Some("sha-before-sync".into()))
+        .unwrap();
+    assert!(
+        engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .is_none(),
+        "stale approval on an older commit must NOT unblock AwaitingReapproval"
+    );
+    let still_waiting = engine
+        .store_arc()
+        .get_merge_queue_item(&mq_item.item_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_waiting.state, MergeQueueItemState::AwaitingReapproval);
+
+    // Fresh approval explicitly covering `updated_pr_head` releases `AwaitingReapproval` and merges cleanly.
+    forge
+        .set_approved_head_sha(pr.number, Some(updated_pr_head))
+        .unwrap();
+    let merged = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .expect("fresh approval matching PR head SHA must unblock and merge item");
+    assert_eq!(merged.state, MergeQueueItemState::Merged);
+}
+
+#[tokio::test]
+async fn merge_queue_round_robin_prevents_waiting_project_starvation_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let mq_cfg = format!(
+        "{BASE_CONFIG}merge_queue:\n  mode: pr_api_strict\n  on_stale_approval: require_reapproval\n"
+    );
+    init_git_repo(&repo_a, &mq_cfg, &[("wf-a", SIMPLE_CMD_WF)]);
+    init_git_repo(&repo_b, &mq_cfg, &[("wf-b", SIMPLE_CMD_WF)]);
+
+    let forge_a = Arc::new(InMemoryForge::new());
+    let forge_b = Arc::new(InMemoryForge::new());
+    struct PairFactory {
+        repo_a: std::path::PathBuf,
+        forge_a: Arc<InMemoryForge>,
+        forge_b: Arc<InMemoryForge>,
+    }
+    impl yunta_forge::port::ForgeFactory for PairFactory {
+        fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort> {
+            if project_root == self.repo_a {
+                Arc::clone(&self.forge_a) as Arc<dyn ForgePort>
+            } else {
+                Arc::clone(&self.forge_b) as Arc<dyn ForgePort>
+            }
+        }
+    }
+    let factory = Arc::new(PairFactory {
+        repo_a: std::fs::canonicalize(&repo_a).unwrap(),
+        forge_a: Arc::clone(&forge_a),
+        forge_b: Arc::clone(&forge_b),
+    });
+
+    let engine = Arc::new(
+        Engine::open(
+            repo_a.clone(),
+            person,
+            data,
+            Arc::clone(&forge_a) as Arc<dyn ForgePort>,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    engine.set_forge_factory(factory);
+    let disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine),
+            tmp.path().join("mq-fairness.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+    for (name, path) in [("proj-a", &repo_a), ("proj-b", &repo_b)] {
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "project.add",
+            json!(ProjectParams {
+                name: Some(name.into()),
+                path: Some(path.to_string_lossy().to_string()),
+                force: false,
+            }),
+        )
+        .await;
+    }
+    let run_a: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "wf-a".into(),
+            project: Some("proj-a".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let run_b: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "wf-b".into(),
+            project: Some("proj-b".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    // Seed `proj-a` stuck in `AwaitingReapproval` (unapproved PR) and `proj-b` ready in `Queued`.
+    let pr_a = forge_a
+        .open_pull_request(
+            &yunta_forge::port::PullRequestSpec {
+                head_branch: "feat-a".into(),
+                base_branch: "main".into(),
+                title: "A waiting".into(),
+                body: "waiting".into(),
+                draft: false,
+            },
+            "sha-a",
+        )
+        .unwrap();
+    let pr_b = forge_b
+        .open_pull_request(
+            &yunta_forge::port::PullRequestSpec {
+                head_branch: "feat-b".into(),
+                base_branch: "main".into(),
+                title: "B ready".into(),
+                body: "ready".into(),
+                draft: false,
+            },
+            "sha-b",
+        )
+        .unwrap();
+    forge_b
+        .set_state(pr_b.number, yunta_forge::port::PullRequestState::Approved)
+        .unwrap();
+
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&yunta_domain::merge_queue::MergeQueueItem {
+            item_id: "mq-waiting-a".into(),
+            project_id: "proj-a".into(),
+            pr_number: pr_a.number,
+            run_id: run_a.id.to_string(),
+            branch_name: "feat-a".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "sha-a".into(),
+            parent_receipt: yunta_domain::id::Digest::of_bytes(b"rcpt-a"),
+            rejudgment_receipt: None,
+            state: MergeQueueItemState::AwaitingReapproval,
+            repair_count: 0,
+            requires_human_reapproval: true,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
+            updated_at_ms: FIXED_NOW_MS,
+        })
+        .unwrap();
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&yunta_domain::merge_queue::MergeQueueItem {
+            item_id: "mq-ready-b".into(),
+            project_id: "proj-b".into(),
+            pr_number: pr_b.number,
+            run_id: run_b.id.to_string(),
+            branch_name: "feat-b".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "sha-b".into(),
+            parent_receipt: yunta_domain::id::Digest::of_bytes(b"rcpt-b"),
+            rejudgment_receipt: None,
+            state: MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
+            updated_at_ms: FIXED_NOW_MS + 1,
+        })
+        .unwrap();
+
+    // Even though `proj-a` sorts lexicographically first, `tick_merge_queue_once` must continue past
+    // waiting `proj-a` and advance ready `proj-b` without starvation.
+    let progressed = disp
+        .tick_merge_queue_once()
+        .await
+        .expect("ready proj-b item must not be starved by waiting proj-a item");
+    assert_eq!(progressed.item_id, "mq-ready-b");
 }

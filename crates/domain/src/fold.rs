@@ -53,6 +53,9 @@ pub struct OpenDecision {
     pub parked_session: Option<SessionId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub notes: BTreeMap<NoteKey, Digest>,
+    /// Persisted gate approver restriction recorded when this decision opened.
+    #[serde(default)]
+    pub allowed_approvers: Option<Vec<String>>,
 }
 
 /// Complete deterministic run state derived purely by folding recorded events.
@@ -105,6 +108,15 @@ pub struct RunState {
     /// Repository-relative paths observed in `tree_audited` events across this run.
     #[serde(default)]
     pub changed_paths: BTreeSet<String>,
+    /// Whether this run started with `ask_always: true`.
+    #[serde(default)]
+    pub ask_always: bool,
+    /// Per-node or wildcard runner overrides recorded at run start.
+    #[serde(default)]
+    pub runner_overrides: BTreeMap<String, crate::id::RunnerName>,
+    /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
+    #[serde(default)]
+    pub merge_repair_item_id: Option<String>,
 }
 
 impl Default for RunState {
@@ -146,6 +158,9 @@ impl Default for RunState {
             active_environments: BTreeMap::new(),
             spend_project: None,
             changed_paths: BTreeSet::new(),
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
         }
     }
 }
@@ -202,6 +217,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             work_item_fingerprint,
             effective_level,
             spend_project,
+            ask_always,
+            runner_overrides,
+            merge_repair_item_id,
         } => {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());
@@ -214,6 +232,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.work_item_fingerprint = work_item_fingerprint.clone();
             state.effective_level = *effective_level;
             state.spend_project = spend_project.clone();
+            state.ask_always = *ask_always;
+            state.runner_overrides = runner_overrides.clone();
+            state.merge_repair_item_id = merge_repair_item_id.clone();
             state.status = RunStatus::Running;
         }
         EventBody::RunStopped { reason } => {
@@ -410,6 +431,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             commit,
             expires_at,
             parked_session,
+            allowed_approvers,
             ..
         } => {
             if let Some(sess) = parked_session {
@@ -433,6 +455,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     expiry_spent: false,
                     parked_session: parked_session.clone(),
                     notes: BTreeMap::new(),
+                    allowed_approvers: allowed_approvers.clone(),
                 },
             );
             if state.status == RunStatus::Running {
@@ -703,6 +726,7 @@ mod tests {
                 expires_at: None,
                 expiry_spent: false,
                 parked_session: Some(sess),
+                allowed_approvers: None,
                 notes: BTreeMap::new(),
             },
         );

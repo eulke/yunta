@@ -61,6 +61,9 @@ fn run_created_event(run: &RunId) -> Event {
             work_item_fingerprint: None,
             effective_level: None,
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
         },
     }
 }

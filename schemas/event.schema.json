@@ -669,6 +669,10 @@
       "oneOf": [
         {
           "properties": {
+            "ask_always": {
+              "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
+              "type": "boolean"
+            },
             "base_sha": {
               "type": "string"
             },
@@ -703,8 +707,22 @@
               "const": "run_created",
               "type": "string"
             },
+            "merge_repair_item_id": {
+              "description": "Engine-assigned merge-queue item identifier when spawned as an internal repair child run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "project": {
               "$ref": "#/$defs/ProjectId"
+            },
+            "runner_overrides": {
+              "additionalProperties": {
+                "$ref": "#/$defs/RunnerName"
+              },
+              "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
+              "type": "object"
             },
             "spend_project": {
               "description": "Spend-accounting project key active when this run started.",
@@ -1707,6 +1725,16 @@
         },
         {
           "properties": {
+            "allowed_approvers": {
+              "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means legacy event that must recover approver rules from the workflow).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "commit": {
               "default": null,
               "type": [
@@ -3719,6 +3747,13 @@
         },
         "commands_deny": {
           "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "org_paths_deny": {
+          "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
           "items": {
             "type": "string"
           },

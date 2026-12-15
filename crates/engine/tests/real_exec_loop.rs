@@ -228,6 +228,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         effective_level: None,
         has_tasks_exec_node: false,
         is_merge_repair: false,
+        gate_approvers: BTreeMap::new(),
         node_ask: None,
         allows_protected_proposal: Vec::new(),
         contest_rounds_used: 0,
@@ -1694,6 +1695,7 @@ nodes:
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         },
     ];

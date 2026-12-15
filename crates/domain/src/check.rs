@@ -139,6 +139,8 @@ pub struct CheckedWorkflow {
     pub topo_order: Vec<NodeId>,
     /// Invariant node ids (run in delivery judgment, never part of the forward walk).
     pub invariants: Vec<NodeId>,
+    /// Required node reads per node (including prompt files, tasks prompts, and pull request titles).
+    pub required_reads: IndexMap<NodeId, BTreeSet<NodeId>>,
 }
 
 impl CheckedWorkflow {
@@ -167,10 +169,9 @@ impl CheckedWorkflow {
 
     /// Returns whether `node` has a required read of `producer`.
     pub fn has_required_read(&self, node: &NodeId, producer: &NodeId) -> bool {
-        let Some(n) = self.workflow.nodes.get(node) else {
-            return false;
-        };
-        required_read_nodes(n).contains(producer)
+        self.required_reads
+            .get(node)
+            .is_some_and(|reqs| reqs.contains(producer))
     }
 }
 
@@ -211,8 +212,10 @@ pub fn check_workflow(
     // distinguish a `when` reading a downstream node from an ordinary forward cycle.
     let mut structural_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
     let mut forward_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
+    let mut required_reads: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         let mut deps = BTreeSet::new();
+        let mut req_deps = BTreeSet::new();
         for (span, target) in &node.common.after {
             if !workflow.nodes.contains_key(target) {
                 diags.push(CheckDiagnostic {
@@ -237,7 +240,7 @@ pub fn check_workflow(
             }
             deps.insert(target.clone());
         }
-        for (span, target, _opt) in referenced_node_reads(node) {
+        for (span, target, opt) in referenced_node_reads(node, &ctx.prompt_file_contents) {
             if !workflow.nodes.contains_key(&target) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::ReadsResolve,
@@ -258,8 +261,12 @@ pub fn check_workflow(
                 });
                 continue;
             }
+            if !opt {
+                req_deps.insert(target.clone());
+            }
             deps.insert(target);
         }
+        required_reads.insert(id.clone(), req_deps);
         // `recommended_by` creates an ordering edge from recommender to gate.
         if let NodeKind::Gate(g) = &node.kind {
             if let Some((span, rec)) = &g.recommended_by {
@@ -329,6 +336,7 @@ pub fn check_workflow(
         forward_deps: forward_deps.clone(),
         topo_order: topo_order.clone(),
         invariants: invariants.clone(),
+        required_reads: required_reads.clone(),
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
@@ -347,6 +355,7 @@ pub fn check_workflow(
         forward_deps: structural_deps,
         topo_order: topo_order.clone(),
         invariants: invariants.clone(),
+        required_reads,
     };
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {
@@ -1638,9 +1647,10 @@ fn compute_walk_for_assignment(
             }
         }
         // Inherit exclusion through required reads.
-        let reqs = required_read_nodes(node);
-        if reqs.iter().any(|dep| !in_walk.contains(dep)) {
-            continue;
+        if let Some(reqs) = checked.required_reads.get(id) {
+            if reqs.iter().any(|dep| !in_walk.contains(dep)) {
+                continue;
+            }
         }
         in_walk.insert(id.clone());
     }
@@ -1704,7 +1714,11 @@ fn check_routes(
             continue;
         };
         let standby_ancestors = checked.ancestors(&standby_id);
-        let standby_reqs = required_read_nodes(standby_node);
+        let empty_reqs = BTreeSet::new();
+        let standby_reqs = checked
+            .required_reads
+            .get(&standby_id)
+            .unwrap_or(&empty_reqs);
         for (sender_id, _) in &senders {
             if standby_ancestors.contains(sender_id) {
                 diags.push(CheckDiagnostic {
@@ -1720,7 +1734,7 @@ fn check_routes(
                 });
             }
             let sender_ancestors = checked.ancestors(sender_id);
-            for req in &standby_reqs {
+            for req in standby_reqs {
                 if !sender_ancestors.contains(req) {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::StandbyReady,
@@ -2225,14 +2239,50 @@ fn collect_unguarded_node_refs(expr: &Expr, guarded: &BTreeSet<String>, out: &mu
     }
 }
 
-fn required_read_nodes(node: &Node) -> BTreeSet<NodeId> {
-    referenced_node_reads(node)
-        .into_iter()
-        .filter_map(|(_, target, optional)| (!optional).then_some(target))
-        .collect()
+fn collect_template_node_reads(
+    text: &str,
+    span: SourceSpan,
+    acc: &mut Vec<(SourceSpan, NodeId, bool)>,
+) {
+    if let Ok(exprs) = extract_templates(text) {
+        for e in exprs {
+            let mut refs = Vec::new();
+            collect_refs(&e, &mut refs);
+            for r in refs {
+                if r.root == "nodes" {
+                    if let Some(ns) = r.segments.first() {
+                        if let Ok(nid) = NodeId::parse(ns) {
+                            acc.push((span, nid, r.optional));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
+fn collect_prompt_source_reads(
+    prompt: &Option<(SourceSpan, PromptSource)>,
+    prompt_files: &BTreeMap<String, String>,
+    acc: &mut Vec<(SourceSpan, NodeId, bool)>,
+) {
+    match prompt {
+        Some((pspan, PromptSource::Inline(txt))) => {
+            collect_template_node_reads(txt, *pspan, acc);
+        }
+        Some((pspan, PromptSource::File(pfile))) => {
+            if let Some(txt) = prompt_files.get(pfile) {
+                collect_template_node_reads(txt, *pspan, acc);
+            }
+        }
+        None => {}
+    }
+}
+
+fn referenced_node_reads(
+    node: &Node,
+    prompt_files: &BTreeMap<String, String>,
+) -> Vec<(SourceSpan, NodeId, bool)> {
     let mut out = Vec::new();
     let collect_list = |reads: &[crate::workflow::ReadSpec],
                         acc: &mut Vec<(SourceSpan, NodeId, bool)>| {
@@ -2245,27 +2295,12 @@ fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
     match &node.kind {
         NodeKind::Agent(a) => {
             collect_list(&a.context, &mut out);
-            if let Some((pspan, PromptSource::Inline(txt))) = &a.prompt {
-                if let Ok(exprs) = extract_templates(txt) {
-                    for e in exprs {
-                        let mut refs = Vec::new();
-                        collect_refs(&e, &mut refs);
-                        for r in refs {
-                            if r.root == "nodes" {
-                                if let Some(ns) = r.segments.first() {
-                                    if let Ok(nid) = NodeId::parse(ns) {
-                                        out.push((*pspan, nid, r.optional));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            collect_prompt_source_reads(&a.prompt, prompt_files, &mut out);
         }
         NodeKind::Command(c) => collect_list(&c.context, &mut out),
         NodeKind::Tasks(t) => {
             collect_list(&t.context, &mut out);
+            collect_prompt_source_reads(&t.prompt, prompt_files, &mut out);
             if let TaskPlanSource::Ref(plan_ref) = &t.plan {
                 if let Ok(ReadKind::NodeOutput { node, optional, .. }) =
                     crate::workflow::parse_read_string(plan_ref, t.plan_span)
@@ -2278,7 +2313,12 @@ fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
             }
         }
         NodeKind::Gate(g) => collect_list(&g.shows, &mut out),
-        NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+        NodeKind::PullRequest(pr) => {
+            if let Some(title) = &pr.title {
+                collect_template_node_reads(title, node.common.span, &mut out);
+            }
+        }
+        NodeKind::Call(_) => {}
     }
     out
 }

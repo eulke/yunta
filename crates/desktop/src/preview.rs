@@ -779,6 +779,8 @@ nodes:
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: 1_734_000_000_000,
         }],
     };

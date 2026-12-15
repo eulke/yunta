@@ -43,6 +43,22 @@ impl PostgresStore {
         })
     }
 
+    /// Returns the stored owning `project_id` for schedule `name` without decoding `spec_json`,
+    /// so unreadable rows never disappear from authorization checks.
+    pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let pool = self.pool();
+        let n = name.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT project_id FROM schedules WHERE id = $1")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&n]).await.map_err(pg_err)?;
+            Ok(row.map(|r| r.get(0)))
+        })
+    }
+
     /// Upserts a schedule specification in `schedules`.
     pub fn upsert_schedule(
         &self,
@@ -71,6 +87,43 @@ impl PostgresStore {
         })
     }
 
+    /// Atomically upserts schedule `name`, refusing with `Ok(false)` if an existing row is owned
+    /// by a project other than `allowed_project` (when `allowed_project` is `Some`).
+    pub fn upsert_schedule_scoped(
+        &self,
+        name: &str,
+        project_id: &str,
+        allowed_project: Option<&str>,
+        spec_json: &str,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let n = name.to_string();
+        let p = project_id.to_string();
+        let allowed = allowed_project.map(String::from);
+        let s = spec_json.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO schedules (id, project_id, spec_json)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (id) DO UPDATE SET
+                       project_id = EXCLUDED.project_id,
+                       spec_json = EXCLUDED.spec_json
+                     WHERE $4::TEXT IS NULL OR schedules.project_id = $4
+                     RETURNING id",
+                )
+                .await
+                .map_err(pg_err)?;
+            let ok = client
+                .query_opt(&stmt, &[&n, &p, &s, &allowed])
+                .await
+                .map_err(pg_err)?
+                .is_some();
+            Ok(ok)
+        })
+    }
+
     /// Removes a schedule and its queued overlap slots.
     pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
         let pool = self.pool();
@@ -87,6 +140,49 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             tx.commit().await.map_err(pg_err)?;
             Ok(changed > 0)
+        })
+    }
+
+    /// Atomically removes schedule `name` only when owned by `allowed_project` (when `Some`).
+    /// Returns `Ok(Ok(true))` on delete, `Ok(Ok(false))` if absent, or `Ok(Err(owner_project))` on conflict.
+    pub fn remove_schedule_scoped(
+        &self,
+        name: &str,
+        allowed_project: Option<&str>,
+    ) -> Result<Result<bool, String>, StoreError> {
+        let pool = self.pool();
+        let n = name.to_string();
+        let allowed = allowed_project.map(String::from);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            if let Some(ref req_proj) = allowed {
+                let row = tx
+                    .query_opt(
+                        "SELECT project_id FROM schedules WHERE id = $1 FOR UPDATE",
+                        &[&n],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if let Some(r) = row {
+                    let owner: String = r.get(0);
+                    if &owner != req_proj {
+                        return Ok(Err(owner));
+                    }
+                }
+            }
+            tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
+                .await
+                .map_err(pg_err)?;
+            let changed = tx
+                .execute(
+                    "DELETE FROM schedules WHERE id = $1 AND ($2::TEXT IS NULL OR project_id = $2)",
+                    &[&n, &allowed],
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(Ok(changed > 0))
         })
     }
 

@@ -104,7 +104,19 @@ pub struct PersistedWorkflowDraftPr {
     pub workflow_name: String,
     pub branch_name: String,
     pub pr_number: u64,
+    pub revision: String,
     pub updated_at_ms: i64,
+}
+
+/// Durable short-lived OIDC PKCE login state persisted in `oidc_pending_logins` for multi-pod login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOidcPendingLogin {
+    pub state_hash: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub next_path: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
 }
 
 /// Verifies read-only that the SQLite database file at `path` passes
@@ -574,6 +586,17 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Returns the stored owning `project_id` for schedule `name` without decoding `spec_json`,
+    /// so unreadable rows never disappear from authorization checks.
+    pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
+            .query_row([name], |r| r.get::<_, String>(0))
+            .optional()?;
+        Ok(row)
+    }
+
     /// Inserts or replaces a schedule specification in `schedules`.
     pub fn upsert_schedule(
         &self,
@@ -593,6 +616,40 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Atomically upserts schedule `name`, refusing with `Ok(false)` if an existing row is owned
+    /// by a project other than `allowed_project` (when `allowed_project` is `Some`).
+    pub fn upsert_schedule_scoped(
+        &self,
+        name: &str,
+        project_id: &str,
+        allowed_project: Option<&str>,
+        spec_json: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(allowed) = allowed_project {
+            let existing_owner: Option<String> = tx
+                .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
+                .query_row([name], |r| r.get(0))
+                .optional()?;
+            if let Some(owner) = existing_owner {
+                if owner != allowed {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO schedules (id, project_id, spec_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               project_id = excluded.project_id,
+               spec_json = excluded.spec_json",
+        )?
+        .execute(params![name, project_id, spec_json])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Removes a schedule and any pending queued slots for it; returns `false` if absent.
     pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
         let mut conn = self.lock()?;
@@ -604,6 +661,35 @@ impl SqliteStore {
             .execute([name])?;
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Atomically removes schedule `name` only when owned by `allowed_project` (when `Some`).
+    /// Returns `Ok(Ok(true))` on delete, `Ok(Ok(false))` if absent, or `Ok(Err(owner_project))` on conflict.
+    pub fn remove_schedule_scoped(
+        &self,
+        name: &str,
+        allowed_project: Option<&str>,
+    ) -> Result<Result<bool, String>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(allowed) = allowed_project {
+            let existing_owner: Option<String> = tx
+                .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
+                .query_row([name], |r| r.get(0))
+                .optional()?;
+            if let Some(owner) = existing_owner {
+                if owner != allowed {
+                    return Ok(Err(owner));
+                }
+            }
+        }
+        tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
+            .execute([name])?;
+        let changed = tx
+            .prepare_cached("DELETE FROM schedules WHERE id = ?1")?
+            .execute([name])?;
+        tx.commit()?;
+        Ok(Ok(changed > 0))
     }
 
     /// Atomically claims `(schedule_name, fire_at_ms)` in `schedule_firings`.
@@ -1153,19 +1239,24 @@ impl SqliteStore {
         Ok(row)
     }
 
-    /// Updates `last_active_ms` for an existing hashed web session.
+    /// Atomically extends `last_active_ms` and sliding `expires_at_ms` for an unexpired web session.
+    /// Returns `true` when the row exists and is still valid, `false` when deleted/revoked or expired.
     pub fn touch_web_session(
         &self,
         session_hash: &str,
         last_active_ms: i64,
-    ) -> Result<(), StoreError> {
+        new_expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
         let conn = self.lock()?;
-        conn.prepare_cached(
-            "UPDATE web_sessions SET last_active_ms = MAX(last_active_ms, ?2)
-             WHERE session_hash = ?1",
-        )?
-        .execute(params![session_hash, last_active_ms])?;
-        Ok(())
+        let changed = conn
+            .prepare_cached(
+                "UPDATE web_sessions
+                 SET last_active_ms = MAX(last_active_ms, ?2),
+                     expires_at_ms = MAX(expires_at_ms, ?3)
+                 WHERE session_hash = ?1 AND expires_at_ms > ?2",
+            )?
+            .execute(params![session_hash, last_active_ms, new_expires_at_ms])?;
+        Ok(changed > 0)
     }
 
     /// Deletes a persisted web session by `session_hash`.
@@ -1175,6 +1266,86 @@ impl SqliteStore {
             .prepare_cached("DELETE FROM web_sessions WHERE session_hash = ?1")?
             .execute([session_hash])?;
         Ok(changed > 0)
+    }
+
+    /// Deletes a persisted web session only if its durable `expires_at_ms <= now_ms`.
+    pub fn delete_web_session_if_expired(
+        &self,
+        session_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM web_sessions WHERE session_hash = ?1 AND expires_at_ms <= ?2",
+            )?
+            .execute(params![session_hash, now_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Inserts a short-lived pending OIDC PKCE login state and prunes expired entries.
+    pub fn insert_oidc_pending_login(
+        &self,
+        row: &PersistedOidcPendingLogin,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare_cached("DELETE FROM oidc_pending_logins WHERE expires_at_ms <= ?1")?
+            .execute([now_ms])?;
+        tx.prepare_cached(
+            "INSERT INTO oidc_pending_logins
+             (state_hash, code_verifier, redirect_uri, next_path, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(state_hash) DO UPDATE SET
+               code_verifier = excluded.code_verifier,
+               redirect_uri = excluded.redirect_uri,
+               next_path = excluded.next_path,
+               created_at_ms = excluded.created_at_ms,
+               expires_at_ms = excluded.expires_at_ms",
+        )?
+        .execute(params![
+            row.state_hash,
+            row.code_verifier,
+            row.redirect_uri,
+            row.next_path,
+            row.created_at_ms,
+            row.expires_at_ms,
+        ])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically consumes and returns a pending OIDC PKCE login state if present and unexpired.
+    pub fn take_oidc_pending_login(
+        &self,
+        state_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<PersistedOidcPendingLogin>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .prepare_cached(
+                "SELECT state_hash, code_verifier, redirect_uri, next_path, created_at_ms, expires_at_ms
+                 FROM oidc_pending_logins WHERE state_hash = ?1",
+            )?
+            .query_row([state_hash], |r| {
+                Ok(PersistedOidcPendingLogin {
+                    state_hash: r.get(0)?,
+                    code_verifier: r.get(1)?,
+                    redirect_uri: r.get(2)?,
+                    next_path: r.get(3)?,
+                    created_at_ms: r.get(4)?,
+                    expires_at_ms: r.get(5)?,
+                })
+            })
+            .optional()?;
+        if row.is_some() {
+            tx.prepare_cached("DELETE FROM oidc_pending_logins WHERE state_hash = ?1")?
+                .execute([state_hash])?;
+        }
+        tx.commit()?;
+        Ok(row.filter(|r| r.expires_at_ms > now_ms))
     }
 
     /// Deletes expired or idle web sessions from `web_sessions`.
@@ -1229,9 +1400,67 @@ impl SqliteStore {
         Ok((next, true))
     }
 
+    /// Atomically settles a prior gateway token reservation (`reserved_tokens`) against
+    /// actual `observed_tokens`, clamping the resulting usage at zero.
+    pub fn settle_gateway_run_usage(
+        &self,
+        run_id: &str,
+        reserved_tokens: u64,
+        observed_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_i: i64 = tx
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let current = u64::try_from(current_i).unwrap_or(0);
+        let next = current
+            .saturating_sub(reserved_tokens)
+            .saturating_add(observed_tokens);
+        let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+        tx.prepare_cached(
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               weighted_tokens = excluded.weighted_tokens,
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![run_id, next_i, now_ms])?;
+        tx.commit()?;
+        Ok(next)
+    }
+
     /// Reads the accumulated gateway weighted token count for `run_id`.
     pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
         let conn = self.lock()?;
+        let current_i: i64 = conn
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(u64::try_from(current_i).unwrap_or(0))
+    }
+
+    /// Idempotently raises the durable gateway token floor for `run_id` to at least `floor_tokens`.
+    pub fn seed_gateway_run_usage_floor(
+        &self,
+        run_id: &str,
+        floor_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let floor_i = i64::try_from(floor_tokens).unwrap_or(i64::MAX);
+        conn.prepare_cached(
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               weighted_tokens = MAX(gateway_run_usage.weighted_tokens, excluded.weighted_tokens),
+               updated_at_ms = MAX(gateway_run_usage.updated_at_ms, excluded.updated_at_ms)",
+        )?
+        .execute(params![run_id, floor_i, now_ms])?;
         let current_i: i64 = conn
             .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
@@ -1287,7 +1516,7 @@ impl SqliteStore {
         let conn = self.lock()?;
         let row = conn
             .prepare_cached(
-                "SELECT project_id, workflow_name, branch_name, pr_number, updated_at_ms
+                "SELECT project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms
                  FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
             )?
             .query_row(params![project_id, workflow_name], |r| {
@@ -1296,7 +1525,8 @@ impl SqliteStore {
                     workflow_name: r.get(1)?,
                     branch_name: r.get(2)?,
                     pr_number: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                    updated_at_ms: r.get(4)?,
+                    revision: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
                 })
             })
             .optional()?;
@@ -1310,16 +1540,18 @@ impl SqliteStore {
         workflow_name: &str,
         branch_name: &str,
         pr_number: u64,
+        revision: &str,
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.prepare_cached(
             "INSERT INTO workflow_draft_prs
-             (project_id, workflow_name, branch_name, pr_number, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+             (project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(project_id, workflow_name) DO UPDATE SET
                branch_name = excluded.branch_name,
                pr_number = excluded.pr_number,
+               revision = excluded.revision,
                updated_at_ms = excluded.updated_at_ms",
         )?
         .execute(params![
@@ -1327,9 +1559,69 @@ impl SqliteStore {
             workflow_name,
             branch_name,
             i64::try_from(pr_number).unwrap_or(i64::MAX),
+            revision,
             updated_at_ms,
         ])?;
         Ok(())
+    }
+
+    /// Atomically inserts (when `expected_revision` is `None`) or updates (when `expected_revision`
+    /// matches the current stored `revision`) a persisted workflow draft PR record.
+    pub fn cas_upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: Option<&str>,
+        branch_name: &str,
+        pr_number: u64,
+        new_revision: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_rev: Option<String> = tx
+            .prepare_cached(
+                "SELECT revision FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
+            )?
+            .query_row(params![project_id, workflow_name], |r| r.get(0))
+            .optional()?;
+        let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
+        match (expected_revision, existing_rev.as_deref()) {
+            (None, None) => {
+                tx.prepare_cached(
+                    "INSERT INTO workflow_draft_prs
+                     (project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    project_id,
+                    workflow_name,
+                    branch_name,
+                    pr_i,
+                    new_revision,
+                    updated_at_ms,
+                ])?;
+            }
+            (Some(exp), Some(cur)) if exp == cur => {
+                tx.prepare_cached(
+                    "UPDATE workflow_draft_prs
+                     SET branch_name = ?3, pr_number = ?4, revision = ?5, updated_at_ms = ?6
+                     WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?7",
+                )?
+                .execute(params![
+                    project_id,
+                    workflow_name,
+                    branch_name,
+                    pr_i,
+                    new_revision,
+                    updated_at_ms,
+                    exp,
+                ])?;
+            }
+            _ => return Ok(false),
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Deletes a persisted workflow draft PR record from `workflow_draft_prs`.
@@ -1395,6 +1687,25 @@ impl SqliteStore {
         )?
         .execute(params![project_id, holder_id])?;
         Ok(())
+    }
+
+    /// Returns whether `holder_id` currently owns an unexpired reconciliation lock for `project_id`.
+    pub fn is_merge_queue_reconcile_lock_held(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let held = conn
+            .prepare_cached(
+                "SELECT 1 FROM merge_queue_reconcile_locks
+                 WHERE project_id = ?1 AND holder_id = ?2 AND expires_at_ms > ?3",
+            )?
+            .query_row(params![project_id, holder_id, now_ms], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        Ok(held)
     }
 }
 

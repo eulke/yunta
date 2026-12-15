@@ -66,6 +66,9 @@ pub struct PullRequestRecord {
     pub body: String,
     pub state: PullRequestState,
     pub draft: bool,
+    /// Commit SHA explicitly approved by the latest qualifying review, when known.
+    #[serde(default)]
+    pub approved_head_sha: Option<String>,
 }
 
 /// Signed commit verification status published by a Yunta team server (for example `yunta/verified`).
@@ -287,6 +290,7 @@ impl InMemoryForge {
     }
 
     /// Transitions pull request `#number` to `state` (used by tests to simulate reviews/merges).
+    /// When transitioning to `Approved`, records `approved_head_sha = Some(pr.head_sha)`.
     pub fn set_state(&self, number: u64, state: PullRequestState) -> Result<(), ForgeError> {
         let mut guard = self
             .inner
@@ -297,6 +301,29 @@ impl InMemoryForge {
             .get_mut(&number)
             .ok_or(ForgeError::NotFound { number })?;
         pr.state = state;
+        if state == PullRequestState::Approved {
+            pr.approved_head_sha = Some(pr.head_sha.clone());
+        } else if state == PullRequestState::ChangesRequested {
+            pr.approved_head_sha = None;
+        }
+        Ok(())
+    }
+
+    /// Sets `approved_head_sha` directly (used by tests to simulate stale approval on an older SHA).
+    pub fn set_approved_head_sha(
+        &self,
+        number: u64,
+        approved_head_sha: Option<String>,
+    ) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.approved_head_sha = approved_head_sha;
         Ok(())
     }
 
@@ -355,6 +382,7 @@ impl ForgePort for InMemoryForge {
             body: spec.body.clone(),
             state: PullRequestState::Open,
             draft: spec.draft,
+            approved_head_sha: None,
         };
         guard.prs.insert(number, rec.clone());
         Ok(rec)
@@ -457,6 +485,13 @@ impl ForgePort for InMemoryForge {
             .entry(target_branch.to_string())
             .or_insert_with(|| format!("base-{target_branch}-0"))
             .clone();
+        if guard.pr_synced_base.get(&number) == Some(&target_head) {
+            let pr = guard
+                .prs
+                .get(&number)
+                .ok_or(ForgeError::NotFound { number })?;
+            return Ok(pr.head_sha.clone());
+        }
         guard.sync_seq = guard.sync_seq.saturating_add(1);
         let seq = guard.sync_seq;
         let pr = guard

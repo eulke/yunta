@@ -542,6 +542,9 @@ nodes:
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         ),
         (
@@ -566,6 +569,7 @@ nodes:
                 expires_at: None,
                 parked_session: Some(sess),
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         ),
     ] {
@@ -630,6 +634,9 @@ nodes:
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         ),
         (
@@ -658,6 +665,7 @@ nodes:
                 expires_at: Some(Timestamp::from_millis(60_000)),
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         ),
         (
@@ -893,6 +901,9 @@ proptest! {
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         }];
 
@@ -934,6 +945,7 @@ proptest! {
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             });
             seq += 1;
@@ -1064,6 +1076,9 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: Some("acme".to_string()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         },
         Event {
@@ -1124,6 +1139,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         },
         Event {

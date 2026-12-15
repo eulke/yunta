@@ -31,8 +31,8 @@ use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    build_command_confinement, prepare_command_spec_runtime, unconditional_protected_patterns,
-    CommandConfinementInput,
+    build_command_confinement, exemptible_protected_patterns,
+    hard_unconditional_protected_patterns, prepare_command_spec_runtime, CommandConfinementInput,
 };
 use crate::exec_loop::judge::evaluate_gone_criterion;
 use crate::exec_loop::prompt::collect_note_answers_from_log;
@@ -1352,7 +1352,7 @@ async fn audit_tree_against_policy(
     let (unchanged_spec_files, tampered_spec_files) =
         classify_spec_files(tree, current_task, accepted_spec).await;
 
-    let mut uncond_patterns = unconditional_protected_patterns(config);
+    let mut uncond_patterns = hard_unconditional_protected_patterns(config);
     for sp in spec_protected_files {
         if let Ok(rel) = sp.strip_prefix(tree) {
             uncond_patterns.push(rel.to_string_lossy().replace('\\', "/"));
@@ -1368,7 +1368,7 @@ async fn audit_tree_against_policy(
         }
     }
     let mut audit_patterns = uncond_patterns.clone();
-    audit_patterns.extend(config.judges.iter().cloned());
+    audit_patterns.extend(exemptible_protected_patterns(config));
     let approved_list: Vec<String> = approved_judge_paths.iter().cloned().collect();
     let ignored_markers = yunta_sandbox::bwrap::active_markers_under(tree);
     let audit = workspace

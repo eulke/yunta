@@ -581,6 +581,9 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         })
         .unwrap();

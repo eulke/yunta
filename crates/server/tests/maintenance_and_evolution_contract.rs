@@ -135,6 +135,9 @@ fn build_drifted_maintenance_context(
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("default".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
                 },
             };
             store.append(&ev).unwrap();

@@ -136,6 +136,7 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub effective_level: Option<yunta_domain::ingestion::AdoptionLevel>,
     pub has_tasks_exec_node: bool,
     pub is_merge_repair: bool,
+    pub gate_approvers: BTreeMap<String, Vec<String>>,
     pub node_ask: Option<AskPolicy>,
     pub allows_protected_proposal: Vec<String>,
     pub contest_rounds_used: u32,
@@ -395,6 +396,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         expires_at: None,
                         parked_session: Some(self.rt.session_id.clone()),
                         discarded_auto: None,
+                        allowed_approvers: None,
                     })?;
                     if let Ok(mut st) = self.rt.state.lock() {
                         st.parked_decision = Some(dec_id.clone());
@@ -819,6 +821,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers: None,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -951,6 +954,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers: None,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -1075,6 +1079,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers: None,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -1114,6 +1119,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `to` option id: {e}"))))?;
         let dec_id = (self.rt.next_decision_id)();
         let gate_node = NodePath::parse(&gate).unwrap_or_else(|_| self.rt.node.clone());
+        let allowed_approvers = self.rt.gate_approvers.get(&gate).cloned();
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
             decision_kind: DecisionKind::Reopen,
@@ -1138,6 +1144,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -1536,6 +1543,7 @@ mod tests {
             effective_level: None,
             has_tasks_exec_node: false,
             is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
             node_ask: None,
             allows_protected_proposal: Vec::new(),
             contest_rounds_used: 0,

@@ -22,7 +22,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::BlobPresignResult;
 use yunta_protocol::views::VoiceMessage;
 use yunta_store::postgres::pubsub::{
-    MAX_PG_NOTIFY_BYTES, PG_CHANNEL_CONTROL_SYNC, PG_CHANNEL_RUN_EVENTS,
+    MAX_PG_NOTIFY_BYTES, PG_CHANNEL_CONTROL_SYNC, PG_CHANNEL_RECONNECTED, PG_CHANNEL_RUN_EVENTS,
 };
 use yunta_store::postgres::{
     PgDumpBackupSpec, PgDumpExecutor, PgPubSub, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
@@ -316,6 +316,9 @@ pub enum ControlSyncKind {
         run_id: RunId,
         #[serde(default)]
         project_id: Option<String>,
+    },
+    SessionRevoked {
+        session_hash: String,
     },
 }
 
@@ -831,8 +834,14 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                     ControlSyncKind::RunDeleted { run_id, project_id } => {
                         disp.publish_run_deleted_local(&run_id, project_id);
                     }
+                    ControlSyncKind::SessionRevoked { session_hash } => {
+                        disp.web_sessions().evict_session_hash_local(&session_hash);
+                    }
                 }
             }
+        }
+        PG_CHANNEL_RECONNECTED => {
+            disp.on_pg_pubsub_reconnected().await;
         }
         _ => {}
     }

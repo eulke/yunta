@@ -515,11 +515,26 @@ const STRING_TYPED_WORKFLOW_KEYS: &[&str] = &[
 ];
 
 fn set_key_value(target: &Mapping, key: &str, value: &str) {
+    let trimmed = value.trim();
+    if key == "prompt" && trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let parsed = YamlFile::parse(trimmed);
+        if parsed.errors().is_empty() && crate::yaml::parse_yaml(trimmed).is_ok() {
+            if let Some(doc) = parsed.tree().document() {
+                if let Some(map) = doc.as_mapping() {
+                    if map.get("file").is_some() {
+                        target.set(key, map);
+                        return;
+                    }
+                }
+            }
+        }
+        target.set(key, value);
+        return;
+    }
     if STRING_TYPED_WORKFLOW_KEYS.contains(&key) {
         target.set(key, value);
         return;
     }
-    let trimmed = value.trim();
     let looks_structured = (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'));
     if looks_structured {

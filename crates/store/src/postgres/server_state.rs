@@ -1029,28 +1029,32 @@ impl PostgresStore {
         })
     }
 
-    /// Updates `last_active_ms` for an existing hashed web session.
+    /// Atomically extends `last_active_ms` and sliding `expires_at_ms` for an unexpired web session.
+    /// Returns `true` when the row exists and is still valid, `false` when deleted/revoked or expired.
     pub fn touch_web_session(
         &self,
         session_hash: &str,
         last_active_ms: i64,
-    ) -> Result<(), StoreError> {
+        new_expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
         let pool = self.pool();
         let sh = session_hash.to_string();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "UPDATE web_sessions SET last_active_ms = GREATEST(last_active_ms, $2)
-                     WHERE session_hash = $1",
+                    "UPDATE web_sessions
+                     SET last_active_ms = GREATEST(last_active_ms, $2),
+                         expires_at_ms = GREATEST(expires_at_ms, $3)
+                     WHERE session_hash = $1 AND expires_at_ms > $2",
                 )
                 .await
                 .map_err(pg_err)?;
-            client
-                .execute(&stmt, &[&sh, &last_active_ms])
+            let affected = client
+                .execute(&stmt, &[&sh, &last_active_ms, &new_expires_at_ms])
                 .await
                 .map_err(pg_err)?;
-            Ok(())
+            Ok(affected > 0)
         })
     }
 
@@ -1066,6 +1070,105 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             let affected = client.execute(&stmt, &[&sh]).await.map_err(pg_err)?;
             Ok(affected > 0)
+        })
+    }
+
+    /// Deletes a persisted web session only if its durable `expires_at_ms <= now_ms`.
+    pub fn delete_web_session_if_expired(
+        &self,
+        session_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let sh = session_hash.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM web_sessions WHERE session_hash = $1 AND expires_at_ms <= $2",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(&stmt, &[&sh, &now_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
+    /// Inserts a short-lived pending OIDC PKCE login state and prunes expired entries.
+    pub fn insert_oidc_pending_login(
+        &self,
+        row: &crate::server_state::PersistedOidcPendingLogin,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let row = row.clone();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "DELETE FROM oidc_pending_logins WHERE expires_at_ms <= $1",
+                &[&now_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "INSERT INTO oidc_pending_logins
+                 (state_hash, code_verifier, redirect_uri, next_path, created_at_ms, expires_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (state_hash) DO UPDATE SET
+                   code_verifier = EXCLUDED.code_verifier,
+                   redirect_uri = EXCLUDED.redirect_uri,
+                   next_path = EXCLUDED.next_path,
+                   created_at_ms = EXCLUDED.created_at_ms,
+                   expires_at_ms = EXCLUDED.expires_at_ms",
+                &[
+                    &row.state_hash,
+                    &row.code_verifier,
+                    &row.redirect_uri,
+                    &row.next_path,
+                    &row.created_at_ms,
+                    &row.expires_at_ms,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically consumes and returns a pending OIDC PKCE login state if present and unexpired.
+    pub fn take_oidc_pending_login(
+        &self,
+        state_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<crate::server_state::PersistedOidcPendingLogin>, StoreError> {
+        let pool = self.pool();
+        let sh = state_hash.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM oidc_pending_logins
+                     WHERE state_hash = $1
+                     RETURNING state_hash, code_verifier, redirect_uri, next_path, created_at_ms, expires_at_ms",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&sh]).await.map_err(pg_err)?;
+            Ok(row
+                .map(|r| crate::server_state::PersistedOidcPendingLogin {
+                    state_hash: r.get(0),
+                    code_verifier: r.get(1),
+                    redirect_uri: r.get(2),
+                    next_path: r.get(3),
+                    created_at_ms: r.get(4),
+                    expires_at_ms: r.get(5),
+                })
+                .filter(|r| r.expires_at_ms > now_ms))
         })
     }
 
@@ -1092,7 +1195,8 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id`.
+    /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id` using a
+    /// single conditional upsert safe under PostgreSQL `READ COMMITTED` concurrency.
     pub fn add_gateway_run_usage(
         &self,
         run_id: &str,
@@ -1100,40 +1204,86 @@ impl PostgresStore {
         now_ms: i64,
         limit_tokens: Option<u64>,
     ) -> Result<(u64, bool), StoreError> {
+        if let Some(cap) = limit_tokens {
+            if cap > 0 && delta_tokens > cap {
+                let current = self.get_gateway_run_usage(run_id)?;
+                return Ok((current, false));
+            }
+        }
         let pool = self.pool();
         let rid = run_id.to_string();
+        let delta_i = i64::try_from(delta_tokens).unwrap_or(i64::MAX);
+        let cap_i = limit_tokens
+            .filter(|&c| c > 0)
+            .map(|c| i64::try_from(c).unwrap_or(i64::MAX))
+            .unwrap_or(0);
         self.block_on(async move {
-            let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            let row = tx
-                .query_opt(
-                    "SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = $1 FOR UPDATE",
-                    &[&rid],
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (run_id) DO UPDATE SET
+                       weighted_tokens = gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens,
+                       updated_at_ms = EXCLUDED.updated_at_ms
+                     WHERE $4 = 0 OR gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens <= $4
+                     RETURNING weighted_tokens",
                 )
                 .await
                 .map_err(pg_err)?;
-            let current = row
+            if let Some(row) = client
+                .query_opt(&stmt, &[&rid, &delta_i, &now_ms, &cap_i])
+                .await
+                .map_err(pg_err)?
+            {
+                let total = u64::try_from(row.get::<_, i64>(0)).unwrap_or(0);
+                return Ok((total, true));
+            }
+            let cur_stmt = client
+                .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = $1")
+                .await
+                .map_err(pg_err)?;
+            let current = client
+                .query_opt(&cur_stmt, &[&rid])
+                .await
+                .map_err(pg_err)?
                 .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
                 .unwrap_or(0);
-            let next = current.saturating_add(delta_tokens);
-            if let Some(cap) = limit_tokens {
-                if cap > 0 && next > cap {
-                    return Ok((current, false));
-                }
-            }
-            let next_i = i64::try_from(next).unwrap_or(i64::MAX);
-            tx.execute(
-                "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (run_id) DO UPDATE SET
-                   weighted_tokens = EXCLUDED.weighted_tokens,
-                   updated_at_ms = EXCLUDED.updated_at_ms",
-                &[&rid, &next_i, &now_ms],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.commit().await.map_err(pg_err)?;
-            Ok((next, true))
+            Ok((current, false))
+        })
+    }
+
+    /// Atomically settles a prior gateway token reservation (`reserved_tokens`) against
+    /// actual `observed_tokens`, clamping the resulting usage at zero.
+    pub fn settle_gateway_run_usage(
+        &self,
+        run_id: &str,
+        reserved_tokens: u64,
+        observed_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        let res_i = i64::try_from(reserved_tokens).unwrap_or(i64::MAX);
+        let obs_i = i64::try_from(observed_tokens).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+                     VALUES ($1, GREATEST(0, $3 - $2), $4)
+                     ON CONFLICT (run_id) DO UPDATE SET
+                       weighted_tokens = GREATEST(0, gateway_run_usage.weighted_tokens - $2 + $3),
+                       updated_at_ms = EXCLUDED.updated_at_ms
+                     RETURNING weighted_tokens",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client
+                .query_one(&stmt, &[&rid, &res_i, &obs_i, &now_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0))
         })
     }
 
@@ -1154,7 +1304,38 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically checks and increments the per-minute rate limit window for `actor_key`.
+    pub fn seed_gateway_run_usage_floor(
+        &self,
+        run_id: &str,
+        floor_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        let floor_i = i64::try_from(floor_tokens).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (run_id) DO UPDATE SET
+                       weighted_tokens = GREATEST(gateway_run_usage.weighted_tokens, EXCLUDED.weighted_tokens),
+                       updated_at_ms = GREATEST(gateway_run_usage.updated_at_ms, EXCLUDED.updated_at_ms)
+                     RETURNING weighted_tokens",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client
+                .query_one(&stmt, &[&rid, &floor_i, &now_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0))
+        })
+    }
+
+    /// Atomically checks and increments the per-minute rate limit window for `actor_key` using
+    /// a single conditional upsert safe under PostgreSQL `READ COMMITTED` concurrency.
     pub fn check_and_increment_rate_limit(
         &self,
         actor_key: &str,
@@ -1164,42 +1345,40 @@ impl PostgresStore {
         /// Retention horizon in minutes kept in `rate_limit_windows` before pruning stale windows.
         const RATE_WINDOW_RETAIN_MINUTES: i64 = 5;
 
+        if limit_per_minute == 0 {
+            return Ok(false);
+        }
         let pool = self.pool();
         let ak = actor_key.to_string();
         let limit_i = i64::from(limit_per_minute);
         let prune_before = window_minute.saturating_sub(RATE_WINDOW_RETAIN_MINUTES);
         self.block_on(async move {
-            let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            let row = tx
-                .query_opt(
-                    "SELECT request_count FROM rate_limit_windows
-                     WHERE actor_key = $1 AND window_minute = $2 FOR UPDATE",
-                    &[&ak, &window_minute],
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO rate_limit_windows (actor_key, window_minute, request_count)
+                     VALUES ($1, $2, 1)
+                     ON CONFLICT (actor_key, window_minute) DO UPDATE SET
+                       request_count = rate_limit_windows.request_count + 1
+                     WHERE rate_limit_windows.request_count < $3
+                     RETURNING request_count",
                 )
                 .await
                 .map_err(pg_err)?;
-            let current: i64 = row.map(|r| r.get(0)).unwrap_or(0);
-            if current >= limit_i {
-                return Ok(false);
+            let allowed = client
+                .query_opt(&stmt, &[&ak, &window_minute, &limit_i])
+                .await
+                .map_err(pg_err)?
+                .is_some();
+            if allowed {
+                let prune_stmt = client
+                    .prepare_cached("DELETE FROM rate_limit_windows WHERE window_minute < $1")
+                    .await
+                    .map_err(pg_err)?;
+                // best-effort: prune stale rate limit windows older than the retention horizon.
+                let _ = client.execute(&prune_stmt, &[&prune_before]).await;
             }
-            tx.execute(
-                "INSERT INTO rate_limit_windows (actor_key, window_minute, request_count)
-                 VALUES ($1, $2, 1)
-                 ON CONFLICT (actor_key, window_minute) DO UPDATE SET
-                   request_count = rate_limit_windows.request_count + 1",
-                &[&ak, &window_minute],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.execute(
-                "DELETE FROM rate_limit_windows WHERE window_minute < $1",
-                &[&prune_before],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.commit().await.map_err(pg_err)?;
-            Ok(true)
+            Ok(allowed)
         })
     }
 
@@ -1216,7 +1395,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT project_id, workflow_name, branch_name, pr_number, updated_at_ms
+                    "SELECT project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms
                      FROM workflow_draft_prs WHERE project_id = $1 AND workflow_name = $2",
                 )
                 .await
@@ -1230,7 +1409,8 @@ impl PostgresStore {
                 workflow_name: r.get(1),
                 branch_name: r.get(2),
                 pr_number: u64::try_from(r.get::<_, i64>(3)).unwrap_or(0),
-                updated_at_ms: r.get(4),
+                revision: r.get(4),
+                updated_at_ms: r.get(5),
             }))
         })
     }
@@ -1242,32 +1422,97 @@ impl PostgresStore {
         workflow_name: &str,
         branch_name: &str,
         pr_number: u64,
+        revision: &str,
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         let pool = self.pool();
         let pid = project_id.to_string();
         let wfn = workflow_name.to_string();
         let br = branch_name.to_string();
+        let rev = revision.to_string();
         let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO workflow_draft_prs
-                     (project_id, workflow_name, branch_name, pr_number, updated_at_ms)
-                     VALUES ($1, $2, $3, $4, $5)
+                     (project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6)
                      ON CONFLICT (project_id, workflow_name) DO UPDATE SET
                        branch_name = EXCLUDED.branch_name,
                        pr_number = EXCLUDED.pr_number,
+                       revision = EXCLUDED.revision,
                        updated_at_ms = EXCLUDED.updated_at_ms",
                 )
                 .await
                 .map_err(pg_err)?;
             client
-                .execute(&stmt, &[&pid, &wfn, &br, &pr_i, &updated_at_ms])
+                .execute(&stmt, &[&pid, &wfn, &br, &pr_i, &rev, &updated_at_ms])
                 .await
                 .map_err(pg_err)?;
             Ok(())
+        })
+    }
+
+    /// Atomically inserts (when `expected_revision` is `None`) or updates (when `expected_revision`
+    /// matches the current stored `revision`) a persisted workflow draft PR record.
+    pub fn cas_upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: Option<&str>,
+        branch_name: &str,
+        pr_number: u64,
+        new_revision: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let wfn = workflow_name.to_string();
+        let exp = expected_revision.map(String::from);
+        let br = branch_name.to_string();
+        let new_rev = new_revision.to_string();
+        let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            match exp {
+                None => {
+                    let stmt = client
+                        .prepare_cached(
+                            "INSERT INTO workflow_draft_prs
+                             (project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                             ON CONFLICT (project_id, workflow_name) DO NOTHING
+                             RETURNING project_id",
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    let inserted = client
+                        .query_opt(&stmt, &[&pid, &wfn, &br, &pr_i, &new_rev, &updated_at_ms])
+                        .await
+                        .map_err(pg_err)?
+                        .is_some();
+                    Ok(inserted)
+                }
+                Some(exp_rev) => {
+                    let stmt = client
+                        .prepare_cached(
+                            "UPDATE workflow_draft_prs
+                             SET branch_name = $3, pr_number = $4, revision = $5, updated_at_ms = $6
+                             WHERE project_id = $1 AND workflow_name = $2 AND revision = $7",
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    let affected = client
+                        .execute(
+                            &stmt,
+                            &[&pid, &wfn, &br, &pr_i, &new_rev, &updated_at_ms, &exp_rev],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    Ok(affected > 0)
+                }
+            }
         })
     }
 
@@ -1293,7 +1538,8 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically acquires a time-bounded merge-queue reconciliation lock for `project_id`.
+    /// Atomically acquires a time-bounded merge-queue reconciliation lock for `project_id`
+    /// using a single conditional upsert safe under PostgreSQL `READ COMMITTED` concurrency.
     pub fn try_acquire_merge_queue_reconcile_lock(
         &self,
         project_id: &str,
@@ -1306,35 +1552,26 @@ impl PostgresStore {
         let hid = holder_id.to_string();
         let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1));
         self.block_on(async move {
-            let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            let existing = tx
-                .query_opt(
-                    "SELECT holder_id, expires_at_ms FROM merge_queue_reconcile_locks
-                     WHERE project_id = $1 FOR UPDATE",
-                    &[&pid],
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO merge_queue_reconcile_locks (project_id, holder_id, expires_at_ms)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (project_id) DO UPDATE SET
+                       holder_id = EXCLUDED.holder_id,
+                       expires_at_ms = EXCLUDED.expires_at_ms
+                     WHERE merge_queue_reconcile_locks.holder_id = EXCLUDED.holder_id
+                        OR merge_queue_reconcile_locks.expires_at_ms <= $4
+                     RETURNING holder_id",
                 )
                 .await
                 .map_err(pg_err)?;
-            if let Some(row) = existing {
-                let cur_holder: String = row.get(0);
-                let cur_exp: i64 = row.get(1);
-                if cur_holder != hid && cur_exp > now_ms {
-                    return Ok(false);
-                }
-            }
-            tx.execute(
-                "INSERT INTO merge_queue_reconcile_locks (project_id, holder_id, expires_at_ms)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (project_id) DO UPDATE SET
-                   holder_id = EXCLUDED.holder_id,
-                   expires_at_ms = EXCLUDED.expires_at_ms",
-                &[&pid, &hid, &expires_at_ms],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.commit().await.map_err(pg_err)?;
-            Ok(true)
+            let acquired = client
+                .query_opt(&stmt, &[&pid, &hid, &expires_at_ms, &now_ms])
+                .await
+                .map_err(pg_err)?
+                .is_some();
+            Ok(acquired)
         })
     }
 
@@ -1358,6 +1595,34 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             client.execute(&stmt, &[&pid, &hid]).await.map_err(pg_err)?;
             Ok(())
+        })
+    }
+
+    /// Returns whether `holder_id` currently owns an unexpired reconciliation lock for `project_id`.
+    pub fn is_merge_queue_reconcile_lock_held(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let hid = holder_id.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT 1 FROM merge_queue_reconcile_locks
+                     WHERE project_id = $1 AND holder_id = $2 AND expires_at_ms > $3",
+                )
+                .await
+                .map_err(pg_err)?;
+            let held = client
+                .query_opt(&stmt, &[&pid, &hid, &now_ms])
+                .await
+                .map_err(pg_err)?
+                .is_some();
+            Ok(held)
         })
     }
 }

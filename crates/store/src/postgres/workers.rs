@@ -645,4 +645,33 @@ impl PostgresStore {
             Ok(affected > 0)
         })
     }
+
+    /// Atomically force-releases an active worker lease only if its latest heartbeat/lease time
+    /// is still at or before `stale_cutoff_ms`, preventing a race with a concurrent heartbeat.
+    pub fn force_release_stale_worker_lease(
+        &self,
+        run_id: &str,
+        expected_epoch: u64,
+        stale_cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        let exp_i = i64::try_from(expected_epoch).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE worker_leases SET active = FALSE
+                     WHERE run_id = $1 AND lease_epoch = $2 AND active = TRUE
+                       AND GREATEST(last_heartbeat_ms, leased_at_ms) <= $3",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(&stmt, &[&rid, &exp_i, &stale_cutoff_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
 }

@@ -507,6 +507,9 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         })
         .unwrap();

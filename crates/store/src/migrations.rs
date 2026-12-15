@@ -465,64 +465,17 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
     ON web_sessions(expires_at_ms);
 
-CREATE TABLE IF NOT EXISTS gateway_run_usage (
-    run_id TEXT PRIMARY KEY,
-    weighted_tokens INTEGER NOT NULL DEFAULT 0,
-    updated_at_ms INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS rate_limit_windows (
-    actor_key TEXT NOT NULL,
-    window_minute INTEGER NOT NULL,
-    request_count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (actor_key, window_minute)
-);
-
-CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_minute
-    ON rate_limit_windows(window_minute);
-
-CREATE TABLE IF NOT EXISTS workflow_draft_prs (
-    project_id TEXT NOT NULL,
-    workflow_name TEXT NOT NULL,
-    branch_name TEXT NOT NULL,
-    pr_number INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (project_id, workflow_name)
-);
-
-CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
-    project_id TEXT PRIMARY KEY,
-    holder_id TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL
-);
-"#;
-
-const MIGRATION_9_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS opened_places (
-    actor_key TEXT NOT NULL,
-    decision_id TEXT NOT NULL,
-    run_id TEXT NOT NULL,
-    place TEXT NOT NULL,
-    opened_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (actor_key, decision_id, place)
-);
-
-CREATE INDEX IF NOT EXISTS idx_opened_places_run_id
-    ON opened_places(run_id);
-
-CREATE INDEX IF NOT EXISTS idx_opened_places_decision_id
-    ON opened_places(decision_id);
-
-CREATE TABLE IF NOT EXISTS web_sessions (
-    session_hash TEXT PRIMARY KEY,
-    auth_json TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS oidc_pending_logins (
+    state_hash TEXT PRIMARY KEY,
+    code_verifier TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    next_path TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    last_active_ms INTEGER NOT NULL,
     expires_at_ms INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
-    ON web_sessions(expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_oidc_pending_logins_expires_at
+    ON oidc_pending_logins(expires_at_ms);
 
 CREATE TABLE IF NOT EXISTS gateway_run_usage (
     run_id TEXT PRIMARY KEY,
@@ -545,6 +498,7 @@ CREATE TABLE IF NOT EXISTS workflow_draft_prs (
     workflow_name TEXT NOT NULL,
     branch_name TEXT NOT NULL,
     pr_number INTEGER NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (project_id, workflow_name)
 );
@@ -554,20 +508,25 @@ CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
     holder_id TEXT NOT NULL,
     expires_at_ms INTEGER NOT NULL
 );
-
-ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;
 "#;
 
-const MIGRATION_SQLS: &[&str] = &[
-    MIGRATION_1_SQL,
-    MIGRATION_2_SQL,
-    MIGRATION_3_SQL,
-    MIGRATION_4_SQL,
-    MIGRATION_5_SQL,
-    MIGRATION_6_SQL,
-    MIGRATION_7_SQL,
-    MIGRATION_8_CHECKSUM_INPUT,
-    MIGRATION_9_SQL,
+const MIGRATION_9_WORKER_LEASE_ALTER_SQL: &str =
+    "ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;";
+
+const MIGRATION_SQL_PARTS: &[&[&str]] = &[
+    &[MIGRATION_1_SQL],
+    &[MIGRATION_2_SQL],
+    &[MIGRATION_3_SQL],
+    &[MIGRATION_4_SQL],
+    &[MIGRATION_5_SQL],
+    &[MIGRATION_6_SQL],
+    &[MIGRATION_7_SQL],
+    &[MIGRATION_8_CHECKSUM_INPUT],
+    &[
+        MIGRATION_9_TABLES_SQL,
+        "\n",
+        MIGRATION_9_WORKER_LEASE_ALTER_SQL,
+    ],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -593,9 +552,7 @@ fn schema_9_add_worker_lease_heartbeat_hook(
     tx: &rusqlite::Transaction<'_>,
 ) -> rusqlite_migration::HookResult {
     if !table_has_column(tx, "worker_leases", "last_heartbeat_ms")? {
-        tx.execute_batch(
-            "ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;",
-        )?;
+        tx.execute_batch(MIGRATION_9_WORKER_LEASE_ALTER_SQL)?;
     }
     Ok(())
 }
@@ -720,6 +677,8 @@ fn repair_empty_merge_queue_items(tx: &rusqlite::Transaction<'_>) -> Result<(), 
                     human_approved_sha: None,
                     merge_sha,
                     eviction_reason: None,
+                    repair_run_id: None,
+                    repair_expected_sha: None,
                     updated_at_ms,
                 };
                 if let Ok(repaired_json) = serde_json::to_string(&reconstructed) {
@@ -884,9 +843,12 @@ fn backfill_pre_schema_6_run_metrics(
     Ok(())
 }
 
-pub(crate) fn migration_checksum(sql: &str) -> String {
-    let digest = Sha256::digest(sql.as_bytes());
-    const_hex::encode(digest)
+pub(crate) fn migration_checksum_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+    }
+    const_hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone)]
@@ -1673,7 +1635,7 @@ pub fn verify_recorded_checksums(
         return Ok(());
     }
     let applied = usize::try_from(applied_version).unwrap_or(0);
-    for (idx, sql) in MIGRATION_SQLS.iter().take(applied).enumerate() {
+    for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(applied).enumerate() {
         let num = idx + 1;
         let key = format!("migration_checksum_{num}");
         let stored: Option<String> = conn
@@ -1681,7 +1643,7 @@ pub fn verify_recorded_checksums(
             .query_row([&key], |row| row.get(0))
             .optional()?;
         if let Some(found) = stored {
-            let expected = migration_checksum(sql);
+            let expected = migration_checksum_parts(parts);
             if found != expected {
                 return Err(StoreError::ChecksumMismatch {
                     migration: num,
@@ -1714,9 +1676,9 @@ fn record_migration_metadata(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         // Physical schema contract has already passed 100%, so sealing executed and missing
         // pre-checksum entries is truthful.
-        for (idx, sql) in MIGRATION_SQLS.iter().enumerate() {
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().enumerate() {
             let key = format!("migration_checksum_{}", idx + 1);
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             stmt.execute([key, sum])?;
         }
     }
@@ -1815,10 +1777,11 @@ mod tests {
     #[test]
     fn migration_7_backfills_decision_runs_and_reconciles_open_findings() {
         let mut conn = Connection::open_in_memory().unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(6).enumerate() {
             let ver = i64::try_from(idx + 1).unwrap();
-            conn.execute_batch(sql).unwrap();
-            let digest = migration_checksum(sql);
+            let joined = parts.concat();
+            conn.execute_batch(&joined).unwrap();
+            let digest = migration_checksum_parts(parts);
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 [format!("migration_checksum_{ver}"), digest],
@@ -1919,13 +1882,13 @@ mod tests {
             "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
-            "244e1c235773d160c1dd1781a97b86d81a2409052d2625aaed425d72fd09ceec",
+            "66f5ba184bc5fbd4a3fb3c82c115fd5093f13722312bb75718b772cdad98c85c",
         ];
-        assert_eq!(MIGRATION_SQLS.len(), expected.len());
+        assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
-        for (idx, (sql, exp)) in MIGRATION_SQLS.iter().zip(expected.iter()).enumerate() {
+        for (idx, (parts, exp)) in MIGRATION_SQL_PARTS.iter().zip(expected.iter()).enumerate() {
             assert_eq!(
-                migration_checksum(sql),
+                migration_checksum_parts(parts),
                 *exp,
                 "SQLite migration {} checksum changed; shipped migrations are immutable",
                 idx + 1
@@ -1938,10 +1901,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("yunta.db");
         let mut conn = Connection::open(&db_path).unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
-            conn.execute_batch(sql).unwrap();
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(6).enumerate() {
+            let joined = parts.concat();
+            conn.execute_batch(&joined).unwrap();
             let num = idx + 1;
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 [format!("migration_checksum_{num}"), sum],
@@ -2003,10 +1967,11 @@ mod tests {
         // Healthy schema-7 DB upgrades to 8 idempotently.
         let healthy_path = dir.path().join("healthy7.db");
         let mut hconn = Connection::open(&healthy_path).unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(7).enumerate() {
-            hconn.execute_batch(sql).unwrap();
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(7).enumerate() {
+            let joined = parts.concat();
+            hconn.execute_batch(&joined).unwrap();
             let num = idx + 1;
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             hconn
                 .execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
@@ -2152,10 +2117,11 @@ mod tests {
     #[test]
     fn migration_8_repairs_merge_queue_backfills_audit_and_run_metrics() {
         let mut conn = Connection::open_in_memory().unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(7).enumerate() {
-            conn.execute_batch(sql).unwrap();
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(7).enumerate() {
+            let joined = parts.concat();
+            conn.execute_batch(&joined).unwrap();
             let num = idx + 1;
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 [format!("migration_checksum_{num}"), sum],
@@ -2331,12 +2297,16 @@ mod tests {
         let healthy6 = dir.path().join("healthy6.db");
         {
             let conn = Connection::open(&healthy6).unwrap();
-            for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
-                conn.execute_batch(sql).unwrap();
+            for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(6).enumerate() {
+                let joined = parts.concat();
+                conn.execute_batch(&joined).unwrap();
                 let num = idx + 1;
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                    [format!("migration_checksum_{num}"), migration_checksum(sql)],
+                    [
+                        format!("migration_checksum_{num}"),
+                        migration_checksum_parts(parts),
+                    ],
                 )
                 .unwrap();
             }
@@ -2428,6 +2398,9 @@ mod tests {
                         work_item_fingerprint: None,
                         effective_level: None,
                         spend_project: Some("payments".into()),
+                        ask_always: false,
+                        runner_overrides: std::collections::BTreeMap::new(),
+                        merge_repair_item_id: None,
                     },
                 })
                 .unwrap();

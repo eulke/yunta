@@ -643,7 +643,17 @@ fn apply_run_request_overrides(
     req: &RunRequest,
     cfg: &Config,
 ) -> Result<(), ProtocolError> {
-    if req.ask_always {
+    apply_run_request_overrides_raw(wf, effective_gates, req.ask_always, &req.runners, cfg)
+}
+
+fn apply_run_request_overrides_raw(
+    wf: &mut Workflow,
+    effective_gates: &mut BTreeMap<yunta_domain::id::GateId, OptionId>,
+    ask_always: bool,
+    runners: &BTreeMap<String, yunta_domain::id::RunnerName>,
+    cfg: &Config,
+) -> Result<(), ProtocolError> {
+    if ask_always {
         wf.defaults.ask = Some(yunta_domain::config::AskPolicy::Always);
         for node in wf.nodes.values_mut() {
             if let NodeKind::Gate(g) = &mut node.kind {
@@ -654,7 +664,16 @@ fn apply_run_request_overrides(
         }
         effective_gates.clear();
     }
-    for (node_key, runner_name) in &req.runners {
+    for (nid, node) in &wf.nodes {
+        if let NodeKind::Gate(g) = &node.kind {
+            if !g.approvers.is_empty() {
+                if let Ok(gid) = yunta_domain::id::GateId::parse(nid.as_str()) {
+                    effective_gates.remove(&gid);
+                }
+            }
+        }
+    }
+    for (node_key, runner_name) in runners {
         if !cfg.runners.contains_key(runner_name) {
             return Err(ProtocolError::invalid(
                 "unknown_runner",
@@ -824,9 +843,21 @@ fn actor_matches_gate_approvers(
     false
 }
 
+fn gate_approvers_for_node(wf: &Workflow, node: &NodePath) -> Vec<String> {
+    NodeId::parse(node.as_str())
+        .ok()
+        .and_then(|nid| wf.nodes.get(&nid))
+        .and_then(|wf_node| match &wf_node.kind {
+            NodeKind::Gate(g) => Some(g.approvers.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// Callback invoked by the engine to record per-turn weighted tokens (`delta > 0`) and/or
-/// verify daily/monthly organization spend ceilings (`delta == 0`) for a project.
-pub type SpendHook = Arc<dyn Fn(&str, u64) -> Result<(), ProtocolError> + Send + Sync>;
+/// verify daily/monthly organization spend ceilings (`delta == 0`) for a project, with optional resolved model.
+pub type SpendHook =
+    Arc<dyn Fn(&str, u64, Option<&str>) -> Result<(), ProtocolError> + Send + Sync>;
 
 /// Summary of stale worktrees and unreferenced blobs reclaimed (or dry-run matched) by [`Engine::gc`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1370,7 +1401,7 @@ impl Engine {
         let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
         if let Some(f) = hook {
             let project_id = self.resolve_spend_project(run_id, fallback_project);
-            f(&project_id, 0)?;
+            f(&project_id, 0, None)?;
         }
         Ok(())
     }
@@ -1381,6 +1412,7 @@ impl Engine {
         run_id: &RunId,
         fallback_project: &str,
         weighted_tokens: u64,
+        model: Option<&str>,
     ) {
         if weighted_tokens == 0 {
             return;
@@ -1389,7 +1421,7 @@ impl Engine {
         if let Some(f) = hook {
             let project_id = self.resolve_spend_project(run_id, fallback_project);
             // best-effort: record completed turn spend against durable UTC daily/monthly totals.
-            let _ = f(&project_id, weighted_tokens);
+            let _ = f(&project_id, weighted_tokens, model);
         }
     }
 
@@ -3711,6 +3743,9 @@ impl Engine {
                 work_item_fingerprint: Some(env.fingerprint.clone()),
                 effective_level: Some(adoption.effective_level.as_u8()),
                 spend_project: Some(project_id.clone()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         };
         let initial_state = fold(RunState::default(), &created);
@@ -3746,6 +3781,7 @@ impl Engine {
                         expires_at: None,
                         parked_session: None,
                         discarded_auto: None,
+                        allowed_approvers: Some(Vec::new()),
                     },
                 )],
                 false,
@@ -3763,6 +3799,7 @@ impl Engine {
                         ..
                     }) if !initial_state.has_changes() => {
                         let expires_at = compute_gate_expires_at(&checked, &node, now);
+                        let gate_approvers = gate_approvers_for_node(&checked.workflow, &node);
                         let (batch, waited) = crate::exec_loop::judge::build_open_gate_events(
                             self.next_decision_id(),
                             actor,
@@ -3774,6 +3811,7 @@ impl Engine {
                             expires_at,
                             auto_answer,
                             discarded_auto,
+                            Some(gate_approvers),
                         );
                         (batch, !waited)
                     }
@@ -4765,6 +4803,26 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
+        if req.inputs.contains_key("merge-repair-item-id")
+            || req.inputs.contains_key("merge_repair_item_id")
+        {
+            return Err(ProtocolError::invalid(
+                "reserved_input",
+                "input `merge-repair-item-id` is reserved for internal merge-queue repair runs",
+            ));
+        }
+        self.start_run_internal(req, project_key, actor, allow_person, None)
+            .await
+    }
+
+    async fn start_run_internal(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+        merge_repair_item_id: Option<String>,
+    ) -> Result<RunView, ProtocolError> {
         let canon_project_root = tokio::fs::canonicalize(&self.project_root)
             .await
             .unwrap_or_else(|_| self.project_root.clone());
@@ -4929,6 +4987,9 @@ impl Engine {
                 work_item_fingerprint: None,
                 effective_level: frozen_effective_level,
                 spend_project: Some(spend_project.to_string()),
+                ask_always: req.ask_always,
+                runner_overrides: req.runners.clone(),
+                merge_repair_item_id,
             },
         };
         if let Some(r) = &req.request {
@@ -5088,6 +5149,7 @@ impl Engine {
                         ..
                     } => {
                         let expires_at = compute_gate_expires_at(&checked, &node, (self.clock)());
+                        let gate_approvers = gate_approvers_for_node(&checked.workflow, &node);
                         if crate::exec_loop::judge::execute_open_gate(
                             self,
                             crate::exec_loop::judge::OpenGateRequest {
@@ -5100,6 +5162,7 @@ impl Engine {
                                 expires_at,
                                 auto_answer,
                                 discarded_auto,
+                                allowed_approvers: Some(gate_approvers),
                             },
                         )? {
                             waited = true;
@@ -5154,6 +5217,7 @@ impl Engine {
                         let dec_id = self.next_decision_id();
                         let np =
                             NodePath::parse(gate.as_str()).unwrap_or_else(|_| NodePath::example());
+                        let gate_approvers = gate_approvers_for_node(&checked.workflow, &np);
                         self.append_next_event(
                             run_id,
                             Actor::engine(),
@@ -5166,6 +5230,7 @@ impl Engine {
                                 expires_at: None,
                                 parked_session: None,
                                 discarded_auto: None,
+                                allowed_approvers: Some(gate_approvers),
                             },
                         )?;
                         if auto_by_fit {
@@ -5245,6 +5310,7 @@ impl Engine {
                                 expires_at: None,
                                 parked_session: None,
                                 discarded_auto: None,
+                                allowed_approvers: None,
                             },
                         )?;
                         waited = true;
@@ -5703,6 +5769,88 @@ impl Engine {
         self.resolve_decision_checked(params, None, actor).await
     }
 
+    /// Pre-checks gate approver authorization for an open `Gate` or `Reopen` decision without
+    /// mutating state (used before committing delegated bridge replay tokens).
+    pub fn check_decision_gate_approvers(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        actor_id: &str,
+        actor_groups: &[String],
+    ) -> Result<(), ProtocolError> {
+        let state = self.fold_run_state(run_id)?;
+        let Some(open_dec) = state.open_decisions.get(decision_id) else {
+            return Ok(());
+        };
+        self.verify_open_decision_gate_approvers(run_id, open_dec, actor_id, actor_groups)
+    }
+
+    fn verify_open_decision_gate_approvers(
+        &self,
+        run_id: &RunId,
+        open_dec: &yunta_domain::fold::OpenDecision,
+        actor_id: &str,
+        actor_groups: &[String],
+    ) -> Result<(), ProtocolError> {
+        if !matches!(open_dec.kind, DecisionKind::Gate | DecisionKind::Reopen) {
+            return Ok(());
+        }
+        let approvers: Vec<String> = if let Some(ref persisted) = open_dec.allowed_approvers {
+            persisted.clone()
+        } else {
+            let Some(wf) = self.workflow_for_run(run_id) else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("gate_approver_metadata_unavailable"),
+                    format!(
+                        "cannot verify approvers for gate `{}` because workflow definition is unavailable",
+                        open_dec.node
+                    ),
+                ));
+            };
+            let Ok(nid) = NodeId::parse(open_dec.node.as_str()) else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("gate_approver_metadata_unavailable"),
+                    format!(
+                        "cannot verify approvers for gate `{}`: invalid node identifier",
+                        open_dec.node
+                    ),
+                ));
+            };
+            match wf.nodes.get(&nid).map(|n| &n.kind) {
+                Some(NodeKind::Gate(gate)) => gate.approvers.clone(),
+                _ if open_dec.node.as_str()
+                    == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH =>
+                {
+                    Vec::new()
+                }
+                _ => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("gate_approver_metadata_unavailable"),
+                        format!(
+                            "cannot verify approvers for gate `{}` because node is missing from workflow",
+                            open_dec.node
+                        ),
+                    ));
+                }
+            }
+        };
+        if !actor_matches_gate_approvers(&approvers, actor_id, actor_groups) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("gate_approver_denied"),
+                format!(
+                    "actor `{actor_id}` is not an authorized approver for gate `{}` (allowed: {})",
+                    open_dec.node,
+                    approvers.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolves a decision with an optional atomic `expected_revision` compare-and-swap
     /// fence enforced directly at the event-store sequence check.
     pub async fn resolve_decision_checked(
@@ -5828,32 +5976,12 @@ impl Engine {
             .ok_or_else(|| ProtocolError::not_found("decision", params.decision_id.as_str()))?
             .clone();
 
-        if open_dec.kind == DecisionKind::Gate {
-            if let Some(checked) = self.checked_workflow_for_run(&params.run_id) {
-                if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
-                    if let Some(wf_node) = checked.workflow.nodes.get(&nid) {
-                        if let NodeKind::Gate(gate) = &wf_node.kind {
-                            if !actor_matches_gate_approvers(
-                                &gate.approvers,
-                                &actor.id,
-                                actor_groups,
-                            ) {
-                                return Err(ProtocolError::new(
-                                    ErrorCode::Forbidden,
-                                    Some("gate_approver_denied"),
-                                    format!(
-                                        "actor `{}` is not an authorized approver for gate `{}` (allowed: {})",
-                                        actor.id,
-                                        open_dec.node,
-                                        gate.approvers.join(", ")
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.verify_open_decision_gate_approvers(
+            &params.run_id,
+            &open_dec,
+            &actor.id,
+            actor_groups,
+        )?;
 
         if !open_dec.menu.is_empty() {
             let found = open_dec.menu.iter().find(|o| o.id == params.option);
@@ -6037,25 +6165,29 @@ impl Engine {
                 }
                 if open_dec.node.as_str() == "approve-repair" && params.option.as_str() == "approve"
                 {
-                    if let Some(item_id) = state
-                        .inputs
-                        .get("merge-repair-item-id")
-                        .or_else(|| state.inputs.get("merge_repair_item_id"))
-                    {
+                    if let Some(item_id) = state.merge_repair_item_id.as_deref() {
+                        let run_project_id = self
+                            .store
+                            .get_run_project(params.run_id.as_str())
+                            .ok()
+                            .flatten()
+                            .or_else(|| state.spend_project.clone())
+                            .unwrap_or_else(|| "default".to_string());
                         if let Ok(Some(item)) = self.store.get_merge_queue_item(item_id) {
-                            let approved_sha = if !state.head_commit.is_empty()
-                                && state.head_commit != state.base_sha
-                            {
-                                state.head_commit.clone()
-                            } else {
-                                item.pr_head_sha.clone()
-                            };
-                            // best-effort: unblock AwaitingReapproval item once person approves repair gate.
-                            let _ = self.merge_queue_record_human_approval(
-                                item_id,
-                                &approved_sha,
-                                &actor.id,
-                            );
+                            let authentic_repair = item.project_id == run_project_id
+                                && item.repair_run_id.as_deref() == Some(params.run_id.as_str())
+                                && item.state
+                                    == yunta_domain::merge_queue::MergeQueueItemState::Repairing
+                                && !state.head_commit.is_empty()
+                                && state.head_commit != state.base_sha;
+                            if authentic_repair {
+                                // best-effort: record fresh human approval for the engine-bound repair commit.
+                                let _ = self.merge_queue_record_human_approval(
+                                    item_id,
+                                    &state.head_commit,
+                                    &actor.id,
+                                );
+                            }
                         }
                     }
                 }
@@ -8237,10 +8369,24 @@ impl Engine {
         project_id: Option<&str>,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
         let now = (self.clock)();
-        let lock_key = project_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("*");
+        let concrete_project = if let Some(p) = project_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            p.to_string()
+        } else {
+            let items = self.store.list_merge_queue_items(None).map_err(store_err)?;
+            let Some(first) = items.into_iter().find(|i| {
+                matches!(
+                    i.state,
+                    yunta_domain::merge_queue::MergeQueueItemState::Queued
+                        | yunta_domain::merge_queue::MergeQueueItemState::Repairing
+                        | yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                )
+            }) else {
+                return Ok(None);
+            };
+            first.project_id
+        };
+        let lock_key = concrete_project.as_str();
         let holder = format!("mq-{}", self.next_lease_id());
         let acquired = self
             .store
@@ -8254,9 +8400,47 @@ impl Engine {
         if !acquired {
             return Ok(None);
         }
+        /// Renewal cadence fraction (`1/3` of lock TTL) for background reconciliation lock heartbeats.
+        const LOCK_RENEWAL_DIVISOR: i64 = 3;
+        let renew_ms = (MERGE_QUEUE_RECONCILE_LOCK_MS / LOCK_RENEWAL_DIVISOR).max(1_000);
+        let (renew_tx, mut renew_rx) = tokio::sync::watch::channel(false);
+        let renew_store = Arc::clone(&self.store);
+        let renew_clock = Arc::clone(&self.clock);
+        let renew_key = concrete_project.clone();
+        let renew_holder = holder.clone();
+        let renew_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+                u64::try_from(renew_ms).unwrap_or(1_000),
+            ));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = renew_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        let ts = (renew_clock)().as_millis();
+                        let still_held = renew_store
+                            .try_acquire_merge_queue_reconcile_lock(
+                                &renew_key,
+                                &renew_holder,
+                                ts,
+                                MERGE_QUEUE_RECONCILE_LOCK_MS,
+                            )
+                            .unwrap_or(false);
+                        if !still_held {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let res = self
-            .merge_queue_reconcile_next_locked(project_id, now)
+            .merge_queue_reconcile_next_locked(Some(lock_key), lock_key, &holder, now)
             .await;
+        // best-effort: signal cancellation of reconciliation lock renewal heartbeat task.
+        let _ = renew_tx.send(true);
+        // best-effort: await cancellation of reconciliation lock renewal heartbeat task.
+        let _ = renew_task.await;
         // best-effort: release merge queue reconcile lock once tick finishes.
         let _ = self
             .store
@@ -8277,6 +8461,14 @@ impl Engine {
         for item in items {
             match item.state {
                 yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval => {
+                    if item.human_approved_sha.as_deref() == Some(item.pr_head_sha.as_str()) {
+                        let mut promoted = item;
+                        promoted.state = yunta_domain::merge_queue::MergeQueueItemState::Queued;
+                        promoted.updated_at_ms = now.as_millis();
+                        // best-effort: promote already-approved AwaitingReapproval item back to Queued.
+                        let _ = store.upsert_merge_queue_item(&promoted);
+                        continue;
+                    }
                     let forge = Arc::clone(&self.forge);
                     let pr_num = item.pr_number;
                     let pr_res =
@@ -8287,8 +8479,9 @@ impl Engine {
                     if let Some(pr) = pr_res {
                         if pr.state == yunta_forge::port::PullRequestState::Approved
                             && pr.head_sha == item.pr_head_sha
+                            && pr.approved_head_sha.as_deref() == Some(item.pr_head_sha.as_str())
                         {
-                            // best-effort: promote AwaitingReapproval back to Queued when forge PR approval matches current SHA.
+                            // best-effort: promote AwaitingReapproval back to Queued when forge PR approval explicitly matches current SHA.
                             let _ = crate::merge_queue::record_human_reapproval(
                                 store,
                                 &item.item_id,
@@ -8300,31 +8493,27 @@ impl Engine {
                     }
                 }
                 yunta_domain::merge_queue::MergeQueueItemState::Repairing => {
-                    let Ok(all_runs) = self.store.list_runs() else {
+                    let Some(ref child_id_str) = item.repair_run_id else {
                         continue;
                     };
-                    let mut latest_child: Option<(RunId, RunState)> = None;
-                    for summary in all_runs {
-                        let Ok(st) = self.fold_run_state(&summary.run) else {
-                            continue;
-                        };
-                        let matches_item = st
-                            .inputs
-                            .get("merge-repair-item-id")
-                            .or_else(|| st.inputs.get("merge_repair_item_id"))
-                            .is_some_and(|v| v == &item.item_id);
-                        if matches_item {
-                            let replace = latest_child
-                                .as_ref()
-                                .is_none_or(|(prev_id, _)| summary.run > *prev_id);
-                            if replace {
-                                latest_child = Some((summary.run, st));
-                            }
-                        }
+                    let Ok(child_id) = RunId::parse(child_id_str) else {
+                        continue;
+                    };
+                    let child_proj = self
+                        .store
+                        .get_run_project(child_id.as_str())
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "default".to_string());
+                    if child_proj != item.project_id {
+                        continue;
                     }
-                    let Some((child_id, child_state)) = latest_child else {
+                    let Ok(child_state) = self.fold_run_state(&child_id) else {
                         continue;
                     };
+                    if child_state.merge_repair_item_id.as_deref() != Some(item.item_id.as_str()) {
+                        continue;
+                    }
                     if matches!(child_state.status, RunStatus::Running | RunStatus::Waiting) {
                         continue;
                     }
@@ -8361,8 +8550,8 @@ impl Engine {
                             inherited_criteria: Vec::new(),
                             modified_code_files,
                         };
-                        // best-effort: transition completed repair item to Queued or AwaitingReapproval.
-                        let _ = crate::merge_queue::record_merge_repair(
+                        // best-effort: complete already-counted Repairing attempt without double-counting repair_count.
+                        let _ = crate::merge_queue::record_merge_repair_opts(
                             store,
                             self.forge.as_ref(),
                             cfg,
@@ -8370,6 +8559,7 @@ impl Engine {
                             &spec,
                             &child_state.head_commit,
                             now,
+                            false,
                         );
                     } else if item.repair_count >= cfg.max_repairs {
                         // best-effort: evict Repairing item whose child run terminated without a fix after max_repairs.
@@ -8388,6 +8578,8 @@ impl Engine {
                     } else {
                         let mut requeued = item;
                         requeued.state = yunta_domain::merge_queue::MergeQueueItemState::Queued;
+                        requeued.repair_run_id = None;
+                        requeued.repair_expected_sha = None;
                         requeued.updated_at_ms = now.as_millis();
                         // best-effort: return unfinished Repairing item back to Queued while attempts remain.
                         let _ = store.upsert_merge_queue_item(&requeued);
@@ -8402,6 +8594,8 @@ impl Engine {
     async fn merge_queue_reconcile_next_locked(
         &self,
         project_id: Option<&str>,
+        lock_key: &str,
+        holder: &str,
         now: Timestamp,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
         let cfg = self.effective_merge_queue_config()?;
@@ -8425,6 +8619,16 @@ impl Engine {
             Ok(crate::merge_queue::SyncOutcome::Synced(sha)) => sha,
             Ok(crate::merge_queue::SyncOutcome::AwaitingReapproval) => return Ok(Some(item)),
             Err(sync_err) => {
+                if !store
+                    .is_merge_queue_reconcile_lock_held(
+                        lock_key,
+                        holder,
+                        (self.clock)().as_millis(),
+                    )
+                    .map_err(store_err)?
+                {
+                    return Ok(None);
+                }
                 let handled = self
                     .handle_merge_queue_repair_or_evict(
                         item,
@@ -8441,6 +8645,14 @@ impl Engine {
         let (rejudgment_passed, failure_summary) = self
             .evaluate_merge_queue_rejudgment(&item, &synced_sha)
             .await;
+
+        // Fence external merge/repair commit actions against expired lock ownership.
+        if !store
+            .is_merge_queue_reconcile_lock_held(lock_key, holder, (self.clock)().as_millis())
+            .map_err(store_err)?
+        {
+            return Ok(None);
+        }
 
         // 3. Persist RejudgmentReceipt, publish `yunta/verified`, and merge or repair/evict.
         let updated = crate::merge_queue::finalize_rejudged_item(
@@ -8781,7 +8993,6 @@ impl Engine {
 
         if let Some(wf_name) = repair_wf {
             let mut inputs = BTreeMap::new();
-            inputs.insert("merge-repair-item-id".to_string(), item.item_id.clone());
             inputs.insert("parent-run-id".to_string(), item.run_id.clone());
             inputs.insert("pr-number".to_string(), item.pr_number.to_string());
             inputs.insert("branch-name".to_string(), item.branch_name.clone());
@@ -8843,11 +9054,12 @@ impl Engine {
                 project: Some(item.project_id.clone()),
             };
             let child = match self
-                .start_run_for_project_scoped(
+                .start_run_internal(
                     &req,
                     Some(&item.project_id),
                     Actor::engine(),
                     allow_person,
+                    Some(item.item_id.clone()),
                 )
                 .await
             {
@@ -8956,6 +9168,8 @@ impl Engine {
                 );
             }
             repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
+            repairing.repair_run_id = Some(child.id.as_str().to_string());
+            repairing.repair_expected_sha = Some(repairing.pr_head_sha.clone());
             repairing.updated_at_ms = now.as_millis();
             store
                 .upsert_merge_queue_item(&repairing)
@@ -9560,19 +9774,12 @@ impl Engine {
         let mut lease_valid = true;
         let mut control_signals = Vec::new();
         if let (Some(ref run_id), Some(epoch)) = (&params.run_id, params.lease_epoch) {
-            if self
-                .worker_verify_active_lease(run_id, &params.worker_id, epoch)
-                .is_err()
-            {
-                lease_valid = false;
-            } else {
-                // best-effort: advance per-lease heartbeat timestamp for stale-lease reaping.
-                let _ = self.store.touch_worker_lease_heartbeat(
-                    run_id.as_str(),
-                    &params.worker_id,
-                    epoch,
-                    now_ms,
-                );
+            let touched = self
+                .store
+                .touch_worker_lease_heartbeat(run_id.as_str(), &params.worker_id, epoch, now_ms)
+                .map_err(store_err)?;
+            lease_valid = touched;
+            if lease_valid {
                 if let Ok(mut guard) = self.worker_control_signals.lock() {
                     control_signals = guard.remove(run_id).unwrap_or_default();
                 }
@@ -10078,6 +10285,7 @@ impl Engine {
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         )?;
         Ok(())
@@ -10112,9 +10320,10 @@ impl Engine {
             let Ok(run_id) = RunId::parse(&lease.run_id) else {
                 continue;
             };
+            let stale_cutoff_ms = now_ms.saturating_sub(heartbeat_timeout_ms);
             let released = self
                 .store
-                .force_release_worker_lease(&lease.run_id, lease.lease_epoch)
+                .force_release_stale_worker_lease(&lease.run_id, lease.lease_epoch, stale_cutoff_ms)
                 .map_err(store_err)?;
             if !released {
                 continue;
@@ -10637,18 +10846,27 @@ impl Engine {
                 workflow_digest,
                 config,
                 effective_level,
+                ask_always,
+                runner_overrides,
                 ..
             } = ev.body
             {
                 let bytes = self.blobs.get(&workflow_digest).ok()?;
                 let src = String::from_utf8(bytes).ok()?;
                 let mut wf = parse_workflow(&src).ok()?;
+                let mut dummy_gates = BTreeMap::new();
+                apply_run_request_overrides_raw(
+                    &mut wf,
+                    &mut dummy_gates,
+                    ask_always,
+                    &runner_overrides,
+                    &config,
+                )
+                .ok()?;
                 if let Some(pol) = self.active_policy() {
-                    let mut dummy_gates = BTreeMap::new();
                     enforce_ask_floor(&mut wf, &mut dummy_gates, &pol);
                 }
                 if let Some(lvl) = effective_level {
-                    let mut dummy_gates = BTreeMap::new();
                     enforce_adoption_level_on_workflow(
                         &mut wf,
                         &mut dummy_gates,
@@ -10767,6 +10985,9 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
         cfg.network_hosts.retain(|h| !policy.is_host_denied(h));
     }
     for denied in &policy.permissions_paths_deny {
+        if !cfg.permissions.org_paths_deny.contains(denied) {
+            cfg.permissions.org_paths_deny.push(denied.clone());
+        }
         if !cfg.permissions.paths_deny.contains(denied) {
             cfg.permissions.paths_deny.push(denied.clone());
         }
@@ -11140,6 +11361,16 @@ fn enforce_ask_floor(
 ) {
     use yunta_domain::config::AskPolicy;
 
+    if policy.no_self_approval {
+        given_gates.clear();
+        for node in wf.nodes.values_mut() {
+            if let NodeKind::Gate(gate) = &mut node.kind {
+                if gate.external.is_none() {
+                    gate.ask = Some(AskPolicy::Always);
+                }
+            }
+        }
+    }
     for gate_name in &policy.ask_floor {
         if let Ok(gate_id) = yunta_domain::id::GateId::parse(gate_name) {
             given_gates.remove(&gate_id);

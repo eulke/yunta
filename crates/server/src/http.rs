@@ -6,14 +6,13 @@
 //! JWKS (`/.well-known/jwks.json`), and the streaming model gateway
 //! (`/gateway/messages`).
 
-use std::collections::BTreeMap;
 use std::future::Ready;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -94,19 +93,8 @@ const OIDC_STATE_COOKIE_NAME: &str = "yunta_oidc_state";
 /// Lifetime in milliseconds of a pending interactive browser OIDC login state (5 minutes).
 const OIDC_LOGIN_STATE_TTL_MS: i64 = 300_000;
 
-/// Maximum concurrent pending interactive OIDC login states retained in memory.
-const MAX_PENDING_OIDC_LOGINS: usize = 512;
-
 /// Number of random bytes drawn for interactive OIDC login state nonces (192 bits).
 const OIDC_STATE_ENTROPY_BYTES: usize = 24;
-
-#[derive(Debug, Clone)]
-struct PendingOidcLogin {
-    code_verifier: String,
-    redirect_uri: String,
-    next_path: String,
-    created_at_ms: i64,
-}
 
 /// PEM certificate and private key paths configuring TLS 1.3 (and optional mTLS) for remote servers.
 #[derive(Debug, Clone)]
@@ -132,7 +120,6 @@ struct HttpAppState {
     tls_enabled: bool,
     trusted_proxies: Arc<Vec<IpNet>>,
     web_dist_dir: Option<PathBuf>,
-    oidc_pending_logins: Arc<Mutex<BTreeMap<String, PendingOidcLogin>>>,
 }
 
 /// Parsed auth/redirect query parameters on browser SPA routes.
@@ -405,7 +392,6 @@ impl RemoteServer {
             tls_enabled,
             trusted_proxies,
             web_dist_dir,
-            oidc_pending_logins: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let router = build_router(state);
         let handle = Handle::new();
@@ -691,7 +677,15 @@ async fn handle_ws(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, ws_guard) = match authenticate_ws(&state.service, bearer, &jar, now_ms).await {
+    let (auth, ws_guard) = match authenticate_ws(
+        &state.service,
+        bearer,
+        &jar,
+        now_ms,
+        state.mode == ServerMode::Remote,
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
@@ -1123,9 +1117,18 @@ async fn handle_auth_login(
     }
     let login_state = const_hex::encode(state_rnd);
     let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
-    let scheme = if is_tls { "https" } else { "http" };
-    let host = extract_request_host(&headers, &uri).unwrap_or_else(|| state.bound_addr.to_string());
-    let redirect_uri = format!("{scheme}://{host}/auth/callback");
+    let redirect_uri = if let Some(base) = disp
+        .public_base_url()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+    {
+        format!("{base}/auth/callback")
+    } else {
+        let scheme = if is_tls { "https" } else { "http" };
+        let host =
+            extract_request_host(&headers, &uri).unwrap_or_else(|| state.bound_addr.to_string());
+        format!("{scheme}://{host}/auth/callback")
+    };
     let next_path = query
         .ok()
         .and_then(|Query(q)| q.next)
@@ -1144,27 +1147,23 @@ async fn handle_auth_login(
         }
     };
     let state_hash = sha256_hex(login_state.as_bytes());
-    if let Ok(mut pending) = state.oidc_pending_logins.lock() {
-        pending.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) < OIDC_LOGIN_STATE_TTL_MS);
-        while pending.len() >= MAX_PENDING_OIDC_LOGINS {
-            let Some(oldest) = pending
-                .iter()
-                .min_by_key(|(_, v)| v.created_at_ms)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            pending.remove(&oldest);
-        }
-        pending.insert(
-            state_hash,
-            PendingOidcLogin {
-                code_verifier,
-                redirect_uri,
-                next_path,
-                created_at_ms: now_ms,
-            },
-        );
+    let pending_row = yunta_store::server_state::PersistedOidcPendingLogin {
+        state_hash,
+        code_verifier,
+        redirect_uri,
+        next_path,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(OIDC_LOGIN_STATE_TTL_MS),
+    };
+    if let Err(err) = disp
+        .engine()
+        .store_arc()
+        .insert_oidc_pending_login(&pending_row, now_ms)
+    {
+        tracing::warn!(error = %err, "failed persisting OIDC pending login state");
+        let payload = serde_json::to_vec(&json!({ "error": "failed persisting OIDC login state" }))
+            .unwrap_or_default();
+        return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
     }
     let state_cookie = Cookie::build((OIDC_STATE_COOKIE_NAME, login_state))
         .http_only(true)
@@ -1249,18 +1248,29 @@ async fn handle_auth_callback(
             b"{\"error\":\"OIDC login state mismatch\"}",
         ));
     }
-    let pending = state
-        .oidc_pending_logins
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&query_hash));
-    let Some(pending) = pending else {
-        return with_no_store(json_bytes_response(
-            StatusCode::UNAUTHORIZED,
-            b"{\"error\":\"unknown or already used OIDC login state\"}",
-        ));
+    let pending = match disp
+        .engine()
+        .store_arc()
+        .take_oidc_pending_login(&query_hash, now_ms)
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return with_no_store(json_bytes_response(
+                StatusCode::UNAUTHORIZED,
+                b"{\"error\":\"unknown or already used OIDC login state\"}",
+            ));
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed consuming OIDC pending login state");
+            return with_no_store(json_bytes_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                b"{\"error\":\"failed reading OIDC login state\"}",
+            ));
+        }
     };
-    if now_ms.saturating_sub(pending.created_at_ms) >= OIDC_LOGIN_STATE_TTL_MS {
+    if now_ms >= pending.expires_at_ms
+        || now_ms.saturating_sub(pending.created_at_ms) >= OIDC_LOGIN_STATE_TTL_MS
+    {
         return with_no_store(json_bytes_response(
             StatusCode::UNAUTHORIZED,
             b"{\"error\":\"OIDC login state expired\"}",
@@ -1289,7 +1299,7 @@ async fn handle_auth_callback(
     let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
     let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
         .http_only(true)
-        .same_site(SameSite::Strict)
+        .same_site(SameSite::Lax)
         .secure(is_tls)
         .path("/")
         .build();
@@ -1321,12 +1331,21 @@ async fn handle_auth_logout(
         return resp;
     }
     if let Some(c) = jar.get(WEB_SESSION_COOKIE_NAME) {
-        state.service.web_sessions().revoke_session_id(c.value());
+        if let Some(session_hash) = state.service.web_sessions().revoke_session_id(c.value()) {
+            if let Some(disp) = state.service.ready_dispatcher() {
+                disp.notify_web_session_revoked(session_hash);
+            }
+        }
     }
     let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
+    let clear_same_site = if state.mode == ServerMode::Remote {
+        SameSite::Lax
+    } else {
+        SameSite::Strict
+    };
     let clear_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, ""))
         .http_only(true)
-        .same_site(SameSite::Strict)
+        .same_site(clear_same_site)
         .secure(is_tls)
         .path("/")
         .build();
@@ -1498,7 +1517,7 @@ async fn handle_rpc(
         match state
             .service
             .web_sessions()
-            .authenticate_session_id(sid, now_ms)
+            .authenticate_session_id_for_listener(sid, now_ms, state.mode == ServerMode::Remote)
         {
             Ok((_, ctx)) => (ctx, Surface::Web),
             Err(err) => {
@@ -1567,7 +1586,7 @@ async fn handle_static_asset(
             state
                 .service
                 .web_sessions()
-                .authenticate_session_id(c.value(), now_ms)
+                .authenticate_session_id_for_listener(c.value(), now_ms, false)
                 .is_ok()
         });
         if !authed {
@@ -1667,9 +1686,14 @@ async fn handle_fallback(
                 return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
             }
         };
+        let session_same_site = if state.mode == ServerMode::Remote {
+            SameSite::Lax
+        } else {
+            SameSite::Strict
+        };
         let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
             .http_only(true)
-            .same_site(SameSite::Strict)
+            .same_site(session_same_site)
             .secure(is_tls)
             .path("/")
             .build();
@@ -1686,7 +1710,11 @@ async fn handle_fallback(
         state
             .service
             .web_sessions()
-            .authenticate_session_id(c.value(), now_ms)
+            .authenticate_session_id_for_listener(
+                c.value(),
+                now_ms,
+                state.mode == ServerMode::Remote,
+            )
             .ok()
             .map(|(_, ctx)| ctx)
     });
@@ -1837,7 +1865,11 @@ async fn authenticate_opened_places_actor(
         if let Ok((_, ctx)) = state
             .service
             .web_sessions()
-            .authenticate_session_id(c.value(), now_ms)
+            .authenticate_session_id_for_listener(
+                c.value(),
+                now_ms,
+                state.mode == ServerMode::Remote,
+            )
         {
             return Ok(ctx);
         }
@@ -2219,6 +2251,7 @@ async fn authenticate_ws(
     bearer: Option<&str>,
     jar: &CookieJar,
     now_ms: i64,
+    remote_listener: bool,
 ) -> Result<(AuthContext, Option<crate::auth::WebSocketSessionGuard>), ProtocolError> {
     if let Some(raw_token) = bearer {
         let auth = authenticate_remote_bearer(service, raw_token, now_ms).await?;
@@ -2227,7 +2260,7 @@ async fn authenticate_ws(
     if let Some(cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
         let (sess_hash, auth) = service
             .web_sessions()
-            .authenticate_session_id(cookie.value(), now_ms)?;
+            .authenticate_session_id_for_listener(cookie.value(), now_ms, remote_listener)?;
         let guard = service.web_sessions().track_ws(sess_hash);
         return Ok((auth, guard));
     }

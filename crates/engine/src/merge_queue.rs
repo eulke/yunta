@@ -51,6 +51,8 @@ pub fn enqueue_item(
         human_approved_sha: None,
         merge_sha: None,
         eviction_reason: None,
+        repair_run_id: None,
+        repair_expected_sha: None,
         updated_at_ms: now.as_millis(),
     };
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
@@ -207,8 +209,9 @@ pub fn evict_item(
 /// Records a `yunta/merge-repair` child run result on a queue item.
 ///
 /// Whenever `spec.modified_code_files` is non-empty, sets `requires_human_reapproval = true`
-/// and transitions to `AwaitingReapproval` (non-disableable in Levels 1–2). Exhausting
-/// `config.max_repairs` evicts the item cleanly.
+/// and transitions to `AwaitingReapproval` unless `human_approved_sha` already matches
+/// `repaired_head_sha` (non-disableable in Levels 1–2). Exhausting `config.max_repairs`
+/// evicts the item cleanly.
 pub fn record_merge_repair(
     store: &ControlStore,
     forge: &dyn ForgePort,
@@ -218,8 +221,35 @@ pub fn record_merge_repair(
     repaired_head_sha: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
+    record_merge_repair_opts(
+        store,
+        forge,
+        config,
+        item_id,
+        spec,
+        repaired_head_sha,
+        now,
+        true,
+    )
+}
+
+/// Records a `yunta/merge-repair` child run result, optionally incrementing `repair_count`
+/// (`false` when completing an asynchronous `Repairing` attempt already counted at spawn).
+#[allow(clippy::too_many_arguments)]
+pub fn record_merge_repair_opts(
+    store: &ControlStore,
+    forge: &dyn ForgePort,
+    config: &MergeQueueConfig,
+    item_id: &str,
+    spec: &MergeRepairSpec,
+    repaired_head_sha: &str,
+    now: Timestamp,
+    increment_repair_count: bool,
+) -> Result<MergeQueueItem, ProtocolError> {
     let mut item = load_item(store, item_id)?;
-    item.repair_count = item.repair_count.saturating_add(1);
+    if increment_repair_count {
+        item.repair_count = item.repair_count.saturating_add(1);
+    }
     if item.repair_count > config.max_repairs {
         return evict_item(
             store,
@@ -235,11 +265,17 @@ pub fn record_merge_repair(
         );
     }
     item.pr_head_sha = repaired_head_sha.to_string();
+    item.repair_run_id = None;
+    item.repair_expected_sha = None;
     // best-effort: sync repaired head SHA in forge double.
     let _ = forge.update_pull_request(item.pr_number, None, None, Some(repaired_head_sha));
     if !spec.modified_code_files.is_empty() {
         item.requires_human_reapproval = true;
-        item.state = MergeQueueItemState::AwaitingReapproval;
+        item.state = if item.human_approved_sha.as_deref() == Some(repaired_head_sha) {
+            MergeQueueItemState::Queued
+        } else {
+            MergeQueueItemState::AwaitingReapproval
+        };
     } else {
         item.state = MergeQueueItemState::Queued;
     }
@@ -260,7 +296,7 @@ pub fn record_merge_repair(
             None,
         )
         .map_err(store_err)?;
-    if item.requires_human_reapproval {
+    if item.state == MergeQueueItemState::AwaitingReapproval {
         store
             .append_merge_queue_event(
                 item_id,

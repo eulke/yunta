@@ -284,7 +284,12 @@ fn spawn_lease_heartbeat_task(
         .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => return,
+            Ok(Err(_)) => {
+                if !stop.is_cancelled() {
+                    lease_cancel.cancel();
+                }
+                return;
+            }
             Err(_) => {
                 warn!(
                     run_id = %run_id,
@@ -351,7 +356,12 @@ fn spawn_lease_heartbeat_task(
                                 Ok(Ok(reconnected)) => {
                                     hb_runner = reconnected;
                                 }
-                                Ok(Err(_)) => break,
+                                Ok(Err(_)) => {
+                                    if !stop.is_cancelled() {
+                                        lease_cancel.cancel();
+                                    }
+                                    break;
+                                }
                                 Err(_) => {
                                     warn!(
                                         run_id = %run_id,

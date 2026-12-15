@@ -200,11 +200,13 @@ pub(crate) fn validate_tasks_static(
                     )),
                 ));
             }
-            if is_hard_protected_path(norm) {
+            if is_hard_protected_path(norm)
+                || path_matches_pattern_list(norm, &config.permissions.org_paths_deny)
+            {
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
-                        "task `{}` scope `{norm}` reaches a protected path",
+                        "task `{}` scope `{norm}` reaches an unconditionally protected path",
                         task.id
                     )),
                 ));

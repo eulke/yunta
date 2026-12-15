@@ -1159,14 +1159,14 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         ));
     }
     if let Some(expected_rev) = params.expected_revision {
-        if expected_rev < run.revision {
+        if expected_rev != run.revision {
             return Err(map_protocol_error(
                 Method::DecisionResolve,
                 &ProtocolError::new(
                     ProtocolErrorCode::Conflict,
                     Some("stale_review_revision"),
                     format!(
-                        "decision review is stale (expected r{expected_rev}, live r{})",
+                        "decision review revision mismatch (expected r{expected_rev}, live r{})",
                         run.revision
                     ),
                 ),

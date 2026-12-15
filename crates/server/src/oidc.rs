@@ -433,17 +433,30 @@ impl OidcVerifier {
                 format!("invalid OIDC token endpoint response: {err}"),
             )
         })?;
-        let token = body
+        if let Some(id_token) = body
             .id_token
-            .or(body.access_token)
-            .filter(|t| !t.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            // OpenID Connect Core 1.0 requires `id_token` `aud` to match the relying-party `client_id`.
+            return self
+                .verify_jwt_with_audience(id_token, client_id, now_ms)
+                .await;
+        }
+        let access_token = body
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
             .ok_or_else(|| {
                 unauth(
                     "oidc_token_missing",
                     "OIDC token endpoint returned neither `id_token` nor `access_token`",
                 )
             })?;
-        self.verify_bearer(&token, now_ms).await
+        self.verify_jwt_with_audience(access_token, &self.config.audience, now_ms)
+            .await
     }
 
     async fn fetch_discovery_metadata(
@@ -514,10 +527,21 @@ impl OidcVerifier {
         a && b && c && d
     }
 
-    /// Verifies an external OIDC JWT bearer token via `jsonwebtoken` and maps it to a remote [`AuthContext`].
+    /// Verifies an external OIDC JWT bearer token via `jsonwebtoken` against the configured API
+    /// `audience` and maps it to a remote [`AuthContext`].
     pub async fn verify_bearer(
         &self,
         raw_token: &str,
+        now_ms: i64,
+    ) -> Result<AuthContext, ProtocolError> {
+        self.verify_jwt_with_audience(raw_token, &self.config.audience, now_ms)
+            .await
+    }
+
+    async fn verify_jwt_with_audience(
+        &self,
+        raw_token: &str,
+        expected_audience: &str,
         now_ms: i64,
     ) -> Result<AuthContext, ProtocolError> {
         if raw_token.len() > MAX_JWT_BYTES {
@@ -582,7 +606,7 @@ impl OidcVerifier {
                 "OIDC JWT signature verification failed",
             ));
         };
-        self.validate_claims(&claims, raw_token, now_ms)
+        self.validate_claims(&claims, raw_token, expected_audience, now_ms)
     }
 
     async fn resolve_candidate_keys(
@@ -700,6 +724,7 @@ impl OidcVerifier {
         &self,
         claims: &serde_json::Value,
         raw_token: &str,
+        expected_audience: &str,
         now_ms: i64,
     ) -> Result<AuthContext, ProtocolError> {
         let Some(obj) = claims.as_object() else {
@@ -725,20 +750,17 @@ impl OidcVerifier {
         }
 
         let aud_matches = match obj.get("aud") {
-            Some(serde_json::Value::String(s)) => s == &self.config.audience,
+            Some(serde_json::Value::String(s)) => s == expected_audience,
             Some(serde_json::Value::Array(items)) => items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
-                .any(|s| s == self.config.audience),
+                .any(|s| s == expected_audience),
             _ => false,
         };
         if !aud_matches {
             return Err(unauth(
                 "invalid_audience",
-                format!(
-                    "OIDC token audience does not include `{}`",
-                    self.config.audience
-                ),
+                format!("OIDC token audience does not include `{expected_audience}`"),
             ));
         }
 

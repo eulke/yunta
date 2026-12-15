@@ -71,6 +71,12 @@ impl ScheduleStore {
         Ok(self.list()?.into_iter().find(|e| e.name == name))
     }
 
+    /// Returns the durable owning `project_id` of schedule `name` directly from the control-store
+    /// column, even if the serialized schedule JSON payload is unreadable.
+    pub fn get_owner(&self, name: &str) -> Result<Option<String>, ProtocolError> {
+        self.store.get_schedule_owner(name).map_err(store_err)
+    }
+
     /// Validates the five-field cron expression, creates or updates a schedule entry,
     /// and persists it durably under its owning project (defaulting to `"default"`).
     pub fn set(&self, params: &ScheduleSetParams) -> Result<ScheduleEntry, ProtocolError> {
@@ -88,6 +94,18 @@ impl ScheduleStore {
         &self,
         params: &ScheduleSetParams,
         project_id: &str,
+    ) -> Result<ScheduleEntry, ProtocolError> {
+        self.set_for_project_scoped(params, project_id, None)
+    }
+
+    /// Validates and atomically persists a schedule entry bound to `project_id`, enforcing
+    /// `allowed_project` ownership inside the storage upsert so concurrent cross-tenant writes
+    /// cannot overwrite another project's schedule.
+    pub fn set_for_project_scoped(
+        &self,
+        params: &ScheduleSetParams,
+        project_id: &str,
+        allowed_project: Option<&str>,
     ) -> Result<ScheduleEntry, ProtocolError> {
         if params.name.trim().is_empty() {
             return Err(ProtocolError::invalid(
@@ -110,6 +128,17 @@ impl ScheduleStore {
         } else {
             resolved_project
         };
+        if let Some(allowed) = allowed_project {
+            if allowed != resolved_project {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "token is scoped to project `{allowed}`; cannot modify schedule in project `{resolved_project}`"
+                    ),
+                ));
+            }
+        }
         let existing = self.get(&params.name)?;
         let last_fired_ms = existing.and_then(|e| e.last_fired_ms);
         let entry = ScheduleEntry {
@@ -123,19 +152,53 @@ impl ScheduleStore {
         };
         let spec_json = serde_json::to_string(&entry)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        self.store
-            .upsert_schedule(&entry.name, resolved_project, &spec_json)
+        let updated = self
+            .store
+            .upsert_schedule_scoped(&entry.name, resolved_project, allowed_project, &spec_json)
             .map_err(store_err)?;
+        if !updated {
+            let owner = self
+                .store
+                .get_schedule_owner(&entry.name)
+                .map_err(store_err)?
+                .unwrap_or_else(|| "another project".to_string());
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "schedule `{}` belongs to project `{owner}`; cannot overwrite from project `{resolved_project}`",
+                    entry.name
+                ),
+            ));
+        }
         Ok(entry)
     }
 
     /// Removes a schedule and any queued overlap slots for it.
     pub fn remove(&self, name: &str) -> Result<(), ProtocolError> {
-        let removed = self.store.remove_schedule(name).map_err(store_err)?;
-        if !removed {
-            return Err(ProtocolError::not_found("schedule", name));
+        self.remove_scoped(name, None)
+    }
+
+    /// Atomically removes schedule `name` only when it belongs to `allowed_project` (when set),
+    /// preventing TOCTOU cross-tenant deletions.
+    pub fn remove_scoped(
+        &self,
+        name: &str,
+        allowed_project: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        match self
+            .store
+            .remove_schedule_scoped(name, allowed_project)
+            .map_err(store_err)?
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ProtocolError::not_found("schedule", name)),
+            Err(owner) => Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!("schedule `{name}` belongs to project `{owner}`"),
+            )),
         }
-        Ok(())
     }
 
     /// Atomically claims the idempotency slot `(name, fire_at_ms)`.
@@ -177,9 +240,13 @@ impl ScheduleStore {
         );
         let spec_json = serde_json::to_string(&entry)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        self.store
-            .upsert_schedule(&entry.name, &owner_project, &spec_json)
-            .map_err(store_err)?;
+        // best-effort: only persist last_fired_ms if schedule still belongs to the same project.
+        let _ = self.store.upsert_schedule_scoped(
+            &entry.name,
+            &owner_project,
+            Some(&owner_project),
+            &spec_json,
+        );
         Ok(Some(entry))
     }
 

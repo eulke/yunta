@@ -63,7 +63,7 @@ pub use crate::postgres::leader::{
 };
 pub use crate::postgres::migrations::{POSTGRES_MIGRATION_1_SQL, POSTGRES_SCHEMA_VERSION};
 pub use crate::postgres::pubsub::{
-    PgNotification, PgPubSub, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
+    PgNotification, PgPubSub, PG_CHANNEL_RECONNECTED, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
 };
 
 /// Default maximum pooled PostgreSQL connections per Control Plane instance.
@@ -1843,6 +1843,7 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
             | EventBody::DecisionResolved { .. }
             | EventBody::BranchBound { .. }
             | EventBody::BranchRebound { .. }
+            | EventBody::TreeLeased { .. }
             | EventBody::RunFinished { .. }
             | EventBody::RunClosed
             | EventBody::NodeRouted { .. }

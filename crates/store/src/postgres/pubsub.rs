@@ -28,6 +28,9 @@ pub const PG_CHANNEL_WORKER_CONTROL: &str = "yunta_worker_control";
 /// initiative, and run-deletion invalidations across Control Plane replicas.
 pub const PG_CHANNEL_CONTROL_SYNC: &str = "yunta_control_sync";
 
+/// Synthetic internal channel emitted when the PostgreSQL `LISTEN` connection recovers after a drop.
+pub const PG_CHANNEL_RECONNECTED: &str = "yunta_pubsub_reconnected";
+
 /// Broadcast channel buffer capacity for incoming PostgreSQL notifications.
 const PUBSUB_BROADCAST_CAPACITY: usize = 512;
 
@@ -227,6 +230,11 @@ impl PgPubSub {
                                     .without_max_times()
                                     .with_jitter()
                                     .build();
+                                // best-effort: notify listeners to reload durable caches and emit ResyncRequired.
+                                let _ = tx_loop.send(PgNotification {
+                                    channel: PG_CHANNEL_RECONNECTED.to_string(),
+                                    payload: String::new(),
+                                });
                                 current_client = Some(c);
                                 current_conn = Some(conn);
                             }

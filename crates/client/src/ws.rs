@@ -651,8 +651,26 @@ async fn replay_subscriptions(
                 };
                 match parse_frame(&payload) {
                     Ok(RpcFrame::Response(resp)) if resp.id == req_id => {
-                        ClientCore::unwrap_response(resp)?;
-                        return Ok(());
+                        match ClientCore::unwrap_response(resp) {
+                            Ok(_) => return Ok(()),
+                            Err(err)
+                                if matches!(
+                                    err.code,
+                                    ErrorCode::Forbidden | ErrorCode::NotFound | ErrorCode::Invalid
+                                ) =>
+                            {
+                                // Prune permanently rejected or deleted-run topics so reconnect
+                                // stays alive and replays all remaining valid subscriptions.
+                                if let Ok(mut topics) = shared.subscribed_topics.lock() {
+                                    topics.remove(&topic);
+                                }
+                                if let Ok(mut observed) = shared.observed_revisions.lock() {
+                                    observed.remove(&topic);
+                                }
+                                return Ok(());
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                     Ok(RpcFrame::Notification(notif)) => {
                         record_observed_revision(shared, &notif);
@@ -780,24 +798,37 @@ async fn drive_connected_stream(
 }
 
 fn record_observed_revision(shared: &WssShared, notif: &RpcNotification) {
-    if let Some(SubscriptionEvent::RunChanged { topic, change }) =
-        SubscriptionEvent::from_notification(notif)
-    {
-        if let Ok(mut core) = shared.core.lock() {
-            // best-effort: record_revision reports monotonic gap; reconnect catch-up reconciles it.
-            let _ = core.record_revision(change.run_id.as_str(), change.revision);
-        }
-        if let Ok(mut observed) = shared.observed_revisions.lock() {
-            observed
-                .entry(topic.clone())
-                .and_modify(|cur| *cur = (*cur).max(change.revision))
-                .or_insert(change.revision);
-        }
-        if let Ok(mut topics) = shared.subscribed_topics.lock() {
-            if let Some(slot) = topics.get_mut(&topic) {
-                *slot = Some(slot.map_or(change.revision, |cur| cur.max(change.revision)));
+    match SubscriptionEvent::from_notification(notif) {
+        Some(SubscriptionEvent::RunChanged { topic, change }) => {
+            if let Ok(mut core) = shared.core.lock() {
+                // best-effort: record_revision reports monotonic gap; reconnect catch-up reconciles it.
+                let _ = core.record_revision(change.run_id.as_str(), change.revision);
+            }
+            if let Ok(mut observed) = shared.observed_revisions.lock() {
+                observed
+                    .entry(topic.clone())
+                    .and_modify(|cur| *cur = (*cur).max(change.revision))
+                    .or_insert(change.revision);
+            }
+            if let Ok(mut topics) = shared.subscribed_topics.lock() {
+                if let Some(slot) = topics.get_mut(&topic) {
+                    *slot = Some(slot.map_or(change.revision, |cur| cur.max(change.revision)));
+                }
             }
         }
+        Some(SubscriptionEvent::RunDeleted { run_id, .. }) => {
+            let run_topic = format!("run:{}", run_id.as_str());
+            let voice_topic = format!("run:{}/voice", run_id.as_str());
+            if let Ok(mut topics) = shared.subscribed_topics.lock() {
+                topics.remove(&run_topic);
+                topics.remove(&voice_topic);
+            }
+            if let Ok(mut observed) = shared.observed_revisions.lock() {
+                observed.remove(&run_topic);
+                observed.remove(&voice_topic);
+            }
+        }
+        _ => {}
     }
 }
 

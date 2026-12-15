@@ -515,6 +515,9 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         })
         .unwrap();

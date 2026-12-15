@@ -229,27 +229,39 @@ pub async fn execute_claimed_run_with_steering(
         timeout_secs,
         external_sandbox,
     );
-    let steer_file = session_home.join("steer.log");
+    let steer_dir = temp_root.path().join("steer");
+    tokio::fs::create_dir_all(&steer_dir)
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    let steer_file = steer_dir.join("steer.log");
+    let steer_open_file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        // `create_new(true)` uses O_CREAT|O_EXCL so symlinks are never followed.
+        opts.create_new(true).write(true);
+        opts.open(&steer_file)
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?
+    };
+    // Expose the host-owned steering inbox strictly read-only to the confined child so
+    // it cannot replace the file with a symlink or trick the privileged writer task.
+    confinement.readable.push(steer_dir);
     confinement.env.insert(
         "YUNTA_STEER_FILE".to_string(),
         steer_file.to_string_lossy().into_owned(),
     );
     let steer_writer_task = steer_rx.map(|mut rx| {
-        let steer_path = steer_file.clone();
+        let mut file = steer_open_file;
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
             while let Some(text) = rx.recv().await {
-                if let Ok(mut file) = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&steer_path)
-                    .await
-                {
-                    // best-effort: append incoming steering text into session steer inbox file.
-                    let _ = file.write_all(text.as_bytes()).await;
-                    // best-effort: newline-delimit appended steering messages.
-                    let _ = file.write_all(b"\n").await;
+                if file.write_all(text.as_bytes()).await.is_err() {
+                    break;
                 }
+                if file.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                // best-effort: flush written steering line to the pre-opened inbox fd.
+                let _ = file.flush().await;
             }
         })
     });

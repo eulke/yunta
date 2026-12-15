@@ -94,7 +94,14 @@ impl PricingConfig {
             return 0;
         }
         if let Some(m) = model {
-            if let Some(&cents_per_million) = self.models.get(m) {
+            let model_rate = self.models.get(m).copied().or_else(|| {
+                self.models
+                    .iter()
+                    .filter(|(k, _)| !k.is_empty() && m.starts_with(k.as_str()))
+                    .max_by_key(|(k, _)| k.len())
+                    .map(|(_, v)| *v)
+            });
+            if let Some(cents_per_million) = model_rate {
                 if cents_per_million == 0 {
                     return 0;
                 }
@@ -455,6 +462,9 @@ pub struct PermissionsConfig {
     pub read_deny: Vec<String>,
     #[serde(default)]
     pub paths_deny: Vec<String>,
+    /// Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_paths_deny: Vec<String>,
     #[serde(default)]
     pub commands_allow: Vec<String>,
     #[serde(default)]
@@ -472,6 +482,7 @@ impl Default for PermissionsConfig {
             read_allow: Vec::new(),
             read_deny: Vec::new(),
             paths_deny: Vec::new(),
+            org_paths_deny: Vec::new(),
             commands_allow: Vec::new(),
             commands_deny: Vec::new(),
             scope_requests_mode: ScopeRequestMode::Ask,

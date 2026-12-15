@@ -743,7 +743,11 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
         )
         .await
         .unwrap();
-    assert_eq!(first.revision, "draft-pr#1");
+    assert!(
+        first.revision.starts_with("draft-pr#1:"),
+        "expected content-addressed draft PR revision, got {}",
+        first.revision
+    );
     assert!(forge.get_pull_request(1).unwrap().draft);
 
     let second: WorkflowSaveResult = http
@@ -760,7 +764,31 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
         )
         .await
         .unwrap();
-    assert_eq!(second.revision, "draft-pr#1");
+    assert!(
+        second.revision.starts_with("draft-pr#1:"),
+        "expected updated draft PR revision, got {}",
+        second.revision
+    );
+    assert_ne!(
+        second.revision, first.revision,
+        "draft PR revision must change when workflow content changes so concurrent saves enforce CAS"
+    );
+    let stale_err = http
+        .call::<_, WorkflowSaveResult>(
+            "workflow.save",
+            &WorkflowSaveParams {
+                name: "quick".into(),
+                place: WorkflowPlace::Project,
+                source: SIMPLE_WORKFLOW.replace("Simple workflow", "Stale overwrite"),
+                expected: ExpectedRevision::Revision {
+                    sha256: first.revision.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+    assert_eq!(stale_err.rule.as_deref(), Some("stale_revision"));
     assert!(forge
         .get_pull_request(1)
         .unwrap()
@@ -1362,6 +1390,9 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: std::collections::BTreeMap::new(),
+                merge_repair_item_id: None,
             },
         })
         .unwrap();
@@ -1442,6 +1473,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         })
         .unwrap();

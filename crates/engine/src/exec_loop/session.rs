@@ -41,8 +41,9 @@ use crate::exec_loop::closing::{
 };
 use crate::exec_loop::confinement::{
     bind_session_proxy_with_policy_and_extra_private, build_session_confinement,
-    expand_protected_paths_with_judges, resolve_declared_secrets_with_patterns,
-    unconditional_protected_patterns, SessionConfinementInput,
+    exemptible_protected_patterns, expand_protected_paths_with_judges,
+    hard_unconditional_protected_patterns, resolve_declared_secrets_with_patterns,
+    SessionConfinementInput,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -922,6 +923,7 @@ impl OpenTaskSession {
                             .as_ref()
                             .map_or("default", yunta_domain::id::ProjectId::as_str),
                         turn_usage.weighted_tokens,
+                        (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
                     );
                     return Ok((None, Some(VisitOutcome::Parked)));
                 }
@@ -951,6 +953,7 @@ impl OpenTaskSession {
                     .as_ref()
                     .map_or("default", yunta_domain::id::ProjectId::as_str),
                 turn_usage.weighted_tokens,
+                (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
             );
 
             if terminal_fail.is_none() {
@@ -1427,9 +1430,11 @@ pub(crate) async fn run_confined_session(
             let offered_specs = tools_for_session(&tool_ctx);
             let allowed_tools: Vec<RunTool> = offered_specs.iter().map(|s| s.tool).collect();
 
-            // Build live policy broker: unconditional protected roots + `paths_deny` + `spec` files
-            // are never exempt; `config.judges` exempts ONLY the exact task-scoped `approved_judge_paths`.
-            let mut uncond_patterns = unconditional_protected_patterns(&inv.state.config);
+            // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
+            // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
+            // human-approved `approved_judge_paths`.
+            let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
+            let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
             let mut spec_rel_paths = Vec::new();
             for sp in &inv.spec_protected_files {
                 if let Ok(rel) = sp.strip_prefix(&inv.tree) {
@@ -1464,9 +1469,7 @@ pub(crate) async fn run_confined_session(
             let policy = Arc::new(
                 DefaultPolicyBroker::new(inv.tree.clone(), &broker_patterns, protected_paths, true)
                     .and_then(|b| b.with_protected_patterns(&uncond_patterns))
-                    .and_then(|b| {
-                        b.with_judge_patterns(&inv.state.config.judges, &approved_judge_list)
-                    })
+                    .and_then(|b| b.with_judge_patterns(&exemptible_patterns, &approved_judge_list))
                     .map(|b| {
                         b.with_command_policy(
                             &inv.state.config.permissions.commands_allow,
@@ -1839,13 +1842,17 @@ pub(crate) async fn run_confined_session(
                     .nodes
                     .values()
                     .any(|n| matches!(n.kind, NodeKind::Tasks(_))),
-                is_merge_repair: inv.state.inputs.contains_key("merge-repair-item-id")
-                    || inv.state.inputs.contains_key("merge_repair_item_id")
-                    || inv
-                        .state
-                        .workflow
-                        .as_ref()
-                        .is_some_and(|w| w.as_str().ends_with("merge-repair")),
+                is_merge_repair: inv.state.merge_repair_item_id.is_some(),
+                gate_approvers: inv
+                    .checked
+                    .workflow
+                    .nodes
+                    .iter()
+                    .filter_map(|(id, node)| match &node.kind {
+                        NodeKind::Gate(g) => Some((id.as_str().to_string(), g.approvers.clone())),
+                        _ => None,
+                    })
+                    .collect(),
                 node_ask: inv.node_ask,
                 allows_protected_proposal: inv.allows_protected_proposal.clone(),
                 contest_rounds_used,

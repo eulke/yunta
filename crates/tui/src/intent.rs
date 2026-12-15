@@ -960,6 +960,8 @@ pub enum PushOutcome {
         run_id: RunId,
         fallback: Box<RunView>,
     },
+    /// Broadcast lag or reconnect required a full snapshot resync from the daemon.
+    ResyncAll,
 }
 
 /// Decodes a canonical `subscription.event` JSON-RPC push notification via
@@ -1020,7 +1022,10 @@ pub fn decode_push_notification(
         SubscriptionEvent::InitiativesChanged { .. } => {
             Some(PushOutcome::Deliver(Box::new(News::InitiativesChanged)))
         }
-        SubscriptionEvent::RunDeleted { .. } | SubscriptionEvent::ResyncRequired { .. } => None,
+        SubscriptionEvent::RunDeleted { run_id, .. } => {
+            Some(PushOutcome::Deliver(Box::new(News::RunDeleted(run_id))))
+        }
+        SubscriptionEvent::ResyncRequired { .. } => Some(PushOutcome::ResyncAll),
     }
 }
 

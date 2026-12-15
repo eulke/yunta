@@ -29,7 +29,7 @@ pub const DEFAULT_WEB_SESSION_IDLE_MS: i64 = 10 * 60 * 1_000;
 /// Maximum simultaneous in-memory browser sessions retained before evicting oldest idle entries.
 const MAX_WEB_SESSIONS: usize = 4_096;
 
-/// HTTP cookie name carrying the browser session secret (`HttpOnly; SameSite=Strict`).
+/// HTTP cookie name carrying the browser session secret (`HttpOnly; SameSite=Strict` locally, `SameSite=Lax` remotely).
 pub const WEB_SESSION_COOKIE_NAME: &str = "yunta_session";
 
 /// Authenticated caller context attached to every RPC request.
@@ -601,14 +601,15 @@ impl Drop for WebSocketSessionGuard {
             }
         }
         if let Some(db) = self.store.attached_store() {
+            let new_expires_at_ms = now_ms.saturating_add(self.store.idle_timeout_ms());
             // best-effort: refresh durable web session activity timestamp after WS disconnect.
-            let _ = db.touch_web_session(&self.session_hash, now_ms);
+            let _ = db.touch_web_session(&self.session_hash, now_ms, new_expires_at_ms);
         }
     }
 }
 
-/// Browser session store backing `HttpOnly; SameSite=Strict` cookies exchanged from
-/// single-use `web` tokens or interactive OIDC login.
+/// Browser session store backing `HttpOnly` session cookies exchanged from
+/// single-use `web`/`gate_link` tokens or interactive OIDC login.
 ///
 /// Starts detached during Maintenance Mode (executing zero SQLite reads or writes)
 /// and attaches a durable [`ControlStore`] once the daemon enters Ready mode, flushing
@@ -722,28 +723,59 @@ impl WebSessionStore {
         );
         drop(guard);
         if let Some(db) = self.attached_store() {
-            if let Ok(auth_json) = serde_json::to_string(&auth) {
-                let expires_at_ms = now_ms.saturating_add(timeout_ms);
-                let row = PersistedWebSessionRow {
-                    session_hash: hash,
-                    auth_json,
-                    created_at_ms: now_ms,
-                    last_active_ms: now_ms,
-                    expires_at_ms,
-                };
-                // best-effort: persist web session hash for restart and multi-pod continuity.
-                let _ = db.upsert_web_session(&row);
+            let auth_json = serde_json::to_string(&auth).map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("serde"),
+                    format!("failed serializing web session context: {err}"),
+                )
+            })?;
+            let expires_at_ms = now_ms.saturating_add(timeout_ms);
+            let row = PersistedWebSessionRow {
+                session_hash: hash.clone(),
+                auth_json,
+                created_at_ms: now_ms,
+                last_active_ms: now_ms,
+                expires_at_ms,
+            };
+            if let Err(err) = db.upsert_web_session(&row) {
+                if let Ok(mut guard) = self.sessions.lock() {
+                    guard.remove(&hash);
+                }
+                return Err(store_err(err));
             }
         }
         Ok(secret)
     }
 
-    /// Validates an already-extracted `yunta_session` cookie value, updates
-    /// activity timestamp, and returns `(session_hash, AuthContext)`.
+    /// Validates an already-extracted `yunta_session` cookie value without listener-mode filtering,
+    /// refreshes its durable sliding expiry, and returns `(session_hash, AuthContext)`.
     pub fn authenticate_session_id(
         &self,
         raw_sid: &str,
         now_ms: i64,
+    ) -> Result<(String, AuthContext), ProtocolError> {
+        self.authenticate_session_id_inner(raw_sid, now_ms, None)
+    }
+
+    /// Validates an already-extracted `yunta_session` cookie value for a specific HTTP/WS listener
+    /// (`remote_listener == true` for remote servers, `false` for local loopback web),
+    /// rejecting cross-listener session replay (`local` cookie on remote listener or vice versa),
+    /// verifying durable non-revocation, and extending its sliding inactivity window.
+    pub fn authenticate_session_id_for_listener(
+        &self,
+        raw_sid: &str,
+        now_ms: i64,
+        remote_listener: bool,
+    ) -> Result<(String, AuthContext), ProtocolError> {
+        self.authenticate_session_id_inner(raw_sid, now_ms, Some(remote_listener))
+    }
+
+    fn authenticate_session_id_inner(
+        &self,
+        raw_sid: &str,
+        now_ms: i64,
+        expected_remote: Option<bool>,
     ) -> Result<(String, AuthContext), ProtocolError> {
         if raw_sid.is_empty() {
             return Err(ProtocolError::new(
@@ -754,57 +786,89 @@ impl WebSessionStore {
         }
         let hash = sha256_hex(raw_sid.as_bytes());
         let timeout_ms = self.idle_timeout_ms();
+        let new_expires_at_ms = now_ms.saturating_add(timeout_ms);
+        let attached_db = self.attached_store();
+
         let cached = {
             let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
-            if let Some(sess) = guard.get_mut(&hash) {
+            if let Some(sess) = guard.get(&hash) {
                 if sess.active_ws == 0 && now_ms.saturating_sub(sess.last_active_ms) >= timeout_ms {
+                    // Evict locally stale cache entry; when a durable store is attached, fall
+                    // through to consult it because a peer pod may have extended this session.
                     guard.remove(&hash);
                     Some(Err(()))
                 } else {
-                    sess.last_active_ms = now_ms;
                     Some(Ok(sess.auth.clone()))
                 }
             } else {
                 None
             }
         };
-        match cached {
-            Some(Ok(auth)) => {
-                if let Some(db) = self.attached_store() {
-                    // best-effort: refresh persisted web session activity window.
-                    let _ = db.touch_web_session(&hash, now_ms);
-                }
-                return Ok((hash, auth));
-            }
-            Some(Err(())) => {
-                if let Some(db) = self.attached_store() {
-                    // best-effort: remove expired web session from durable store.
-                    let _ = db.delete_web_session(&hash);
-                }
+
+        if let Some(Ok(auth)) = cached {
+            if expected_remote.is_some_and(|want_remote| auth.remote != want_remote) {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
-                    Some("session_expired"),
-                    "web session expired; run `yunta open` again",
+                    Some("session_listener_mismatch"),
+                    "web session cookie is not valid for this listener mode",
                 ));
             }
-            None => {}
-        }
-        if let Some(db) = self.attached_store() {
-            if let Ok(Some(row)) = db.get_web_session(&hash) {
-                if now_ms >= row.expires_at_ms
-                    || now_ms.saturating_sub(row.last_active_ms) >= timeout_ms
-                {
-                    // best-effort: remove expired web session from durable store.
-                    let _ = db.delete_web_session(&hash);
+            if let Some(ref db) = attached_db {
+                // Always validate against the durable store so logout/revocation on a peer pod
+                // takes effect immediately and sliding `expires_at_ms` advances atomically.
+                let still_valid = db
+                    .touch_web_session(&hash, now_ms, new_expires_at_ms)
+                    .map_err(store_err)?;
+                if !still_valid {
+                    self.evict_session_hash_local(&hash);
                     return Err(ProtocolError::new(
                         ErrorCode::Unauthenticated,
                         Some("session_expired"),
-                        "web session expired; run `yunta open` again",
+                        "web session expired or revoked; sign in again",
+                    ));
+                }
+            }
+            if let Ok(mut guard) = self.sessions.lock() {
+                if let Some(sess) = guard.get_mut(&hash) {
+                    sess.last_active_ms = sess.last_active_ms.max(now_ms);
+                }
+            }
+            return Ok((hash, auth));
+        }
+
+        if let Some(ref db) = attached_db {
+            if let Some(row) = db.get_web_session(&hash).map_err(store_err)? {
+                if now_ms >= row.expires_at_ms
+                    || now_ms.saturating_sub(row.last_active_ms) >= timeout_ms
+                {
+                    // best-effort: delete only if still expired so a concurrent peer refresh survives.
+                    let _ = db.delete_web_session_if_expired(&hash, now_ms);
+                    self.evict_session_hash_local(&hash);
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unauthenticated,
+                        Some("session_expired"),
+                        "web session expired; sign in again",
                     ));
                 }
                 if let Ok(auth) = serde_json::from_str::<AuthContext>(&row.auth_json) {
-                    // best-effort: extend persisted web session idle window on reuse.
-                    let _ = db.touch_web_session(&hash, now_ms);
+                    if expected_remote.is_some_and(|want_remote| auth.remote != want_remote) {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Unauthenticated,
+                            Some("session_listener_mismatch"),
+                            "web session cookie is not valid for this listener mode",
+                        ));
+                    }
+                    let still_valid = db
+                        .touch_web_session(&hash, now_ms, new_expires_at_ms)
+                        .map_err(store_err)?;
+                    if !still_valid {
+                        self.evict_session_hash_local(&hash);
+                        return Err(ProtocolError::new(
+                            ErrorCode::Unauthenticated,
+                            Some("session_expired"),
+                            "web session expired or revoked; sign in again",
+                        ));
+                    }
                     if let Ok(mut guard) = self.sessions.lock() {
                         if guard.len() >= MAX_WEB_SESSIONS {
                             if let Some(victim) = guard
@@ -838,19 +902,26 @@ impl WebSessionStore {
         ))
     }
 
-    /// Revokes a browser session cookie in memory and in the attached durable store.
-    pub fn revoke_session_id(&self, raw_sid: &str) {
+    /// Evicts a revoked session hash from this process's in-memory cache without touching storage.
+    pub fn evict_session_hash_local(&self, session_hash: &str) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            guard.remove(session_hash);
+        }
+    }
+
+    /// Revokes a browser session cookie in memory and in the attached durable store,
+    /// returning its SHA-256 hash when non-empty for optional peer-pod cache eviction.
+    pub fn revoke_session_id(&self, raw_sid: &str) -> Option<String> {
         if raw_sid.is_empty() {
-            return;
+            return None;
         }
         let hash = sha256_hex(raw_sid.as_bytes());
-        if let Ok(mut guard) = self.sessions.lock() {
-            guard.remove(&hash);
-        }
+        self.evict_session_hash_local(&hash);
         if let Some(db) = self.attached_store() {
             // best-effort: delete revoked web session from durable store.
             let _ = db.delete_web_session(&hash);
         }
+        Some(hash)
     }
 
     /// Registers one live WebSocket connection on `session_hash` until the returned guard drops.

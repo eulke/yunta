@@ -2004,6 +2004,7 @@ mod tests {
                     expires_at: None,
                     parked_session: Some(s1.clone()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk(
@@ -2047,6 +2048,7 @@ mod tests {
                     expires_at: None,
                     parked_session: Some(s1.clone()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk(
@@ -2150,6 +2152,7 @@ mod tests {
                     expires_at: None,
                     parked_session: Some(s2.clone()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk(

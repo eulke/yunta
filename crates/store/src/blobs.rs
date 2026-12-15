@@ -66,11 +66,9 @@ impl LocalBlobStore {
         Ok(())
     }
 
-    fn touch_mtime(path: &Path) {
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
-            // best-effort: refresh mtime on dedup hit so concurrent GC grace protects the blob.
-            let _ = file.set_modified(SystemTime::now());
-        }
+    fn touch_mtime(path: &Path) -> std::io::Result<()> {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_modified(SystemTime::now())
     }
 }
 
@@ -85,13 +83,11 @@ impl BlobStore for LocalBlobStore {
         }
         let digest = Digest::of_bytes(bytes);
         let target = self.path_for(&digest);
-        if target.is_file() {
-            Self::touch_mtime(&target);
-            return Ok(digest);
-        }
-        let _guard = self.write_lock.lock().ok();
-        if target.is_file() {
-            Self::touch_mtime(&target);
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("blob store write lock poisoned")))?;
+        if target.is_file() && Self::touch_mtime(&target).is_ok() {
             return Ok(digest);
         }
         let parent = target.parent().unwrap_or(&self.root);
@@ -127,12 +123,19 @@ impl BlobStore for LocalBlobStore {
     }
 
     fn delete(&self, digest: &Digest) -> Result<bool, StoreError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("blob store write lock poisoned")))?;
         let target = self.path_for(digest);
         if !target.is_file() {
             return Ok(false);
         }
-        fs::remove_file(&target)?;
-        Ok(true)
+        match fs::remove_file(&target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StoreError::Io(err)),
+        }
     }
 
     fn list(&self) -> Result<Vec<Digest>, StoreError> {
