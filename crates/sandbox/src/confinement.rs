@@ -337,41 +337,61 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
                                 ),
                             });
                         }
-                        // Permit only a direct single-hop in-tree symlink whose lexical target
-                        // stays strictly inside `canon_root` and traverses zero additional symlinks
-                        // (rejecting multi-hop chains and bounce-out symlinks that could be hijacked
-                        // on macOS Seatbelt).
+                        // Permit only a direct single-hop in-tree symlink whose raw target stays
+                        // strictly inside `canon_root` at every traversal step (without collapsing
+                        // `..` lexically first) and traverses zero additional symlinks, rejecting
+                        // multi-hop chains, `escape/../target` redirects, and transient `../tree`
+                        // exits that could be hijacked on macOS Seatbelt.
                         let link_target = std::fs::read_link(&cur).map_err(|err| {
                             SandboxError::ProtectedSymlinkEscape {
                                 path: p.clone(),
                                 detail: format!("unreadable symlink: {err}"),
                             }
                         })?;
-                        let hop_raw = if link_target.is_absolute() {
-                            link_target
-                        } else {
-                            cur.parent().unwrap_or(canon_root).join(link_target)
-                        };
-                        let hop = normalize_lexical(&hop_raw);
-                        let Ok(hop_rel) = hop.strip_prefix(canon_root) else {
-                            return Err(SandboxError::ProtectedSymlinkEscape {
-                                path: p.clone(),
-                                detail: format!(
-                                    "symlink hop `{}` escapes root `{}`",
-                                    hop.display(),
-                                    canon_root.display()
-                                ),
-                            });
-                        };
-                        let mut hop_cur = canon_root.to_path_buf();
-                        for hop_comp in hop_rel.components() {
+                        let (mut hop_cur, hop_iter_path): (PathBuf, &Path) =
+                            if link_target.is_absolute() {
+                                let Ok(stripped) = link_target.strip_prefix(canon_root) else {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: format!(
+                                            "symlink hop `{}` escapes root `{}`",
+                                            link_target.display(),
+                                            canon_root.display()
+                                        ),
+                                    });
+                                };
+                                (canon_root.to_path_buf(), stripped)
+                            } else {
+                                (
+                                    cur.parent().unwrap_or(canon_root).to_path_buf(),
+                                    link_target.as_path(),
+                                )
+                            };
+                        for hop_comp in hop_iter_path.components() {
                             match hop_comp {
-                                std::path::Component::Normal(part) => hop_cur.push(part),
                                 std::path::Component::CurDir => continue,
+                                std::path::Component::ParentDir => {
+                                    if hop_cur == canon_root
+                                        || !hop_cur.pop()
+                                        || !hop_cur.starts_with(canon_root)
+                                    {
+                                        return Err(SandboxError::ProtectedSymlinkEscape {
+                                            path: p.clone(),
+                                            detail: format!(
+                                                "symlink hop `{}` escapes root `{}`",
+                                                link_target.display(),
+                                                canon_root.display()
+                                            ),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                std::path::Component::Normal(part) => hop_cur.push(part),
                                 _ => {
                                     return Err(SandboxError::ProtectedSymlinkEscape {
                                         path: p.clone(),
-                                        detail: "symlink hop contains traversal".to_string(),
+                                        detail: "symlink hop contains unsupported path component"
+                                            .to_string(),
                                     });
                                 }
                             }
@@ -402,13 +422,14 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
                                 detail: format!("dangling or unreadable symlink: {err}"),
                             }
                         })?;
-                        if !target.starts_with(canon_root) {
+                        if target != hop_cur || !target.starts_with(canon_root) {
                             return Err(SandboxError::ProtectedSymlinkEscape {
                                 path: p.clone(),
                                 detail: format!(
-                                    "symlink target `{}` escapes root `{}`",
+                                    "symlink target `{}` escapes root `{}` or diverges from hop `{}`",
                                     target.display(),
-                                    canon_root.display()
+                                    canon_root.display(),
+                                    hop_cur.display()
                                 ),
                             });
                         }

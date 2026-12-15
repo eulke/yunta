@@ -1455,6 +1455,26 @@ mod tests {
                 json!("/bin/bash -c $'rm\\x20-rf\\x20/'"),
             ),
             (
+                "ansi-c-zsh-ctrl-j",
+                json!("/bin/zsh -c $'echo ok\\C-Jrm -rf /'"),
+            ),
+            (
+                "ansi-c-zsh-ctrl-semi",
+                json!("/bin/zsh -c $'echo ok\\c;rm -rf /'"),
+            ),
+            (
+                "ansi-c-bash-braced-hex",
+                json!("/bin/bash -c $'\\x{72}\\x{6d} -rf /'"),
+            ),
+            (
+                "ansi-c-ksh-multidigit-hex",
+                json!("/bin/ksh -c $'\\x072\\x06d -rf /'"),
+            ),
+            (
+                "ansi-c-bash5-ctrl-backslash",
+                json!("/bin/bash -c $'echo ok\\c\\\\;rm -rf /'"),
+            ),
+            (
                 "env-bash-c",
                 json!(["/usr/bin/env", "bash", "-c", "rm -rf /"]),
             ),
@@ -1605,6 +1625,14 @@ mod tests {
             (
                 "default-shopt-O",
                 json!(["/bin/bash", "-O", "globstar", "-c", "ls"]),
+            ),
+            (
+                "default-read-nul-str",
+                json!("find . -print0 | while IFS= read -r -d $'\\0' f; do echo \"$f\"; done"),
+            ),
+            (
+                "default-read-nul-argv",
+                json!(["/bin/bash", "-c", "printf %s $'\\x00'"]),
             ),
         ] {
             let (_, dec) = evaluate_codex_approval(

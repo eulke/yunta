@@ -86,6 +86,17 @@ pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
     patterns
 }
 
+/// Inserts a protected path into `out`, preferring trailing-slash directory markers over
+/// equal bare paths (because `Path::eq` ignores trailing slashes, `BTreeSet::insert` would
+/// otherwise discard `foo/` when `foo` is already present).
+fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
+    if path.to_string_lossy().ends_with('/') {
+        out.replace(path);
+    } else {
+        out.insert(path);
+    }
+}
+
 /// Expands unconditional protected paths plus `config.judges` inside `tree`, omitting only
 /// judge paths explicitly matched by `approved_judge_paths` (never exempting `.git`,
 /// `.yunta`, `AGENTS.md`, `CLAUDE.md`, or `permissions.paths.deny`).
@@ -94,15 +105,17 @@ pub(crate) fn expand_protected_paths_with_judges(
     config: &Config,
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
-    let mut out: BTreeSet<PathBuf> =
-        expand_protected_paths(tree, &unconditional_protected_patterns(config))
-            .into_iter()
-            .collect();
+    let mut out: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in expand_protected_paths(tree, &unconditional_protected_patterns(config)) {
+        insert_protected_path(&mut out, p);
+    }
     if config.judges.is_empty() {
         return out.into_iter().collect();
     }
     if approved_judge_paths.is_empty() {
-        out.extend(expand_protected_paths(tree, &config.judges));
+        for p in expand_protected_paths(tree, &config.judges) {
+            insert_protected_path(&mut out, p);
+        }
         return out.into_iter().collect();
     }
 
@@ -125,9 +138,9 @@ pub(crate) fn expand_protected_paths_with_judges(
         {
             if !crate::tools::validate::path_matches_pattern_list(trimmed, &approved_list) {
                 if explicit_dir {
-                    out.insert(tree.join(format!("{trimmed}/")));
+                    insert_protected_path(&mut out, tree.join(format!("{trimmed}/")));
                 } else {
-                    out.insert(tree.join(trimmed));
+                    insert_protected_path(&mut out, tree.join(trimmed));
                 }
             }
             continue;
@@ -154,7 +167,7 @@ pub(crate) fn expand_protected_paths_with_judges(
             if !exempt_inside_dir
                 && (trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*"))
             {
-                out.insert(tree.join(format!("{joined}/")));
+                insert_protected_path(&mut out, tree.join(format!("{joined}/")));
             }
         }
         if let Ok(g) = globset::GlobBuilder::new(trimmed)
@@ -185,7 +198,7 @@ pub(crate) fn expand_protected_paths_with_judges(
                             &approved_list,
                         )
                     {
-                        out.insert(path);
+                        insert_protected_path(&mut out, path);
                     }
                 }
             }
@@ -228,9 +241,9 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
             && !trimmed.contains('}')
         {
             if explicit_dir {
-                out.insert(tree.join(format!("{trimmed}/")));
+                insert_protected_path(&mut out, tree.join(format!("{trimmed}/")));
             } else {
-                out.insert(tree.join(trimmed));
+                insert_protected_path(&mut out, tree.join(trimmed));
             }
             continue;
         }
@@ -249,7 +262,7 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
         if !static_prefix.is_empty() {
             let joined = static_prefix.join("/");
             if trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*") {
-                out.insert(tree.join(format!("{joined}/")));
+                insert_protected_path(&mut out, tree.join(format!("{joined}/")));
             }
         }
         if let Ok(g) = globset::GlobBuilder::new(trimmed)
@@ -293,7 +306,7 @@ fn collect_matching_paths(root: &Path, globs: &globset::GlobSet, out: &mut BTree
         if let Ok(rel) = path.strip_prefix(root) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             if globs.is_match(&rel_s) {
-                out.insert(path.to_path_buf());
+                insert_protected_path(out, path.to_path_buf());
             }
         }
     }
@@ -1617,6 +1630,29 @@ mod tests {
         assert!(
             raw_strings.iter().any(|s| s.ends_with("/specs/")),
             "specs/ must keep trailing slash dir marker when judge exemptions are active: {raw_strings:?}"
+        );
+
+        // Trailing-slash directory markers must win over equal bare paths (because `Path::eq`
+        // ignores trailing slashes).
+        let direct = expand_protected_paths(
+            td.path(),
+            &["docs".to_string(), "docs/".to_string(), "docs".to_string()],
+        );
+        assert!(
+            direct
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("/docs/")),
+            "expand_protected_paths must preserve trailing slash over bare path: {direct:?}"
+        );
+        let mut cfg_dup = Config::default();
+        cfg_dup.permissions.paths_deny = vec!["docs".to_string()];
+        cfg_dup.judges = vec!["docs/**".to_string()];
+        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup, &BTreeSet::new());
+        assert!(
+            merged
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("/docs/")),
+            "expand_protected_paths_with_judges must let judge dir marker win over bare deny: {merged:?}"
         );
     }
 

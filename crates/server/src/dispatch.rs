@@ -7112,7 +7112,35 @@ mod outbox_redactor_tests {
         let diag_json = serde_json::to_string(&diag_val).expect("serialize diagnose");
         assert!(
             !diag_json.contains(peer_secret),
-            "daemon.diagnose log tail must scrub peer project secrets: {diag_json}"
+            "daemon.diagnose in-memory log tail must scrub peer project secrets: {diag_json}"
+        );
+
+        // Also verify the primary rolling log file path (`<data_dir>/logs/daemon.log`).
+        let log_dir = data.join("logs");
+        std::fs::create_dir_all(&log_dir).expect("log_dir");
+        std::fs::write(
+            log_dir.join("daemon.log"),
+            format!("{{\"message\":\"rolling entry secret={peer_secret}\"}}\n"),
+        )
+        .expect("write rolling daemon.log");
+        let rolling_diag_val = diag_rt
+            .block_on(dispatcher.dispatch(
+                "daemon.diagnose",
+                serde_json::json!({}),
+                yunta_domain::event::Surface::Cli,
+                &AuthContext::local_admin("test".to_string()),
+                None,
+                false,
+            ))
+            .expect("daemon.diagnose rolling");
+        let rolling_json = serde_json::to_string(&rolling_diag_val).expect("serialize rolling");
+        assert!(
+            rolling_json.contains("rolling entry secret=[REDACTED]"),
+            "daemon.diagnose must read and scrub rolling daemon.log: {rolling_json}"
+        );
+        assert!(
+            !rolling_json.contains(peer_secret),
+            "daemon.diagnose rolling log tail must not leak peer project secrets: {rolling_json}"
         );
     }
 }

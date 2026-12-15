@@ -784,10 +784,41 @@ mod tests {
         std::os::unix::fs::symlink(&outside_back, &bounce_link).expect("bounce");
         let bounce_conf = Confinement {
             protected: vec![bounce_link],
-            ..conf
+            ..conf.clone()
         };
         assert!(matches!(
             wrap(&bounce_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // Lexical `..` collapse hijacks (`escape/../notes.md` where `escape -> dir_a/sub` is
+        // a writable symlink, and transient exit `../tree/notes.md`) must both fail closed.
+        let dir_a_sub = tree.join("dir_a/sub");
+        std::fs::create_dir_all(&dir_a_sub).expect("dir_a/sub");
+        std::fs::write(tree.join("dir_a/notes.md"), "real-target").expect("dir_a/notes");
+        let escape_dir_link = tree.join("escape");
+        std::os::unix::fs::symlink(Path::new("dir_a/sub"), &escape_dir_link).expect("escape");
+        let dotdot_hijack = tree.join("hijack.md");
+        std::os::unix::fs::symlink(Path::new("escape/../notes.md"), &dotdot_hijack)
+            .expect("dotdot hijack");
+        let dotdot_conf = Confinement {
+            protected: vec![dotdot_hijack],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&dotdot_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        let transient_exit = tree.join("transient.md");
+        std::os::unix::fs::symlink(Path::new("../tree/notes.md"), &transient_exit)
+            .expect("transient exit");
+        let transient_conf = Confinement {
+            protected: vec![transient_exit],
+            ..conf
+        };
+        assert!(matches!(
+            wrap(&transient_conf, Path::new("/bin/sh"), &[]),
             Err(SandboxError::ProtectedSymlinkEscape { .. })
         ));
     }

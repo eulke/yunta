@@ -341,6 +341,9 @@ pub struct ParsedShellCommand {
     /// True if the command contains arithmetic evaluation (`$((...))`) or non-trivial
     /// parameter expansion (default/assign/error/alt, pattern/replace, indirect, or indexed).
     pub has_unsafe_expansion: bool,
+    /// True if the command contains an ANSI-C `$'...'` escape whose interpretation diverges
+    /// across shells (`\c`, `\C-`, `\x{...}`, 3+ hex digits after `\x`, or unrecognized escapes).
+    pub has_ambiguous_ansi_c: bool,
 }
 
 impl ParsedShellCommand {
@@ -951,7 +954,10 @@ fn inspect_word_pieces(
                 // and decode its escapes so deny rules inspect the real runtime text.
                 *expanded = true;
                 state.out.has_unsafe_expansion = true;
-                let decoded = decode_ansi_c_quoted(s)?;
+                let (decoded, ambiguous) = decode_ansi_c_quoted(s);
+                if ambiguous {
+                    state.out.has_ambiguous_ansi_c = true;
+                }
                 rendered.push_str(&decoded);
             }
             WordPiece::EscapeSequence(s) => {
@@ -1004,15 +1010,19 @@ fn inspect_word_pieces(
 }
 
 /// Decodes POSIX/bash ANSI-C `$'...'` escape sequences so command deny rules and nested shell
-/// unwrapping evaluate the actual runtime bytes while failing closed on embedded NUL bytes.
-fn decode_ansi_c_quoted(raw: &str) -> Result<String, String> {
+/// unwrapping evaluate the actual runtime bytes. Matches bash/zsh truncation at the first
+/// decoded NUL byte (keeping `read -d $'\0'` valid under default policies), and flags
+/// shell-dialect-ambiguous escapes (`\c`, `\C-`, `\x{...}`, 3+ hex digits, or unknown escapes)
+/// so active command policies fail closed on parser differentials.
+fn decode_ansi_c_quoted(raw: &str) -> (String, bool) {
     let mut out = String::with_capacity(raw.len());
+    let mut ambiguous = false;
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
+        if ch == '\0' {
+            break;
+        }
         if ch != '\\' {
-            if ch == '\0' {
-                return Err("ANSI-C quoted string contains NUL byte".to_string());
-            }
             out.push(ch);
             continue;
         }
@@ -1046,7 +1056,8 @@ fn decode_ansi_c_quoted(raw: &str) -> Result<String, String> {
                 }
                 let byte = (val & 0xff) as u8;
                 if byte == 0 {
-                    return Err("ANSI-C quoted string contains NUL byte".to_string());
+                    // POSIX/bash/zsh terminate the `$'...'` word at the first NUL byte.
+                    break;
                 }
                 out.push(char::from(byte));
             }
@@ -1063,13 +1074,16 @@ fn decode_ansi_c_quoted(raw: &str) -> Result<String, String> {
                         None => break,
                     }
                 }
-                if digits == 0 {
+                if digits == 0 || chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                    // Rejects `\x{72}` (bash/ksh braced hex) and `\x072` (ksh multi-digit hex)
+                    // when any command policy is active.
+                    ambiguous = true;
                     out.push('\\');
                     out.push('x');
                 } else {
                     let byte = (val & 0xff) as u8;
                     if byte == 0 {
-                        return Err("ANSI-C quoted string contains NUL byte".to_string());
+                        break;
                     }
                     out.push(char::from(byte));
                 }
@@ -1089,39 +1103,27 @@ fn decode_ansi_c_quoted(raw: &str) -> Result<String, String> {
                     }
                 }
                 if digits == 0 {
+                    ambiguous = true;
                     out.push('\\');
                     out.push(esc);
                 } else if val == 0 {
-                    return Err("ANSI-C quoted string contains NUL byte".to_string());
+                    break;
                 } else if let Some(decoded) = char::from_u32(val) {
                     out.push(decoded);
                 } else {
-                    return Err("invalid Unicode escape in ANSI-C quoted string".to_string());
+                    ambiguous = true;
                 }
             }
-            'c' => {
-                let Some(ctrl) = chars.next() else {
-                    out.push('\\');
-                    out.push('c');
-                    break;
-                };
-                let byte = if ctrl == '?' {
-                    0x7f
-                } else {
-                    (ctrl.to_ascii_uppercase() as u8) & 0x1f
-                };
-                if byte == 0 {
-                    return Err("ANSI-C quoted string contains NUL byte".to_string());
-                }
-                out.push(char::from(byte));
-            }
+            // `\c` differs incompatibly across bash 3.2, bash 5.x (`\c\\`), and zsh (literal `c`);
+            // unknown escapes like zsh `\C-J` / `\M-` also diverge across shells.
             other => {
+                ambiguous = true;
                 out.push('\\');
                 out.push(other);
             }
         }
     }
-    Ok(out)
+    (out, ambiguous)
 }
 
 /// Result of evaluating a raw shell command against a [`CompiledCommandPolicy`].
@@ -1360,6 +1362,11 @@ impl CompiledCommandPolicy {
             }
         }
         if !self.deny.is_empty() || !self.allow.is_empty() {
+            if parsed.has_ambiguous_ansi_c {
+                return Some(format!(
+                    "shell command `{raw}` rejected: dialect-ambiguous ANSI-C `$'...'` escape"
+                ));
+            }
             for cmd in &parsed.simple_commands {
                 let refs: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
                 match unwrap_posix_shell_argv(&refs) {
@@ -1584,10 +1591,29 @@ mod tests {
             "$'\\x72\\x6d' -rf /",
             "/bin/bash -c $'rm\\x20-rf\\x20/'",
             "/bin/bash -c $'cargo test\\nrm -rf /'",
+            "/bin/zsh -c $'echo ok\\C-Jrm -rf /'",
+            "/bin/zsh -c $'echo ok\\c;rm -rf /'",
+            "/bin/bash -c $'\\x{72}\\x{6d} -rf /'",
+            "/bin/ksh -c $'\\x072\\x06d -rf /'",
+            "/bin/bash -c $'echo ok\\c\\\\;rm -rf /'",
         ] {
             assert!(
                 matches!(policy.evaluate(blocked), CommandPolicyVerdict::Deny(_)),
                 "expected denylist to catch `{blocked}`"
+            );
+        }
+
+        // Default empty policy must keep standard `$'\0'` idioms allowed (bash truncates at NUL).
+        let default_policy = CompiledCommandPolicy::compile(&[], &[]).unwrap();
+        for ok_cmd in [
+            "find . -print0 | while IFS= read -r -d $'\\0' f; do echo \"$f\"; done",
+            "printf %s $'\\x00'",
+            "echo $'abc\\0def'",
+        ] {
+            assert_eq!(
+                default_policy.evaluate(ok_cmd),
+                CommandPolicyVerdict::Allow,
+                "default empty policy must allow `{ok_cmd}`"
             );
         }
     }

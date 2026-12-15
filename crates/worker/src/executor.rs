@@ -436,9 +436,16 @@ fn build_worker_confinement(
         None
     };
 
+    let insert_protected = |set: &mut BTreeSet<PathBuf>, path: PathBuf| {
+        if path.to_string_lossy().ends_with('/') {
+            set.replace(path);
+        } else {
+            set.insert(path);
+        }
+    };
     let mut protected_set: BTreeSet<PathBuf> = BTreeSet::new();
     for fixed in [".yunta", ".git", "AGENTS.md", "CLAUDE.md"] {
-        protected_set.insert(workspace_dir.join(fixed));
+        insert_protected(&mut protected_set, workspace_dir.join(fixed));
     }
     let mut mem_limit = ByteSize(DEFAULT_WORKER_MEMORY_BYTES);
     let mut proc_limit = DEFAULT_WORKER_MAX_PROCESSES;
@@ -460,9 +467,12 @@ fn build_worker_confinement(
                 && !trimmed.contains('}')
             {
                 if explicit_dir {
-                    protected_set.insert(workspace_dir.join(format!("{trimmed}/")));
+                    insert_protected(
+                        &mut protected_set,
+                        workspace_dir.join(format!("{trimmed}/")),
+                    );
                 } else {
-                    protected_set.insert(workspace_dir.join(trimmed));
+                    insert_protected(&mut protected_set, workspace_dir.join(trimmed));
                 }
             } else {
                 let mut prefix_parts = Vec::new();
@@ -479,11 +489,9 @@ fn build_worker_confinement(
                 }
                 if !prefix_parts.is_empty() {
                     let joined = prefix_parts.join("/");
-                    if trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*") {
-                        protected_set.insert(workspace_dir.join(format!("{joined}/")));
-                    } else {
-                        protected_set.insert(workspace_dir.join(joined));
-                    }
+                    // Any static prefix before a wildcard segment is a directory prefix; retain
+                    // the trailing `/` so Linux `bwrap` allocates a directory placeholder when absent.
+                    insert_protected(&mut protected_set, workspace_dir.join(format!("{joined}/")));
                 }
             }
         }
@@ -583,7 +591,7 @@ mod tests {
         std::fs::create_dir_all(&tmpdir).unwrap();
         std::fs::write(
             ws.join(".yunta/config.yaml"),
-            "version: 1\njudges:\n  - tests/invariants/**\npermissions:\n  paths:\n    deny:\n      - secrets/prod.env\nlimits:\n  session_memory: 512MiB\n  session_processes: 64\n  session_wall: 90s\n  session_idle: 30s\n",
+            "version: 1\njudges:\n  - tests/invariants/**\n  - specs/**/*.md\npermissions:\n  paths:\n    deny:\n      - docs\n      - docs/\n      - secrets/prod.env\nlimits:\n  session_memory: 512MiB\n  session_processes: 64\n  session_wall: 90s\n  session_idle: 30s\n",
         )
         .unwrap();
 
@@ -607,8 +615,38 @@ mod tests {
         assert!(conf.protected.contains(&ws.join(".git")));
         assert!(conf.protected.contains(&ws.join("AGENTS.md")));
         assert!(conf.protected.contains(&ws.join("CLAUDE.md")));
-        assert!(conf.protected.contains(&ws.join("tests/invariants")));
+        assert!(
+            conf.protected
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("tests/invariants/")),
+            "tests/invariants/** must preserve trailing slash dir marker: {:?}",
+            conf.protected
+        );
+        assert!(
+            conf.protected
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("specs/")),
+            "specs/**/*.md static prefix must preserve trailing slash dir marker: {:?}",
+            conf.protected
+        );
+        assert!(
+            conf.protected
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("docs/")),
+            "trailing-slash directory marker must win over equal bare path: {:?}",
+            conf.protected
+        );
         assert!(conf.protected.contains(&ws.join("secrets/prod.env")));
+        let marker_dir = conf
+            .marker_dir
+            .as_ref()
+            .expect("worker confinement must set private marker_dir");
+        assert!(
+            !conf.writable.iter().any(|w| marker_dir.starts_with(w)),
+            "worker marker_dir {} must sit outside every writable root {:?}",
+            marker_dir.display(),
+            conf.writable
+        );
     }
 
     #[test]

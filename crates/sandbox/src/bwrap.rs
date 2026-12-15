@@ -205,7 +205,7 @@ pub fn wrap_with_bin(
         Some(md) => Some(prepare_daemon_marker_dir(md, &existing_writable_dirs)?),
         None => None,
     };
-    let mut sorted_protected: Vec<(&PathBuf, PathBuf, PathBuf)> = confinement
+    let raw_protected: Vec<(&PathBuf, PathBuf, PathBuf, bool)> = confinement
         .protected
         .iter()
         .map(|p| {
@@ -213,14 +213,44 @@ pub fn wrap_with_bin(
                 p,
                 canonicalize_parent_preserving_leaf(p),
                 canonicalize_best_effort(p),
+                is_absent_protected_dir(p),
             )
         })
         .collect();
+    // Run the leaf-symlink refusal on every raw protected path before deduplicating canonical
+    // entries so an alias symlink inside a writable root cannot hide behind a sibling entry.
+    for (p, lexical, _, _) in &raw_protected {
+        // Linux `mount(MS_BIND)` follows symlinks on the target path and cannot mount over a
+        // symlink entry itself inside a writable root; refuse any leaf symlink in `protected`
+        // inside a writable root so agents cannot unlink and replace it (e.g. `CLAUDE.md -> AGENTS.md`).
+        if existing_writable_dirs
+            .iter()
+            .any(|w| lexical.starts_with(w) && lexical != w)
+            && std::fs::symlink_metadata(lexical).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(SandboxError::ProtectedSymlinkEscape {
+                path: (*p).clone(),
+                detail: "Linux bubblewrap cannot bind-mount a symlink entry read-only inside a writable root"
+                    .to_string(),
+            });
+        }
+    }
+    // Deduplicate canonical protected targets while merging directory markers (`tree/docs` +
+    // `tree/docs/` -> single entry with `wants_dir = true`) so a single wrap pass never emits
+    // conflicting file and directory placeholders for the same canonical path.
+    let mut deduped_protected: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for (_, _, canon, wants_dir) in raw_protected {
+        deduped_protected
+            .entry(canon)
+            .and_modify(|existing_dir| *existing_dir |= wants_dir)
+            .or_insert(wants_dir);
+    }
+    let mut sorted_protected: Vec<(PathBuf, bool)> = deduped_protected.into_iter().collect();
     sorted_protected.sort_by(|a, b| {
-        a.2.components()
+        a.0.components()
             .count()
-            .cmp(&b.2.components().count())
-            .then_with(|| a.2.cmp(&b.2))
+            .cmp(&b.0.components().count())
+            .then_with(|| a.0.cmp(&b.0))
     });
 
     let mut pinned_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
@@ -229,23 +259,9 @@ pub fn wrap_with_bin(
     let mut ro_file_placeholder: Option<PathBuf> = None;
     let mut ro_dir_placeholder: Option<PathBuf> = None;
     for idx in 0..sorted_protected.len() {
-        let Some((p, lexical, canon)) = sorted_protected.get(idx).cloned() else {
+        let Some((canon, explicit_wants_dir)) = sorted_protected.get(idx).cloned() else {
             continue;
         };
-        // Linux `mount(MS_BIND)` follows symlinks on the target path and cannot mount over a
-        // symlink entry itself inside a writable root; refuse any leaf symlink in `protected`
-        // inside a writable root so agents cannot unlink and replace it (e.g. `CLAUDE.md -> AGENTS.md`).
-        if existing_writable_dirs
-            .iter()
-            .any(|w| lexical.starts_with(w) && lexical != *w)
-            && std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(SandboxError::ProtectedSymlinkEscape {
-                path: p.clone(),
-                detail: "Linux bubblewrap cannot bind-mount a symlink entry read-only inside a writable root"
-                    .to_string(),
-            });
-        }
         let Some(enclosing_writable) = existing_writable_dirs
             .iter()
             .filter(|w| canon.starts_with(w) && canon != **w)
@@ -256,11 +272,16 @@ pub fn wrap_with_bin(
         if protected_existing_dirs
             .iter()
             .chain(absent_protected_dirs.iter())
-            .any(|dir| canon.starts_with(dir) && canon != *dir)
+            .any(|dir| {
+                canon.starts_with(dir)
+                    && canon != *dir
+                    && !(enclosing_writable.starts_with(dir) && enclosing_writable != dir)
+            })
         {
             // Already covered read-only by an enclosing protected directory (either an existing
-            // `--ro-bind` directory or an empty `0555` directory placeholder); mounting a nested
-            // placeholder inside an existing `--ro-bind` dir would fail with EROFS.
+            // `--ro-bind` directory or an empty `0555` directory placeholder) without a deeper
+            // writable root re-opening writability in between; mounting a nested placeholder
+            // inside an existing `--ro-bind` dir would fail with EROFS.
             continue;
         }
         let shadowed_by_unreadable = canon_unreadable.iter().any(|u| {
@@ -277,8 +298,8 @@ pub fn wrap_with_bin(
             .get(idx + 1..)
             .unwrap_or(&[])
             .iter()
-            .any(|(_, _, later)| later.starts_with(&canon) && *later != canon);
-        let wants_dir = is_absent_protected_dir(p) || has_protected_descendant;
+            .any(|(later, _)| later.starts_with(&canon) && *later != canon);
+        let wants_dir = explicit_wants_dir || has_protected_descendant;
         match classify_and_acquire_protected_target(&canon, wants_dir)? {
             ProtectedTargetState::Existing { is_dir } => {
                 for anc in intermediate_ancestors(enclosing_writable, &canon) {
@@ -695,9 +716,24 @@ fn classify_and_acquire_protected_target(
         .lock()
         .map_err(|_| SandboxError::Process("bwrap marker registry lock poisoned".to_string()))?;
     if let Some(entry) = reg.get_mut(canon) {
+        let resolved_is_dir = match std::fs::symlink_metadata(canon) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxError::ProtectedSymlinkEscape {
+                        path: canon.to_path_buf(),
+                        detail: "tracked absent protected mountpoint became a symlink".to_string(),
+                    });
+                }
+                let disk_is_dir = meta.file_type().is_dir();
+                entry.is_dir = disk_is_dir;
+                disk_is_dir
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => entry.is_dir,
+            Err(e) => return Err(SandboxError::Io(e)),
+        };
         entry.refs = entry.refs.saturating_add(1);
         return Ok(ProtectedTargetState::AbsentPlaceholder {
-            is_dir: entry.is_dir || wants_dir,
+            is_dir: resolved_is_dir,
         });
     }
     match std::fs::symlink_metadata(canon) {
@@ -722,14 +758,37 @@ fn prepare_daemon_marker_dir(
     marker_dir: &Path,
     existing_writable_dirs: &[PathBuf],
 ) -> Result<PathBuf, SandboxError> {
-    if !marker_dir.exists() {
-        std::fs::create_dir_all(marker_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // best-effort: keep daemon-private marker directory owner-only (0700).
-            let _ = std::fs::set_permissions(marker_dir, std::fs::Permissions::from_mode(0o700));
+    let pre_canon = canonicalize_best_effort(marker_dir);
+    if existing_writable_dirs
+        .iter()
+        .any(|w| pre_canon.starts_with(w))
+    {
+        return Err(SandboxError::Process(format!(
+            "bwrap marker directory `{}` must never lie inside a child-writable root",
+            pre_canon.display()
+        )));
+    }
+    match std::fs::symlink_metadata(marker_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(SandboxError::ProtectedSymlinkEscape {
+                    path: marker_dir.to_path_buf(),
+                    detail: "bwrap marker directory cannot be a symlink or non-directory"
+                        .to_string(),
+                });
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(marker_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // best-effort: keep daemon-private marker directory owner-only (0700).
+                let _ =
+                    std::fs::set_permissions(marker_dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(e) => return Err(SandboxError::Io(e)),
     }
     let meta = std::fs::symlink_metadata(marker_dir)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1944,6 +2003,165 @@ mod tests {
         assert!(
             creds_mask_pos > cargo_bind_pos,
             "nested credential file inside readable toolchain dir must be masked after --ro-bind"
+        );
+    }
+
+    #[test]
+    fn duplicate_protected_file_and_dir_entries_deduplicate_to_single_dir_placeholder() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let tree = td.path().join("tree");
+        let session = td.path().join("session");
+        let marker_dir = td.path().join("bwrap-markers");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&session).expect("session");
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
+            protected: vec![tree.join("docs"), tree.join("docs/")],
+            unreadable: Vec::new(),
+            readable: vec![tree.clone(), session.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: Some(session),
+            marker_dir: Some(marker_dir),
+        };
+
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("wrap_with_bin");
+
+        let canon_docs = canonicalize_best_effort(&tree.join("docs"));
+        let docs_binds: Vec<String> = wrapped
+            .args
+            .windows(3)
+            .filter(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_docs))
+            .map(|w| w[1].clone())
+            .collect();
+        assert_eq!(
+            docs_binds.len(),
+            1,
+            "duplicate protected entries must emit exactly one --ro-bind: {docs_binds:?}"
+        );
+        let placeholder = Path::new(docs_binds.first().expect("single bind"));
+        assert!(
+            placeholder.is_dir(),
+            "merged duplicate file + dir marker must allocate a directory placeholder: {}",
+            placeholder.display()
+        );
+        for m in &wrapped.cleanup_markers {
+            release_marker(m);
+        }
+    }
+
+    #[test]
+    fn marker_dir_inside_writable_root_refuses_without_creating_directory() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let tree = td.path().join("tree");
+        let session = td.path().join("session");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&session).expect("session");
+        let bad_marker_dir = session.join("nested-markers");
+        assert!(!bad_marker_dir.exists());
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
+            protected: vec![tree.join("missing.md")],
+            unreadable: Vec::new(),
+            readable: vec![tree.clone(), session.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: Some(session),
+            marker_dir: Some(bad_marker_dir.clone()),
+        };
+
+        let err = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect_err("marker_dir inside writable session_dir must fail closed");
+        assert!(
+            matches!(err, SandboxError::Process(_)),
+            "expected Process error, got {err:?}"
+        );
+        assert!(
+            !bad_marker_dir.exists(),
+            "rejected marker_dir must not be created inside writable root"
+        );
+    }
+
+    #[test]
+    fn protected_child_inside_deeper_writable_root_is_not_skipped_under_outer_protected_dir() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let tree = td.path().join("tree");
+        let outer_dir = tree.join("docs");
+        let inner_writable = outer_dir.join("writable-sub");
+        let inner_protected = inner_writable.join("secret.md");
+        let session = td.path().join("session");
+        let marker_dir = td.path().join("bwrap-markers");
+        std::fs::create_dir_all(&inner_writable).expect("inner_writable");
+        std::fs::write(&inner_protected, "keep").expect("inner_protected");
+        std::fs::create_dir_all(&session).expect("session");
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), inner_writable.clone(), session.clone()],
+            protected: vec![outer_dir.clone(), inner_protected.clone()],
+            unreadable: Vec::new(),
+            readable: vec![tree.clone(), session.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: Some(session),
+            marker_dir: Some(marker_dir),
+        };
+
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("wrap_with_bin");
+
+        let canon_inner = canonicalize_best_effort(&inner_protected);
+        assert!(
+            wrapped
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_inner)),
+            "protected path inside deeper writable root must still be bound read-only: {:?}",
+            wrapped.args
         );
     }
 }
