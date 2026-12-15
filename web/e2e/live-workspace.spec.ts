@@ -139,6 +139,10 @@ test.describe("Live Yunta Web Workspace", () => {
 
     await page.goto(entryUrl, { waitUntil: "networkidle" });
 
+    const brand = page.getByRole("link", { name: "Yunta", exact: true }).getByRole("img");
+    await expect(brand).toBeVisible();
+    await brand.evaluate((image) => (image as HTMLImageElement).decode());
+
     // Token query param MUST be stripped after 303 redirect.
     const landedUrl = new URL(page.url());
     expect(landedUrl.searchParams.has("t")).toBe(false);

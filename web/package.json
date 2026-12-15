@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "docs:build": "node manual/build.mjs",
+    "docs:test": "npm run docs:build && playwright test manual.spec --project chromium-desktop --project chromium-tablet --project chromium-mobile",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "npm run docs:build && playwright test"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
@@ -44,9 +46,11 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "jsdom": "^31.2.0",
+    "marked": "^18.4.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
   }
 }

@@ -1,0 +1,115 @@
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { expect, test } from "@playwright/test";
+
+const home = pathToFileURL(resolve("../target/manual/index.html")).href;
+
+test("the manual works offline and every page fits the viewport", async ({ page }) => {
+  const failures: string[] = [];
+  page.on("pageerror", (error) => failures.push(error.message));
+  page.on("requestfailed", (request) => failures.push(request.url()));
+  page.on("request", (request) => {
+    if (request.url().startsWith("http")) failures.push(request.url());
+  });
+  await page.goto(home);
+  const links = await page
+    .locator("nav a")
+    .evaluateAll((nodes) => nodes.map((node) => (node as HTMLAnchorElement).href));
+  expect(links.length).toBeGreaterThan(20);
+  for (const href of new Set([home, ...links])) {
+    await page.goto(href);
+    await expect(page.locator("main h1")).toHaveCount(1);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      href,
+    ).toBe(true);
+    expect(
+      await page
+        .locator("img")
+        .evaluateAll((images) =>
+          images.every((image) => (image as HTMLImageElement).naturalWidth > 0),
+        ),
+      href,
+    ).toBe(true);
+  }
+  expect(failures).toEqual([]);
+});
+
+test("compare two runs and trace a YAML node", async ({ page }) => {
+  await page.goto(home);
+  await expect(page.locator("#outcome")).toContainText("Retry");
+  await page.getByRole("button", { name: "Corrected patch" }).click();
+  await expect(page.locator("#outcome")).toContainText("Accept");
+  await expect(page.locator("#outcome")).toContainText("$0");
+  await page.goto(new URL("guides/writing-workflows.html", home).href);
+  await page.getByRole("button", { name: "review · gate" }).click();
+  await expect(page.locator("pre mark")).toContainText("after: [fix]");
+  await expect(page.locator("pre mark")).toContainText("max: 2");
+});
+
+test("switch Fragua paths and find a section from a nested page", async ({ page }) => {
+  await page.goto(new URL("gallery.html", home).href);
+  await page.getByRole("button", { name: "Thorough" }).click();
+  await expect(page.locator("#route")).toContainText("approve-plan");
+  await page.getByRole("button", { name: "Quick" }).click();
+  await expect(page.locator("#route")).not.toContainText("approve-plan");
+  await page.goto(new URL("guides/bridges.html", home).href);
+  await page.getByRole("searchbox").fill("recurring signals");
+  await page.locator("#results a").first().click();
+  await expect(page).toHaveURL(/learning\.html#/);
+  await expect(page.locator("h1")).toContainText("repeat");
+});
+
+test("the project site keeps links, assets and search under its Pages prefix", async ({ page }) => {
+  const site = "https://eulke.github.io/yunta/";
+  const failures: string[] = [];
+  await page.route("**/*", async (route) => {
+    const url = route.request().url();
+    if (!url.startsWith(site)) {
+      failures.push(url);
+      return route.abort();
+    }
+    const file = new URL(url).pathname.slice(new URL(site).pathname.length) || "index.html";
+    await route.fulfill({ path: resolve("../target/manual", file) });
+  });
+  await page.goto(site);
+  await expect(page.getByRole("banner").getByRole("img", { name: "Yunta" })).toBeVisible();
+  await page.getByRole("button", { name: "Corrected patch" }).click();
+  await expect(page.locator("#outcome")).toContainText("Accept");
+  await page.locator("main").getByRole("link", { name: "Start in GitHub, Jira or Slack" }).click();
+  await expect(page).toHaveURL(new URL("guides/bridges.html", site).href);
+  await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", page.url());
+  const images = await page.evaluate(() => [
+    ...Array.from(
+      document.querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="apple-touch-icon"]'),
+      (icon) => icon.href,
+    ),
+    document.querySelector<HTMLMetaElement>('meta[property="og:image"]')?.content ?? "",
+  ]);
+  expect(images).toHaveLength(3);
+  for (const url of images) {
+    expect(url.startsWith(new URL("assets/", site).href)).toBe(true);
+    await page.evaluate(async (href) => {
+      const image = new Image();
+      image.src = href;
+      await image.decode();
+    }, url);
+  }
+  await expect
+    .poll(() =>
+      page.locator("main img").evaluate((image) => (image as HTMLImageElement).naturalWidth),
+    )
+    .toBeGreaterThan(0);
+  await page.getByRole("searchbox").fill("recurring signals");
+  await page.locator("#results a").first().click();
+  await expect(page).toHaveURL(new URL("guides/learning.html#find-recurring-signals", site).href);
+  const revision = process.env.GITHUB_SHA ?? "main";
+  const source = new URL(page.url()).pathname
+    .slice(new URL(site).pathname.length)
+    .replace(/\.html$/, ".md");
+  await expect(page.locator("footer a").last()).toHaveAttribute(
+    "href",
+    `https://github.com/eulke/yunta/blob/${revision}/docs/${source}`,
+  );
+  expect(failures).toEqual([]);
+});

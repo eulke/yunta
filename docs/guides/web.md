@@ -1,36 +1,55 @@
-# Browser Web Workspace and Visual Workflow Studio
+# Review a change in the browser
 
-Yunta's browser control plane is a modern TypeScript and React single-page application built from `web/` into `target/web-dist/` and embedded directly inside the single `yunta` binary. End users need no Node.js runtime to open or use it.
+Open the local workspace to see what needs a decision. You can follow an agent, leave a note on a line of code and inspect the workflow that brings the change to review. The packaged app includes the browser bundle.
 
-## Opening the web workspace
-
-```bash
+```sh
 yunta open
 yunta open <run-id>
 ```
 
-`yunta open` asks the local daemon over its Unix socket for a single-use `web` token (60-second lifetime) via `token.create`. The daemon binds an ephemeral loopback HTTP and WebSocket listener on `127.0.0.1:<port>` on demand and returns `http://127.0.0.1:<port>/?t=<tok>` (or a direct `/runs/<id>/decisions/<decision>?t=<tok>` gate link preserving authorized `?place=&lines=` query parameters). On first visit, the daemon redeems and spends the one-time token, sets an `HttpOnly; SameSite=Strict` session cookie (`yunta_session`), and redirects (`303 See Other`) to the destination route with the token removed from the URL.
+## Find the next decision
 
-Every request must carry the daemon's own loopback `Host`, and every `POST /rpc` and `GET /ws` upgrade must carry the daemon's own `Origin` (foreign hosts or origins receive `403 Forbidden`). Content-hashed `/assets/*` files are served with immutable cache headers, `index.html` is served `no-store` with a strict Content Security Policy (restricting scripts to `'self' 'wasm-unsafe-eval'`, framing via `frame-ancestors 'none'`, and zero external network hosts), live updates stream over `/ws`, and the local loopback listener closes automatically 10 minutes after the last browser connection ends.
+**Today** shows waiting decisions. Choose **Start run** to check whether a workflow is ready. **Work → Runs** lists active and past work. Open a run to see its map, follow a live session, send a steering message, verify a receipt or inspect the events behind a decision.
 
-Set `YUNTA_NO_BROWSER=1` or pass `--json` to print the login URL without launching the system browser. If the daemon does not return a loopback `web_url`, `yunta open` revokes any newly minted token and fails closed with `local_web_unavailable` rather than guessing an address; if the running binary has no embedded or configured web bundle (`web_bundle_available: false`), `yunta open` prints an actionable warning to `stderr` pointing to `cargo xtask web` or `YUNTA_WEB_DIST`.
+## Leave a note and choose a route
 
-## Workspace destinations
+This example shows a change to a retry delay. The file list sits on the left, the selected diff in the center and the available choices at the bottom.
 
-- **`Today` (`/today`)** — Editorial Layer 1 glance surfacing at most 3 waiting decisions with quiet background activity and recent deliveries, or a calm `"All caught up"` view when zero decisions wait. Opening **Start run** checks workflow readiness via `run.preflight` before allowing submission, surfacing structured remediation actions for uninitialized repositories (with an inline Admin preview and one-click `project.init`, or read-only Admin guidance for non-Admin roles), invalid configuration files, missing providers, or pending migrations.
-- **`Work` (`/work`)** — URL-filterable workspace across **Runs**, **Merge Queue** (enqueue, pause, resume, evict, and rejudgment receipt verification), and **Initiatives**. Every run row exposes state-filtered lifecycle actions through both its action menu and right-click context menu, alongside a two-step previewed **Clean up** modal (`run.prune`) and worker recovery banners.
-- **`Run Detail` (`/runs/<id>`)** — Live workflow map, streaming agent voice log with auto-tail and steer/interrupt bar, receipt verification and export, and raw event log.
-- **`Plan & Diff Review` (`/runs/<id>/decisions/<decision>?place=&lines=`)** — Collapsible place rail, syntax-highlighted unified and side-by-side diffs with proof-file folding, click and `Shift+click` inline passage notes persisted across reloads and live updates, structured question forms, and a pinned two-step confirmation bar with a 400 ms arm lock and stale-revision protection. On narrow screens, it switches to a stacked mobile flow with zero horizontal overflow.
-- **`Health` (`/health?range=7d|30d|90d&repo=`)** — Lazy-loaded four-quadrant factory telemetry (`Flow`, `Quality & rework`, `Harness health`, `Cost & economics`) with clickable outcome bars, interactive charts, drill-down links to `Work`, an accessible table toggle, and a calm disabled notice when organization policy or project configuration disables metrics.
-- **`Knowledge` (`/knowledge?tab=sources|search|proposals`)** — Federated knowledge sources (`local`, `git`, `rag`) with admin sync, access-controlled search with on-demand document inspection, and guarded learning Draft PR proposals.
-- **`Workflow Studio` (`/editor` and `/editor/<workflow>?run=<run>`)** — Lazy-loaded interactive node-and-edge canvas, node inspector, and synchronized YAML editor backed by client-side `yunta-domain-wasm` checking and all 12 comment-preserving structural edits, with optional live run overlays and compare-and-swap saving to `project`, `person`, or `other_project`.
-- **`Settings` (`/settings/person|project|organization`)** — Three scopes covering local theme/density/motion preferences, project configuration with live workspace naming preview, an inline starter-config initialization card when `.yunta/config.yaml` is absent, advisory YAML migration diff previews with compare-and-swap apply, Admin-gated YAML editing with syntax-highlighted diff preview before saving, and organization policy ceilings (editable by admins via signed policy bundles).
-- **Operations (`/packs`, `/providers`, `/daemon`)** — Reachable from the command palette (`⌘K` / `Ctrl+K`) and Settings. `/providers` renders truthful model catalogs (`Auto (provider default)`, discovery source badges for `Live`, `Observed`, `Rolling aliases`, and `Unavailable`, default model, and notes). `/daemon` includes **Storage & Config Migrations** (`migration.plan` and two-step Admin-confirmed `migration.apply` showing backup paths, or read-only status with the `yunta migrate --apply` CLI command for non-Admin roles). When the daemon enters Maintenance Mode, the top shell displays a recovery banner, pauses background run and workflow queries, and polls `daemon.status` every 5 seconds so recovery from another client clears the banner and reloads the workspace automatically.
+![A reviewer selects line one of app.rs and opens a note. The decision bar offers Approve or Adjust.](../assets/decision.png)
 
-## Building the browser bundle
+1. Open the change and select a file under **Places**. Select a line or use **Shift+click** to mark a range.
+2. Write the specific correction you want and choose **Keep note**. For example, “Check the delay at the retry limit.” Saving the note leaves the decision open.
+3. Read the option and its destination. Here, **Adjust** sends the run to `revise`. **Approve** continues to `ship`. The workflow defines what these names mean.
+4. Review the confirmation, then confirm. If the decision changes while you read it, reload and check the current diff and options.
 
-```bash
-cargo xtask web
-```
+**Copy link** preserves the location in the review. The recipient still needs access. On a phone the places and review content stack vertically.
 
-`cargo xtask web` verifies committed schemas, the generated TypeScript SDK, and Surco tokens, compiles `yunta-domain-wasm` (`<= 350 KiB` gzipped) into `web/src/wasm/`, runs TypeScript typechecking, Biome linting, Vitest unit tests, and Vite bundling into `target/web-dist/`, and enforces the `250 KiB` gzipped initial route bundle ceiling.
+## Edit a workflow in Studio
+
+Choose **Studio**, then open a workflow. In the example, the gray connection specifies ordering. The blue branch routes the request for an adjustment to a standby step.
+
+![Studio shows prepare, review, ship and the standby revise step. The inspector includes Properties, YAML and Run.](../assets/studio.png)
+
+Select a node to inspect **Properties**. Switch to **YAML** to see the same definition as text. Try changing the review message and inspect the result before you save. Use **Overlay run** to compare a particular execution with its definition.
+
+Studio checks the workflow in the browser using the domain checker compiled to WebAssembly. Structural edits preserve comments. A save uses the file revision you open. If the file changes elsewhere, reload the latest text before applying your edit again.
+
+[Build a workflow from scratch](writing-workflows.md) · [Share it as a pack](writing-packs.md)
+
+## Where to look next
+
+| You want to… | Open |
+| --- | --- |
+| See repairs, waiting runs and cost | [Health](metrics-rag-and-learning.md) |
+| Inspect a source or a proposed rule | [Knowledge](knowledge-sources.md) or [Learning proposals](learning.md) |
+| Change a project setting or preview a migration | [Settings](configure.md) or [Daemon](recovery.md) |
+| Inspect provider availability or installed packs | The command palette with **Cmd+K** or **Ctrl+K** |
+| Follow a queued change or a multi-repository rollout | **Work → Merge Queue** or **Work → Initiatives** |
+
+## Local access and troubleshooting
+
+`yunta open` requests a single-use login URL over the local socket. The daemon starts a loopback HTTP listener, exchanges the token for an HTTP-only session cookie and removes the token from the URL. Treat that initial URL as a credential. The listener checks host and origin, streams updates over WebSocket and closes after ten minutes without browser connections.
+
+Use `YUNTA_NO_BROWSER=1` or `--json` for a headless launch. If the URL expires, request a new one. If a development binary reports that its bundle is missing, run `cargo xtask web` from a source checkout or point `YUNTA_WEB_DIST` at a built bundle when starting the daemon.
+
+[Connect a remote server](server.md) · [Use the terminal](tui.md) · [Open the desktop app](desktop.md)

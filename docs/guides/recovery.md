@@ -1,6 +1,14 @@
-# Guide: Recovery, Crash Replay, and Workspace Cleanup
+# Recover a run or clean up a workspace
 
-Every run state in Yunta is derived strictly from the append-only SQLite event log (`events` table) and content-addressed blob store. Neither process crashes nor daemon restarts lose run history or committed work.
+Keep the run ID. Check `yunta status <run-id> --json` before you change anything. A waiting run needs a decision. A stopped run can usually continue in its existing worktree. A closed run keeps its history and gives up that workspace.
+
+| Symptom | First step |
+| --- | --- |
+| Cannot connect locally | Check `yunta daemon status` and read the startup error. |
+| A schema blocks work | Preview migrations and back up the store before applying changes. |
+| The provider runs out of quota | Restore access or select an allowed runner, then resume. |
+| A gate waits on a reviewer | Open `yunta decide <run-id>`. Resuming does not answer a gate. |
+| Old runs occupy disk space | Preview cleanup and check what must remain available for audit. |
 
 ## Restarting or recovering the local daemon
 
@@ -120,3 +128,5 @@ Run an arbitrary command inside the exact confinement profile a project session 
 ```sh
 yunta doctor --box -- env
 ```
+
+[Understand replay](../concepts.md) · [Check server storage](metrics-rag-and-learning.md) · [Inspect a session boundary](../explanation/security-and-sessions.md)
