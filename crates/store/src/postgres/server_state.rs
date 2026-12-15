@@ -1458,21 +1458,17 @@ impl PostgresStore {
     /// matches the current stored `revision`) a persisted workflow draft PR record.
     pub fn cas_upsert_workflow_draft_pr(
         &self,
-        project_id: &str,
-        workflow_name: &str,
+        draft: &crate::server_state::PersistedWorkflowDraftPr,
         expected_revision: Option<&str>,
-        branch_name: &str,
-        pr_number: u64,
-        new_revision: &str,
-        updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let pool = self.pool();
-        let pid = project_id.to_string();
-        let wfn = workflow_name.to_string();
+        let pid = draft.project_id.clone();
+        let wfn = draft.workflow_name.clone();
         let exp = expected_revision.map(String::from);
-        let br = branch_name.to_string();
-        let new_rev = new_revision.to_string();
-        let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
+        let br = draft.branch_name.clone();
+        let new_rev = draft.revision.clone();
+        let updated_at_ms = draft.updated_at_ms;
+        let pr_i = i64::try_from(draft.pr_number).unwrap_or(i64::MAX);
         self.block_on(async move {
             let client = get_client(&pool).await?;
             match exp {

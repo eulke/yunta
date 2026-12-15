@@ -803,7 +803,7 @@ pub enum EventBody {
         #[serde(default)]
         discarded_auto: Option<String>,
         /// Persisted gate approver authorization list (`Some(vec![])` means unrestricted;
-        /// `None` means legacy event that must recover approver rules from the workflow).
+        /// `None` means an earlier event that must recover approver rules from the workflow).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_approvers: Option<Vec<String>>,
     },

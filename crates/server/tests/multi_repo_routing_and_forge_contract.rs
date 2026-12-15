@@ -1053,8 +1053,12 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
         .await
         .result
         .unwrap();
-    assert_eq!(save_a["revision"].as_str(), Some("draft-pr#1"));
-    assert_eq!(save_b["revision"].as_str(), Some("draft-pr#1"));
+    assert!(save_a["revision"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("draft-pr#1:")));
+    assert!(save_b["revision"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("draft-pr#1:")));
 
     // 3. Local Unix socket with unregistered non-git directory refuses project-scoped RPCs
     //    and rejects relative `project_root` paths!

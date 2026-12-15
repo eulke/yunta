@@ -2685,7 +2685,7 @@ nodes:
     assert_eq!(
         PolicyManager::estimate_spend_cents_with_pricing(
             10_000,
-            Some("claude-opus-legacy"),
+            Some("claude-opus-standard"),
             &custom_pricing,
         ),
         25,

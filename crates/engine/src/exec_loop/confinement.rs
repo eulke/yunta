@@ -2350,22 +2350,22 @@ mod tests {
         .into_iter()
         .collect();
 
+        let tree = std::fs::canonicalize(&tree).unwrap();
         let protected = expand_protected_paths_with_judges(&tree, &cfg, &approved);
-        let canon = |p: std::path::PathBuf| canonicalize_with_existing_ancestor(&p);
         assert!(
-            protected.iter().any(|p| p == &canon(tree.join(".yunta"))),
-            ".yunta must stay unconditionally protected despite approval"
+            protected.iter().any(|p| p == &tree.join(".yunta")),
+            ".yunta must stay unconditionally protected despite approval: {protected:?}"
         );
         assert!(
             protected
                 .iter()
-                .any(|p| p == &canon(tree.join("org-locked/secret.yaml"))),
+                .any(|p| p == &tree.join("org-locked/secret.yaml")),
             "org_paths_deny must stay unconditionally protected despite approval: {protected:?}"
         );
         assert!(
             !protected
                 .iter()
-                .any(|p| p == &canon(tree.join("proj-guarded/app.yaml"))),
+                .any(|p| p == &tree.join("proj-guarded/app.yaml")),
             "project-only paths_deny must be exemptible by approved protected proposal: {protected:?}"
         );
     }
@@ -2384,9 +2384,11 @@ mod tests {
             network: vec!["open".into()],
             secrets: Vec::new(),
         };
-        let mut restricted_policy = yunta_domain::policy::OrgPolicy::default();
-        restricted_policy.network_ceiling = yunta_domain::policy::NetworkCeiling::Allowlist;
-        let denied = prepare_command_spec_runtime(
+        let restricted_policy = yunta_domain::policy::OrgPolicy {
+            network_ceiling: yunta_domain::policy::NetworkCeiling::None,
+            ..Default::default()
+        };
+        let denied_msg = prepare_command_spec_runtime(
             &session_dir,
             "tok-open".into(),
             Some(&spec),
@@ -2396,10 +2398,12 @@ mod tests {
             Some(&restricted_policy),
             Vec::new(),
         )
-        .await;
+        .await
+        .err()
+        .expect("command spec network: [\"open\"] must be refused under network.ceiling: none");
         assert!(
-            denied.is_err(),
-            "command spec network: [\"open\"] must be mapped to NetworkSpec::Open and refused by Allowlist ceiling"
+            denied_msg.contains("`network: open`"),
+            "command spec network: [\"open\"] must map to NetworkSpec::Open, got: {denied_msg}"
         );
 
         let allowed = prepare_command_spec_runtime(

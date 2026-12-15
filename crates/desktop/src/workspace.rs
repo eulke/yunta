@@ -2104,9 +2104,9 @@ impl DesktopStore {
             SubscriptionEvent::RunDeleted { run_id, .. } => {
                 self.runs.retain(|r| r.id != run_id);
                 self.open_decisions.remove(&run_id);
-                self.loaded_decisions.retain(|(rid, _), _| rid != &run_id);
+                self.loaded_decisions.retain(|_, dec| dec.run != run_id);
                 self.voice_streams.remove(&run_id);
-                self.file_trees.remove(&run_id);
+                self.file_trees.remove(run_id.as_str());
                 if self.context_menu_run.as_ref() == Some(&run_id) {
                     self.context_menu_run = None;
                 }

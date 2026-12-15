@@ -281,6 +281,8 @@ pub enum LocalProjectContext {
     Unregistered(PathBuf),
 }
 
+type WorkflowDraftLocks = Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
@@ -307,7 +309,7 @@ pub struct Dispatcher {
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<SecretRedactorCache>>,
     config_write_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-    workflow_draft_locks: Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    workflow_draft_locks: WorkflowDraftLocks,
     merge_queue_rr_cursor: AtomicUsize,
     is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
@@ -5471,16 +5473,16 @@ impl Dispatcher {
         };
         let rev = format!("draft-pr#{}:{short_sha}", pr.number);
         let expected_db_rev = existing_draft.as_ref().map(|d| d.revision.as_str());
+        let draft_row = yunta_store::server_state::PersistedWorkflowDraftPr {
+            project_id: project_id.to_string(),
+            workflow_name: workflow_name.to_string(),
+            branch_name: branch,
+            pr_number: pr.number,
+            revision: rev.clone(),
+            updated_at_ms: now_epoch_ms(),
+        };
         let saved = store
-            .cas_upsert_workflow_draft_pr(
-                project_id,
-                workflow_name,
-                expected_db_rev,
-                &branch,
-                pr.number,
-                &rev,
-                now_epoch_ms(),
-            )
+            .cas_upsert_workflow_draft_pr(&draft_row, expected_db_rev)
             .map_err(store_err)?;
         if !saved {
             let found = store

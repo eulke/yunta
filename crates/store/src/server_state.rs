@@ -1569,13 +1569,8 @@ impl SqliteStore {
     /// matches the current stored `revision`) a persisted workflow draft PR record.
     pub fn cas_upsert_workflow_draft_pr(
         &self,
-        project_id: &str,
-        workflow_name: &str,
+        draft: &PersistedWorkflowDraftPr,
         expected_revision: Option<&str>,
-        branch_name: &str,
-        pr_number: u64,
-        new_revision: &str,
-        updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1583,9 +1578,9 @@ impl SqliteStore {
             .prepare_cached(
                 "SELECT revision FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
             )?
-            .query_row(params![project_id, workflow_name], |r| r.get(0))
+            .query_row(params![&draft.project_id, &draft.workflow_name], |r| r.get(0))
             .optional()?;
-        let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
+        let pr_i = i64::try_from(draft.pr_number).unwrap_or(i64::MAX);
         match (expected_revision, existing_rev.as_deref()) {
             (None, None) => {
                 tx.prepare_cached(
@@ -1594,12 +1589,12 @@ impl SqliteStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?
                 .execute(params![
-                    project_id,
-                    workflow_name,
-                    branch_name,
+                    &draft.project_id,
+                    &draft.workflow_name,
+                    &draft.branch_name,
                     pr_i,
-                    new_revision,
-                    updated_at_ms,
+                    &draft.revision,
+                    draft.updated_at_ms,
                 ])?;
             }
             (Some(exp), Some(cur)) if exp == cur => {
@@ -1609,12 +1604,12 @@ impl SqliteStore {
                      WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?7",
                 )?
                 .execute(params![
-                    project_id,
-                    workflow_name,
-                    branch_name,
+                    &draft.project_id,
+                    &draft.workflow_name,
+                    &draft.branch_name,
                     pr_i,
-                    new_revision,
-                    updated_at_ms,
+                    &draft.revision,
+                    draft.updated_at_ms,
                     exp,
                 ])?;
             }

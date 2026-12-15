@@ -1726,7 +1726,7 @@
         {
           "properties": {
             "allowed_approvers": {
-              "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means legacy event that must recover approver rules from the workflow).",
+              "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means an earlier event that must recover approver rules from the workflow).",
               "items": {
                 "type": "string"
               },

@@ -1184,26 +1184,10 @@ impl ControlStore {
     #[allow(clippy::too_many_arguments)]
     pub fn cas_upsert_workflow_draft_pr(
         &self,
-        project_id: &str,
-        workflow_name: &str,
+        draft: &crate::server_state::PersistedWorkflowDraftPr,
         expected_revision: Option<&str>,
-        branch_name: &str,
-        pr_number: u64,
-        new_revision: &str,
-        updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
-        dispatch_store!(
-            self,
-            cas_upsert_workflow_draft_pr(
-                project_id,
-                workflow_name,
-                expected_revision,
-                branch_name,
-                pr_number,
-                new_revision,
-                updated_at_ms
-            )
-        )
+        dispatch_store!(self, cas_upsert_workflow_draft_pr(draft, expected_revision))
     }
 
     pub fn delete_workflow_draft_pr(
