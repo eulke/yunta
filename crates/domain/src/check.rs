@@ -1468,7 +1468,7 @@ fn check_routes(
                     id,
                     target,
                     *span,
-                    true,
+                    None,
                     workflow,
                     checked,
                     &ancestors,
@@ -1487,7 +1487,7 @@ fn check_routes(
                         id,
                         target,
                         *span,
-                        false,
+                        Some(opt),
                         workflow,
                         checked,
                         &ancestors,
@@ -1510,11 +1510,13 @@ fn check_routes(
         let standby_ancestors = checked.ancestors(&standby_id);
         let mut standby_reqs = required_read_nodes(standby_node);
         standby_reqs.extend(predicate_producers(standby_node));
-        for sender_id in &senders {
-            routes
-                .entry(sender_id.clone())
-                .or_default()
-                .insert(standby_id.clone());
+        for (sender_id, reachable) in &senders {
+            if *reachable {
+                routes
+                    .entry(sender_id.clone())
+                    .or_default()
+                    .insert(standby_id.clone());
+            }
             if standby_ancestors.contains(sender_id) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::StandbyReady,
@@ -1554,12 +1556,12 @@ fn validate_route_target(
     sender: &NodeId,
     target: &NodeId,
     span: SourceSpan,
-    is_failure_route: bool,
+    option: Option<&crate::workflow::GateOption>,
     workflow: &Workflow,
     checked: &CheckedWorkflow,
     sender_ancestors: &BTreeSet<NodeId>,
     gate_combos: &[GateAssignment],
-    standby_senders: &mut BTreeMap<NodeId, BTreeSet<NodeId>>,
+    standby_senders: &mut BTreeMap<NodeId, Vec<(NodeId, bool)>>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let Some(target_node) = workflow.nodes.get(target) else {
@@ -1585,10 +1587,18 @@ fn validate_route_target(
     }
 
     if target_node.common.standby {
+        // Validate even disabled options structurally. Only a statically
+        // impossible choice can be omitted from the authorization walk.
+        let reachable = option.is_none_or(|opt| {
+            opt.max != Some(0)
+                && opt.requires.as_ref().is_none_or(|(_, expr, _)| {
+                    known_gate_condition(expr, &MapValueEnv::default()) != Some(false)
+                })
+        });
         standby_senders
             .entry(target.clone())
             .or_default()
-            .insert(sender.clone());
+            .push((sender.clone(), reachable));
         return;
     }
 
@@ -1641,7 +1651,7 @@ fn validate_route_target(
         }
     }
     if sender_walks > 0 {
-        if is_failure_route && target_present_walks < sender_walks {
+        if option.is_none() && target_present_walks < sender_walks {
             diags.push(CheckDiagnostic {
                 rule: CheckRule::RouteTargetValid,
                 span,
@@ -1651,7 +1661,7 @@ fn validate_route_target(
                 ),
                 fix: "route to a node present on every walk of the sender, or to a `standby: true` repair node".to_string(),
             });
-        } else if !is_failure_route && target_present_walks == 0 {
+        } else if option.is_some() && target_present_walks == 0 {
             diags.push(CheckDiagnostic {
                 rule: CheckRule::RouteTargetValid,
                 span,
@@ -2614,7 +2624,13 @@ nodes:
             )
             .replacen("to: repair", "to: confirm", 1);
         accept(&routed_gate);
-        reject(&routed_gate.replace("    ask: always\n", ""));
+        let automatic_gate = routed_gate.replace("    ask: always\n", "");
+        reject(&automatic_gate);
+        accept(&automatic_gate.replace("label: Fix,", "label: Fix, requires: 'false',"));
+        reject(&automatic_gate.replace(
+            "label: Fix,",
+            "label: Fix, requires: 'open(\"major\") == 0',",
+        ));
     }
 
     #[test]

@@ -1659,7 +1659,7 @@ fn collect_command_read_bindings(
 fn contains_proxy_credential(value: &serde_json::Value, credentials: &[String]) -> bool {
     let sensitive = |text: &str| credentials.iter().any(|secret| text.contains(secret));
     match value {
-        serde_json::Value::String(s) => sensitive(s),
+        serde_json::Value::String(text) => sensitive(text),
         serde_json::Value::Array(items) => items
             .iter()
             .any(|item| contains_proxy_credential(item, credentials)),
