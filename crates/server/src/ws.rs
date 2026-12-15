@@ -5,8 +5,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
@@ -20,21 +21,48 @@ use crate::maintenance::DaemonService;
 /// Maximum accepted WebSocket payload length per message (4 MiB).
 pub const MAX_WS_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
+/// RFC 6455 close code indicating session policy/authentication revocation (`1008 Policy Violation`).
+const WS_CLOSE_POLICY_VIOLATION: u16 = 1008;
+
+/// Minimum interval (in milliseconds) between background WebSocket session liveness checks (`1 s`).
+const MIN_WS_SESSION_CHECK_MS: i64 = 1_000;
+
+/// Maximum interval (in milliseconds) between background WebSocket session liveness checks (`30 s`).
+const MAX_WS_SESSION_CHECK_MS: i64 = 30_000;
+
+/// Fraction divisor (`1/2` of idle timeout) used to schedule periodic session keepalive ticks.
+const WS_SESSION_CHECK_DIVISOR: i64 = 2;
+
 /// Runs an authenticated bidirectional JSON-RPC 2.0 + live push WebSocket session
-/// until client close or daemon shutdown.
+/// until client close, session revocation/expiry, or daemon shutdown.
 pub async fn serve_axum_ws(
     socket: WebSocket,
     service: Arc<DaemonService>,
     auth: AuthContext,
-    _session_guard: Option<WebSocketSessionGuard>,
+    session_guard: Option<WebSocketSessionGuard>,
 ) {
     // Active client accounting is already tracked for the entire connection by `TrackingAcceptor`.
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut conn_shutdown = service.subscribe_shutdown();
     let mut notif_rx = service.subscribe_notifications();
     let mut voice_rx = service.subscribe_voice();
+    let mut revoked_rx = service.web_sessions().subscribe_revocations();
+    let check_ms = (service.web_sessions().idle_timeout_ms() / WS_SESSION_CHECK_DIVISOR)
+        .clamp(MIN_WS_SESSION_CHECK_MS, MAX_WS_SESSION_CHECK_MS);
+    let mut session_check = tokio::time::interval(Duration::from_millis(
+        u64::try_from(check_ms).unwrap_or(1_000),
+    ));
+    session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    session_check.tick().await;
     let mut subscribed: HashSet<String> = HashSet::new();
     let mut surface = Surface::Web;
+
+    let close_policy = |reason: &'static str| {
+        Message::Close(Some(CloseFrame {
+            code: WS_CLOSE_POLICY_VIOLATION,
+            reason: reason.into(),
+        }))
+    };
 
     loop {
         if service.is_shutting_down() {
@@ -48,6 +76,40 @@ pub async fn serve_axum_ws(
                 // best-effort: notify client cleanly on daemon shutdown.
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
+            }
+            revoked = revoked_rx.recv(), if session_guard.is_some() => {
+                let Some(ref guard) = session_guard else {
+                    continue;
+                };
+                let should_close = match revoked {
+                    Ok(hash) => hash == guard.session_hash(),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let now_ms = jiff::Timestamp::now().as_millisecond();
+                        !matches!(
+                            service.web_sessions().validate_and_touch_hash(guard.session_hash(), now_ms),
+                            Ok(true)
+                        )
+                    }
+                    Err(broadcast::error::RecvError::Closed) => true,
+                };
+                if should_close {
+                    // best-effort: notify client that its web session was revoked.
+                    let _ = ws_tx.send(close_policy("session revoked")).await;
+                    break;
+                }
+            }
+            _ = session_check.tick(), if session_guard.is_some() => {
+                if let Some(ref guard) = session_guard {
+                    let now_ms = jiff::Timestamp::now().as_millisecond();
+                    if !matches!(
+                        service.web_sessions().validate_and_touch_hash(guard.session_hash(), now_ms),
+                        Ok(true)
+                    ) {
+                        // best-effort: close WebSocket when durable web session expired or was revoked.
+                        let _ = ws_tx.send(close_policy("session expired or revoked")).await;
+                        break;
+                    }
+                }
             }
             incoming = ws_rx.next() => {
                 let Some(frame_res) = incoming else {
@@ -74,6 +136,19 @@ pub async fn serve_axum_ws(
                     }
                     Message::Pong(_) => {}
                     Message::Text(text) => {
+                        if let Some(ref guard) = session_guard {
+                            let now_ms = jiff::Timestamp::now().as_millisecond();
+                            if !matches!(
+                                service
+                                    .web_sessions()
+                                    .validate_and_touch_hash(guard.session_hash(), now_ms),
+                                Ok(true)
+                            ) {
+                                // best-effort: refuse RPC and close WebSocket after session revocation or expiry.
+                                let _ = ws_tx.send(close_policy("session expired or revoked")).await;
+                                break;
+                            }
+                        }
                         let trimmed = text.as_str().trim();
                         if trimmed.is_empty() {
                             continue;

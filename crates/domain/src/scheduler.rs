@@ -239,6 +239,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                             };
                             if eligible {
                                 let auto_by_fit = !state.has_changes()
+                                    && !plan.ignore_given_gates
                                     && g.approvers.is_empty()
                                     && g.ask != Some(crate::config::AskPolicy::Always)
                                     && plan.workflow.defaults.ask
@@ -1027,9 +1028,23 @@ fn is_recommender_skipped(
             _ => None,
         })
         .collect();
-    // Supplying a gate choice replaces advice, but cannot supply a required document.
+    // Supplying a gate choice replaces advice, but cannot supply a required document
+    // or bypass active policy / `ask: always` / explicit approver confirmation.
+    if plan.ignore_given_gates {
+        return false;
+    }
     !gates.is_empty()
         && gates.iter().all(|gid| {
+            let Some(NodeKind::Gate(g)) = plan.workflow.nodes.get(*gid).map(|n| &n.kind) else {
+                return false;
+            };
+            if !g.approvers.is_empty()
+                || g.ask == Some(crate::config::AskPolicy::Always)
+                || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
+                || state.config.default_ask == crate::config::AskPolicy::Always
+            {
+                return false;
+            }
             GateId::parse(gid.as_str())
                 .ok()
                 .is_some_and(|g| state.given_gates.contains_key(&g))
@@ -1206,19 +1221,23 @@ fn step_for_node(
             let settles_findings = g.shows.iter().any(|r| r.kind == ReadKind::Findings)
                 && !state.open_findings.is_empty();
 
-            let candidate = GateId::parse(nid.as_str())
-                .ok()
-                .and_then(|gid| state.given_gates.get(&gid))
-                .map(|given| (given.clone(), DecisionResolutionHow::Start))
-                .or_else(|| {
-                    g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
-                        if !is_up_to_date(rec_nid, state, plan, active_walk) {
-                            return None;
-                        }
-                        extract_recommended_option(state, rec_nid, nid.as_str())
-                            .map(|opt| (opt, DecisionResolutionHow::Recommendation))
-                    })
-                });
+            let candidate = if plan.ignore_given_gates {
+                None
+            } else {
+                GateId::parse(nid.as_str())
+                    .ok()
+                    .and_then(|gid| state.given_gates.get(&gid))
+                    .map(|given| (given.clone(), DecisionResolutionHow::Start))
+            }
+            .or_else(|| {
+                g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
+                    if !is_up_to_date(rec_nid, state, plan, active_walk) {
+                        return None;
+                    }
+                    extract_recommended_option(state, rec_nid, nid.as_str())
+                        .map(|opt| (opt, DecisionResolutionHow::Recommendation))
+                })
+            });
 
             let mut auto_answer = None;
             let mut discarded_auto = None;

@@ -1331,9 +1331,26 @@ async fn handle_auth_logout(
         return resp;
     }
     if let Some(c) = jar.get(WEB_SESSION_COOKIE_NAME) {
-        if let Some(session_hash) = state.service.web_sessions().revoke_session_id(c.value()) {
-            if let Some(disp) = state.service.ready_dispatcher() {
-                disp.notify_web_session_revoked(session_hash);
+        match state.service.web_sessions().revoke_session_id(c.value()) {
+            Ok(Some(session_hash)) => {
+                if let Some(disp) = state.service.ready_dispatcher() {
+                    disp.notify_web_session_revoked(session_hash);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": err.fix,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
             }
         }
     }

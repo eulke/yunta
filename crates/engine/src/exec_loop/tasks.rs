@@ -215,7 +215,14 @@ pub async fn execute_run_tasks(
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
                     run_starter_actor_kind: super::session::run_starter_actor_kind(events),
                     node_timeout,
-                    node_ask: checked.workflow.defaults.ask,
+                    node_ask: if checked.workflow.defaults.ask
+                        == Some(yunta_domain::config::AskPolicy::Always)
+                        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+                    {
+                        Some(yunta_domain::config::AskPolicy::Always)
+                    } else {
+                        checked.workflow.defaults.ask
+                    },
                     node_attributes: BTreeMap::new(),
                     allows_protected_proposal: Vec::new(),
                 },
@@ -1095,7 +1102,14 @@ async fn run_single_plan_task(
             knowledge_rag: tasks_node.knowledge_rag.clone(),
             run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
             node_timeout,
-            node_ask: checked.workflow.defaults.ask,
+            node_ask: if checked.workflow.defaults.ask
+                == Some(yunta_domain::config::AskPolicy::Always)
+                || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+            {
+                Some(yunta_domain::config::AskPolicy::Always)
+            } else {
+                checked.workflow.defaults.ask
+            },
             node_attributes: BTreeMap::new(),
             allows_protected_proposal: Vec::new(),
         },

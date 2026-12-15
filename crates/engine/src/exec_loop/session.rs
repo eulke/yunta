@@ -182,7 +182,14 @@ pub async fn execute_run_agent(
         .common
         .timeout
         .map(|d| Duration::from_secs(d.0.max(1)));
-    let node_ask = agent_node.ask.or(checked.workflow.defaults.ask);
+    let node_ask = if agent_node.ask == Some(yunta_domain::config::AskPolicy::Always)
+        || checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
+        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+    {
+        Some(yunta_domain::config::AskPolicy::Always)
+    } else {
+        agent_node.ask.or(checked.workflow.defaults.ask)
+    };
     let node_attributes: BTreeMap<String, Vec<String>> = agent_node
         .attributes
         .iter()

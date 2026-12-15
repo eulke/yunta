@@ -35,6 +35,56 @@ pub fn enqueue_item(
         .clone()
         .unwrap_or_else(|| "default".to_string());
     let item_id = format!("mq-{}-pr{}", project_id, params.pr_number);
+    let mut inherited_requires_reapproval = false;
+    if let Some(existing) = store.get_merge_queue_item(&item_id).map_err(store_err)? {
+        match existing.state {
+            MergeQueueItemState::Queued
+            | MergeQueueItemState::Syncing
+            | MergeQueueItemState::Rejudging
+            | MergeQueueItemState::Repairing
+            | MergeQueueItemState::AwaitingReapproval
+            | MergeQueueItemState::ReadyToMerge
+            | MergeQueueItemState::Paused => {
+                if existing.pr_head_sha == params.pr_head_sha
+                    && existing.run_id == params.run_id.as_str()
+                    && existing.branch_name == params.branch_name
+                    && existing.target_branch == params.target_branch
+                {
+                    return Ok(existing);
+                }
+                return Err(ProtocolError::conflict(
+                    "merge_queue_item_active",
+                    serde_json::json!({
+                        "item_id": existing.item_id,
+                        "state": existing.state,
+                        "pr_head_sha": existing.pr_head_sha,
+                    }),
+                    format!(
+                        "PR #{} already has an active merge queue item `{}` in state `{}`; evict or complete it before re-enqueueing",
+                        params.pr_number,
+                        existing.item_id,
+                        existing.state.as_str()
+                    ),
+                ));
+            }
+            MergeQueueItemState::Evicted => {
+                // Preserve outstanding mandatory reapproval for the same repaired SHA so
+                // evict + re-enqueue cannot bypass human sign-off.
+                if existing.requires_human_reapproval
+                    && existing.pr_head_sha == params.pr_head_sha
+                    && existing.human_approved_sha.as_deref() != Some(params.pr_head_sha.as_str())
+                {
+                    inherited_requires_reapproval = true;
+                }
+            }
+            MergeQueueItemState::Merged => {}
+        }
+    }
+    let initial_state = if inherited_requires_reapproval {
+        MergeQueueItemState::AwaitingReapproval
+    } else {
+        MergeQueueItemState::Queued
+    };
     let item = MergeQueueItem {
         item_id: item_id.clone(),
         project_id: project_id.clone(),
@@ -45,9 +95,9 @@ pub fn enqueue_item(
         pr_head_sha: params.pr_head_sha.clone(),
         parent_receipt,
         rejudgment_receipt: None,
-        state: MergeQueueItemState::Queued,
+        state: initial_state,
         repair_count: 0,
-        requires_human_reapproval: false,
+        requires_human_reapproval: inherited_requires_reapproval,
         human_approved_sha: None,
         merge_sha: None,
         eviction_reason: None,
@@ -271,11 +321,11 @@ pub fn record_merge_repair_opts(
     let _ = forge.update_pull_request(item.pr_number, None, None, Some(repaired_head_sha));
     if !spec.modified_code_files.is_empty() {
         item.requires_human_reapproval = true;
-        item.state = if item.human_approved_sha.as_deref() == Some(repaired_head_sha) {
-            MergeQueueItemState::Queued
-        } else {
-            MergeQueueItemState::AwaitingReapproval
-        };
+    }
+    if item.requires_human_reapproval
+        && item.human_approved_sha.as_deref() != Some(repaired_head_sha)
+    {
+        item.state = MergeQueueItemState::AwaitingReapproval;
     } else {
         item.state = MergeQueueItemState::Queued;
     }
@@ -370,7 +420,7 @@ pub fn reconcile_next_item<B: BlobStore>(
     };
 
     // 2-5. Persist receipt, publish `yunta/verified`, and merge or transition to `Repairing`.
-    let updated = finalize_rejudged_item(
+    let updated = finalize_rejudged_item_fenced(
         store,
         blobs,
         forge,
@@ -379,8 +429,9 @@ pub fn reconcile_next_item<B: BlobStore>(
         &synced_sha,
         rejudgment_passed,
         now,
+        || Ok(true),
     )?;
-    Ok(Some(updated))
+    Ok(updated)
 }
 
 /// Finds the next `Queued` merge queue item and enforces mandatory human re-approval
@@ -480,9 +531,12 @@ pub(crate) fn sync_queued_item(
 
 /// Persists a content-addressed [`RejudgmentReceipt`], publishes `yunta/verified`,
 /// and either merges via `pr_api_strict` (publishing `PublicEvent::MergeQueueMerged`),
-/// transitions to `ReadyToMerge`, or transitions to `Repairing` on failure.
+/// transitions to `ReadyToMerge`, or transitions to `Repairing` on failure, verifying
+/// `fence` and the persisted item revision before every external forge mutation.
+///
+/// Returns `Ok(None)` when lock ownership is lost or another holder mutated the queue item.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_rejudged_item<B: BlobStore>(
+pub(crate) fn finalize_rejudged_item_fenced<B, F>(
     store: &ControlStore,
     blobs: &B,
     forge: &dyn ForgePort,
@@ -491,7 +545,31 @@ pub(crate) fn finalize_rejudged_item<B: BlobStore>(
     synced_sha: &str,
     rejudgment_passed: bool,
     now: Timestamp,
-) -> Result<MergeQueueItem, ProtocolError> {
+    fence: F,
+) -> Result<Option<MergeQueueItem>, ProtocolError>
+where
+    B: BlobStore,
+    F: Fn() -> Result<bool, ProtocolError>,
+{
+    let expected_updated_at_ms = item.updated_at_ms;
+    let still_owned_and_current = || -> Result<bool, ProtocolError> {
+        if !fence()? {
+            return Ok(false);
+        }
+        let Some(current) = store
+            .get_merge_queue_item(&item.item_id)
+            .map_err(store_err)?
+        else {
+            return Ok(false);
+        };
+        Ok(current.updated_at_ms == expected_updated_at_ms
+            && current.state == MergeQueueItemState::Queued)
+    };
+
+    if !still_owned_and_current()? {
+        return Ok(None);
+    }
+
     // Store signed/content-addressed RejudgmentReceipt in BlobStore + MergeQueue GC root.
     let receipt = RejudgmentReceipt {
         parent_receipt: item.parent_receipt.clone(),
@@ -523,6 +601,11 @@ pub(crate) fn finalize_rejudged_item<B: BlobStore>(
         )
         .map_err(store_err)?;
 
+    // Fence external commit check publication against expired lock ownership or concurrent item mutation.
+    if !still_owned_and_current()? {
+        return Ok(None);
+    }
+
     // Publish `yunta/verified` status check bound to this RejudgmentReceipt on `pr_head_sha`.
     // best-effort: publish check status to forge.
     let _ = forge.publish_commit_check(
@@ -541,15 +624,22 @@ pub(crate) fn finalize_rejudged_item<B: BlobStore>(
         },
     );
 
+    if !still_owned_and_current()? {
+        return Ok(None);
+    }
+
     if !rejudgment_passed {
         item.state = MergeQueueItemState::Repairing;
         item.updated_at_ms = now.as_millis();
         store.upsert_merge_queue_item(&item).map_err(store_err)?;
-        return Ok(item);
+        return Ok(Some(item));
     }
 
     match config.mode {
         MergeQueueMode::PrApiStrict => {
+            if !still_owned_and_current()? {
+                return Ok(None);
+            }
             let merge_sha = forge
                 .merge_pull_request_strict(item.pr_number, synced_sha)
                 .map_err(|e| {
@@ -599,7 +689,7 @@ pub(crate) fn finalize_rejudged_item<B: BlobStore>(
         }
     }
 
-    Ok(item)
+    Ok(Some(item))
 }
 
 /// Verifies a merge queue item and its persisted [`RejudgmentReceipt`] (`yunta verify --queue-item <id>`).

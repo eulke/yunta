@@ -209,30 +209,60 @@ impl ScheduleStore {
         name: &str,
         fire_at_ms: i64,
     ) -> Result<Option<ScheduleEntry>, ProtocolError> {
-        let rows = self
+        self.claim_slot_scoped(name, fire_at_ms, None)
+    }
+
+    /// Atomically verifies schedule ownership against `allowed_project` (when `Some`) and claims
+    /// `(name, fire_at_ms)` inside a single store transaction, treating the persisted `project_id`
+    /// column as authoritative and rejecting mismatched serialized metadata.
+    pub fn claim_slot_scoped(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+    ) -> Result<Option<ScheduleEntry>, ProtocolError> {
+        let (project_id, raw_json) = match self
             .store
-            .list_schedules_with_project()
-            .map_err(store_err)?;
-        let Some((_, project_id, raw_json)) = rows.into_iter().find(|(k, _, _)| k == name) else {
-            return Err(ProtocolError::not_found("schedule", name));
+            .claim_schedule_slot_scoped(name, fire_at_ms, allowed_project)
+            .map_err(store_err)?
+        {
+            yunta_store::server_state::ClaimScheduleSlotResult::NotFound => {
+                return Err(ProtocolError::not_found("schedule", name));
+            }
+            yunta_store::server_state::ClaimScheduleSlotResult::ForbiddenOwner(owner) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!("schedule `{name}` belongs to project `{owner}`"),
+                ));
+            }
+            yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed => {
+                return Ok(None);
+            }
+            yunta_store::server_state::ClaimScheduleSlotResult::Claimed {
+                project_id,
+                spec_json,
+            } => (project_id, spec_json),
         };
         let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        let owner_project = entry
+        if let Some(meta_proj) = entry
             .project
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(project_id.as_str())
-            .to_string();
-        entry.project = Some(owner_project.clone());
-        let newly_claimed = self
-            .store
-            .claim_schedule_slot(name, fire_at_ms)
-            .map_err(store_err)?;
-        if !newly_claimed {
-            return Ok(None);
+        {
+            if meta_proj != project_id {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "schedule `{name}` metadata project `{meta_proj}` disagrees with owning project `{project_id}`"
+                    ),
+                ));
+            }
         }
+        entry.project = Some(project_id.clone());
         entry.last_fired_ms = Some(
             entry
                 .last_fired_ms
@@ -240,11 +270,11 @@ impl ScheduleStore {
         );
         let spec_json = serde_json::to_string(&entry)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        // best-effort: only persist last_fired_ms if schedule still belongs to the same project.
+        // best-effort: persist last_fired_ms only if schedule still belongs to the same project.
         let _ = self.store.upsert_schedule_scoped(
             &entry.name,
-            &owner_project,
-            Some(&owner_project),
+            &project_id,
+            Some(&project_id),
             &spec_json,
         );
         Ok(Some(entry))

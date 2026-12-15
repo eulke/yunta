@@ -897,7 +897,9 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 ))
             }
             ScopeRequestMode::Rules => {
-                if self.rt.node_ask == Some(AskPolicy::Always) {
+                if self.rt.node_ask == Some(AskPolicy::Always)
+                    || self.rt.config.default_ask == AskPolicy::Always
+                {
                     return self.open_scope_decision();
                 }
                 let max_files =
@@ -1612,5 +1614,96 @@ mod tests {
             )
             .expect_err("invalid choice assumes must fail");
         assert_eq!(bad_assumes_err.rule, RuleId::Shape);
+    }
+
+    #[test]
+    fn request_scope_under_rules_mode_opens_decision_when_config_default_ask_is_always() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blobs = Arc::new(LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
+        let mut cfg = Config {
+            default_ask: AskPolicy::Always,
+            ..Config::default()
+        };
+        cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+        cfg.permissions.scope_requests_allow = vec!["src/**".to_string()];
+        cfg.permissions.scope_requests_max_files = 5;
+
+        let emitted = Arc::new(Mutex::new(Vec::<EventBody>::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let rt = SessionToolRuntime {
+            session_id: SessionId::example(),
+            node: NodePath::parse("work").unwrap(),
+            visit: 1,
+            tree: tmp.path().to_path_buf(),
+            config: cfg,
+            max_object_bytes: 1024 * 1024,
+            declared_outputs: BTreeMap::new(),
+            plan_self: false,
+            current_task: None,
+            accepted_plan: None,
+            accepted_spec: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: None,
+            has_tasks_exec_node: false,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(move |body| {
+                emitted_cb.lock().unwrap().push(body);
+                Ok(())
+            }),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|_, _, _| {
+                Ok(CommandEvalOutcome {
+                    passed: true,
+                    exit_code: Some(0),
+                    distilled: String::new(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| {
+                panic!("expand_scope must not auto-grant under ask: always")
+            }),
+            state: Arc::new(Mutex::new(SessionToolState::default())),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+        let res = handler
+            .handle(
+                RunTool::RequestScope,
+                json!({ "paths": ["src/main.rs"], "reason": "need extra file" }),
+            )
+            .expect("request_scope should open human decision cleanly");
+        assert!(
+            res.get("waiting").and_then(|v| v.as_str()).is_some(),
+            "request_scope under ask: always must park waiting on a human decision: {res:?}"
+        );
+        let events = emitted.lock().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EventBody::DecisionOpened {
+                    decision_kind: DecisionKind::Scope,
+                    ..
+                }
+            )),
+            "defaults.ask=always must force a human Scope decision even under scope_requests.mode=rules"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EventBody::ScopeDecided { granted: true, .. })),
+            "must never auto-grant ScopeDecided under defaults.ask=always"
+        );
     }
 }

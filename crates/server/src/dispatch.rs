@@ -2159,6 +2159,19 @@ impl Dispatcher {
                 }
                 if let Some(WorkflowPlace::OtherProject { ref project }) = p.place {
                     require_project_access(auth, project, "read workflows in project")?;
+                    if auth.remote {
+                        if let Ok(other_eng) = self.engine_for_project(project) {
+                            if let Some(mut draft_view) = self
+                                .try_load_remote_workflow_draft_view(&other_eng, project, &p.name)
+                                .await?
+                            {
+                                draft_view.place = WorkflowPlace::OtherProject {
+                                    project: project.clone(),
+                                };
+                                return to_val(draft_view);
+                            }
+                        }
+                    }
                     let other_store = self.workflow_store_for_project(project)?;
                     let (mut view, _) = other_store.get(&p.name, Some(WorkflowPlace::Project))?;
                     view.place = WorkflowPlace::OtherProject {
@@ -2166,11 +2179,23 @@ impl Dispatcher {
                     };
                     return to_val(view);
                 }
-                let (_, target_engine) = if p.place == Some(WorkflowPlace::Person) {
+                let (resolved_proj, target_engine) = if p.place == Some(WorkflowPlace::Person) {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
                     self.resolve_request_project_engine(auth, local_ctx, false)?
                 };
+                if auth.remote && matches!(p.place, None | Some(WorkflowPlace::Project)) {
+                    if let Some(draft_view) = self
+                        .try_load_remote_workflow_draft_view(
+                            &target_engine,
+                            &resolved_proj,
+                            &p.name,
+                        )
+                        .await?
+                    {
+                        return to_val(draft_view);
+                    }
+                }
                 let (view, _) =
                     target_engine
                         .workflows()
@@ -3334,32 +3359,82 @@ impl Dispatcher {
                     .audit_with_policy(p.global, active_policy.as_ref())?;
                 if let Some(wf_name) = run_workflow {
                     let installed = target_engine.packs().list(p.global).unwrap_or_default();
+                    let mut canonical_packs: Vec<(String, String, PathBuf, Vec<String>)> =
+                        Vec::with_capacity(installed.len());
+                    for pack in &installed {
+                        let src_path = PathBuf::from(&pack.source);
+                        let canon_src =
+                            tokio::fs::canonicalize(&src_path).await.unwrap_or(src_path);
+                        canonical_packs.push((
+                            pack.name.clone(),
+                            pack.publisher.clone(),
+                            canon_src,
+                            pack.manifest.contents.workflows.clone(),
+                        ));
+                    }
                     let mut owning_packs: BTreeSet<String> = BTreeSet::new();
-                    if let Ok((_, _, wf_path)) =
-                        target_engine
-                            .workflows()
-                            .get_with_path_scoped(&wf_name, None, !auth.remote)
-                    {
-                        for pack in &installed {
-                            if wf_path.starts_with(Path::new(&pack.source)) {
-                                owning_packs.insert(pack.name.clone());
+                    let mut resolved_non_pack_workflow = false;
+                    let wf_lookup = target_engine.workflows().get_with_path_scoped(
+                        &wf_name,
+                        None,
+                        !auth.remote,
+                    );
+                    let wf_lookup_failed = wf_lookup.is_err();
+                    match wf_lookup {
+                        Ok((_, _, wf_path)) => {
+                            let canon_wf =
+                                tokio::fs::canonicalize(&wf_path).await.unwrap_or(wf_path);
+                            for (pack_name, _, canon_src, _) in &canonical_packs {
+                                if canon_wf.starts_with(canon_src) {
+                                    owning_packs.insert(pack_name.clone());
+                                }
+                            }
+                            if owning_packs.is_empty() && !wf_name.contains('/') {
+                                resolved_non_pack_workflow = true;
                             }
                         }
-                    } else if let Some((prefix, _)) = wf_name.split_once('/') {
-                        for pack in &installed {
-                            if pack.name == prefix || pack.publisher == prefix {
-                                owning_packs.insert(pack.name.clone());
+                        Err(_) => {
+                            if let Some((prefix, _)) = wf_name.split_once('/') {
+                                for (pack_name, publisher, _, _) in &canonical_packs {
+                                    if pack_name == prefix || publisher == prefix {
+                                        owning_packs.insert(pack_name.clone());
+                                    }
+                                }
+                            } else {
+                                let expected_rel = format!("workflows/{wf_name}.yaml");
+                                for (pack_name, _, _, workflows) in &canonical_packs {
+                                    if workflows
+                                        .iter()
+                                        .any(|w| w.trim().trim_start_matches("./") == expected_rel)
+                                    {
+                                        owning_packs.insert(pack_name.clone());
+                                    }
+                                }
                             }
-                        }
-                        if owning_packs.is_empty() {
-                            owning_packs.insert(prefix.to_string());
                         }
                     }
-                    findings.retain(|f| {
-                        owning_packs
-                            .iter()
-                            .any(|pack_name| f.starts_with(&format!("{pack_name}: ")))
-                    });
+                    if owning_packs.is_empty() {
+                        if resolved_non_pack_workflow {
+                            findings.clear();
+                        } else {
+                            // Fail closed whenever a run's workflow cannot be resolved to a
+                            // non-pack workflow or an intact installed pack manifest.
+                            findings = vec![format!(
+                                "unresolved pack provenance for run workflow `{wf_name}`: workflow or owning pack is missing or unreadable"
+                            )];
+                        }
+                    } else {
+                        findings.retain(|f| {
+                            owning_packs
+                                .iter()
+                                .any(|pack_name| f.starts_with(&format!("{pack_name}: ")))
+                        });
+                        if wf_lookup_failed && findings.is_empty() {
+                            findings.push(format!(
+                                "unresolved pack provenance for run workflow `{wf_name}`: workflow file is missing or unreadable"
+                            ));
+                        }
+                    }
                 }
                 to_val(AckResult {
                     ok: findings.is_empty(),
@@ -4389,15 +4464,26 @@ impl Dispatcher {
             }
             "schedule.fire" => {
                 let p: ScheduleFireParams = parse_params(params)?;
-                let target_proj = self
-                    .schedules
-                    .get_owner(&p.name)?
-                    .or(p.project)
+                let owner_opt = self.schedules.get_owner(&p.name)?;
+                let target_proj = owner_opt
+                    .clone()
+                    .or(p.project.clone())
                     .unwrap_or_else(|| "default".to_string());
                 require_project_access(auth, &target_proj, "fire schedule for project")?;
+                let allowed_project = auth
+                    .project
+                    .as_deref()
+                    .or(owner_opt.as_deref())
+                    .or(p.project.as_deref());
                 let fire_at_ms = p.fire_at_ms.unwrap_or_else(now_epoch_ms);
                 let res = self
-                    .fire_schedule_slot(&p.name, fire_at_ms, actor, auth.remote)
+                    .fire_schedule_slot_scoped(
+                        &p.name,
+                        fire_at_ms,
+                        actor,
+                        auth.remote,
+                        allowed_project,
+                    )
                     .await?;
                 to_val(res)
             }
@@ -5320,6 +5406,30 @@ impl Dispatcher {
         );
     }
 
+    async fn try_load_remote_workflow_draft_view(
+        &self,
+        target_engine: &yunta_engine::engine::Engine,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<yunta_protocol::views::WorkflowSourceView>, ProtocolError> {
+        let store = self.engine.store_arc();
+        let Some(draft) = store
+            .get_workflow_draft_pr(project_id, workflow_name)
+            .map_err(store_err)?
+        else {
+            return Ok(None);
+        };
+        let forge = target_engine.forge_arc();
+        let git = target_engine.workspace().git().clone();
+        let repo_root = target_engine.project_root().to_path_buf();
+        let wf_name = workflow_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            load_remote_workflow_draft_view_sync(&forge, &git, &repo_root, &wf_name, &draft)
+        })
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
+    }
+
     async fn open_or_update_workflow_draft_pr(
         &self,
         target_engine: &yunta_engine::engine::Engine,
@@ -5328,6 +5438,11 @@ impl Dispatcher {
         source: &str,
         expected: &ExpectedRevision,
     ) -> Result<String, ProtocolError> {
+        /// Durable mutation lease duration (`30 s`) serializing remote workflow draft PR edits
+        /// across Control Plane pods before external forge mutations execute.
+        const WORKFLOW_DRAFT_LOCK_MS: i64 = 30_000;
+
+        let lock_key = (project_id.to_string(), workflow_name.to_string());
         let lock_arc = {
             let mut locks = self.workflow_draft_locks.lock().map_err(|_| {
                 ProtocolError::new(
@@ -5336,15 +5451,52 @@ impl Dispatcher {
                     "workflow draft lock map poisoned",
                 )
             })?;
+            locks.retain(|k, v| k == &lock_key || Arc::strong_count(v) > 1);
             Arc::clone(
                 locks
-                    .entry((project_id.to_string(), workflow_name.to_string()))
+                    .entry(lock_key)
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         };
         let _draft_guard = lock_arc.lock().await;
 
         let store = self.engine.store_arc();
+        let durable_lock_key = format!("workflow-draft:{project_id}:{workflow_name}");
+        let lock_holder = format!("wfd-{}-{}", std::process::id(), now_epoch_ms());
+        let acquired = store
+            .try_acquire_merge_queue_reconcile_lock(
+                &durable_lock_key,
+                &lock_holder,
+                now_epoch_ms(),
+                WORKFLOW_DRAFT_LOCK_MS,
+            )
+            .map_err(store_err)?;
+        if !acquired {
+            return Err(ProtocolError::conflict(
+                "workflow_draft_busy",
+                json!({ "workflow": workflow_name }),
+                "another save is currently updating this workflow draft; retry shortly",
+            ));
+        }
+        struct DurableDraftLockGuard {
+            store: Arc<yunta_store::backend::ControlStore>,
+            key: String,
+            holder: String,
+        }
+        impl Drop for DurableDraftLockGuard {
+            fn drop(&mut self) {
+                // best-effort: release durable workflow draft lock when save completes or errors.
+                let _ = self
+                    .store
+                    .release_merge_queue_reconcile_lock(&self.key, &self.holder);
+            }
+        }
+        let _durable_guard = DurableDraftLockGuard {
+            store: Arc::clone(&store),
+            key: durable_lock_key,
+            holder: lock_holder,
+        };
+
         let mut existing_draft = store
             .get_workflow_draft_pr(project_id, workflow_name)
             .map_err(store_err)?;
@@ -5366,16 +5518,48 @@ impl Dispatcher {
                             | yunta_forge::port::PullRequestState::Merged
                     ) =>
                 {
-                    store
-                        .delete_workflow_draft_pr(project_id, workflow_name)
+                    let retired = store
+                        .delete_workflow_draft_pr_if_revision(
+                            project_id,
+                            workflow_name,
+                            &draft.revision,
+                        )
                         .map_err(store_err)?;
+                    if !retired {
+                        let found = store
+                            .get_workflow_draft_pr(project_id, workflow_name)
+                            .ok()
+                            .flatten()
+                            .map(|d| d.revision);
+                        return Err(ProtocolError::conflict(
+                            "stale_revision",
+                            json!({ "found": found }),
+                            "workflow draft pull request changed concurrently; reload and retry save",
+                        ));
+                    }
                     existing_draft = None;
                 }
                 Ok(_) => {}
                 Err(yunta_forge::port::ForgeError::NotFound { .. }) => {
-                    store
-                        .delete_workflow_draft_pr(project_id, workflow_name)
+                    let retired = store
+                        .delete_workflow_draft_pr_if_revision(
+                            project_id,
+                            workflow_name,
+                            &draft.revision,
+                        )
                         .map_err(store_err)?;
+                    if !retired {
+                        let found = store
+                            .get_workflow_draft_pr(project_id, workflow_name)
+                            .ok()
+                            .flatten()
+                            .map(|d| d.revision);
+                        return Err(ProtocolError::conflict(
+                            "stale_revision",
+                            json!({ "found": found }),
+                            "workflow draft pull request changed concurrently; reload and retry save",
+                        ));
+                    }
                     existing_draft = None;
                 }
                 Err(err) => {
@@ -5426,12 +5610,30 @@ impl Dispatcher {
             || format!("yunta/workflow/{workflow_name}"),
             |d| d.branch_name.clone(),
         );
+        let base_branch = target_engine.resolve_default_base_branch_async(None).await;
+        let commit_spec = WorkflowDraftCommitSpec {
+            git: target_engine.workspace().git().clone(),
+            repo_root: target_engine.project_root().to_path_buf(),
+            remote: target_engine.load_config().forge.remote.clone(),
+            remote_auth: target_engine.remote_git_auth(),
+            workflow_name: workflow_name.to_string(),
+            branch: branch.clone(),
+            base_branch: base_branch.clone(),
+            source: source.to_string(),
+        };
+        let published_commit_sha = tokio::task::spawn_blocking(move || {
+            publish_workflow_draft_branch_commit_sync(&commit_spec)
+        })
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))??;
+
         let title = format!("Update workflow `{workflow_name}`");
         let body = format!(
             "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
         );
-        let head_sha = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
-        let short_sha: String = head_sha.chars().take(12).collect();
+        let content_digest = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
+        let short_sha: String = content_digest.chars().take(12).collect();
+        let head_sha = published_commit_sha.unwrap_or(content_digest);
         let existing_num = existing_draft.as_ref().map(|d| d.pr_number);
 
         let pr = if let Some(num) = existing_num {
@@ -5451,7 +5653,6 @@ impl Dispatcher {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
         } else {
-            let base_branch = target_engine.resolve_default_base_branch_async(None).await;
             let branch_for_pr = branch.clone();
             let head_sha_owned = head_sha.clone();
             let forge_open = Arc::clone(&forge);
@@ -6091,7 +6292,25 @@ impl Dispatcher {
         actor: Actor,
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let Some(entry) = self.schedules.claim_slot(name, fire_at_ms)? else {
+        self.fire_schedule_slot_scoped(name, fire_at_ms, actor, remote, None)
+            .await
+    }
+
+    /// Variant of [`Self::fire_schedule_slot`] enforcing `allowed_project` atomically inside
+    /// the database claim transaction so concurrent schedule ownership changes cannot cross
+    /// tenant boundaries.
+    pub async fn fire_schedule_slot_scoped(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        actor: Actor,
+        remote: bool,
+        allowed_project: Option<&str>,
+    ) -> Result<ScheduleFireResult, ProtocolError> {
+        let Some(entry) = self
+            .schedules
+            .claim_slot_scoped(name, fire_at_ms, allowed_project)?
+        else {
             return Ok(ScheduleFireResult {
                 fired: false,
                 skipped_reason: Some("already_fired".to_string()),
@@ -7935,6 +8154,262 @@ fn canonical_config_lock_key(path: &Path) -> PathBuf {
 fn extract_endpoint_host(endpoint: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(endpoint.trim()).ok()?;
     parsed.host_str().map(str::to_ascii_lowercase)
+}
+
+struct WorkflowDraftCommitSpec {
+    git: yunta_workspace::git::HermeticGit,
+    repo_root: PathBuf,
+    remote: String,
+    remote_auth: yunta_workspace::git::RemoteGitAuth,
+    workflow_name: String,
+    branch: String,
+    base_branch: String,
+    source: String,
+}
+
+fn publish_workflow_draft_branch_commit_sync(
+    spec: &WorkflowDraftCommitSpec,
+) -> Result<Option<String>, ProtocolError> {
+    if !spec.repo_root.join(".git").exists() || spec.git.rev_parse(&spec.repo_root, "HEAD").is_err()
+    {
+        return Ok(None);
+    }
+    let has_remote = spec
+        .git
+        .run(&spec.repo_root, &["remote", "get-url", "--", &spec.remote])
+        .is_ok();
+    let expected_remote_sha = if has_remote {
+        spec.git
+            .ls_remote_branch_sha_with_auth(
+                &spec.repo_root,
+                &spec.remote,
+                &spec.branch,
+                &spec.remote_auth,
+            )
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let start_sha = spec
+        .git
+        .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.branch))
+        .or_else(|_| {
+            spec.git.rev_parse(
+                &spec.repo_root,
+                &format!("refs/remotes/{}/{}", spec.remote, spec.branch),
+            )
+        })
+        .or_else(|_| {
+            spec.git
+                .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.base_branch))
+        })
+        .or_else(|_| {
+            spec.git.rev_parse(
+                &spec.repo_root,
+                &format!("refs/remotes/{}/{}", spec.remote, spec.base_branch),
+            )
+        })
+        .or_else(|_| spec.git.rev_parse(&spec.repo_root, "HEAD"))
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("yunta-wf-draft-")
+        .tempdir()
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    let wt_path = tmp_dir.path().join("wt");
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    spec.git
+        .run(
+            &spec.repo_root,
+            &["worktree", "add", "--detach", &wt_str, &start_sha],
+        )
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+
+    struct DraftWorktreeGuard<'a> {
+        git: &'a yunta_workspace::git::HermeticGit,
+        repo_root: &'a Path,
+        wt_str: String,
+    }
+    impl Drop for DraftWorktreeGuard<'_> {
+        fn drop(&mut self) {
+            // best-effort: clean up temporary detached worktree after committing draft workflow.
+            let _ = self.git.run(
+                self.repo_root,
+                &["worktree", "remove", "--force", &self.wt_str],
+            );
+        }
+    }
+    let _wt_guard = DraftWorktreeGuard {
+        git: &spec.git,
+        repo_root: &spec.repo_root,
+        wt_str,
+    };
+
+    let yunta_dir = wt_path.join(".yunta");
+    if let Ok(meta) = std::fs::symlink_metadata(&yunta_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(ProtocolError::refused(
+                "symlink_escape",
+                "refusing to write workflow draft through symlinked `.yunta` directory",
+            ));
+        }
+    }
+    let workflows_dir = yunta_dir.join("workflows");
+    if let Ok(meta) = std::fs::symlink_metadata(&workflows_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(ProtocolError::refused(
+                "symlink_escape",
+                "refusing to write workflow draft through symlinked `.yunta/workflows` directory",
+            ));
+        }
+    }
+    std::fs::create_dir_all(&workflows_dir)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    let target_file = workflows_dir.join(format!("{}.yaml", spec.workflow_name));
+    if let Ok(meta) = std::fs::symlink_metadata(&target_file) {
+        if meta.file_type().is_symlink() {
+            return Err(ProtocolError::refused(
+                "symlink_escape",
+                "refusing to overwrite symlinked workflow file in draft branch",
+            ));
+        }
+    }
+    std::fs::write(&target_file, spec.source.as_bytes())
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+
+    let rel_path = format!(".yunta/workflows/{}.yaml", spec.workflow_name);
+    spec.git
+        .run(&wt_path, &["add", "--", &rel_path])
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+    let has_staged_changes = spec
+        .git
+        .run(&wt_path, &["diff", "--cached", "--quiet"])
+        .is_err();
+    if has_staged_changes {
+        let msg = format!("Update workflow `{}`", spec.workflow_name);
+        spec.git
+            .run(
+                &wt_path,
+                &[
+                    "-c",
+                    "user.name=Yunta",
+                    "-c",
+                    "user.email=yunta@localhost",
+                    "commit",
+                    "-m",
+                    &msg,
+                ],
+            )
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+    }
+    let commit_sha = spec
+        .git
+        .rev_parse(&wt_path, "HEAD")
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+    spec.git
+        .run(
+            &spec.repo_root,
+            &[
+                "update-ref",
+                &format!("refs/heads/{}", spec.branch),
+                &commit_sha,
+            ],
+        )
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+    if has_remote {
+        spec.git
+            .push_commit_with_auth(
+                &spec.repo_root,
+                &spec.remote,
+                &commit_sha,
+                &spec.branch,
+                expected_remote_sha.as_deref(),
+                &spec.remote_auth,
+            )
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("forge_workflow_push"),
+                    format!(
+                        "failed pushing workflow draft branch `{}`: {e}",
+                        spec.branch
+                    ),
+                )
+            })?;
+    }
+    Ok(Some(commit_sha))
+}
+
+fn extract_workflow_yaml_from_pr_body(body: &str) -> Option<String> {
+    let (_, rest) = body.split_once("```yaml\n")?;
+    let (yaml, _) = rest.rsplit_once("\n```")?;
+    Some(yaml.to_string())
+}
+
+fn load_remote_workflow_draft_view_sync(
+    forge: &Arc<dyn yunta_forge::port::ForgePort>,
+    git: &yunta_workspace::git::HermeticGit,
+    repo_root: &Path,
+    workflow_name: &str,
+    draft: &yunta_store::server_state::PersistedWorkflowDraftPr,
+) -> Result<Option<yunta_protocol::views::WorkflowSourceView>, ProtocolError> {
+    let live_pr = match forge.get_pull_request(draft.pr_number) {
+        Ok(pr)
+            if !matches!(
+                pr.state,
+                yunta_forge::port::PullRequestState::Closed
+                    | yunta_forge::port::PullRequestState::Merged
+            ) =>
+        {
+            pr
+        }
+        Ok(_) | Err(yunta_forge::port::ForgeError::NotFound { .. }) => return Ok(None),
+        Err(err) => {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("forge"),
+                err.to_string(),
+            ));
+        }
+    };
+    let branch_spec = format!(
+        "refs/heads/{}:.yunta/workflows/{}.yaml",
+        draft.branch_name, workflow_name
+    );
+    let source = git
+        .run(repo_root, &["show", &branch_spec])
+        .ok()
+        .map(|out| out.stdout)
+        .or_else(|| extract_workflow_yaml_from_pr_body(&live_pr.body));
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let wf = yunta_domain::workflow::parse_workflow(&source)
+        .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
+    let inputs: Vec<String> = wf.inputs.keys().map(ToString::to_string).collect();
+    let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (nid, node) in &wf.nodes {
+        if let yunta_domain::workflow::NodeKind::Gate(g) = &node.kind {
+            gates.insert(
+                nid.to_string(),
+                g.options.iter().map(|o| o.id.to_string()).collect(),
+            );
+        }
+    }
+    let revision = if draft.revision.is_empty() {
+        format!("draft-pr#{}", draft.pr_number)
+    } else {
+        draft.revision.clone()
+    };
+    Ok(Some(yunta_protocol::views::WorkflowSourceView {
+        name: workflow_name.to_string(),
+        place: WorkflowPlace::Project,
+        source,
+        revision,
+        inputs,
+        gates,
+    }))
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {

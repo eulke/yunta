@@ -2772,6 +2772,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut had_scope_requests_mode_ceiling = false;
     let mut had_scope_requests_allow_ceiling = false;
     let mut had_scope_requests_max_files_ceiling = false;
+    let mut had_org_pricing = false;
 
     for layer in layers {
         let c = &layer.config;
@@ -3080,6 +3081,21 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 }
             }
         }
+        for denied in &c.permissions.org_paths_deny {
+            if !out.permissions.org_paths_deny.contains(denied) {
+                out.permissions.org_paths_deny.push(denied.clone());
+            }
+        }
+        if matches!(
+            layer.scope,
+            Some(ConfigScope::Machine | ConfigScope::Organization)
+        ) {
+            for denied in &c.permissions.paths_deny {
+                if !out.permissions.org_paths_deny.contains(denied) {
+                    out.permissions.org_paths_deny.push(denied.clone());
+                }
+            }
+        }
         out.permissions
             .paths_deny
             .extend(c.permissions.paths_deny.iter().cloned());
@@ -3258,7 +3274,20 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.ingestion_routes
                 .extend(c.ingestion_routes.iter().cloned());
         }
-        if layer.scope != Some(ConfigScope::Project) {
+        let is_trusted_org_layer = matches!(
+            layer.scope,
+            Some(ConfigScope::Machine | ConfigScope::Organization)
+        );
+        if is_trusted_org_layer {
+            if layer.explicit_pricing_weighted_tokens {
+                out.pricing.weighted_tokens_per_cent = c.pricing.weighted_tokens_per_cent;
+                had_org_pricing = true;
+            }
+            if !c.pricing.models.is_empty() {
+                out.pricing.models.extend(c.pricing.models.clone());
+                had_org_pricing = true;
+            }
+        } else if layer.scope != Some(ConfigScope::Project) && !had_org_pricing {
             if layer.explicit_pricing_weighted_tokens {
                 out.pricing.weighted_tokens_per_cent = c.pricing.weighted_tokens_per_cent;
             }
@@ -4068,6 +4097,93 @@ runners:
         assert!(
             is_unsafe_project_read_allow("~/.config/*"),
             "glob wildcard must be rejected in project read.allow"
+        );
+    }
+
+    #[test]
+    fn org_and_machine_paths_deny_stay_non_exemptible_and_pricing_cannot_be_zeroed_by_person() {
+        let machine = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["infra/terraform/**"]
+pricing:
+  weighted_tokens_per_cent: 1000
+  models:
+    claude-opus: 1500
+"#,
+            ConfigScope::Machine,
+        )
+        .unwrap();
+        let org = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["security/keys/**"]
+pricing:
+  models:
+    claude-sonnet: 300
+"#,
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let person = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["personal/notes/**"]
+pricing:
+  weighted_tokens_per_cent: 999999999
+  models:
+    claude-opus-4-7: 0
+    claude-opus: 0
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let project = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["generated/**"]
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap();
+
+        let resolved = resolve_layers(&[machine, org, person, project]);
+        assert!(resolved
+            .permissions
+            .org_paths_deny
+            .contains(&"infra/terraform/**".to_string()));
+        assert!(resolved
+            .permissions
+            .org_paths_deny
+            .contains(&"security/keys/**".to_string()));
+        assert!(
+            !resolved
+                .permissions
+                .org_paths_deny
+                .contains(&"personal/notes/**".to_string()),
+            "person paths.deny must not pollute org_paths_deny"
+        );
+        assert!(
+            !resolved
+                .permissions
+                .org_paths_deny
+                .contains(&"generated/**".to_string()),
+            "project paths.deny remains exemptible"
+        );
+        assert_eq!(resolved.pricing.weighted_tokens_per_cent, Some(1000));
+        assert_eq!(resolved.pricing.models.get("claude-opus"), Some(&1500));
+        assert_eq!(resolved.pricing.models.get("claude-sonnet"), Some(&300));
+        assert!(
+            !resolved.pricing.models.contains_key("claude-opus-4-7"),
+            "person layer must not add zero-cost prefix overrides under org/machine pricing"
         );
     }
 }

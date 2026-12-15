@@ -454,9 +454,11 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                     return;
                 }
                 let resp_body = if saw_key {
-                    b"{\"ok\":true,\"key_injected\":true}" as &[u8]
+                    b"{\"ok\":true,\"key_injected\":true,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+                        as &[u8]
                 } else {
-                    b"{\"ok\":true,\"key_injected\":false}" as &[u8]
+                    b"{\"ok\":true,\"key_injected\":false,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+                        as &[u8]
                 };
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

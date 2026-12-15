@@ -976,7 +976,9 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
     assert_eq!(extended_via_stale_pod.actor_id, "web-maint");
 
     // Multi-pod logout revocation: revoking on `web_store` invalidates `restarted_web_store`'s RAM cache immediately.
-    let _ = web_store.revoke_session_id(&maint_cookie);
+    let _ = web_store
+        .revoke_session_id(&maint_cookie)
+        .expect("revoke_session_id must succeed against live store");
     let revoked_err = restarted_web_store
         .authenticate_session_id_for_listener(
             &maint_cookie,
@@ -1705,6 +1707,67 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
         .expect("workflow draft PR must be persisted in ControlStore");
     assert_eq!(persisted_draft.pr_number, 1);
     assert_eq!(persisted_draft.revision, saved.revision);
+
+    // Remote `workflow.save` must have committed `.yunta/workflows/wf-a.yaml` to the draft branch
+    // and remote `workflow.get` must reload the active draft source and `draft-pr#...` revision.
+    let git = HermeticGit::new(tmp.path().join("wf-draft-git")).unwrap();
+    let draft_branch_sha = git
+        .rev_parse(&repo_a, "refs/heads/yunta/workflow/wf-a")
+        .expect("remote workflow.save must publish a real git commit on draft branch");
+    assert_eq!(
+        forge.get_pull_request(1).unwrap().head_sha,
+        draft_branch_sha,
+        "draft PR head_sha must equal the real git commit on yunta/workflow/wf-a"
+    );
+    let reloaded_draft: WorkflowSourceView = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "workflow.get",
+        json!(WorkflowGetParams {
+            name: "wf-a".into(),
+            place: Some(WorkflowPlace::Project),
+        }),
+    )
+    .await;
+    assert_eq!(
+        reloaded_draft.revision, saved.revision,
+        "remote workflow.get must return the active draft revision so editors can save again without stale_revision"
+    );
+    assert_eq!(reloaded_draft.source, SIMPLE_CMD_WF);
+
+    // Holding the durable per-key mutation lock must reject a concurrent remote `workflow.save`
+    // before mutating the forge.
+    assert!(disp
+        .engine()
+        .store_arc()
+        .try_acquire_merge_queue_reconcile_lock(
+            "workflow-draft:default:wf-a",
+            "peer-pod",
+            jiff::Timestamp::now().as_millisecond(),
+            30_000,
+        )
+        .unwrap());
+    let busy_err = rpc_call(
+        &disp,
+        &unscoped_admin,
+        "workflow.save",
+        json!(WorkflowSaveParams {
+            name: "wf-a".into(),
+            place: WorkflowPlace::Project,
+            source: SIMPLE_CMD_WF.replace("Simple command workflow", "Contended edit"),
+            expected: ExpectedRevision::Revision {
+                sha256: saved.revision.clone(),
+            },
+        }),
+    )
+    .await
+    .expect_err("contended remote workflow.save must fail with workflow_draft_busy");
+    assert_eq!(busy_err.code, ErrorCode::Conflict);
+    assert_eq!(busy_err.rule.as_deref(), Some("workflow_draft_busy"));
+    disp.engine()
+        .store_arc()
+        .release_merge_queue_reconcile_lock("workflow-draft:default:wf-a", "peer-pod")
+        .unwrap();
 
     // Closing PR #1 on the forge must make the next remote `workflow.save` drop the stale row and open PR #2.
     forge
@@ -3195,4 +3258,655 @@ async fn merge_queue_round_robin_prevents_waiting_project_starvation_contract() 
         .await
         .expect("ready proj-b item must not be starved by waiting proj-a item");
     assert_eq!(progressed.item_id, "mq-ready-b");
+}
+
+#[tokio::test]
+async fn websocket_revocation_merge_repair_guards_policy_invalidation_and_pack_provenance_contract()
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    use yunta_domain::config::AskPolicy;
+    use yunta_domain::event::{Event, RunOutcome};
+    use yunta_domain::id::{Digest, GateId, NodePath, Seq};
+    use yunta_protocol::methods::{AckResult, MergeQueueEvictParams, WorkerAppendEventsParams};
+    use yunta_store::traits::EventStore;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let cfg = format!("{BASE_CONFIG}merge_queue:\n  mode: pr_api_strict\n  max_repairs: 2\n");
+    let gate_wf = r#"version: 1
+description: Gate workflow for mid-run policy invalidation
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    message: Approve change?
+    options:
+      - { id: yes, label: Yes }
+      - { id: no, label: No }
+  finish:
+    kind: command
+    after: [approve]
+    when: 'gates.approve == "yes"'
+    script: "true"
+"#;
+    let ask_override_wf = r#"version: 1
+description: Agent node with ask=when_needed under --ask-always
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  confirm:
+    kind: gate
+    message: Continue?
+    options:
+      - { id: go, label: Go }
+  work:
+    kind: agent
+    after: [confirm]
+    permissions: edit
+    scope: tree
+    ask: when_needed
+    prompt: "do work"
+"#;
+    init_git_repo(
+        &repo,
+        &cfg,
+        &[
+            ("wf-cmd", SIMPLE_CMD_WF),
+            ("wf-gate", gate_wf),
+            ("wf-ask", ask_override_wf),
+        ],
+    );
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::clone(&forge) as Arc<dyn ForgePort>,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine),
+            tmp.path().join("ws-mq-hardening.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    disp.set_remote_mode(true);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Live WebSocket active-session keepalive under `prune_and_count` AND immediate Close(1008) on `/auth/logout`.
+    let remote_srv = RemoteServer::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+    )
+    .await
+    .unwrap();
+    let addr = remote_srv.local_addr();
+    let ws_sessions = disp.web_sessions();
+    ws_sessions.set_idle_timeout_ms(120_000);
+    let live_now = jiff::Timestamp::now().as_millisecond();
+    let cookie = ws_sessions
+        .create_session(
+            AuthContext::remote_principal("ws-user".into(), Role::Admin, None),
+            live_now,
+        )
+        .unwrap();
+
+    let mut ws_req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Cookie", format!("yunta_session={cookie}").parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("Origin", format!("http://{addr}").parse().unwrap());
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("WebSocket handshake with valid web session cookie must succeed");
+
+    // Periodic prune ticks (every 90s while idle_timeout_ms = 120s) with ZERO HTTP requests
+    // MUST refresh the active WebSocket's durable row so it survives 2x past the original expiry!
+    assert!(
+        ws_sessions.prune_and_count(live_now + 90_000) >= 1,
+        "active WebSocket session must survive first periodic prune tick"
+    );
+    assert!(
+        ws_sessions.prune_and_count(live_now + 180_000) >= 1,
+        "active WebSocket session must survive past original idle_timeout_ms without HTTP traffic"
+    );
+    let kept = ws_sessions.prune_and_count(live_now + 240_000);
+    assert!(
+        kept >= 1,
+        "active WebSocket session must remain active at 2x original idle_timeout_ms"
+    );
+    let (_, still_auth) = ws_sessions
+        .authenticate_session_id_for_listener(&cookie, live_now + 241_000, true)
+        .expect(
+            "HTTP authentication for active-WS session must survive past original idle_timeout_ms",
+        );
+    assert_eq!(still_auth.actor_id, "ws-user");
+
+    // Calling `POST /auth/logout` must immediately close the established WebSocket with code 1008!
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let logout_resp = client
+        .post(format!("http://{addr}/auth/logout"))
+        .header("Origin", format!("http://{addr}"))
+        .header("Cookie", format!("yunta_session={cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), reqwest::StatusCode::OK);
+
+    let close_msg = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+        .await
+        .expect("open WebSocket must close promptly after POST /auth/logout")
+        .expect("WebSocket stream must yield Close frame")
+        .expect("Close frame must decode cleanly");
+    match close_msg {
+        WsMsg::Close(Some(frame)) => {
+            assert_eq!(
+                u16::from(frame.code),
+                1008,
+                "revoked WebSocket must close with RFC 6455 code 1008"
+            );
+        }
+        other => panic!("expected Close(1008) after logout, got {other:?}"),
+    }
+    let _ = ws_stream
+        .send(WsMsg::Text(
+            json!({"jsonrpc":"2.0","id":1,"method":"daemon.status","params":{}})
+                .to_string()
+                .into(),
+        ))
+        .await;
+    remote_srv.stop().await;
+
+    // 2. Reserved internal idempotency key namespace is refused for external callers.
+    let bad_idem_err = engine
+        .start_run_for_project_scoped(
+            &RunRequest {
+                workflow: "wf-cmd".into(),
+                idempotency_key: Some("__yunta_internal:merge-repair:mq-default-pr1:1".into()),
+                ..Default::default()
+            },
+            Some("default"),
+            Actor::person("alice", Surface::Cli),
+            true,
+        )
+        .await
+        .expect_err("user-supplied __yunta_internal: idempotency key must be rejected");
+    assert_eq!(
+        bad_idem_err.rule.as_deref(),
+        Some("reserved_idempotency_key")
+    );
+
+    // 3. Re-enqueue cannot reset `AwaitingReapproval` (neither active nor after evict+re-enqueue),
+    //    AND deleted child worktree still classifies code changes via commit-to-commit diff!
+    let parent_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "wf-cmd".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let git = HermeticGit::new(tmp.path().join("mq-repair-git")).unwrap();
+    let base_sha = git.rev_parse(&repo, "HEAD").unwrap();
+    git.run(&repo, &["branch", "feat/mq-repair"]).unwrap();
+
+    // Create a real code-modifying commit in git (then remove the temporary worktree) to simulate
+    // a finished repair child run whose worktree was already collected before reconciliation.
+    let wt_dir = tmp.path().join("ephemeral-repair-wt");
+    git.run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_dir.to_str().unwrap(),
+            &base_sha,
+        ],
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt_dir.join("src")).unwrap();
+    std::fs::write(wt_dir.join("src/repaired.rs"), "pub fn fixed() {}\n").unwrap();
+    git.run(&wt_dir, &["add", "--", "src/repaired.rs"]).unwrap();
+    git.run(
+        &wt_dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "repair code change",
+        ],
+    )
+    .unwrap();
+    let repair_commit_sha = git.rev_parse(&wt_dir, "HEAD").unwrap();
+    git.run(
+        &repo,
+        &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(!wt_dir.exists(), "repair worktree must already be deleted");
+
+    let pr = forge
+        .open_pull_request(
+            &yunta_forge::port::PullRequestSpec {
+                head_branch: "feat/mq-repair".into(),
+                base_branch: "main".into(),
+                title: "Repair PR".into(),
+                body: "Body".into(),
+                draft: false,
+            },
+            &base_sha,
+        )
+        .unwrap();
+    let enq = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: parent_run.id.clone(),
+            pr_number: pr.number,
+            branch_name: "feat/mq-repair".into(),
+            target_branch: "main".into(),
+            pr_head_sha: base_sha.clone(),
+        })
+        .unwrap();
+
+    // Create a synthetic finished repair child run tagged with `merge_repair_item_id` whose
+    // worktree no longer exists on disk and whose `TreeAudited` changed_paths is empty!
+    let child_id = RunId::from_parts(FIXED_NOW_MS as u64 + 77, 1);
+    let wf_digest = engine
+        .blobs()
+        .put(SIMPLE_CMD_WF.as_bytes(), MAX_TEST_BLOB_BYTES)
+        .unwrap();
+    let child_events = vec![
+        Event {
+            run: child_id.clone(),
+            seq: Seq::new(1).unwrap(),
+            at: Timestamp::from_millis(FIXED_NOW_MS + 10),
+            actor: Actor::engine(),
+            body: EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::from_origin("default"),
+                workflow: yunta_domain::id::WorkflowName::parse("wf-cmd").unwrap(),
+                workflow_digest: wf_digest,
+                config: Box::new(engine.load_config().redacted_for_wire()),
+                base_sha: base_sha.clone(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: Some("default".into()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: Some(enq.item_id.clone()),
+            },
+        },
+        Event {
+            run: child_id.clone(),
+            seq: Seq::new(2).unwrap(),
+            at: Timestamp::from_millis(FIXED_NOW_MS + 11),
+            actor: Actor::engine(),
+            body: EventBody::CommitRecorded {
+                node: NodePath::parse("check").unwrap(),
+                task: None,
+                step: yunta_domain::id::StepId::example(),
+                sha: repair_commit_sha.clone(),
+            },
+        },
+        Event {
+            run: child_id.clone(),
+            seq: Seq::new(3).unwrap(),
+            at: Timestamp::from_millis(FIXED_NOW_MS + 12),
+            actor: Actor::engine(),
+            body: EventBody::RunFinished {
+                outcome: RunOutcome::Delivered,
+                receipt: Digest::of_bytes(b"repair-rcpt"),
+            },
+        },
+    ];
+    for ev in &child_events {
+        engine.store_arc().append(ev).unwrap();
+    }
+    engine
+        .store_arc()
+        .record_run_starter(child_id.as_str(), "engine", "default", FIXED_NOW_MS + 10)
+        .unwrap();
+
+    let mut repairing_row = enq.clone();
+    repairing_row.state = MergeQueueItemState::Repairing;
+    repairing_row.repair_count = 1;
+    repairing_row.repair_run_id = Some(child_id.as_str().to_string());
+    repairing_row.repair_expected_sha = Some(base_sha.clone());
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&repairing_row)
+        .unwrap();
+
+    // Reconcile: must classify `src/repaired.rs` via commit-to-commit diff despite missing worktree,
+    // publish the repaired SHA to forge, and transition to `AwaitingReapproval`!
+    let _ = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap();
+    let after_repair = engine
+        .store_arc()
+        .get_merge_queue_item(&enq.item_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_repair.state,
+        MergeQueueItemState::AwaitingReapproval,
+        "deleted child worktree must still detect code change via commit-to-commit diff and require reapproval"
+    );
+    assert!(after_repair.requires_human_reapproval);
+    assert_eq!(after_repair.pr_head_sha, repair_commit_sha);
+    assert_eq!(
+        forge.get_pull_request(pr.number).unwrap().head_sha,
+        repair_commit_sha,
+        "forge PR head must be updated to the published repair commit"
+    );
+
+    // Re-enqueue at same SHA returns existing AwaitingReapproval item idempotently without clearing flag.
+    let idempotent = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: parent_run.id.clone(),
+            pr_number: pr.number,
+            branch_name: "feat/mq-repair".into(),
+            target_branch: "main".into(),
+            pr_head_sha: repair_commit_sha.clone(),
+        })
+        .unwrap();
+    assert_eq!(idempotent.state, MergeQueueItemState::AwaitingReapproval);
+    assert!(idempotent.requires_human_reapproval);
+
+    // Re-enqueue with a different SHA while active must fail with Conflict / merge_queue_item_active.
+    let active_conflict = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: parent_run.id.clone(),
+            pr_number: pr.number,
+            branch_name: "feat/mq-repair".into(),
+            target_branch: "main".into(),
+            pr_head_sha: base_sha.clone(),
+        })
+        .expect_err("re-enqueueing an active AwaitingReapproval PR with a new SHA must conflict");
+    assert_eq!(active_conflict.code, ErrorCode::Conflict);
+    assert_eq!(
+        active_conflict.rule.as_deref(),
+        Some("merge_queue_item_active")
+    );
+
+    // Evicting + re-enqueueing the same unapproved repaired SHA must preserve `AwaitingReapproval`.
+    engine
+        .merge_queue_evict(&MergeQueueEvictParams {
+            item_id: enq.item_id.clone(),
+            reason: "temporary eviction".into(),
+        })
+        .unwrap();
+    let reenqueued = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: parent_run.id.clone(),
+            pr_number: pr.number,
+            branch_name: "feat/mq-repair".into(),
+            target_branch: "main".into(),
+            pr_head_sha: repair_commit_sha.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        reenqueued.state,
+        MergeQueueItemState::AwaitingReapproval,
+        "evict + re-enqueue at same unapproved repaired SHA must preserve mandatory reapproval"
+    );
+    assert!(reenqueued.requires_human_reapproval);
+
+    // 4. Atomic scoped `schedule.fire` rejects cross-project ownership without claiming the slot.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "schedule.set",
+        json!(ScheduleSetParams {
+            name: "scoped-fire-check".into(),
+            cron: "0 * * * *".into(),
+            workflow: "wf-cmd".into(),
+            project: Some("default".into()),
+            overlap: ScheduleOverlap::Skip,
+            catchup: ScheduleCatchup::Skip,
+        }),
+    )
+    .await;
+    let cross_fire_err = disp
+        .fire_schedule_slot_scoped(
+            "scoped-fire-check",
+            FIXED_NOW_MS + 5_000,
+            Actor::person("bob", Surface::Cli),
+            true,
+            Some("other-proj"),
+        )
+        .await
+        .expect_err("scoped schedule fire against another project's schedule must be forbidden");
+    assert_eq!(cross_fire_err.code, ErrorCode::Forbidden);
+    assert_eq!(cross_fire_err.rule.as_deref(), Some("project_scope_denied"));
+    // Because the slot was NOT claimed by the rejected caller, the legitimate owner can still fire it.
+    let legit_fire = disp
+        .fire_schedule_slot_scoped(
+            "scoped-fire-check",
+            FIXED_NOW_MS + 5_000,
+            Actor::person("alice", Surface::Cli),
+            true,
+            Some("default"),
+        )
+        .await
+        .unwrap();
+    assert!(legit_fire.fired);
+
+    // 5. `pack.audit --run` fails closed when an unqualified pack workflow file is deleted on disk.
+    let src_pack_dir = tmp.path().join("custom-pack-src");
+    std::fs::create_dir_all(src_pack_dir.join("workflows")).unwrap();
+    std::fs::write(
+        src_pack_dir.join("pack.yaml"),
+        r#"name: custom-pack
+publisher: acme
+version: "0.1.0"
+description: Test pack for audit provenance
+license: Apache-2.0
+contents:
+  workflows:
+    - workflows/pack-only-cmd.yaml
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src_pack_dir.join("workflows/pack-only-cmd.yaml"),
+        SIMPLE_CMD_WF,
+    )
+    .unwrap();
+    engine.packs().add_from_dir(&src_pack_dir, false).unwrap();
+    let pack_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "pack-only-cmd".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    std::fs::remove_file(repo.join(".yunta/packs/custom-pack/workflows/pack-only-cmd.yaml"))
+        .unwrap();
+    let audit_res: AckResult = rpc_ok(
+        &disp,
+        &admin,
+        "pack.audit",
+        json!(PackParams {
+            source: None,
+            name: None,
+            global: false,
+            yes: false,
+            run_id: Some(pack_run.id.clone()),
+            project: None,
+        }),
+    )
+    .await;
+    assert!(
+        !audit_res.ok,
+        "pack.audit --run must fail closed (never report clean) when an unqualified pack workflow disappeared"
+    );
+
+    // 6. `--ask-always` clamps `AgentNode.ask: when_needed` to `AskPolicy::Always`,
+    //    AND `set_active_policy(no_self_approval: true)` invalidates `run_workflows` mid-run!
+    let ask_run = engine
+        .start_run_for_project_scoped(
+            &RunRequest {
+                workflow: "wf-ask".into(),
+                ask_always: true,
+                ..Default::default()
+            },
+            Some("default"),
+            Actor::person("alice", Surface::Cli),
+            true,
+        )
+        .await
+        .unwrap();
+    let ask_wf = engine
+        .workflow_for_run(&ask_run.id)
+        .expect("workflow_for_run for wf-ask");
+    match &ask_wf
+        .nodes
+        .get(&yunta_domain::id::NodeId::parse("work").unwrap())
+        .unwrap()
+        .kind
+    {
+        yunta_domain::workflow::NodeKind::Agent(a) => {
+            assert_eq!(
+                a.ask,
+                Some(AskPolicy::Always),
+                "--ask-always must clamp AgentNode.ask: when_needed to AskPolicy::Always"
+            );
+        }
+        other => panic!("expected Agent node, got {other:?}"),
+    }
+
+    // Create a run with pre-supplied `given_gates` BEFORE enabling `no_self_approval`, prime
+    // `run_workflows`, then enable `no_self_approval` mid-run and verify the scheduler ignores `given_gates`.
+    let gate_run_id = RunId::from_parts(FIXED_NOW_MS as u64 + 88, 1);
+    let gate_digest = engine
+        .blobs()
+        .put(gate_wf.as_bytes(), MAX_TEST_BLOB_BYTES)
+        .unwrap();
+    let mut given_gates = BTreeMap::new();
+    given_gates.insert(
+        GateId::parse("approve").unwrap(),
+        OptionId::parse("yes").unwrap(),
+    );
+    engine
+        .store_arc()
+        .append(&Event {
+            run: gate_run_id.clone(),
+            seq: Seq::new(1).unwrap(),
+            at: Timestamp::from_millis(FIXED_NOW_MS + 20),
+            actor: Actor::person("alice", Surface::Cli),
+            body: EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::from_origin("default"),
+                workflow: yunta_domain::id::WorkflowName::parse("wf-gate").unwrap(),
+                workflow_digest: gate_digest,
+                config: Box::new(engine.load_config().redacted_for_wire()),
+                base_sha: base_sha.clone(),
+                inputs: BTreeMap::new(),
+                given_gates,
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: Some("default".into()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+            },
+        })
+        .unwrap();
+    // Prime `run_workflows` before policy update.
+    let _ = engine.workflow_for_run(&gate_run_id).unwrap();
+    let strict_pol = OrgPolicy {
+        no_self_approval: true,
+        ..OrgPolicy::default()
+    };
+    engine.set_active_policy(Some(strict_pol));
+    engine
+        .resume_interrupted_run(&gate_run_id, Actor::engine())
+        .await
+        .unwrap();
+    let gate_state = engine.fold_run_state(&gate_run_id).unwrap();
+    assert!(
+        !gate_state.open_decisions.is_empty(),
+        "enabling no_self_approval mid-run must invalidate cached run_workflows and force a human decision"
+    );
+    assert!(
+        !gate_state
+            .gates
+            .contains_key(&GateId::parse("approve").unwrap()),
+        "pre-existing given_gates must NOT auto-resolve after no_self_approval turns on mid-run"
+    );
+
+    // 7. `worker_append_events` invokes `SpendHook` for committed `EventBody::TurnFinished` events.
+    let spend_pol = OrgPolicy {
+        daily_spend_ceiling_cents: Some(10_000),
+        ..OrgPolicy::default()
+    };
+    disp.policy()
+        .save_policy(spend_pol, live_now, Some(3_600_000), false)
+        .unwrap();
+    let (spend_before, _) = disp
+        .policy()
+        .spend_cents_for_project("default", live_now)
+        .unwrap();
+    let lease = engine
+        .store_arc()
+        .claim_worker_lease(ask_run.id.as_str(), "worker-spend-test")
+        .unwrap();
+    let appended = engine
+        .worker_append_events(&WorkerAppendEventsParams {
+            run_id: ask_run.id.clone(),
+            worker_id: "worker-spend-test".into(),
+            lease_epoch: lease.lease_epoch,
+            bodies: vec![EventBody::TurnFinished {
+                session: SessionId::example(),
+                usage: yunta_domain::document::TokenTotals {
+                    uncached_input: 100_000,
+                    output: 50_000,
+                    cache_read: 0,
+                    cache_write: 0,
+                    weighted_tokens: 250_000,
+                },
+                stop_reason: "end_turn".into(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(appended, 1);
+    let (spend_after, _) = disp
+        .policy()
+        .spend_cents_for_project("default", live_now)
+        .unwrap();
+    assert!(
+        spend_after > spend_before,
+        "worker_append_events committing TurnFinished must record spend via SpendHook (before={spend_before}, after={spend_after})"
+    );
 }

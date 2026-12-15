@@ -141,6 +141,10 @@ pub struct CheckedWorkflow {
     pub invariants: Vec<NodeId>,
     /// Required node reads per node (including prompt files, tasks prompts, and pull request titles).
     pub required_reads: IndexMap<NodeId, BTreeSet<NodeId>>,
+    /// When `true` (for example under active `OrgPolicy::no_self_approval`), pre-supplied
+    /// `RunState.given_gates` answers and fit-based auto-reopenings are ignored so every
+    /// gate requires fresh human confirmation.
+    pub ignore_given_gates: bool,
 }
 
 impl CheckedWorkflow {
@@ -322,6 +326,7 @@ pub fn check_workflow(
         topo_order: topo_order.clone(),
         invariants: invariants.clone(),
         required_reads: required_reads.clone(),
+        ignore_given_gates: false,
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
@@ -341,6 +346,7 @@ pub fn check_workflow(
         topo_order: topo_order.clone(),
         invariants: invariants.clone(),
         required_reads,
+        ignore_given_gates: false,
     };
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {

@@ -790,6 +790,15 @@ async fn forward_notification(
                     let _ = news_tx.send(News::RunsLoaded(page.items));
                 }
             }
+            if let Ok(val) = transport.invoke(Method::InitiativeList, json!({})).await {
+                if let Ok(page) = serde_json::from_value::<
+                    yunta_protocol::views::Page<yunta_domain::initiative::InitiativeView>,
+                >(val)
+                {
+                    // best-effort: receiver may close during shutdown.
+                    let _ = news_tx.send(News::InitiativesLoaded(page.items));
+                }
+            }
         }
     }
 }

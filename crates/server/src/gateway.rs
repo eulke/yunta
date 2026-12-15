@@ -218,28 +218,60 @@ impl RunTokenBudgetGuard {
         self.settled = true;
     }
 
-    fn settle(mut self, observed: u64) {
+    fn settle_checked(mut self, observed: u64) -> Result<(), ProtocolError> {
+        if self.settled {
+            return Ok(());
+        }
         let now_ms = jiff::Timestamp::now().as_millisecond();
         if self.durable_reserved {
-            let store_total = self.store.as_ref().and_then(|db| {
+            let store_res = self.store.as_ref().map(|db| {
                 db.settle_gateway_run_usage(&self.run_id, self.reserved, observed, now_ms)
-                    .ok()
             });
-            if let Ok(mut g) = self.tracker.lock() {
-                let entry = g.entry(self.run_id.clone()).or_default();
-                if let Some(total) = store_total {
-                    entry.used = total;
-                } else {
-                    entry.used = entry.used.saturating_add(observed);
+            match store_res {
+                Some(Ok(total)) => {
+                    if let Ok(mut g) = self.tracker.lock() {
+                        let entry = g.entry(self.run_id.clone()).or_default();
+                        entry.used = total;
+                    }
+                }
+                Some(Err(err)) => {
+                    // Keep the conservative reservation locally and propagate the durable error
+                    // so failed accounting cannot silently release the reserved run budget.
+                    if let Ok(mut g) = self.tracker.lock() {
+                        let entry = g.entry(self.run_id.clone()).or_default();
+                        entry.used = entry.used.saturating_add(self.reserved.max(observed));
+                    }
+                    self.settled = true;
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("gateway_accounting"),
+                        format!("failed settling gateway token usage: {err}"),
+                    ));
+                }
+                None => {
+                    if let Ok(mut g) = self.tracker.lock() {
+                        let entry = g.entry(self.run_id.clone()).or_default();
+                        entry.used = entry.used.saturating_add(observed);
+                    }
                 }
             }
         } else {
             let store_total = if observed > 0 {
-                self.store.as_ref().and_then(|db| {
-                    db.add_gateway_run_usage(&self.run_id, observed, now_ms, None)
-                        .ok()
-                        .map(|(total, _)| total)
-                })
+                if let Some(ref db) = self.store {
+                    let (total, _) = db
+                        .add_gateway_run_usage(&self.run_id, observed, now_ms, None)
+                        .map_err(|err| {
+                            self.settled = true;
+                            ProtocolError::new(
+                                ErrorCode::Unavailable,
+                                Some("gateway_accounting"),
+                                format!("failed recording gateway token usage: {err}"),
+                            )
+                        })?;
+                    Some(total)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -253,6 +285,12 @@ impl RunTokenBudgetGuard {
             }
         }
         self.settled = true;
+        Ok(())
+    }
+
+    fn settle_best_effort(self, observed: u64) {
+        // best-effort: stream EOF settlement cannot surface a protocol error after headers were sent.
+        let _ = self.settle_checked(observed);
     }
 
     fn record_observed(&mut self, delta: u64) {
@@ -334,10 +372,11 @@ impl GatewayUpstreamResponse {
             }
             out.extend_from_slice(&chunk);
         }
-        let used = serde_json::from_slice::<Value>(&out)
+        let charge = serde_json::from_slice::<Value>(&out)
             .ok()
-            .map_or(0, |parsed| extract_usage_tokens(&parsed));
-        self.budget_guard.settle(used);
+            .and_then(|parsed| extract_usage_tokens(&parsed))
+            .unwrap_or(self.budget_guard.reserved);
+        self.budget_guard.settle_checked(charge)?;
         Ok(out)
     }
 
@@ -383,6 +422,7 @@ struct SseUsageStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>,
     budget_guard: Option<RunTokenBudgetGuard>,
     observed_tokens: u64,
+    saw_usage: bool,
     feed: Arc<Mutex<SseFeedQueue>>,
     sse_parser: Option<Pin<Box<EventStream<SseFeedStream>>>>,
     bytes_since_event: usize,
@@ -405,6 +445,7 @@ impl SseUsageStream {
             inner,
             budget_guard: Some(budget_guard),
             observed_tokens: 0,
+            saw_usage: false,
             feed,
             sse_parser: Some(sse_parser),
             bytes_since_event: 0,
@@ -475,11 +516,13 @@ impl SseUsageStream {
             return;
         }
         if let Ok(val) = serde_json::from_str::<Value>(payload) {
-            let used = extract_usage_tokens(&val);
-            if used > 0 {
-                self.observed_tokens = self.observed_tokens.saturating_add(used);
-                if let Some(guard) = self.budget_guard.as_mut() {
-                    guard.record_observed(used);
+            if let Some(used) = extract_usage_tokens(&val) {
+                self.saw_usage = true;
+                if used > 0 {
+                    self.observed_tokens = self.observed_tokens.saturating_add(used);
+                    if let Some(guard) = self.budget_guard.as_mut() {
+                        guard.record_observed(used);
+                    }
                 }
             }
         }
@@ -498,13 +541,13 @@ impl Stream for SseUsageStream {
             Poll::Ready(None) => {
                 self.finish_sse();
                 if let Some(guard) = self.budget_guard.take() {
-                    if self.inspection_aborted {
-                        // Fail closed when inspection aborted on an oversized unseparated event
-                        // so an upstream cannot bypass the run token cap by dropping final usage.
+                    if self.inspection_aborted || !self.saw_usage {
+                        // Fail closed when inspection aborted or no SSE event reported usage so
+                        // an upstream omitting usage can never refund the reserved run budget.
                         let charge = self.observed_tokens.max(guard.reserved);
-                        guard.settle(charge);
+                        guard.settle_best_effort(charge);
                     } else {
-                        guard.settle(self.observed_tokens);
+                        guard.settle_best_effort(self.observed_tokens);
                     }
                 }
                 Poll::Ready(None)
@@ -1155,27 +1198,27 @@ fn extract_requested_max_tokens(
     Ok(max_seen)
 }
 
-fn extract_usage_tokens(val: &Value) -> u64 {
+fn extract_usage_tokens(val: &Value) -> Option<u64> {
     let usage = val
         .get("usage")
-        .or_else(|| val.get("message").and_then(|m| m.get("usage")));
-    let Some(u) = usage else {
-        return 0;
-    };
-    if let Some(total) = u.get("total_tokens").and_then(Value::as_u64) {
-        return total;
+        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+        .or_else(|| val.get("response").and_then(|r| r.get("usage")))?;
+    let obj = usage.as_object()?;
+    if let Some(total) = obj.get("total_tokens").and_then(Value::as_u64) {
+        return Some(total);
     }
-    let input = u
+    let input = obj
         .get("input_tokens")
-        .or_else(|| u.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = u
+        .or_else(|| obj.get("prompt_tokens"))
+        .and_then(Value::as_u64);
+    let output = obj
         .get("output_tokens")
-        .or_else(|| u.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    input.saturating_add(output)
+        .or_else(|| obj.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(input.unwrap_or(0).saturating_add(output.unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -1420,5 +1463,96 @@ mod tests {
             settled.used, 250,
             "oversized-event inspection abort must fail closed and charge reserved tokens"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_usage_stream_charges_reservation_when_usage_omitted_and_parses_nested_response_usage(
+    ) {
+        assert_eq!(extract_usage_tokens(&serde_json::json!({})), None);
+        assert_eq!(
+            extract_usage_tokens(&serde_json::json!({ "usage": {} })),
+            None
+        );
+        assert_eq!(
+            extract_usage_tokens(&serde_json::json!({ "usage": { "total_tokens": 0 } })),
+            Some(0)
+        );
+        assert_eq!(
+            extract_usage_tokens(&serde_json::json!({
+                "type": "response.completed",
+                "response": { "usage": { "input_tokens": 12, "output_tokens": 8 } }
+            })),
+            Some(20)
+        );
+
+        let tracker = Arc::new(Mutex::new(BTreeMap::<String, RunTokenBudget>::new()));
+        // Case 1: SSE stream completes cleanly with NO usage event -> must charge full `reserved`.
+        let guard_missing = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            store: None,
+            run_id: "run-no-usage".into(),
+            reserved: 180,
+            observed: 0,
+            durable_reserved: false,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-no-usage".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 180,
+            },
+        );
+        let upstream_missing = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from("data: {\"delta\":\"hello\"}\n\n")),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ]);
+        let mut s_missing = SseUsageStream::new(Box::pin(upstream_missing), guard_missing);
+        while s_missing.next().await.is_some() {}
+        let settled_missing = tracker
+            .lock()
+            .unwrap()
+            .get("run-no-usage")
+            .copied()
+            .unwrap();
+        assert_eq!(settled_missing.in_flight, 0);
+        assert_eq!(
+            settled_missing.used, 180,
+            "SSE completion without usage frame must charge reserved tokens rather than refunding to 0"
+        );
+
+        // Case 2: SSE stream carries nested `response.usage` -> settles exact observed count.
+        let guard_nested = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            store: None,
+            run_id: "run-nested-usage".into(),
+            reserved: 180,
+            observed: 0,
+            durable_reserved: false,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-nested-usage".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 180,
+            },
+        );
+        let upstream_nested = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from(
+                "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":8}}}\n\n",
+            )),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ]);
+        let mut s_nested = SseUsageStream::new(Box::pin(upstream_nested), guard_nested);
+        while s_nested.next().await.is_some() {}
+        let settled_nested = tracker
+            .lock()
+            .unwrap()
+            .get("run-nested-usage")
+            .copied()
+            .unwrap();
+        assert_eq!(settled_nested.in_flight, 0);
+        assert_eq!(settled_nested.used, 20);
     }
 }

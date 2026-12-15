@@ -1222,11 +1222,12 @@ impl PostgresStore {
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
-                     VALUES ($1, $2, $3)
+                     VALUES ($1, $2::BIGINT, $3::BIGINT)
                      ON CONFLICT (run_id) DO UPDATE SET
                        weighted_tokens = gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens,
                        updated_at_ms = EXCLUDED.updated_at_ms
-                     WHERE $4 = 0 OR gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens <= $4
+                     WHERE $4::BIGINT <= 0::BIGINT
+                        OR gateway_run_usage.weighted_tokens + EXCLUDED.weighted_tokens <= $4::BIGINT
                      RETURNING weighted_tokens",
                 )
                 .await
@@ -1271,9 +1272,9 @@ impl PostgresStore {
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
-                     VALUES ($1, GREATEST(0, $3 - $2), $4)
+                     VALUES ($1, GREATEST(0::BIGINT, $3::BIGINT - $2::BIGINT), $4::BIGINT)
                      ON CONFLICT (run_id) DO UPDATE SET
-                       weighted_tokens = GREATEST(0, gateway_run_usage.weighted_tokens - $2 + $3),
+                       weighted_tokens = GREATEST(0::BIGINT, gateway_run_usage.weighted_tokens - $2::BIGINT + $3::BIGINT),
                        updated_at_ms = EXCLUDED.updated_at_ms
                      RETURNING weighted_tokens",
                 )
@@ -1357,10 +1358,10 @@ impl PostgresStore {
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO rate_limit_windows (actor_key, window_minute, request_count)
-                     VALUES ($1, $2, 1)
+                     VALUES ($1, $2::BIGINT, 1::BIGINT)
                      ON CONFLICT (actor_key, window_minute) DO UPDATE SET
-                       request_count = rate_limit_windows.request_count + 1
-                     WHERE rate_limit_windows.request_count < $3
+                       request_count = rate_limit_windows.request_count + 1::BIGINT
+                     WHERE rate_limit_windows.request_count < $3::BIGINT
                      RETURNING request_count",
                 )
                 .await
@@ -1530,6 +1531,35 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let affected = client.execute(&stmt, &[&pid, &wfn]).await.map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
+    /// Deletes a persisted workflow draft PR record only if its stored `revision` matches
+    /// `expected_revision`, preventing retirement of a concurrently replaced draft PR.
+    pub fn delete_workflow_draft_pr_if_revision(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: &str,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let wfn = workflow_name.to_string();
+        let exp = expected_revision.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM workflow_draft_prs
+                     WHERE project_id = $1 AND workflow_name = $2 AND revision = $3",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(&stmt, &[&pid, &wfn, &exp])
+                .await
+                .map_err(pg_err)?;
             Ok(affected > 0)
         })
     }

@@ -87,6 +87,22 @@ pub struct QueuedScheduleSlot {
     pub queued_at_ms: i64,
 }
 
+/// Outcome of atomically authorizing a schedule's owning project and claiming a firing slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimScheduleSlotResult {
+    /// No schedule exists under the requested name.
+    NotFound,
+    /// Schedule exists but belongs to a different project than the authorized scope.
+    ForbiddenOwner(String),
+    /// `(schedule_name, fire_at_ms)` was already claimed.
+    AlreadyClaimed,
+    /// Slot newly claimed inside the same transaction as ownership verification.
+    Claimed {
+        project_id: String,
+        spec_json: String,
+    },
+}
+
 /// Durable hashed browser web session row persisted in `web_sessions` (never stores raw cookie secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedWebSessionRow {
@@ -707,6 +723,45 @@ impl SqliteStore {
             )?
             .execute(params![schedule_name, fire_at_ms])?;
         Ok(changed > 0)
+    }
+
+    /// Atomically verifies schedule existence and project ownership (when `allowed_project` is
+    /// `Some`) and claims `(schedule_name, fire_at_ms)` inside a single write transaction so a
+    /// concurrent project re-ownership can never cause cross-tenant firing.
+    pub fn claim_schedule_slot_scoped(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+    ) -> Result<ClaimScheduleSlotResult, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String)> = tx
+            .prepare_cached("SELECT project_id, spec_json FROM schedules WHERE id = ?1")?
+            .query_row([schedule_name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((project_id, spec_json)) = row else {
+            return Ok(ClaimScheduleSlotResult::NotFound);
+        };
+        if let Some(allowed) = allowed_project {
+            if project_id != allowed {
+                return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+            }
+        }
+        let changed = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO schedule_firings (schedule_name, fire_at_ms, status)
+                 VALUES (?1, ?2, 'claimed')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+        if changed == 0 {
+            return Ok(ClaimScheduleSlotResult::AlreadyClaimed);
+        }
+        tx.commit()?;
+        Ok(ClaimScheduleSlotResult::Claimed {
+            project_id,
+            spec_json,
+        })
     }
 
     /// Updates a claimed firing slot with its resulting `run_id` and `status`.
@@ -1631,6 +1686,24 @@ impl SqliteStore {
                 "DELETE FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
             )?
             .execute(params![project_id, workflow_name])?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a persisted workflow draft PR record only if its stored `revision` matches
+    /// `expected_revision`, preventing retirement of a concurrently replaced draft PR.
+    pub fn delete_workflow_draft_pr_if_revision(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM workflow_draft_prs
+                 WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?3",
+            )?
+            .execute(params![project_id, workflow_name, expected_revision])?;
         Ok(changed > 0)
     }
 

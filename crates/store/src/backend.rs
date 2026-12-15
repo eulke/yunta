@@ -21,8 +21,8 @@ use crate::blobs::LocalBlobStore;
 use crate::postgres::{PgDumpExecutor, PostgresConfig, PostgresStore};
 use crate::s3::S3BlobStore;
 use crate::server_state::{
-    PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow, PersistedTokenRow,
-    PersistedWebhookRow, QueuedScheduleSlot,
+    ClaimScheduleSlotResult, PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow,
+    PersistedTokenRow, PersistedWebhookRow, QueuedScheduleSlot,
 };
 use crate::sqlite::{
     IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore,
@@ -838,6 +838,18 @@ impl ControlStore {
         dispatch_store!(self, claim_schedule_slot(schedule_name, fire_at_ms))
     }
 
+    pub fn claim_schedule_slot_scoped(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+    ) -> Result<ClaimScheduleSlotResult, StoreError> {
+        dispatch_store!(
+            self,
+            claim_schedule_slot_scoped(schedule_name, fire_at_ms, allowed_project)
+        )
+    }
+
     pub fn record_schedule_firing_run(
         &self,
         schedule_name: &str,
@@ -1198,6 +1210,18 @@ impl ControlStore {
         dispatch_store!(self, delete_workflow_draft_pr(project_id, workflow_name))
     }
 
+    pub fn delete_workflow_draft_pr_if_revision(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: &str,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            delete_workflow_draft_pr_if_revision(project_id, workflow_name, expected_revision)
+        )
+    }
+
     pub fn try_acquire_merge_queue_reconcile_lock(
         &self,
         project_id: &str,
@@ -1354,6 +1378,19 @@ impl BlobBackend {
         match self {
             Self::Local(local) => local.modified_age(digest),
             Self::S3(_) => None,
+        }
+    }
+
+    /// Atomically deletes `digest` only if it is older than `grace` under the local blob store
+    /// write lock (returns `Ok(false)` for S3 where remote object age is not checked locally).
+    pub fn delete_if_older_than(
+        &self,
+        digest: &Digest,
+        grace: std::time::Duration,
+    ) -> Result<bool, StoreError> {
+        match self {
+            Self::Local(local) => local.delete_if_older_than(digest, grace),
+            Self::S3(_) => Ok(false),
         }
     }
 

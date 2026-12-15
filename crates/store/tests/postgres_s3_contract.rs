@@ -796,6 +796,70 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         assert_eq!(restored_b.last_seq, 2);
     });
 
+    // Verify explicit-BIGINT PostgreSQL gateway usage, scoped schedule claiming, and fenced
+    // workflow draft deletion statements execute cleanly against live PostgreSQL.
+    let (tot1, ok1) = pg
+        .add_gateway_run_usage("pg-gw-run", 400, 1_700_000_000_200, Some(1_000))
+        .unwrap();
+    assert!(ok1 && tot1 == 400);
+    let (tot2, ok2) = pg
+        .add_gateway_run_usage("pg-gw-run", 700, 1_700_000_000_201, Some(1_000))
+        .unwrap();
+    assert!(!ok2 && tot2 == 400, "cap breach must reject reservation");
+    let settled = pg
+        .settle_gateway_run_usage("pg-gw-run", 400, 250, 1_700_000_000_202)
+        .unwrap();
+    assert_eq!(settled, 250);
+    let settled_zero = pg
+        .settle_gateway_run_usage("pg-gw-run-fresh", 500, 100, 1_700_000_000_203)
+        .unwrap();
+    assert_eq!(settled_zero, 0, "fresh settle clamps negative delta at 0");
+    let floor = pg
+        .seed_gateway_run_usage_floor("pg-gw-run", 600, 1_700_000_000_204)
+        .unwrap();
+    assert_eq!(floor, 600);
+
+    assert!(pg
+        .upsert_schedule_scoped(
+            "pg-sched",
+            "proj-a",
+            Some("proj-a"),
+            "{\"name\":\"pg-sched\"}"
+        )
+        .unwrap());
+    assert_eq!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-b"))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::ForbiddenOwner("proj-a".to_string())
+    );
+    assert!(matches!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::Claimed { ref project_id, .. }
+            if project_id == "proj-a"
+    ));
+    assert_eq!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed
+    );
+
+    let draft = yunta_store::server_state::PersistedWorkflowDraftPr {
+        project_id: "proj-a".to_string(),
+        workflow_name: "fix".to_string(),
+        branch_name: "yunta/workflow/fix".to_string(),
+        pr_number: 42,
+        revision: "draft-pr#42:abc".to_string(),
+        updated_at_ms: 1_700_000_000_400,
+    };
+    assert!(pg.cas_upsert_workflow_draft_pr(&draft, None).unwrap());
+    assert!(!pg
+        .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:wrong")
+        .unwrap());
+    assert!(pg
+        .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:abc")
+        .unwrap());
+
     // Admin apply path runs under pg_advisory_lock and recovers projections cleanly.
     let post = PostgresStore::apply_admin_migrations(cfg, true).unwrap();
     assert!(post.event_count >= 4);

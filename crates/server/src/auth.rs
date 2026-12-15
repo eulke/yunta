@@ -591,6 +591,14 @@ pub struct WebSocketSessionGuard {
     session_hash: String,
 }
 
+impl WebSocketSessionGuard {
+    /// Returns the SHA-256 session hash tracked by this active WebSocket guard.
+    #[must_use]
+    pub fn session_hash(&self) -> &str {
+        &self.session_hash
+    }
+}
+
 impl Drop for WebSocketSessionGuard {
     fn drop(&mut self) {
         let now_ms = current_epoch_ms();
@@ -608,6 +616,9 @@ impl Drop for WebSocketSessionGuard {
     }
 }
 
+/// Broadcast channel capacity for live WebSocket session-revocation notifications.
+const MAX_WEB_SESSION_REVOCATION_QUEUE: usize = 256;
+
 /// Browser session store backing `HttpOnly` session cookies exchanged from
 /// single-use `web`/`gate_link` tokens or interactive OIDC login.
 ///
@@ -618,6 +629,7 @@ pub struct WebSessionStore {
     sessions: Mutex<BTreeMap<String, StoredWebSession>>,
     idle_timeout_ms: AtomicU64,
     store: RwLock<Option<Arc<ControlStore>>>,
+    revoked_tx: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Default for WebSessionStore {
@@ -631,11 +643,20 @@ impl WebSessionStore {
     #[must_use]
     pub fn new(idle_timeout_ms: i64) -> Self {
         let clamped = u64::try_from(idle_timeout_ms.max(1)).unwrap_or(600_000);
+        let (revoked_tx, _) = tokio::sync::broadcast::channel(MAX_WEB_SESSION_REVOCATION_QUEUE);
         Self {
             sessions: Mutex::new(BTreeMap::new()),
             idle_timeout_ms: AtomicU64::new(clamped),
             store: RwLock::new(None),
+            revoked_tx,
         }
+    }
+
+    /// Subscribes to revoked session hashes so established WebSocket connections terminate
+    /// immediately upon local logout or peer-pod `SessionRevoked` synchronization.
+    #[must_use]
+    pub fn subscribe_revocations(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.revoked_tx.subscribe()
     }
 
     /// Attaches a durable [`ControlStore`] once the daemon is Ready and flushes any
@@ -902,26 +923,68 @@ impl WebSessionStore {
         ))
     }
 
-    /// Evicts a revoked session hash from this process's in-memory cache without touching storage.
+    /// Evicts a revoked session hash from this process's in-memory cache and notifies active
+    /// WebSocket connections bound to that session so they disconnect immediately.
     pub fn evict_session_hash_local(&self, session_hash: &str) {
         if let Ok(mut guard) = self.sessions.lock() {
             guard.remove(session_hash);
         }
+        // best-effort: notify live WebSockets subscribed to local or peer-pod session revocations.
+        let _ = self.revoked_tx.send(session_hash.to_string());
     }
 
-    /// Revokes a browser session cookie in memory and in the attached durable store,
-    /// returning its SHA-256 hash when non-empty for optional peer-pod cache eviction.
-    pub fn revoke_session_id(&self, raw_sid: &str) -> Option<String> {
+    /// Validates that `session_hash` has not been revoked or expired and advances its durable
+    /// sliding expiry (used by live WebSocket RPCs and periodic keepalive heartbeats).
+    pub fn validate_and_touch_hash(
+        &self,
+        session_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool, ProtocolError> {
+        let timeout_ms = self.idle_timeout_ms();
+        let new_expires_at_ms = now_ms.saturating_add(timeout_ms);
+        if let Some(db) = self.attached_store() {
+            let still_valid = db
+                .touch_web_session(session_hash, now_ms, new_expires_at_ms)
+                .map_err(store_err)?;
+            if !still_valid {
+                self.evict_session_hash_local(session_hash);
+                return Ok(false);
+            }
+            if let Ok(mut guard) = self.sessions.lock() {
+                if let Some(sess) = guard.get_mut(session_hash) {
+                    sess.last_active_ms = sess.last_active_ms.max(now_ms);
+                }
+            }
+            return Ok(true);
+        }
+        let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
+        let Some(sess) = guard.get_mut(session_hash) else {
+            return Ok(false);
+        };
+        if sess.active_ws == 0 && now_ms.saturating_sub(sess.last_active_ms) >= timeout_ms {
+            guard.remove(session_hash);
+            drop(guard);
+            // best-effort: notify live WebSockets subscribed to expired session eviction.
+            let _ = self.revoked_tx.send(session_hash.to_string());
+            return Ok(false);
+        }
+        sess.last_active_ms = sess.last_active_ms.max(now_ms);
+        Ok(true)
+    }
+
+    /// Revokes a browser session cookie in the attached durable store first, then evicts it
+    /// from memory and terminates active WebSockets on this process. Propagates durable store
+    /// errors so logout never reports success while the persisted row remains usable.
+    pub fn revoke_session_id(&self, raw_sid: &str) -> Result<Option<String>, ProtocolError> {
         if raw_sid.is_empty() {
-            return None;
+            return Ok(None);
         }
         let hash = sha256_hex(raw_sid.as_bytes());
-        self.evict_session_hash_local(&hash);
         if let Some(db) = self.attached_store() {
-            // best-effort: delete revoked web session from durable store.
-            let _ = db.delete_web_session(&hash);
+            db.delete_web_session(&hash).map_err(store_err)?;
         }
-        Some(hash)
+        self.evict_session_hash_local(&hash);
+        Ok(Some(hash))
     }
 
     /// Registers one live WebSocket connection on `session_hash` until the returned guard drops.
@@ -937,10 +1000,41 @@ impl WebSessionStore {
     }
 
     /// Prunes expired sessions and returns the number of remaining active sessions.
+    ///
+    /// Refreshes durable rows for sessions carrying live WebSocket connections before running
+    /// durable expiry pruning (evicting locally if a peer pod already revoked the row) so
+    /// active WebSocket tabs are not deleted during HTTP-idle intervals.
     #[must_use]
     pub fn prune_and_count(&self, now_ms: i64) -> usize {
         let timeout_ms = self.idle_timeout_ms();
         if let Some(db) = self.attached_store() {
+            let active_ws_hashes: Vec<String> = self
+                .sessions
+                .lock()
+                .map(|guard| {
+                    guard
+                        .iter()
+                        .filter(|(_, s)| s.active_ws > 0)
+                        .map(|(h, _)| h.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let new_expires_at_ms = now_ms.saturating_add(timeout_ms);
+            for hash in active_ws_hashes {
+                match db.touch_web_session(&hash, now_ms, new_expires_at_ms) {
+                    Ok(true) => {
+                        if let Ok(mut guard) = self.sessions.lock() {
+                            if let Some(sess) = guard.get_mut(&hash) {
+                                sess.last_active_ms = sess.last_active_ms.max(now_ms);
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        self.evict_session_hash_local(&hash);
+                    }
+                    Err(_) => {}
+                }
+            }
             let idle_cutoff_ms = now_ms.saturating_sub(timeout_ms);
             // best-effort: prune expired web sessions from durable store.
             let _ = db.prune_expired_web_sessions(now_ms, idle_cutoff_ms);

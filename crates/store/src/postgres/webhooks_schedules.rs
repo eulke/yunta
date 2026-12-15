@@ -7,7 +7,8 @@ use std::sync::Arc;
 use crate::postgres::server_state::append_public_event_in_pg_tx;
 use crate::postgres::{get_client, pg_err, PostgresStore};
 use crate::server_state::{
-    PersistedOutboxDelivery, PersistedPublicEventRow, PersistedWebhookRow, QueuedScheduleSlot,
+    ClaimScheduleSlotResult, PersistedOutboxDelivery, PersistedPublicEventRow, PersistedWebhookRow,
+    QueuedScheduleSlot,
 };
 use crate::traits::StoreError;
 
@@ -209,6 +210,58 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             Ok(inserted > 0)
+        })
+    }
+
+    /// Atomically locks the schedule row (`FOR UPDATE`), verifies ownership against
+    /// `allowed_project` (when `Some`), and claims `(schedule_name, fire_at_ms)` in the same
+    /// PostgreSQL transaction so concurrent re-ownership cannot cross project boundaries.
+    pub fn claim_schedule_slot_scoped(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+    ) -> Result<ClaimScheduleSlotResult, StoreError> {
+        let pool = self.pool();
+        let n = schedule_name.to_string();
+        let allowed = allowed_project.map(String::from);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let row = tx
+                .query_opt(
+                    "SELECT project_id, spec_json FROM schedules WHERE id = $1 FOR UPDATE",
+                    &[&n],
+                )
+                .await
+                .map_err(pg_err)?;
+            let Some(r) = row else {
+                return Ok(ClaimScheduleSlotResult::NotFound);
+            };
+            let project_id: String = r.get(0);
+            let spec_json: String = r.get(1);
+            if let Some(ref req_proj) = allowed {
+                if &project_id != req_proj {
+                    return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+                }
+            }
+            let inserted = tx
+                .execute(
+                    "INSERT INTO schedule_firings (schedule_name, fire_at_ms, status)
+                     VALUES ($1, $2::BIGINT, 'claimed')
+                     ON CONFLICT (schedule_name, fire_at_ms) DO NOTHING",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if inserted == 0 {
+                return Ok(ClaimScheduleSlotResult::AlreadyClaimed);
+            }
+            tx.commit().await.map_err(pg_err)?;
+            Ok(ClaimScheduleSlotResult::Claimed {
+                project_id,
+                spec_json,
+            })
         })
     }
 

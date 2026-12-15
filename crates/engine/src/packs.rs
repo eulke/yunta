@@ -223,6 +223,17 @@ impl PackManager {
         }
 
         let dst = self.resolve_pack_target_dir(&manifest.name, global, true)?;
+        let parent_dir = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let install_lock = pack_install_lock_for(parent_dir)?;
+        let _install_guard = install_lock.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "pack install lock poisoned",
+            )
+        })?;
         if std::fs::symlink_metadata(&dst).is_ok() && !force {
             return Err(ProtocolError::refused(
                 "pack_confirmation_required",
@@ -232,9 +243,6 @@ impl PackManager {
                 ),
             ));
         }
-        let parent_dir = dst.parent().ok_or_else(|| {
-            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
-        })?;
         let stage_dir = tempfile::Builder::new()
             .prefix(&format!(".pack-stage-{}-", manifest.name))
             .tempdir_in(parent_dir)
@@ -254,7 +262,8 @@ impl PackManager {
         let digest_hex = hash_directory(stage_dir.path())?;
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
-        swap_staged_pack_dir(stage_dir.keep(), &dst)?;
+        let swap_guard =
+            swap_staged_pack_dir_guarded(stage_dir.keep(), &dst, force, &manifest.name)?;
 
         self.write_lock_entry(
             global,
@@ -269,6 +278,7 @@ impl PackManager {
                 signature: None,
             },
         )?;
+        swap_guard.commit();
 
         Ok(PackSummary {
             name: manifest.name.clone(),
@@ -615,6 +625,17 @@ impl PackManager {
             }
         }
         let dst = self.resolve_pack_target_dir(slug, global, true)?;
+        let parent_dir = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let install_lock = pack_install_lock_for(parent_dir)?;
+        let _install_guard = install_lock.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "pack install lock poisoned",
+            )
+        })?;
         if std::fs::symlink_metadata(&dst).is_ok() && !force {
             if dst.join("pack.yaml").is_file() {
                 if let Ok(manifest) = load_manifest(&dst.join("pack.yaml")) {
@@ -634,9 +655,6 @@ impl PackManager {
                 ),
             ));
         }
-        let parent_dir = dst.parent().ok_or_else(|| {
-            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
-        })?;
         let stage_dir = tempfile::Builder::new()
             .prefix(&format!(".pack-stage-{slug}-"))
             .tempdir_in(parent_dir)
@@ -665,12 +683,12 @@ impl PackManager {
         }
 
         let digest_hex = hash_directory(stage_dir.path())?;
-        swap_staged_pack_dir(stage_dir.keep(), &dst)?;
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
         let pack_ref = manifest
             .pack_ref()
             .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
+        let swap_guard = swap_staged_pack_dir_guarded(stage_dir.keep(), &dst, force, slug)?;
         self.write_lock_entry(
             global,
             pack_ref,
@@ -684,6 +702,7 @@ impl PackManager {
                 signature: None,
             },
         )?;
+        swap_guard.commit();
 
         Ok(PackSummary {
             name: manifest.name.clone(),
@@ -923,10 +942,79 @@ fn write_lock_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProtocolError
     Ok(())
 }
 
-/// Replaces `dst` with an already-validated `staged` sibling directory, keeping a backup
-/// and rolling back if moving the staged directory into place fails.
-fn swap_staged_pack_dir(staged: PathBuf, dst: &Path) -> Result<(), ProtocolError> {
+/// Process-wide per-pack-root mutex table serializing pack staging, directory swaps,
+/// and `packs.lock` persistence across concurrent `PackManager` instances.
+fn pack_install_lock_for(
+    parent_dir: &Path,
+) -> Result<std::sync::Arc<std::sync::Mutex<()>>, ProtocolError> {
+    static PACK_INSTALL_LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let canon = std::fs::canonicalize(parent_dir).unwrap_or_else(|_| parent_dir.to_path_buf());
+    let table = PACK_INSTALL_LOCKS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let mut guard = table.lock().map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("lock"),
+            "pack install lock table poisoned",
+        )
+    })?;
+    Ok(std::sync::Arc::clone(guard.entry(canon).or_insert_with(
+        || std::sync::Arc::new(std::sync::Mutex::new(())),
+    )))
+}
+
+/// Rollback guard retaining the replaced pack backup until `packs.lock` persistence succeeds.
+struct PackSwapGuard {
+    dst: PathBuf,
+    backup: Option<PathBuf>,
+    committed: bool,
+}
+
+impl PackSwapGuard {
+    fn commit(mut self) {
+        self.committed = true;
+        if let Some(bak) = self.backup.take() {
+            // best-effort: remove previous pack backup once swap and lockfile persistence succeeded.
+            let _ = std::fs::remove_dir_all(&bak);
+        }
+    }
+}
+
+impl Drop for PackSwapGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // best-effort: remove newly swapped pack directory when lockfile persistence fails.
+        let _ = std::fs::remove_dir_all(&self.dst);
+        if let Some(ref bak) = self.backup {
+            // best-effort: restore backed-up prior pack installation on rollback.
+            let _ = std::fs::rename(bak, &self.dst);
+        }
+    }
+}
+
+/// Replaces `dst` with an already-validated `staged` sibling directory, enforcing `force`
+/// under the pack-root install lock and returning a [`PackSwapGuard`] that rolls back `dst`
+/// if subsequent `packs.lock` persistence fails.
+fn swap_staged_pack_dir_guarded(
+    staged: PathBuf,
+    dst: &Path,
+    force: bool,
+    pack_name: &str,
+) -> Result<PackSwapGuard, ProtocolError> {
     let existed = std::fs::symlink_metadata(dst).is_ok();
+    if existed && !force {
+        // best-effort: clean up staged pack directory when unconfirmed replacement is refused.
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(ProtocolError::refused(
+            "pack_confirmation_required",
+            format!(
+                "pack `{pack_name}` destination already exists; pass `--yes` (`yes: true`) to confirm replacing it"
+            ),
+        ));
+    }
     let backup = if existed {
         let parent = dst.parent().ok_or_else(|| {
             ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
@@ -964,11 +1052,11 @@ fn swap_staged_pack_dir(staged: PathBuf, dst: &Path) -> Result<(), ProtocolError
         ));
     }
 
-    if let Some(bak) = backup {
-        // best-effort: remove old backup directory after staged swap succeeded.
-        let _ = std::fs::remove_dir_all(&bak);
-    }
-    Ok(())
+    Ok(PackSwapGuard {
+        dst: dst.to_path_buf(),
+        backup,
+        committed: false,
+    })
 }
 
 fn copy_dir_recursive_strict(src: &Path, dst: &Path) -> Result<(), ProtocolError> {
