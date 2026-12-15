@@ -3423,7 +3423,7 @@ impl Dispatcher {
                             )],
                         }
                     } else {
-                        // Legacy run without recorded `workflow_pack`: positively require either an
+                        // Existing run without recorded `workflow_pack`: positively require either an
                         // intact workflow file inside `.yunta/workflows` (or `~/.yunta/workflows`
                         // locally) matching `RunCreated.workflow_digest`, or a verified installed
                         // pack in the matching scope.

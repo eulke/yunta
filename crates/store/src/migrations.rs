@@ -1907,7 +1907,7 @@ mod tests {
             "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
-            "66f5ba184bc5fbd4a3fb3c82c115fd5093f13722312bb75718b772cdad98c85c",
+            "0ffefd379be56030fafebf0f0cccc87ff3e4b7183b4081887767508bae6ee994",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

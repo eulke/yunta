@@ -206,7 +206,7 @@ impl PackManager {
         }
         let manifest = load_manifest(&manifest_path)?;
         validate_pack_slug(&manifest.name)?;
-        let pack_ref = manifest
+        let _manifest_ref = manifest
             .pack_ref()
             .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
         if let Some(org) = policy {
@@ -310,7 +310,6 @@ impl PackManager {
         )?;
         swap_guard.commit();
 
-        let _ = pack_ref;
         Ok(PackSummary {
             name: staged_manifest.name.clone(),
             publisher: staged_manifest.publisher.clone(),

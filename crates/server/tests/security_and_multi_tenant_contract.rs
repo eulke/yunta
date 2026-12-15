@@ -1155,6 +1155,18 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
     rpc_call(
         &disp,
         &admin_b,
+        "decision.resolve",
+        json!({
+            "run_id": run_b.id,
+            "decision_id": dec_b,
+            "option": "approve"
+        }),
+    )
+    .await
+    .unwrap();
+    rpc_call(
+        &disp,
+        &admin_b,
         "merge_queue.enqueue",
         json!(MergeQueueEnqueueParams {
             run_id: run_b.id.clone(),

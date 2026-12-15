@@ -88,8 +88,8 @@ impl PostgresStore {
         project_id: &str,
         spec_json: &str,
     ) -> Result<(), StoreError> {
-        let _ = self.upsert_schedule_scoped(name, project_id, None, spec_json)?;
-        Ok(())
+        self.upsert_schedule_scoped(name, project_id, None, spec_json)
+            .map(|_| ())
     }
 
     /// Atomically upserts schedule `name`, refusing with `Ok(false)` if an existing row is owned

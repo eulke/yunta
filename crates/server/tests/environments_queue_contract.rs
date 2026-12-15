@@ -20,9 +20,9 @@ use yunta_domain::environment::{
     env_vars_for_endpoints, EnvResetStrategy, EnvServiceReadiness, EnvServiceResources,
     EnvServiceSpec, EnvironmentSpec, DEFAULT_ENV_MAX_TTL_SECS, ENV_TEARDOWN_BUDGET_MS,
 };
-use yunta_domain::event::{EventBody, FlakeClass, Surface};
+use yunta_domain::event::{EventBody, FlakeClass, RunStatus, Surface};
 use yunta_domain::flakiness::{diagnose_stability_runs, FlakeDiagnosis};
-use yunta_domain::id::{TaskId, Timestamp};
+use yunta_domain::id::{OptionId, TaskId, Timestamp};
 use yunta_domain::ingestion::{validate_adoption_level_2_tasks, AdoptionLevel};
 use yunta_domain::merge_queue::{
     verify_direct_push_allowed, MergeQueueConfig, MergeQueueItem, MergeQueueItemState,
@@ -33,9 +33,9 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::{ForgePort, InMemoryForge, PullRequestSpec};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    AdoptionPromoteParams, AdoptionStatusView, Capability, MergeQueueEnqueueParams,
-    MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView, MergeQueueVerifyResult,
-    Role, RunRequest, TokenCreateParams, TokenPurpose,
+    AdoptionPromoteParams, AdoptionStatusView, Capability, DecisionResolveParams,
+    MergeQueueEnqueueParams, MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView,
+    MergeQueueVerifyResult, Role, RunRequest, TokenCreateParams, TokenPurpose,
 };
 use yunta_protocol::views::RunView;
 use yunta_server::dispatch::Dispatcher;
@@ -393,7 +393,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     assert!(verify_direct_push_allowed("main", false).is_err());
     assert!(verify_direct_push_allowed("release/2.0", false).is_err());
 
-    // Start two runs and open two PRs against `main`.
+    // Start and finish two runs, then open two PRs against `main`.
     let run1: RunView = client
         .call(
             "run.start",
@@ -404,6 +404,29 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         )
         .await
         .unwrap();
+    let run1_dec = run1
+        .decisions
+        .first()
+        .expect("gate workflow opens a decision")
+        .id
+        .clone();
+    let run1: RunView = client
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run1.id.clone(),
+                decision_id: run1_dec,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run1.status, RunStatus::Finished);
+
     let run2: RunView = client
         .call(
             "run.start",
@@ -414,6 +437,28 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         )
         .await
         .unwrap();
+    let run2_dec = run2
+        .decisions
+        .first()
+        .expect("gate workflow opens a decision")
+        .id
+        .clone();
+    let run2: RunView = client
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run2.id.clone(),
+                decision_id: run2_dec,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run2.status, RunStatus::Finished);
 
     let pr1 = forge
         .open_pull_request(
@@ -587,7 +632,32 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     assert_eq!(repaired.state, MergeQueueItemState::AwaitingReapproval);
     assert!(repaired.requires_human_reapproval);
 
-    // Even if forced back to Queued or resumed, reconciling MUST refuse without fresh human approval!
+    // Direct `merge_queue.resume` on `AwaitingReapproval` must fail with Conflict, and
+    // pausing + resuming must restore `AwaitingReapproval` without bypassing fresh human approval!
+    let resume_err = client
+        .call::<_, MergeQueueItem>(
+            "merge_queue.resume",
+            &MergeQueueItemIdParams {
+                item_id: item3.item_id.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(resume_err.code, ErrorCode::Conflict);
+    assert_eq!(
+        resume_err.rule.as_deref(),
+        Some("merge_queue_invalid_state")
+    );
+    let paused_reapproval: MergeQueueItem = client
+        .call(
+            "merge_queue.pause",
+            &MergeQueueItemIdParams {
+                item_id: item3.item_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused_reapproval.state, MergeQueueItemState::Paused);
     let still_waiting: MergeQueueItem = client
         .call(
             "merge_queue.resume",
@@ -599,12 +669,26 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .unwrap();
     assert_eq!(still_waiting.state, MergeQueueItemState::AwaitingReapproval);
 
-    // Record fresh human approval on the exact repaired SHA -> now reconciles & merges cleanly!
+    // Record fresh human approval on the exact repaired SHA. Syncing PR #3 against the updated
+    // `main` produces a new head SHA, so mandatory repair re-approval holds until the human
+    // approves the exact synced SHA; once approved, reconciliation merges cleanly!
     let approved = dispatcher
         .engine()
         .merge_queue_record_human_approval(&item3.item_id, "sha-pr3-repaired-1", "alice")
         .unwrap();
     assert_eq!(approved.state, MergeQueueItemState::Queued);
+    let synced3 = dispatcher
+        .engine()
+        .merge_queue_reconcile_tick(Some("default"), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced3.state, MergeQueueItemState::AwaitingReapproval);
+    assert_ne!(synced3.pr_head_sha, "sha-pr3-repaired-1");
+    let approved_synced = dispatcher
+        .engine()
+        .merge_queue_record_human_approval(&item3.item_id, &synced3.pr_head_sha, "alice")
+        .unwrap();
+    assert_eq!(approved_synced.state, MergeQueueItemState::Queued);
     let merged3 = dispatcher
         .engine()
         .merge_queue_reconcile_tick(Some("default"), true)
