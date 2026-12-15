@@ -29,8 +29,8 @@ use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
     MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination, PackSummary,
     PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
-    ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage,
-    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
+    ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent, VoiceCursor,
+    VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
     WorkflowSummaryView,
 };
 
@@ -714,6 +714,7 @@ pub struct VoiceEntry {
     pub kind: VoiceEntryKind,
     pub text: String,
     pub expanded: bool,
+    cursor: Option<VoiceCursor>,
 }
 
 impl VoiceEntry {
@@ -725,6 +726,7 @@ impl VoiceEntry {
             kind: VoiceEntryKind::AgentProse,
             text: text.into(),
             expanded: false,
+            cursor: None,
         }
     }
 
@@ -736,6 +738,7 @@ impl VoiceEntry {
             kind: VoiceEntryKind::OperatorSteer,
             text: text.into(),
             expanded: false,
+            cursor: None,
         }
     }
 
@@ -761,13 +764,15 @@ impl VoiceEntry {
             },
             text,
             expanded: false,
+            cursor: None,
         }
     }
 
     /// Converts a protocol [`VoiceMessage`] into a structured [`VoiceEntry`].
     #[must_use]
     pub fn from_protocol(msg: VoiceMessage) -> Self {
-        match msg.kind.as_str() {
+        let cursor = msg.cursor();
+        let mut entry = match msg.kind.as_str() {
             "steer" | "human" => Self::steer(msg.seq, msg.text),
             "tool" | "tool_call" | "tool_result" => {
                 let mut parts = msg.text.splitn(2, ' ');
@@ -780,9 +785,12 @@ impl VoiceEntry {
                 kind: VoiceEntryKind::SystemNotice,
                 text: msg.text,
                 expanded: false,
+                cursor: None,
             },
             _ => Self::agent(msg.seq, msg.text),
-        }
+        };
+        entry.cursor = Some(cursor);
+        entry
     }
 }
 
@@ -2127,6 +2135,27 @@ impl DesktopStore {
     /// Appends one voice entry to `run_id`, capping stream length cleanly.
     pub fn append_voice_entry(&mut self, run_id: RunId, entry: VoiceEntry) {
         let stream = self.voice_streams.entry(run_id).or_default();
+        if let Some(cursor) = &entry.cursor {
+            if stream.iter().rev().any(|row| {
+                row.cursor
+                    .as_ref()
+                    .is_some_and(|end| end.covers(row.seq, cursor))
+            }) {
+                return;
+            }
+            if let Some(last) = stream.last_mut() {
+                if last
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|end| cursor.continues_prose(end))
+                    && entry.seq.saturating_sub(last.seq) < MAX_VOICE_ENTRIES_PER_RUN as u64
+                {
+                    last.text.push_str(&entry.text);
+                    last.cursor = entry.cursor;
+                    return;
+                }
+            }
+        }
         stream.push(entry);
         if stream.len() > MAX_VOICE_ENTRIES_PER_RUN {
             let excess = stream.len() - MAX_VOICE_ENTRIES_PER_RUN;

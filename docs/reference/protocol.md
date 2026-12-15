@@ -55,7 +55,7 @@ Public subscription topics:
 
 - `runs` — run lifecycle changes across projects.
 - `run:<run_id>` — state transitions for a specific run.
-- `run:<run_id>/voice` — streaming agent voice lines for a specific run.
+- `run:<run_id>/voice` — live agent text and tool activity. Clients join consecutive `voice` fragments from the same session and turn, preserving spaces, line breaks and lists as the text arrives. A tool, a gap in `seq`, or a change of session or `turn` starts a new row. If the sender omits `turn`, adjacent fragments without a turn still join.
 - `decisions` — open decision updates (emitting an empty `decisions: []` frame when the final open decision resolves).
 - `merge_queue` — merge queue status snapshots.
 - `initiatives` — multi-repository initiative state changes.

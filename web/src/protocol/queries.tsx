@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -420,12 +421,37 @@ export function useRunTopicSubscription(
   }, [runId, includeVoice, subscribeTopic]);
 }
 
+// Keep raw frames for replay deduplication and use the first sequence as the stable row key.
+function voiceRows(frames: readonly VoiceMessage[]): VoiceMessage[] {
+  const rows: VoiceMessage[] = [];
+  let previous: VoiceMessage | undefined;
+  for (const frame of frames) {
+    const row = rows.at(-1);
+    if (
+      row &&
+      previous?.kind === "voice" &&
+      frame.kind === "voice" &&
+      frame.run_id === previous.run_id &&
+      frame.session_id === previous.session_id &&
+      (frame.turn ?? null) === (previous.turn ?? null) &&
+      frame.seq === previous.seq + 1
+    ) {
+      row.text += frame.text;
+    } else {
+      rows.push({ ...frame });
+    }
+    previous = frame;
+  }
+  return rows;
+}
+
 export function useVoiceMessages(runId: string): readonly VoiceMessage[] {
-  return useSyncExternalStore(
+  const frames = useSyncExternalStore(
     voiceBufferStore.subscribe,
     () => voiceBufferStore.get(runId),
-    () => [],
+    () => voiceBufferStore.get(runId),
   );
+  return useMemo(() => voiceRows(frames), [frames]);
 }
 
 export function useInitialize(enabled = true) {

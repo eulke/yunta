@@ -772,6 +772,7 @@ impl OpenTaskSession {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            turn: Some(self.turn_ordinal),
                             kind: "voice".to_string(),
                             text: self.redactor.redact(&delta),
                         });
@@ -801,6 +802,7 @@ impl OpenTaskSession {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            turn: Some(self.turn_ordinal),
                             kind: "tool".to_string(),
                             text: txt,
                         });
@@ -2008,15 +2010,6 @@ pub(crate) async fn run_confined_session(
                     session_secret_vals.push(jwt.clone());
                 }
             }
-            // Both the loopback proxy and the Unix socket helper put this password in URLs.
-            let proxy_token = format!("px-{}-{runner_idx}", session_id.as_str());
-            session_secret_vals.push(yunta_sandbox::proxy::basic_proxy_credential(&proxy_token));
-            session_secret_vals.push(proxy_token.clone());
-            let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
-                session_secret_vals,
-                redaction_patterns,
-            );
-
             // Bind per-session egress proxy using live host `upstream_proxy` credentials
             // (redacted in persisted `RunCreated.config` so event logs never hold passwords).
             let mut proxy_config = inv.state.config.clone();
@@ -2025,7 +2018,7 @@ pub(crate) async fn run_confined_session(
             }
             let proxy = bind_session_proxy_with_policy_and_extra_private(
                 &sess_dir,
-                proxy_token,
+                super::confinement::proxy_password()?,
                 Some(&runner.declaration),
                 inv.network.as_ref(),
                 &proxy_config,
@@ -2036,6 +2029,11 @@ pub(crate) async fn run_confined_session(
             )
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+            session_secret_vals.extend(proxy.iter().flat_map(EgressProxy::redaction_values));
+            let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
+                session_secret_vals,
+                redaction_patterns,
+            );
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
             let helper_bin = super::confinement::resolve_helper_binary();

@@ -30,6 +30,7 @@ use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_sandbox::proxy::EgressProxy;
 use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
 
@@ -373,8 +374,6 @@ pub async fn execute_run_command(
     engine.remember_redaction_secrets(secrets.values().cloned());
     let mut redaction_vals = engine.collect_redaction_secrets();
     redaction_vals.extend(secrets.values().cloned());
-    let redactor =
-        yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
 
     let timeout = wf_node
         .and_then(|n| n.common.timeout)
@@ -396,7 +395,7 @@ pub async fn execute_run_command(
     }
     let proxy = bind_session_proxy_with_policy(
         &sess_dir,
-        format!("cmd-{run_id}-{visit}"),
+        super::confinement::proxy_password()?,
         None,
         merged_network.as_ref(),
         &proxy_config,
@@ -406,6 +405,13 @@ pub async fn execute_run_command(
     )
     .await
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+    let proxy_credentials: Vec<_> = proxy
+        .iter()
+        .flat_map(EgressProxy::redaction_values)
+        .collect();
+    redaction_vals.extend(proxy_credentials.iter().cloned());
+    let redactor =
+        yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
     let run_res: Result<_, ProtocolError> = async {
@@ -422,12 +428,19 @@ pub async fn execute_run_command(
             Vec::new()
         };
         let helper = super::confinement::resolve_helper_binary();
+        // Cleanup scans the whole host. Independent stores can issue the same run ID,
+        // and multiple commands in one run can share a visit number.
+        let session_mark = format!(
+            "cmd-{run_id}-{visit}-{}-{}",
+            std::process::id(),
+            next_temp_nonce()
+        );
         let mut conf = build_command_confinement(&CommandConfinementInput {
             tree: &tree,
             project_root: engine.project_root(),
             data_dir: engine.data_dir(),
             session_dir: &sess_dir,
-            session_mark: &format!("cmd-{run_id}-{visit}"),
+            session_mark: &session_mark,
             step_id: Some(node.as_str()),
             writable_tree: writable,
             config: &state.config,
@@ -460,17 +473,22 @@ pub async fn execute_run_command(
         let declared_outputs: BTreeMap<OutputName, OutputType> = cmd_node
             .map(|c| c.outputs.iter().map(|(k, v)| (k.clone(), *v)).collect())
             .unwrap_or_default();
-        let outputs_path = (!declared_outputs.is_empty()).then(|| {
-            let p = sess_dir.join("outputs.json");
+        let outputs_path = if declared_outputs.is_empty() {
+            None
+        } else {
+            // Drop the scratch file on success, rejection, command failure or timeout.
+            let p = tempfile::TempPath::try_from_path(sess_dir.join("outputs.json")).map_err(
+                |err| ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string()),
+            )?;
             conf.env
                 .insert("YUNTA_OUTPUTS".to_string(), p.display().to_string());
-            p
-        });
+            Some(p)
+        };
 
         let outcome = run_confined_command(
             &conf,
             &cmd_str,
-            &format!("cmd-{run_id}-{visit}"),
+            &session_mark,
             timeout,
             effective_inline_limit(&state.config),
             &redactor,
@@ -609,6 +627,7 @@ pub async fn execute_run_command(
                 visit,
                 out_path,
                 &declared_outputs,
+                &proxy_credentials,
             ) {
                 Ok(map) => map,
                 Err(detail) => {
@@ -1679,6 +1698,22 @@ fn collect_command_read_bindings(
     out
 }
 
+// Check decoded fields before validation can copy them into diagnostics or
+// documents. Replacing a value could change the meaning of a workflow guard.
+fn contains_proxy_credential(value: &serde_json::Value, credentials: &[String]) -> bool {
+    let sensitive = |text: &str| credentials.iter().any(|secret| text.contains(secret));
+    match value {
+        serde_json::Value::String(text) => sensitive(text),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| contains_proxy_credential(item, credentials)),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| sensitive(key) || contains_proxy_credential(value, credentials)),
+        _ => false,
+    }
+}
+
 fn load_and_validate_command_outputs(
     engine: &Engine,
     run_id: &RunId,
@@ -1686,6 +1721,7 @@ fn load_and_validate_command_outputs(
     visit: u32,
     outputs_path: &Path,
     declared: &BTreeMap<OutputName, OutputType>,
+    proxy_credentials: &[String],
 ) -> Result<BTreeMap<OutputName, serde_json::Value>, String> {
     use std::io::Read as _;
 
@@ -1755,6 +1791,9 @@ fn load_and_validate_command_outputs(
 
     let parsed: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|err| format!("invalid JSON written to `$YUNTA_OUTPUTS`: {err}"))?;
+    if !proxy_credentials.is_empty() && contains_proxy_credential(&parsed, proxy_credentials) {
+        return Err("command output contains a proxy credential".to_string());
+    }
     let Some(obj) = parsed.as_object() else {
         return Err(
             "`$YUNTA_OUTPUTS` must contain a JSON object mapping output names to values"
@@ -2858,7 +2897,7 @@ mod tests {
             let sym = tmp.path().join("symlink-outputs.json");
             std::os::unix::fs::symlink(&target, &sym).unwrap();
             let err =
-                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &sym, &declared)
+                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &sym, &declared, &[])
                     .unwrap_err();
             assert!(
                 err.contains("non-symlink") || err.contains("symlink"),
@@ -2867,9 +2906,16 @@ mod tests {
 
             let hard = tmp.path().join("hardlink-outputs.json");
             std::fs::hard_link(&target, &hard).unwrap();
-            let hard_err =
-                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &hard, &declared)
-                    .unwrap_err();
+            let hard_err = load_and_validate_command_outputs(
+                &engine,
+                &run_id,
+                &node,
+                1,
+                &hard,
+                &declared,
+                &[],
+            )
+            .unwrap_err();
             assert!(
                 hard_err.contains("hard link"),
                 "expected hardlink error, got {hard_err}"
@@ -2878,9 +2924,16 @@ mod tests {
             // FIFO (`mkfifo`) must fail immediately without blocking (`O_NONBLOCK` + `!is_file()`).
             let fifo = tmp.path().join("fifo-outputs.json");
             nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-            let fifo_err =
-                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &fifo, &declared)
-                    .unwrap_err();
+            let fifo_err = load_and_validate_command_outputs(
+                &engine,
+                &run_id,
+                &node,
+                1,
+                &fifo,
+                &declared,
+                &[],
+            )
+            .unwrap_err();
             assert!(
                 fifo_err.contains("regular file"),
                 "expected regular-file error for FIFO without hanging, got {fifo_err}"
@@ -2902,6 +2955,7 @@ mod tests {
             1,
             &restricted_path,
             &restricted_decl,
+            &[],
         )
         .unwrap_err();
         assert!(restricted_err.contains("restricted document kind"));
@@ -2934,6 +2988,7 @@ mod tests {
             1,
             &partial_path,
             &declared,
+            &[],
         )
         .is_err());
 
@@ -2964,9 +3019,16 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let dup_err =
-            load_and_validate_command_outputs(&engine, &run_id, &node, 1, &dup_path, &declared)
-                .unwrap_err();
+        let dup_err = load_and_validate_command_outputs(
+            &engine,
+            &run_id,
+            &node,
+            1,
+            &dup_path,
+            &declared,
+            &[],
+        )
+        .unwrap_err();
         assert!(dup_err.contains("duplicate finding id"));
 
         // Cross-output duplicate finding IDs and `proposed_criterion` on command findings MUST fail.
@@ -3012,6 +3074,7 @@ mod tests {
             1,
             &cross_dup_path,
             &two_findings_decl,
+            &[],
         )
         .unwrap_err();
         assert!(cross_dup_err.contains("duplicate finding id"));
@@ -3042,6 +3105,7 @@ mod tests {
             1,
             &proposed_path,
             &declared,
+            &[],
         )
         .unwrap_err();
         assert!(prop_err.contains("proposed_criterion"));
@@ -3081,9 +3145,16 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let out =
-            load_and_validate_command_outputs(&engine, &run_id, &node, 1, &good_path, &declared)
-                .expect("valid command outputs");
+        let out = load_and_validate_command_outputs(
+            &engine,
+            &run_id,
+            &node,
+            1,
+            &good_path,
+            &declared,
+            &[],
+        )
+        .expect("valid command outputs");
         let findings_val = out.get(&OutputName::parse("a-findings").unwrap()).unwrap();
         assert_eq!(
             findings_val["findings"],

@@ -2472,6 +2472,7 @@ export type VoiceMessage = {
   seq: number;
   session_id: SessionId;
   text: string;
+  turn?: number | null | undefined;
 };
 
 export type WebhookEntry = {

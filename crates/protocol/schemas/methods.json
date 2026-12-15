@@ -37549,6 +37549,15 @@
               },
               "text": {
                 "type": "string"
+              },
+              "turn": {
+                "description": "Session-local turn boundary for contiguous assistant text.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -39359,6 +39368,15 @@
               },
               "text": {
                 "type": "string"
+              },
+              "turn": {
+                "description": "Session-local turn boundary for contiguous assistant text.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "required": [

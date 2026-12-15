@@ -1135,6 +1135,7 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         run_id: run_b.id.clone(),
         session_id: SessionId::example(),
         seq: 1,
+        turn: None,
         kind: "agent".into(),
         text: "secret proj-b voice".into(),
     });
@@ -1846,6 +1847,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
                     run_id: run.id.clone(),
                     session_id: SessionId::example(),
                     seq: 1,
+                    turn: None,
                     kind: "worker".into(),
                     text: "hi".into(),
                 },
@@ -2132,6 +2134,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         run_id: run2.id.clone(),
         session_id: SessionId::example(),
         seq: 1,
+        turn: None,
         kind: "agent".into(),
         text: "voice before close".into(),
     });

@@ -172,7 +172,8 @@ impl Render for AgentDockView {
                 .as_ref()
                 .and_then(|r| s.voice_streams.get(&r.id))
                 .map(|entries| {
-                    let mut hash = 0u64;
+                    // The last row can grow without changing the list length.
+                    let mut hash = entries.last().map_or(0, |row| row.text.len() as u64);
                     for (i, e) in entries.iter().enumerate() {
                         if e.expanded {
                             hash = hash.wrapping_mul(31).wrapping_add(i as u64 + 1);

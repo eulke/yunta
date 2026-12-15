@@ -134,6 +134,16 @@ pub struct ProxyStats {
     pub denied_requests: u64,
 }
 
+/// Generate a URL-safe password independent of public run and process identifiers.
+pub fn random_proxy_token() -> Result<String, String> {
+    // 128 bits of randomness per proxy, including concurrent commands in one run.
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| format!("cannot generate proxy password: {err}"))?;
+    // The Linux helper takes the token as an argument, so it cannot start with a hyphen.
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    Ok(format!("px-{encoded}"))
+}
+
 /// HTTP clients encode the session proxy URL credentials in Basic headers.
 /// Treat this value as a secret anywhere a client can print request headers.
 pub fn basic_proxy_credential(token: &str) -> String {
@@ -368,6 +378,14 @@ impl EgressProxy {
     /// Returns the endpoint descriptor passed into [`crate::confinement::Confinement`].
     pub fn endpoint(&self) -> &ProxyEndpoint {
         &self.endpoint
+    }
+
+    /// Proxy URLs and Bearer headers expose the password directly. Basic
+    /// authentication encodes the URL username and password together.
+    pub fn redaction_values(&self) -> [String; 2] {
+        let (ProxyEndpoint::LoopbackTcp { token, .. } | ProxyEndpoint::UnixSocket { token, .. }) =
+            &self.endpoint;
+        [token.clone(), basic_proxy_credential(token)]
     }
 
     /// Returns a snapshot of current per-host byte counts and denied request totals.
@@ -1424,6 +1442,19 @@ mod tests {
             let ip: IpAddr = public.parse().unwrap();
             assert!(!is_forbidden_ip(ip), "expected {public} to be allowed");
         }
+    }
+
+    #[test]
+    fn proxy_passwords_are_independent_and_url_safe() {
+        let token = random_proxy_token().unwrap();
+        assert_ne!(token, random_proxy_token().unwrap());
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token.strip_prefix("px-").unwrap())
+                .unwrap()
+                .len(),
+            16
+        );
     }
 
     #[test]

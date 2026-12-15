@@ -366,8 +366,57 @@ pub struct VoiceMessage {
     pub run_id: RunId,
     pub session_id: SessionId,
     pub seq: u64,
+    /// Session-local turn boundary for contiguous assistant text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u32>,
     pub kind: String,
     pub text: String,
+}
+
+/// Position of a live frame in its run, session and turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCursor {
+    run_id: RunId,
+    session_id: SessionId,
+    turn: Option<u32>,
+    seq: u64,
+    prose: bool,
+}
+
+impl VoiceMessage {
+    /// Identifies the frame without retaining its text.
+    #[must_use]
+    pub fn cursor(&self) -> VoiceCursor {
+        VoiceCursor {
+            run_id: self.run_id.clone(),
+            session_id: self.session_id.clone(),
+            turn: self.turn,
+            seq: self.seq,
+            prose: self.kind == "voice",
+        }
+    }
+}
+
+impl VoiceCursor {
+    fn same_stream(&self, other: &Self) -> bool {
+        self.run_id == other.run_id && self.session_id == other.session_id
+    }
+
+    /// A subscription snapshot can repeat a frame inside a displayed row.
+    #[must_use]
+    pub fn covers(&self, first_seq: u64, frame: &Self) -> bool {
+        self.same_stream(frame) && (first_seq..=self.seq).contains(&frame.seq)
+    }
+
+    /// Tools, missing frames and turn boundaries interrupt consecutive prose.
+    #[must_use]
+    pub fn continues_prose(&self, previous: &Self) -> bool {
+        self.prose
+            && previous.prose
+            && self.same_stream(previous)
+            && self.turn == previous.turn
+            && previous.seq.checked_add(1) == Some(self.seq)
+    }
 }
 
 /// Canonical JSON-RPC 2.0 notification method name for all daemon push events.
@@ -881,6 +930,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: SessionId::example(),
                 seq: 1,
+                turn: None,
                 kind: "voice".to_string(),
                 text: "hello".to_string(),
             },
