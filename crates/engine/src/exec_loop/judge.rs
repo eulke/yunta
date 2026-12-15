@@ -391,12 +391,19 @@ pub async fn execute_run_command(
             Vec::new()
         };
         let helper = super::confinement::resolve_helper_binary();
+        // Cleanup scans the whole host. Independent stores can issue the same run ID,
+        // and multiple commands in one run can share a visit number.
+        let session_mark = format!(
+            "cmd-{run_id}-{visit}-{}-{}",
+            std::process::id(),
+            next_temp_nonce()
+        );
         let mut conf = build_command_confinement(&CommandConfinementInput {
             tree: &tree,
             project_root: engine.project_root(),
             data_dir: engine.data_dir(),
             session_dir: &sess_dir,
-            session_mark: &format!("cmd-{run_id}-{visit}"),
+            session_mark: &session_mark,
             step_id: Some(node.as_str()),
             writable_tree: writable,
             config: &state.config,
@@ -444,7 +451,7 @@ pub async fn execute_run_command(
         let outcome = run_confined_command(
             &conf,
             &cmd_str,
-            &format!("cmd-{run_id}-{visit}"),
+            &session_mark,
             timeout,
             effective_inline_limit(&state.config),
             &redactor,

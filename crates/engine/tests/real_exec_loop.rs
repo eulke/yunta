@@ -1551,7 +1551,21 @@ nodes:
         .await
         .unwrap();
     assert_eq!(run.status, RunStatus::Waiting);
-    let dec_id = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let review = run.decisions.iter().find(|d| d.open).unwrap();
+    assert!(
+        review.kind == yunta_domain::event::DecisionKind::Gate
+            && review.node.as_str() == "review-diff",
+        "expected the diff review after editing lib.txt, got {review:?}: {:?}",
+        engine
+            .events_for_run(&run.id)
+            .unwrap()
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::NodeFailed { failure, .. } => Some(failure),
+                _ => None,
+            })
+    );
+    let dec_id = review.id.clone();
 
     // Note on line 11 (modified hunk) succeeds and quotes exact line 11!
     let ok_note = engine
@@ -7153,6 +7167,69 @@ nodes:
         RunStatus::Finished,
         "command node `run: check_env` must receive CommandSpec.secrets and CommandSpec.network proxy: {evs3:#?}"
     );
+}
+
+/// Independent stores can allocate the same run and visit, but cleanup scans the whole host.
+/// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/process.rs`
+#[tokio::test]
+async fn command_cleanup_marks_are_unique_across_identical_run_ids() {
+    async fn probe() -> (yunta_domain::id::RunId, String) {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let workflows = repo.join(".yunta/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(
+            workflows.join("probe.yaml"),
+            r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  edit:
+    kind: command
+    outputs: {mark: text}
+    script: |
+      printf '{"mark":"%s"}' "$YUNTA_SESSION" > "$YUNTA_OUTPUTS"
+"#,
+        )
+        .unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "probe".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let mark = events
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::NodeFinished { outputs, .. } => {
+                    outputs.get(&OutputName::parse("mark").unwrap())?.as_str()
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing command mark: {events:?}"));
+        assert!(!mark.is_empty());
+        (run.id, mark.to_owned())
+    }
+
+    let (first_id, first_mark) = probe().await;
+    let (second_id, second_mark) = probe().await;
+    assert_eq!(first_id, second_id);
+    assert_ne!(first_mark, second_mark);
 }
 
 /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/proxy.rs`
