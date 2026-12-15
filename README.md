@@ -8,9 +8,9 @@ Say the rule is “Free shipping on orders of $50 or more.” Two agents can bot
 
 ![Yunta runs the check outside the editing agent. Failure offers retry or stop. A passing check opens review.](docs/assets/flow.svg)
 
-[**Explore the manual**](docs/index.md) · [Run your first workflow](docs/tutorial.md) · [See the shipping example](docs/example.md) · [Choose a workflow](docs/gallery.md)
+[**Open the interactive manual**](https://eulke.github.io/yunta/) · [Run your first workflow](docs/tutorial.md) · [See the shipping example](docs/example.md) · [Choose a workflow](docs/gallery.md)
 
-For search and interactive examples, download **yunta-manual** from a successful [CI run](https://github.com/eulke/yunta/actions/workflows/ci.yml), unzip it and open `index.html`. You can also [build the manual locally](CONTRIBUTING.md#build-and-check-the-manual).
+To read offline, download **yunta-manual** from a successful [CI run](https://github.com/eulke/yunta/actions/workflows/ci.yml), unzip it and open `index.html`. You can also [browse the Markdown](docs/index.md) or [build the manual locally](CONTRIBUTING.md#build-and-check-the-manual).
 
 ## Start where the request lives
 

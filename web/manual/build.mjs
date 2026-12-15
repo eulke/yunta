@@ -19,6 +19,8 @@ process.chdir(fileURLToPath(new URL("../../", import.meta.url)));
 const output = "target/manual";
 const examples = "target/manual-examples";
 const repository = "https://github.com/eulke/yunta";
+// A published guide points to the exact source and examples used for its build.
+const revision = process.env.GITHUB_SHA?.match(/^[0-9a-f]{40}$/)?.[0] ?? "main";
 const home = "docs/index.md";
 const pages = new Map();
 const sections = [];
@@ -179,7 +181,7 @@ for (const [file, { main }] of pages) {
       link.setAttribute(attr, ref.replace(/\.md(?=#|$)/, ".html"));
     } else {
       const kind = statSync(dest).isDirectory() ? "tree" : "blob";
-      link.href = `${repository}/${kind}/main/${dest}${hash ? `#${hash}` : ""}`;
+      link.href = `${repository}/${kind}/${revision}/${dest}${hash ? `#${hash}` : ""}`;
     }
   }
 }
@@ -242,7 +244,7 @@ for (const file of files) {
     <main id="content" tabindex="-1">
       <div class="eyebrow">${escapeHtml(group)}</div>
       ${main.innerHTML}
-      <footer><a href="${root}index.html">Manual home</a><a href="${repository}/blob/main/${file}">View source ↗</a></footer>
+      <footer><a href="${root}index.html">Manual home</a><a href="${repository}/blob/${revision}/${file}">View source ↗</a></footer>
     </main>
     <aside aria-label="On this page"><p>On this page</p>${toc.join("")}</aside>
   </div>

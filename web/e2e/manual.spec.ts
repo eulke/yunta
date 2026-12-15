@@ -59,3 +59,39 @@ test("switch Fragua paths and find a section from a nested page", async ({ page 
   await expect(page).toHaveURL(/learning\.html#/);
   await expect(page.locator("h1")).toContainText("repeat");
 });
+
+test("the project site keeps links, assets and search under its Pages prefix", async ({ page }) => {
+  const site = "https://eulke.github.io/yunta/";
+  const failures: string[] = [];
+  await page.route("**/*", async (route) => {
+    const url = route.request().url();
+    if (!url.startsWith(site)) {
+      failures.push(url);
+      return route.abort();
+    }
+    const file = new URL(url).pathname.slice(new URL(site).pathname.length) || "index.html";
+    await route.fulfill({ path: resolve("../target/manual", file) });
+  });
+  await page.goto(site);
+  await page.getByRole("button", { name: "Corrected patch" }).click();
+  await expect(page.locator("#outcome")).toContainText("Accept");
+  await page.locator("main").getByRole("link", { name: "Start in GitHub, Jira or Slack" }).click();
+  await expect(page).toHaveURL(new URL("guides/bridges.html", site).href);
+  await expect
+    .poll(() =>
+      page.locator("main img").evaluate((image) => (image as HTMLImageElement).naturalWidth),
+    )
+    .toBeGreaterThan(0);
+  await page.getByRole("searchbox").fill("recurring signals");
+  await page.locator("#results a").first().click();
+  await expect(page).toHaveURL(new URL("guides/learning.html#find-recurring-signals", site).href);
+  const revision = process.env.GITHUB_SHA ?? "main";
+  const source = new URL(page.url()).pathname
+    .slice(new URL(site).pathname.length)
+    .replace(/\.html$/, ".md");
+  await expect(page.locator("footer a").last()).toHaveAttribute(
+    "href",
+    `https://github.com/eulke/yunta/blob/${revision}/docs/${source}`,
+  );
+  expect(failures).toEqual([]);
+});

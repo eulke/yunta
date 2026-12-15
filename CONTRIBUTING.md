@@ -55,6 +55,12 @@ cargo build --locked --bin yunta
 
 To make an example part of the executable fixture, put `workflow=<name>` or `config=project` after the YAML fence language, or `file=<relative-path>` after a shell fence language. The build writes these files under `target/manual-examples/`. Keep each guide usable without JavaScript.
 
+### Publish the manual
+
+Each push to `main` runs [the Pages workflow](.github/workflows/pages.yml). It builds the manual, runs the browser checks and publishes only `target/manual/` at [the project site](https://eulke.github.io/yunta/). The deployment job alone has permission to publish. A pull request builds a downloadable preview in CI.
+
+To repeat a deployment, choose **Actions → Publish manual → Run workflow** on `main`. Keep GitHub Pages set to **GitHub Actions**. Use relative links so the same files work under `/yunta/` and when opened from disk.
+
 ### Refresh product screenshots
 
 Use the isolated example project from the real browser tests. Build the web workspace and CLI first. Keep the generated screenshots in the build directory until you inspect them for sensitive content and confirm the selected state still matches the guide.
