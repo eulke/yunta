@@ -25,7 +25,7 @@ test("the manual works offline and every page fits the viewport", async ({ page 
     ).toBe(true);
     expect(
       await page
-        .locator("main img")
+        .locator("img")
         .evaluateAll((images) =>
           images.every((image) => (image as HTMLImageElement).naturalWidth > 0),
         ),
@@ -73,10 +73,28 @@ test("the project site keeps links, assets and search under its Pages prefix", a
     await route.fulfill({ path: resolve("../target/manual", file) });
   });
   await page.goto(site);
+  await expect(page.getByRole("banner").getByRole("img", { name: "Yunta" })).toBeVisible();
   await page.getByRole("button", { name: "Corrected patch" }).click();
   await expect(page.locator("#outcome")).toContainText("Accept");
   await page.locator("main").getByRole("link", { name: "Start in GitHub, Jira or Slack" }).click();
   await expect(page).toHaveURL(new URL("guides/bridges.html", site).href);
+  await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", page.url());
+  const images = await page.evaluate(() => [
+    ...Array.from(
+      document.querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="apple-touch-icon"]'),
+      (icon) => icon.href,
+    ),
+    document.querySelector<HTMLMetaElement>('meta[property="og:image"]')?.content ?? "",
+  ]);
+  expect(images).toHaveLength(3);
+  for (const url of images) {
+    expect(url.startsWith(new URL("assets/", site).href)).toBe(true);
+    await page.evaluate(async (href) => {
+      const image = new Image();
+      image.src = href;
+      await image.decode();
+    }, url);
+  }
   await expect
     .poll(() =>
       page.locator("main img").evaluate((image) => (image as HTMLImageElement).naturalWidth),

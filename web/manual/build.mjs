@@ -19,6 +19,7 @@ process.chdir(fileURLToPath(new URL("../../", import.meta.url)));
 const output = "target/manual";
 const examples = "target/manual-examples";
 const repository = "https://github.com/eulke/yunta";
+const site = "https://eulke.github.io/yunta/";
 // A published guide points to the exact source and examples used for its build.
 const revision = process.env.GITHUB_SHA?.match(/^[0-9a-f]{40}$/)?.[0] ?? "main";
 const home = "docs/index.md";
@@ -224,6 +225,14 @@ for (const file of files) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)} · Yunta</title>
+  <meta property="og:title" content="${escapeHtml(title)} · Yunta">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="${site}${url}">
+  <meta property="og:image" content="${site}assets/yunta-light.png">
+  <meta property="og:image:alt" content="Yunta. Agents write code. Yunta runs the workflow.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="${root}assets/buey.svg">
+  <link rel="apple-touch-icon" href="${root}assets/apple-touch-icon.png">
   <link rel="stylesheet" href="${root}manual.css">
   <script defer src="${root}search.js"></script>
   <script defer src="${root}manual.js"></script>
@@ -232,9 +241,12 @@ for (const file of files) {
   <a class="skip" href="#content">Skip to content</a>
   <header><div class="bar">
     <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
-    <a class="brand" href="${root}index.html">Yunta <span>Manual</span></a>
+    <a class="brand" href="${root}index.html">
+      <img src="${root}assets/yunta.svg" alt="Yunta" width="107" height="28">
+      <span>Manual</span>
+    </a>
     <div role="search">
-      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <input type="search" placeholder="Search" aria-label="Search the manual" aria-controls="results" autocomplete="off">
       <div id="results" hidden></div>
     </div>
     <a class="repo" href="${repository}">GitHub ↗</a>
@@ -254,5 +266,6 @@ for (const file of files) {
 }
 for (const name of ["manual.css", "manual.js"]) cpSync(`web/manual/${name}`, `${output}/${name}`);
 cpSync("docs/assets", `${output}/assets`, { recursive: true });
+cpSync("web/src/brand", `${output}/assets`, { recursive: true });
 save(`${output}/search.js`, `window.manualSections = ${JSON.stringify(sections)};\n`);
 console.log(`Checked ${files.length} pages and README links. Open ${output}/index.html`);

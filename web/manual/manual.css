@@ -101,29 +101,18 @@ header {
   gap: 10px;
   color: var(--ink);
   text-decoration: none;
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: -0.6px;
-}
-.brand::before {
-  content: "";
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #215ce0;
+  flex-shrink: 0;
 }
 .brand span {
   color: var(--mute);
   font-size: 15px;
   font-weight: 450;
-  letter-spacing: 0;
   border-left: 1px solid var(--line);
   padding-left: 13px;
   margin-left: 4px;
 }
 .repo {
   font-size: 14px;
-  letter-spacing: 0;
   font-weight: 500;
 }
 [role="search"] {
@@ -562,13 +551,9 @@ main .track li {
   .bar {
     gap: 9px;
   }
-  .brand {
-    font-size: 17px;
-    gap: 5px;
-  }
-  .brand::before {
-    width: 10px;
-    height: 10px;
+  .brand img {
+    width: 84px;
+    height: auto;
   }
   [role="search"] {
     min-width: 0;

@@ -1,6 +1,9 @@
-# Yunta
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/yunta-dark.png">
+  <img src="docs/assets/yunta-light.png" alt="Yunta. Agents write code. Yunta runs the workflow.">
+</picture>
 
-**Give a coding agent a task. Keep the workflow in Git.**
+# Give a coding agent a task. Keep the workflow in Git.
 
 Yunta is a workflow engine for software teams. You decide which steps run, what an agent can change, which tests count and where a person has a say. Yunta enforces those decisions outside the model and records the result of each run.
 
