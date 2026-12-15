@@ -53,12 +53,12 @@ use yunta_protocol::methods::{
     ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
     RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
     ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
-    ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
+    TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
+    WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams,
+    WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -1174,29 +1174,27 @@ impl Dispatcher {
         }
     }
 
-    fn propagate_active_policy_to_engines(&self) {
-        let active_pol = self.policy.active_policy();
-        self.engine.set_active_policy(active_pol.clone());
-        if let Ok(engines) = self.project_engines.lock() {
-            for eng in engines.values() {
-                eng.set_active_policy(active_pol.clone());
-            }
-        }
-        if let Ok(engines) = self.local_root_engines.lock() {
-            for eng in engines.values() {
-                eng.set_active_policy(active_pol.clone());
-            }
-        }
-    }
-
     /// Reloads persisted `policy_state` from the control store and propagates it to every
-    /// cached project engine (called when a peer PostgreSQL pod updates organization policy).
+    /// cached project engine under one serialized `PolicyManager` sync lock so concurrent
+    /// peer notifications can never overwrite a newer local save.
     pub(crate) async fn reload_policy_from_store_async(&self) {
         let policy = Arc::clone(&self.policy);
-        let reloaded = tokio::task::spawn_blocking(move || policy.reload_from_store()).await;
-        if matches!(reloaded, Ok(Ok(()))) {
-            self.propagate_active_policy_to_engines();
-        }
+        let engine = Arc::clone(&self.engine);
+        let project_engines = Arc::clone(&self.project_engines);
+        let local_root_engines = Arc::clone(&self.local_root_engines);
+        // best-effort: reload persisted policy and propagate to all engine caches atomically.
+        let _ = tokio::task::spawn_blocking(move || {
+            // best-effort: ignore transient store reload failure until next sync notification.
+            let _ = policy.reload_from_store_and_apply(|active_pol| {
+                propagate_policy_to_engine_maps(
+                    &engine,
+                    &project_engines,
+                    &local_root_engines,
+                    active_pol,
+                );
+            });
+        })
+        .await;
     }
 
     /// Invalidates cached adoption-level entries on the default and every cached peer engine.
@@ -4809,13 +4807,20 @@ impl Dispatcher {
             "policy.status" => to_val(self.policy.status(self.gateway.is_enabled())?),
             "policy.save" => {
                 let p: PolicySaveParams = parse_params(params)?;
-                let view = self.policy.save_policy(
+                let view = self.policy.save_policy_and_apply(
                     p.policy,
                     now_epoch_ms(),
                     p.ttl_ms,
                     self.gateway.is_enabled(),
+                    |active_pol| {
+                        propagate_policy_to_engine_maps(
+                            &self.engine,
+                            &self.project_engines,
+                            &self.local_root_engines,
+                            active_pol,
+                        );
+                    },
                 )?;
-                self.propagate_active_policy_to_engines();
                 self.notify_control_sync(ControlSyncKind::PolicyUpdated);
                 to_val(view)
             }
@@ -5324,7 +5329,7 @@ impl Dispatcher {
                 to_val(self.engine.worker_register(&p)?)
             }
             "worker.claim" => {
-                let p: WorkerClaimParams = parse_params(params)?;
+                let mut p: WorkerClaimParams = parse_params(params)?;
                 enforce_worker_actor_binding(auth, &p.worker_id)?;
                 if let Some(ref rid) = p.run_id {
                     self.require_run_project_access(auth, rid, "claim worker lease for run")?;
@@ -5335,8 +5340,9 @@ impl Dispatcher {
                         .engine
                         .store_arc()
                         .get_run_project(rid.as_str())
-                        .ok()
-                        .flatten();
+                        .map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+                        })?;
                     let owner = match raw_proj.as_deref() {
                         Some(proj)
                             if !proj.trim().is_empty() && proj != "01J00000000000000000000000" =>
@@ -5345,17 +5351,51 @@ impl Dispatcher {
                         }
                         _ => "default".to_string(),
                     };
-                    if let Ok(eng) = self.engine_for_project(&owner) {
-                        let limit = eng.load_config().limits.max_concurrent_runs_per_repo.max(1);
-                        per_project_limits.insert(owner, limit);
-                    }
+                    let eng = self.engine_for_project(&owner)?;
+                    let limit = eng.load_config().limits.max_concurrent_runs_per_repo.max(1);
+                    per_project_limits.insert(owner, limit);
                 } else {
+                    let effective_pool = match p.pool.as_deref().map(str::trim) {
+                        Some(pool_s) if !pool_s.is_empty() => pool_s.to_string(),
+                        _ => self
+                            .engine
+                            .store_arc()
+                            .list_worker_nodes()
+                            .map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("store"),
+                                    e.to_string(),
+                                )
+                            })?
+                            .into_iter()
+                            .find(|n| n.worker_id == p.worker_id)
+                            .map(|n| n.capabilities.pool)
+                            .unwrap_or_else(|| "linux-default".to_string()),
+                    };
+                    p.pool = Some(effective_pool.clone());
+                    let mut candidate_projects: BTreeSet<String> = BTreeSet::new();
+                    if auth
+                        .project
+                        .as_deref()
+                        .is_none_or(|scoped| scoped == "default")
+                    {
+                        candidate_projects.insert("default".to_string());
+                    }
+                    if let Ok(registered) = self.engine.store_arc().list_projects() {
+                        for (name, _) in registered {
+                            if auth.project.as_deref().is_none_or(|scoped| scoped == name) {
+                                candidate_projects.insert(name);
+                            }
+                        }
+                    }
                     let queued = self
                         .engine
                         .store_arc()
-                        .list_worker_queue(p.pool.as_deref())
-                        .unwrap_or_default();
-                    let mut candidate_projects: BTreeSet<String> = BTreeSet::new();
+                        .list_worker_queue(Some(effective_pool.as_str()))
+                        .map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+                        })?;
                     for row in queued {
                         let norm = if row.project_id.trim().is_empty()
                             || row.project_id == "01J00000000000000000000000"
@@ -6738,87 +6778,61 @@ impl Dispatcher {
         allowed_project: Option<&str>,
         expected_generation: Option<i64>,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let Some((entry, schedule_generation)) = self.schedules.claim_slot_fenced(
+        let candidate_id = self.engine.allocate_run_id();
+        match self.schedules.admit_slot_fenced(
             name,
             fire_at_ms,
+            now_epoch_ms(),
             allowed_project,
             expected_generation,
-        )?
-        else {
-            return Ok(ScheduleFireResult {
+            candidate_id.as_str(),
+        )? {
+            crate::schedules::AdmittedScheduleSlot::AlreadyClaimed => Ok(ScheduleFireResult {
                 fired: false,
                 skipped_reason: Some("already_fired".to_string()),
                 run_id: None,
-            });
-        };
-        let target_project = entry
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let has_live = self.engine.list_runs()?.iter().any(|r| {
-            r.workflow.as_str() == entry.workflow
-                && !r.status.is_final()
-                && self.run_belongs_to_project(&r.id, target_project)
-        });
-        if has_live {
-            match entry.overlap {
-                ScheduleOverlap::Skip => {
-                    // best-effort: record skipped schedule slot outcome.
-                    let _ = self
-                        .schedules
-                        .record_firing_outcome(name, fire_at_ms, None, "skipped");
-                    return Ok(ScheduleFireResult {
-                        fired: false,
-                        skipped_reason: Some("overlap_skip".to_string()),
-                        run_id: None,
-                    });
-                }
-                ScheduleOverlap::Queue => {
-                    self.schedules.enqueue_slot(
-                        name,
-                        target_project,
-                        schedule_generation,
-                        fire_at_ms,
-                        now_epoch_ms(),
-                    )?;
-                    // best-effort: record queued schedule slot outcome.
-                    let _ = self
-                        .schedules
-                        .record_firing_outcome(name, fire_at_ms, None, "queued");
-                    return Ok(ScheduleFireResult {
-                        fired: false,
-                        skipped_reason: Some("overlap_queued".to_string()),
-                        run_id: None,
-                    });
-                }
-                ScheduleOverlap::Allow => {}
+            }),
+            crate::schedules::AdmittedScheduleSlot::Skipped => Ok(ScheduleFireResult {
+                fired: false,
+                skipped_reason: Some("overlap_skip".to_string()),
+                run_id: None,
+            }),
+            crate::schedules::AdmittedScheduleSlot::Queued => Ok(ScheduleFireResult {
+                fired: false,
+                skipped_reason: Some("overlap_queued".to_string()),
+                run_id: None,
+            }),
+            crate::schedules::AdmittedScheduleSlot::Reserved {
+                entry,
+                generation,
+                run_id,
+                queue_slot_id,
+            } => {
+                let reserved_run_id = RunId::parse(&run_id).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("run_id"), e.to_string())
+                })?;
+                self.start_scheduled_run(
+                    &entry,
+                    generation,
+                    fire_at_ms,
+                    reserved_run_id,
+                    Some(queue_slot_id),
+                    actor,
+                    remote,
+                )
+                .await
             }
         }
-        let candidate_id = self.engine.allocate_run_id();
-        let reserved_raw =
-            self.schedules
-                .reserve_firing_run(name, fire_at_ms, candidate_id.as_str())?;
-        let reserved_run_id = RunId::parse(&reserved_raw)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("run_id"), e.to_string()))?;
-        self.start_scheduled_run(
-            &entry,
-            schedule_generation,
-            fire_at_ms,
-            reserved_run_id,
-            actor,
-            remote,
-        )
-        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_scheduled_run(
         &self,
         entry: &yunta_protocol::methods::ScheduleEntry,
         schedule_generation: i64,
         fire_at_ms: i64,
         reserved_run_id: RunId,
+        queue_slot_id: Option<i64>,
         actor: Actor,
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
@@ -6828,17 +6842,43 @@ impl Dispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
-        let target_eng = self.engine_for_project(project_id)?;
+        let finish_err = |err: ProtocolError| -> ProtocolError {
+            let permanent = matches!(
+                err.code,
+                ErrorCode::NotFound
+                    | ErrorCode::Forbidden
+                    | ErrorCode::Invalid
+                    | ErrorCode::Refused
+            );
+            let next_status = if permanent { "failed" } else { "queued" };
+            // best-effort: release overlap hold (`failed` or retryable `queued`) against claimed slot.
+            let _ =
+                self.schedules
+                    .record_firing_outcome(&entry.name, fire_at_ms, None, next_status);
+            if permanent {
+                if let Some(slot_id) = queue_slot_id {
+                    // best-effort: prune permanently invalid pending firing slot from schedule_queue.
+                    let _ = self.schedules.delete_queued_slot(slot_id);
+                }
+            }
+            err
+        };
+        let target_eng = match self.engine_for_project(project_id) {
+            Ok(eng) => eng,
+            Err(err) => return Err(finish_err(err)),
+        };
         let cfg = target_eng.load_config();
         let runners =
             self.referenced_runners_for_workflow(&target_eng, &entry.workflow, &cfg, !remote);
-        self.policy.check_run_start_for_project_with_runners(
+        if let Err(err) = self.policy.check_run_start_for_project_with_runners(
             project_id,
             &cfg,
             runners.as_deref(),
             remote,
             now_epoch_ms(),
-        )?;
+        ) {
+            return Err(finish_err(err));
+        }
         let req = RunRequest {
             workflow: entry.workflow.clone(),
             request: Some(format!(
@@ -6876,6 +6916,10 @@ impl Dispatcher {
                     Some(run.id.as_str()),
                     "started",
                 );
+                if let Some(slot_id) = queue_slot_id {
+                    // best-effort: prune completed firing slot from schedule_queue.
+                    let _ = self.schedules.delete_queued_slot(slot_id);
+                }
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 Ok(ScheduleFireResult {
@@ -6884,13 +6928,7 @@ impl Dispatcher {
                     run_id: Some(run.id),
                 })
             }
-            Err(err) => {
-                // best-effort: record failed firing outcome against claimed schedule slot.
-                let _ =
-                    self.schedules
-                        .record_firing_outcome(&entry.name, fire_at_ms, None, "failed");
-                Err(err)
-            }
+            Err(err) => Err(finish_err(err)),
         }
     }
 
@@ -6901,9 +6939,9 @@ impl Dispatcher {
         let mut started = 0usize;
         let is_remote = self.is_remote_server.load(Ordering::Acquire);
 
-        // 1. Drain any deferred `overlap: queue` slots whose workflow is now idle, verifying
-        //    authoritative project ownership and schedule generation and durably reserving an
-        //    exactly-once `RunId` in `schedule_firings` before starting any run.
+        // 1. Drain any pending or deferred `schedule_queue` slots (including crash-recovered
+        //    immediate firings) while atomically enforcing project ownership, generation,
+        //    overlap exclusion, and exactly-once `RunId` reservation in `schedule_firings`.
         if let Ok(queued) = self.schedules.list_queued_slots() {
             for slot in queued {
                 let Ok(maybe_entry) = self.schedules.get_with_generation(&slot.schedule_name)
@@ -6932,21 +6970,6 @@ impl Dispatcher {
                     let _ = self.schedules.delete_queued_slot(slot.id);
                     continue;
                 }
-                let target_project = owner_project.as_str();
-                let has_live = self
-                    .engine
-                    .list_runs()
-                    .map(|runs| {
-                        runs.iter().any(|r| {
-                            r.workflow.as_str() == entry.workflow
-                                && !r.status.is_final()
-                                && self.run_belongs_to_project(&r.id, target_project)
-                        })
-                    })
-                    .unwrap_or(true);
-                if has_live {
-                    continue;
-                }
                 let candidate_id = self.engine.allocate_run_id();
                 let reserved_id = match self.schedules.reserve_deferred_firing(
                     slot.id,
@@ -6964,35 +6987,25 @@ impl Dispatcher {
                     }
                     Ok(
                         yunta_store::server_state::DeferredScheduleReservation::AlreadyStarted(_)
+                        | yunta_store::server_state::DeferredScheduleReservation::Busy
                         | yunta_store::server_state::DeferredScheduleReservation::Stale,
                     )
                     | Err(_) => continue,
                 };
-                match self
+                if let Ok(res) = self
                     .start_scheduled_run(
                         &entry,
                         current_generation,
                         slot.fire_at_ms,
                         reserved_id,
+                        Some(slot.id),
                         Actor::schedule(&entry.name),
                         is_remote,
                     )
                     .await
                 {
-                    Ok(res) => {
-                        // best-effort: remove queued slot after starting its scheduled run.
-                        let _ = self.schedules.delete_queued_slot(slot.id);
-                        if res.fired {
-                            started += 1;
-                        }
-                    }
-                    Err(err) if err.code == ErrorCode::NotFound => {
-                        // best-effort: prune queued slot whose workflow no longer exists.
-                        let _ = self.schedules.delete_queued_slot(slot.id);
-                    }
-                    Err(_) => {
-                        // Retain queued slot and reserved `run_id` so transient failures retry
-                        // cleanly without creating a duplicate run.
+                    if res.fired {
+                        started += 1;
                     }
                 }
             }
@@ -7504,38 +7517,34 @@ impl Dispatcher {
                     Some(run_state.head_commit.clone())
                 };
                 let recorded_pr_num = pr_opened.as_ref().map(|(num, _)| *num);
-                let tracked_merge = self
+                let queue_items = self
                     .engine
                     .store_arc()
-                    .list_tracked_prs(Some(&stage_rt.project_id))
-                    .ok()
-                    .and_then(|prs| {
-                        prs.into_iter()
-                            .find(|p| {
-                                p.run_id == *run_id_raw
-                                    && p.merge_sha.is_some()
-                                    && recorded_pr_num.is_none_or(|num| p.pr_number == num)
-                            })
-                            .and_then(|p| p.merge_sha)
-                    })
-                    .or_else(|| {
-                        self.engine
-                            .store_arc()
-                            .list_merge_queue_items(Some(&stage_rt.project_id))
-                            .ok()
-                            .and_then(|items| {
-                                items
-                                    .into_iter()
-                                    .find(|i| {
-                                        i.run_id == *run_id_raw
-                                            && i.state
-                                                == yunta_domain::merge_queue::MergeQueueItemState::Merged
-                                            && i.merge_sha.is_some()
-                                            && recorded_pr_num.is_none_or(|num| i.pr_number == num)
-                                    })
-                                    .and_then(|i| i.merge_sha)
-                            })
-                    });
+                    .list_merge_queue_items(Some(&stage_rt.project_id))
+                    .unwrap_or_default();
+                let matching_queue_item = queue_items.into_iter().find(|i| {
+                    i.run_id == *run_id_raw && recorded_pr_num.is_none_or(|num| i.pr_number == num)
+                });
+                let tracked_merge = if let Some(mq_item) = matching_queue_item {
+                    // Queue-managed stages complete strictly on terminal `Merged` queue state.
+                    (mq_item.state == yunta_domain::merge_queue::MergeQueueItemState::Merged)
+                        .then_some(mq_item.merge_sha)
+                        .flatten()
+                } else {
+                    self.engine
+                        .store_arc()
+                        .list_tracked_prs(Some(&stage_rt.project_id))
+                        .ok()
+                        .and_then(|prs| {
+                            prs.into_iter()
+                                .find(|p| {
+                                    p.run_id == *run_id_raw
+                                        && p.merge_sha.is_some()
+                                        && recorded_pr_num.is_none_or(|num| p.pr_number == num)
+                                })
+                                .and_then(|p| p.merge_sha)
+                        })
+                };
 
                 let ready_to_complete = match stage_spec.wait_for {
                     yunta_domain::initiative::StageWaitFor::PrOpened => {
@@ -8695,6 +8704,25 @@ fn random_draft_lease_holder_id() -> Result<String, ProtocolError> {
         )
     })?;
     Ok(format!("wfd-{}", const_hex::encode(rnd)))
+}
+
+fn propagate_policy_to_engine_maps(
+    default_engine: &Arc<yunta_engine::engine::Engine>,
+    project_engines: &Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>>,
+    local_root_engines: &Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>>,
+    active_pol: Option<yunta_domain::policy::OrgPolicy>,
+) {
+    default_engine.set_active_policy(active_pol.clone());
+    if let Ok(engines) = project_engines.lock() {
+        for eng in engines.values() {
+            eng.set_active_policy(active_pol.clone());
+        }
+    }
+    if let Ok(engines) = local_root_engines.lock() {
+        for eng in engines.values() {
+            eng.set_active_policy(active_pol.clone());
+        }
+    }
 }
 
 struct WorkflowDraftCommitSpec {

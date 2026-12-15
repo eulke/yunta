@@ -188,6 +188,59 @@ pub(crate) fn merge_schedule_spec_on_upsert(
     Ok(serde_json::to_string(&val)?)
 }
 
+/// Outcome of atomically authorizing a schedule's owning project, evaluating overlap policy
+/// against live runs and in-flight starting firings, and claiming/reserving a firing slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitScheduleSlotResult {
+    /// No schedule exists under the requested name.
+    NotFound,
+    /// Schedule exists but belongs to a different project than the authorized scope.
+    ForbiddenOwner(String),
+    /// Schedule generation advanced concurrently (for example due to ownership reassignment).
+    StaleGeneration,
+    /// `(schedule_name, fire_at_ms)` was already claimed.
+    AlreadyClaimed,
+    /// Overlap policy `skip` suppressed the firing because a live or starting run exists.
+    Skipped {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+    },
+    /// Overlap policy `queue` deferred the firing into `schedule_queue`.
+    Queued {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+    },
+    /// Firing slot claimed and durably reserved (including a crash-recoverable `schedule_queue`
+    /// row) with deterministic `run_id`.
+    Reserved {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+        run_id: String,
+        queue_slot_id: i64,
+    },
+}
+
+/// Extracts `(workflow_name, overlap_mode)` from serialized schedule specification JSON.
+pub(crate) fn extract_schedule_workflow_and_overlap(spec_json: &str) -> (String, String) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(spec_json) else {
+        return (String::new(), "allow".to_string());
+    };
+    let workflow = val
+        .get("workflow")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let overlap = val
+        .get("overlap")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("allow")
+        .to_string();
+    (workflow, overlap)
+}
+
 /// Outcome of reserving a deferred `schedule_queue` firing for exactly-once execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredScheduleReservation {
@@ -195,6 +248,8 @@ pub enum DeferredScheduleReservation {
     Reserved(String),
     /// Run was already created and persisted; the queued slot has been atomically removed.
     AlreadyStarted(String),
+    /// Another live or starting run for the same `(project, workflow)` holds the overlap slot.
+    Busy,
     /// Queue slot was already removed, or schedule ownership/generation no longer matches.
     Stale,
 }
@@ -932,6 +987,188 @@ impl SqliteStore {
         })
     }
 
+    fn has_overlapping_schedule_run_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        project_id: &str,
+        workflow: &str,
+        exclude_slot: Option<(&str, i64)>,
+    ) -> Result<bool, StoreError> {
+        if workflow.is_empty() {
+            return Ok(false);
+        }
+        let live_run: Option<i64> = tx
+            .prepare_cached(
+                "SELECT 1
+                 FROM runs r
+                 LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                 WHERE r.workflow = ?1
+                   AND r.status NOT IN ('finished', 'closed')
+                   AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = ?2
+                 LIMIT 1",
+            )?
+            .query_row(params![workflow, project_id], |r| r.get(0))
+            .optional()?;
+        if live_run.is_some() {
+            return Ok(true);
+        }
+        let mut stmt = tx.prepare_cached(
+            "SELECT sf.schedule_name, sf.fire_at_ms, s.spec_json
+             FROM schedule_firings sf
+             JOIN schedules s ON s.id = sf.schedule_name
+             WHERE sf.status = 'starting' AND s.project_id = ?1",
+        )?;
+        let rows = stmt.query_map([project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (s_name, s_fire, s_spec) = row?;
+            if let Some((ex_name, ex_fire)) = exclude_slot {
+                if s_name == ex_name && s_fire == ex_fire {
+                    continue;
+                }
+            }
+            let (other_wf, _) = extract_schedule_workflow_and_overlap(&s_spec);
+            if other_wf == workflow {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Atomically verifies schedule ownership/generation, evaluates overlap admission against
+    /// live runs and in-flight starting firings, advances `last_fired_ms`, and either skips,
+    /// enqueues, or reserves a crash-recoverable immediate firing inside one immediate transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_schedule_slot_fenced(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+        candidate_run_id: &str,
+    ) -> Result<AdmitScheduleSlotResult, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64)> = tx
+            .prepare_cached(
+                "SELECT project_id, spec_json, generation FROM schedules WHERE id = ?1",
+            )?
+            .query_row([schedule_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((project_id, spec_json, generation)) = row else {
+            return Ok(AdmitScheduleSlotResult::NotFound);
+        };
+        if let Some(allowed) = allowed_project {
+            if project_id != allowed {
+                return Ok(AdmitScheduleSlotResult::ForbiddenOwner(project_id));
+            }
+        }
+        if let Some(exp_gen) = expected_generation {
+            if generation != exp_gen {
+                return Ok(AdmitScheduleSlotResult::StaleGeneration);
+            }
+        }
+        let Some(updated_spec_json) =
+            advance_schedule_spec_last_fired(&spec_json, &project_id, fire_at_ms)?
+        else {
+            return Ok(AdmitScheduleSlotResult::ForbiddenOwner(project_id));
+        };
+        let existing_firing: Option<i64> = tx
+            .prepare_cached(
+                "SELECT 1 FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))
+            .optional()?;
+        if existing_firing.is_some() {
+            return Ok(AdmitScheduleSlotResult::AlreadyClaimed);
+        }
+        let (workflow, overlap) = extract_schedule_workflow_and_overlap(&updated_spec_json);
+        let has_overlap = if overlap == "allow" {
+            false
+        } else {
+            Self::has_overlapping_schedule_run_in_tx(&tx, &project_id, &workflow, None)?
+        };
+        tx.prepare_cached(
+            "UPDATE schedules SET spec_json = ?2 WHERE id = ?1 AND project_id = ?3 AND generation = ?4",
+        )?
+        .execute(params![schedule_name, &updated_spec_json, &project_id, generation])?;
+
+        if has_overlap && overlap == "skip" {
+            tx.prepare_cached(
+                "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                 VALUES (?1, ?2, NULL, 'skipped')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+            tx.commit()?;
+            return Ok(AdmitScheduleSlotResult::Skipped {
+                project_id,
+                spec_json: updated_spec_json,
+                generation,
+            });
+        }
+        if has_overlap && overlap == "queue" {
+            tx.prepare_cached(
+                "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                 VALUES (?1, ?2, NULL, 'queued')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO schedule_queue
+                 (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                schedule_name,
+                &project_id,
+                generation,
+                fire_at_ms,
+                queued_at_ms,
+            ])?;
+            tx.commit()?;
+            return Ok(AdmitScheduleSlotResult::Queued {
+                project_id,
+                spec_json: updated_spec_json,
+                generation,
+            });
+        }
+
+        tx.prepare_cached(
+            "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+             VALUES (?1, ?2, ?3, 'starting')",
+        )?
+        .execute(params![schedule_name, fire_at_ms, candidate_run_id])?;
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO schedule_queue
+             (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
+            schedule_name,
+            &project_id,
+            generation,
+            fire_at_ms,
+            queued_at_ms,
+        ])?;
+        let queue_slot_id: i64 = tx
+            .prepare_cached(
+                "SELECT id FROM schedule_queue WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(AdmitScheduleSlotResult::Reserved {
+            project_id,
+            spec_json: updated_spec_json,
+            generation,
+            run_id: candidate_run_id.to_string(),
+            queue_slot_id,
+        })
+    }
+
     /// Updates a claimed firing slot with its resulting `run_id` and `status`, preserving any
     /// previously reserved `run_id` when `run_id` is `None`.
     pub fn record_schedule_firing_run(
@@ -1022,21 +1259,21 @@ impl SqliteStore {
         {
             return Ok(DeferredScheduleReservation::Stale);
         }
-        let sched_matches: Option<i64> = tx
+        let sched_spec: Option<String> = tx
             .prepare_cached(
-                "SELECT 1 FROM schedules WHERE id = ?1 AND project_id = ?2 AND generation = ?3",
+                "SELECT spec_json FROM schedules WHERE id = ?1 AND project_id = ?2 AND generation = ?3",
             )?
             .query_row(
                 params![schedule_name, expected_project, expected_generation],
                 |r| r.get(0),
             )
             .optional()?;
-        if sched_matches.is_none() {
+        let Some(spec_json) = sched_spec else {
             tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
                 .execute([slot_id])?;
             tx.commit()?;
             return Ok(DeferredScheduleReservation::Stale);
-        }
+        };
         let firing: Option<(Option<String>, String)> = tx
             .prepare_cached(
                 "SELECT run_id, status FROM schedule_firings
@@ -1046,7 +1283,7 @@ impl SqliteStore {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        if let Some((Some(existing_rid), status)) = firing {
+        if let Some((Some(existing_rid), status)) = firing.clone() {
             if !existing_rid.trim().is_empty() {
                 let run_exists: Option<i64> = tx
                     .prepare_cached("SELECT 1 FROM runs WHERE run_id = ?1")?
@@ -1063,6 +1300,26 @@ impl SqliteStore {
                     tx.commit()?;
                     return Ok(DeferredScheduleReservation::AlreadyStarted(existing_rid));
                 }
+            }
+        }
+        let (workflow, overlap) = extract_schedule_workflow_and_overlap(&spec_json);
+        if overlap != "allow"
+            && Self::has_overlapping_schedule_run_in_tx(
+                &tx,
+                expected_project,
+                &workflow,
+                Some((schedule_name, fire_at_ms)),
+            )?
+        {
+            return Ok(DeferredScheduleReservation::Busy);
+        }
+        if let Some((Some(existing_rid), _)) = firing {
+            if !existing_rid.trim().is_empty() {
+                tx.prepare_cached(
+                    "UPDATE schedule_firings SET status = 'starting'
+                     WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+                )?
+                .execute(params![schedule_name, fire_at_ms])?;
                 tx.commit()?;
                 return Ok(DeferredScheduleReservation::Reserved(existing_rid));
             }

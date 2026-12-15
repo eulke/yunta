@@ -761,14 +761,15 @@ nodes:
         .unwrap();
     let dec_id = gated_run.decisions[0].id.clone();
 
-    // Now install strict policy right before resolving the gate so `exec_loop/session.rs` executes directly.
+    // Now install strict policy right before resolving the gate so continuation policy refuses
+    // before consuming the gate or opening any provider session.
     engine.set_active_policy(Some(OrgPolicy {
         providers_allow: vec!["claude".to_string()],
         models_allow: vec!["claude-opus-4-6".to_string()],
         ..OrgPolicy::default()
     }));
     let opens_before_session = session_opens.load(std::sync::atomic::Ordering::SeqCst);
-    let after_gate = engine
+    let gate_err = engine
         .resolve_decision(
             &yunta_protocol::methods::DecisionResolveParams {
                 run_id: gated_run.id.clone(),
@@ -782,12 +783,17 @@ nodes:
             Actor::person("approver", Surface::Cli),
         )
         .await
-        .unwrap();
+        .expect_err(
+            "tightened org policy must refuse gate continuation before opening any provider session",
+        );
+    assert_eq!(gate_err.code, ErrorCode::Refused);
+    assert_eq!(gate_err.rule.as_deref(), Some("policy_model_pin_required"));
     let opens_after_session = session_opens.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         opens_after_session, opens_before_session,
-        "exec_loop/session.rs must refuse before opening any provider session when active policy denies model"
+        "continuation and session guards must refuse before opening any provider session when active policy denies model"
     );
+    let after_gate = engine.get_run(&gated_run.id).unwrap();
     assert_ne!(after_gate.status, yunta_domain::event::RunStatus::Finished);
 }
 

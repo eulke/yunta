@@ -1059,6 +1059,55 @@ impl AsyncGitHubClient {
                 self.cache.remove(&pr_url);
                 refreshed_sha = self.fetch_pr_head_sha(number).await?;
             }
+            if prior_sha
+                .as_deref()
+                .is_some_and(|prev| refreshed_sha == prev)
+            {
+                // Poll budget elapsed with an unchanged head SHA: confirm via GitHub compare API
+                // whether the PR branch already incorporates `target_branch` (`behind_by == 0`);
+                // otherwise return a retryable Transport error so callers never certify an
+                // unsynchronized tree.
+                let encoded_base: String = target_branch
+                    .chars()
+                    .flat_map(|c| match c {
+                        '%' => "%25".chars().collect::<Vec<_>>(),
+                        '#' => "%23".chars().collect::<Vec<_>>(),
+                        '?' => "%3F".chars().collect::<Vec<_>>(),
+                        ' ' => "%20".chars().collect::<Vec<_>>(),
+                        other => vec![other],
+                    })
+                    .collect();
+                let compare_url =
+                    self.repo_url(&format!("/compare/{encoded_base}...{refreshed_sha}"));
+                let up_to_date = match self
+                    .send_request(
+                        Method::GET,
+                        &compare_url,
+                        None,
+                        None,
+                        RetryPolicy::IdempotentRead,
+                    )
+                    .await
+                {
+                    Ok((cmp_status, _, cmp_text)) if cmp_status.is_success() => {
+                        #[derive(Deserialize)]
+                        struct GhCompareStatus {
+                            #[serde(default)]
+                            behind_by: Option<u64>,
+                        }
+                        serde_json::from_str::<GhCompareStatus>(&cmp_text)
+                            .ok()
+                            .and_then(|c| c.behind_by)
+                            == Some(0)
+                    }
+                    _ => false,
+                };
+                if !up_to_date {
+                    return Err(ForgeError::Transport(format!(
+                        "PR #{number} asynchronous branch sync against `{target_branch}` is still in progress (head remains `{refreshed_sha}`)"
+                    )));
+                }
+            }
         }
         Ok(refreshed_sha)
     }

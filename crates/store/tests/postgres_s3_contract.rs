@@ -812,10 +812,21 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         .settle_gateway_run_usage("pg-gw-run", 400, 250, 1_700_000_000_202)
         .unwrap();
     assert_eq!(settled, 250);
-    let settled_zero = pg
+    let settled_fresh = pg
         .settle_gateway_run_usage("pg-gw-run-fresh", 500, 100, 1_700_000_000_203)
         .unwrap();
-    assert_eq!(settled_zero, 0, "fresh settle clamps negative delta at 0");
+    assert_eq!(
+        settled_fresh, 100,
+        "fresh settle clamps 0 - reserved at 0 then adds observed (matching SQLite)"
+    );
+    // Existing row with current < reserved clamps (current - reserved) at 0 before adding observed.
+    let settled_underflow = pg
+        .settle_gateway_run_usage("pg-gw-run-fresh", 500, 75, 1_700_000_000_203)
+        .unwrap();
+    assert_eq!(
+        settled_underflow, 75,
+        "existing row settle clamps negative current - reserved at 0 before adding observed"
+    );
     let floor = pg
         .seed_gateway_run_usage_floor("pg-gw-run", 600, 1_700_000_000_204)
         .unwrap();

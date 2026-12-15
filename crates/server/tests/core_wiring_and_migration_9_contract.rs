@@ -3923,7 +3923,7 @@ contents:
 }
 
 #[tokio::test]
-async fn round_3_adversarial_hardening_contract() {
+async fn distributed_isolation_and_state_hardening_contract() {
     use yunta_forge::port::PullRequestSpec;
     use yunta_protocol::methods::MergeQueueEvictParams;
 
@@ -5225,6 +5225,18 @@ nodes:
         })
         .unwrap();
     let mut rejudging_row = inflight_item.clone();
+    let inflight_receipt = yunta_domain::document::RejudgmentReceipt {
+        parent_receipt: inflight_item.parent_receipt.clone(),
+        head_sha: base_sha.clone(),
+        passed: true,
+        created_at: Timestamp::from_millis(FIXED_NOW_MS),
+    };
+    let inflight_receipt_bytes = serde_json::to_vec(&inflight_receipt).unwrap();
+    let inflight_receipt_digest = engine
+        .blobs()
+        .put(&inflight_receipt_bytes, MAX_TEST_BLOB_BYTES)
+        .unwrap();
+    rejudging_row.rejudgment_receipt = Some(inflight_receipt_digest);
     rejudging_row.state = MergeQueueItemState::Rejudging;
     rejudging_row.updated_at_ms += 1;
     engine
@@ -5259,7 +5271,7 @@ nodes:
         .unwrap();
     assert!(
         recovered_merged,
-        "watcher must recover merged Rejudging row and report activity"
+        "watcher must recover merged Rejudging row carrying a valid passing RejudgmentReceipt"
     );
     assert_eq!(
         engine
@@ -5269,6 +5281,78 @@ nodes:
             .unwrap()
             .state,
         MergeQueueItemState::Merged
+    );
+    let verified_recovered = yunta_engine::merge_queue::verify_queue_item(
+        engine.store_arc().as_ref(),
+        engine.blobs().as_ref(),
+        &inflight_item.item_id,
+    )
+    .unwrap();
+    assert!(
+        verified_recovered.ok,
+        "recovered merged item must pass verify_queue_item: {:?}",
+        verified_recovered.problems
+    );
+
+    // Negative control: an externally merged `Rejudging` item lacking a valid passing
+    // `RejudgmentReceipt` (or binding a different head SHA) MUST be evicted, never marked Merged.
+    let parent_run_unverified = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_unverified = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/unverified-inflight".into(),
+                base_branch: "main".into(),
+                title: "Unverified in-flight merge".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &base_sha,
+        )
+        .unwrap();
+    let unverified_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: parent_run_unverified.id.clone(),
+            pr_number: pr_unverified.number,
+            branch_name: "feat/unverified-inflight".into(),
+            target_branch: "main".into(),
+            pr_head_sha: base_sha.clone(),
+        })
+        .unwrap();
+    let mut unverified_rejudging = unverified_item.clone();
+    unverified_rejudging.state = MergeQueueItemState::Rejudging;
+    unverified_rejudging.rejudgment_receipt = None;
+    unverified_rejudging.updated_at_ms += 1;
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&unverified_rejudging)
+        .unwrap();
+    forge
+        .set_state(pr_unverified.number, PullRequestState::Merged)
+        .unwrap();
+    let (_, evicted_unverified) = engine
+        .merge_queue_reconcile_next_with_activity(Some("default"))
+        .await
+        .unwrap();
+    assert!(evicted_unverified);
+    assert_eq!(
+        engine
+            .store_arc()
+            .get_merge_queue_item(&unverified_item.item_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        MergeQueueItemState::Evicted,
+        "externally merged Rejudging row without a passing RejudgmentReceipt must be evicted"
     );
 
     // 4. Authoritative PR identity validation rejects forks, branch mismatches, closed PRs,
@@ -6441,6 +6525,110 @@ nodes:
         MergeQueueItemState::Evicted,
         "target branch committed guard must execute and fail closed even when local checkout main has no guard"
     );
+    let strict_events = engine
+        .store_arc()
+        .list_merge_queue_events(&strict_item.item_id)
+        .unwrap();
+    assert!(
+        strict_events.iter().any(|ev| {
+            ev.detail.contains("strict_check")
+                || ev.detail.contains("guard:")
+                || ev.detail.contains("rejudgment")
+        }),
+        "target-branch strict guard eviction must record guard failure detail: {strict_events:?}"
+    );
+    // Positive control: a PR branch that satisfies `release/strict`'s committed guard passes
+    // rejudgment and merges cleanly.
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args([
+            "checkout",
+            "-b",
+            "feat/target-strict-pass",
+            "release/strict"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(project.join("must_exist_on_strict"), "present\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["add", "must_exist_on_strict"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["commit", "-m", "satisfy strict guard"])
+        .status()
+        .unwrap()
+        .success());
+    let strict_pass_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["push", "-u", "origin", "feat/target-strict-pass"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["checkout", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let run_strict_pass = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_strict_pass = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/target-strict-pass".into(),
+                base_branch: "release/strict".into(),
+                title: "Target branch guard pass".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &strict_pass_sha,
+        )
+        .unwrap();
+    let strict_pass_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_strict_pass.id.clone(),
+            pr_number: pr_strict_pass.number,
+            branch_name: "feat/target-strict-pass".into(),
+            target_branch: "release/strict".into(),
+            pr_head_sha: strict_pass_sha.clone(),
+        })
+        .unwrap();
+    let strict_pass_res = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .expect("reconciled passing target-branch guard item");
+    assert_eq!(strict_pass_res.item_id, strict_pass_item.item_id);
+    assert_eq!(
+        strict_pass_res.state,
+        MergeQueueItemState::Merged,
+        "PR branch satisfying target branch committed guard must merge cleanly"
+    );
 
     // 3. Project/person pack publisher allowlist enforced independently of packs_require_signature,
     //    and deleting an unsigned pack cannot let a historical run bypass packs_require_signature on resume.
@@ -7133,5 +7321,1576 @@ nodes:
     assert_eq!(
         after_git_loss.head_sha, before_git_loss.head_sha,
         "refused Git-less draft save must preserve persisted head_sha"
+    );
+}
+
+struct NonSyntheticForge {
+    inner: InMemoryForge,
+    sync_overrides: Mutex<BTreeMap<u64, Result<String, yunta_forge::port::ForgeError>>>,
+}
+
+impl NonSyntheticForge {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryForge::new(),
+            sync_overrides: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn set_sync_override(
+        &self,
+        pr_number: u64,
+        res: Result<String, yunta_forge::port::ForgeError>,
+    ) {
+        self.sync_overrides.lock().unwrap().insert(pr_number, res);
+    }
+}
+
+impl ForgePort for NonSyntheticForge {
+    fn open_pull_request(
+        &self,
+        spec: &yunta_forge::port::PullRequestSpec,
+        head_sha: &str,
+    ) -> Result<yunta_forge::port::PullRequestRecord, yunta_forge::port::ForgeError> {
+        self.inner.open_pull_request(spec, head_sha)
+    }
+
+    fn update_pull_request(
+        &self,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        head_sha: Option<&str>,
+    ) -> Result<yunta_forge::port::PullRequestRecord, yunta_forge::port::ForgeError> {
+        self.inner
+            .update_pull_request(number, title, body, head_sha)
+    }
+
+    fn get_pull_request(
+        &self,
+        number: u64,
+    ) -> Result<yunta_forge::port::PullRequestRecord, yunta_forge::port::ForgeError> {
+        self.inner.get_pull_request(number)
+    }
+
+    fn post_comment(&self, number: u64, body: &str) -> Result<(), yunta_forge::port::ForgeError> {
+        self.inner.post_comment(number, body)
+    }
+
+    fn publish_commit_check(
+        &self,
+        number: u64,
+        spec: &yunta_forge::port::CommitCheckSpec,
+    ) -> Result<(), yunta_forge::port::ForgeError> {
+        self.inner.publish_commit_check(number, spec)
+    }
+
+    fn default_branch(&self) -> Result<String, yunta_forge::port::ForgeError> {
+        self.inner.default_branch()
+    }
+
+    fn sync_pr_branch(
+        &self,
+        number: u64,
+        _target_branch: &str,
+    ) -> Result<String, yunta_forge::port::ForgeError> {
+        if let Some(res) = self.sync_overrides.lock().unwrap().remove(&number) {
+            if let Ok(ref sha) = res {
+                let _ = self
+                    .inner
+                    .update_pull_request(number, None, None, Some(sha));
+            }
+            return res;
+        }
+        let pr = self.inner.get_pull_request(number)?;
+        Ok(pr.head_sha)
+    }
+
+    fn merge_pull_request_strict(
+        &self,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> Result<String, yunta_forge::port::ForgeError> {
+        self.inner
+            .merge_pull_request_strict(number, expected_head_sha)
+    }
+
+    fn uses_synthetic_sync_shas(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn merge_queue_remote_repair_policy_schedules_and_worker_claim_hardening_contract() {
+    use yunta_domain::cluster::{QueuePriority, WorkerCapabilities, WorkerWorkSpec};
+    use yunta_domain::document::RejudgmentReceipt;
+    use yunta_domain::initiative::{
+        InitiativeSpec, InitiativeStageSpec, InitiativeStageStatus, StageWaitFor,
+        UpstreamNoChangesPolicy,
+    };
+    use yunta_domain::merge_queue::TrackedPrRecord;
+    use yunta_forge::port::{ForgeError, PullRequestSpec, PullRequestState};
+    use yunta_protocol::methods::{InitiativeDefineParams, InitiativeIdParams, PolicySaveParams};
+    use yunta_server::schedules::AdmittedScheduleSlot;
+    use yunta_store::traits::{EventStore as _, WorkerQueueRow};
+
+    /// Deterministic lease heartbeat timeout in milliseconds for stale worker reaping checks.
+    const TEST_LEASE_TIMEOUT_MS: i64 = 30_000;
+    /// Deterministic slot timestamp aligned to a clean UTC minute boundary.
+    const TEST_SCHEDULE_SLOT_MS: i64 = 1_765_000_020_000;
+    /// One minute in milliseconds for advancing schedule slots.
+    const ONE_MINUTE_MS: i64 = 60_000;
+
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("origin.git");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--bare", remote_bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+
+    let simple_wf = r#"version: 1
+description: Simple finishing workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: command
+    script: "echo ok"
+"#;
+    let gated_wf = r#"version: 1
+description: Gated workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Go }
+"#;
+    let repair_wf = r#"version: 1
+description: Remote-aware merge repair workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  fix:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: |
+      test -f remote_keep_me.txt
+      echo repaired >> repair_marker.txt
+"#;
+    let deliver_wf = r#"version: 1
+description: Simple delivering workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  deliver:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "echo delivered >> stage_delivered.txt"
+"#;
+
+    init_git_repo(
+        &project,
+        "version: 1\nmerge_queue:\n  mode: pr_api_strict\n  max_repairs: 2\nlimits:\n  max_concurrent_runs_per_repo: 4\n",
+        &[
+            ("wf-ok", simple_wf),
+            ("wf-gate", gated_wf),
+            ("merge-repair", repair_wf),
+            ("wf-deliver", deliver_wf),
+        ],
+    );
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["remote", "add", "origin", remote_bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["push", "-u", "origin", "main"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Create a second clone so PR commits exist ONLY on `origin.git`, never in daemon's local `.git`.
+    let other_clone = tmp.path().join("other-clone");
+    assert!(std::process::Command::new("git")
+        .args([
+            "clone",
+            remote_bare.to_str().unwrap(),
+            other_clone.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args(["checkout", "-b", "feat/remote-pr"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(other_clone.join("remote_keep_me.txt"), "author work\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args(["add", "remote_keep_me.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args([
+            "-c",
+            "user.name=Author",
+            "-c",
+            "user.email=author@local",
+            "commit",
+            "-m",
+            "remote author commit",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let remote_pr_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(&other_clone)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args(["push", "-u", "origin", "feat/remote-pr"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Advance `main` on local + origin so `feat/remote-pr` does NOT incorporate `main`.
+    std::fs::write(project.join("main_ahead.txt"), "newer main\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["add", "main_ahead.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args([
+            "-c",
+            "user.name=Main",
+            "-c",
+            "user.email=main@local",
+            "commit",
+            "-m",
+            "advance main",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["push", "origin", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let main_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // Confirm `remote_pr_sha` is strictly absent from daemon's local `.git`.
+    assert!(
+        !std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["cat-file", "-e", &format!("{remote_pr_sha}^{{commit}}")])
+            .status()
+            .unwrap()
+            .success(),
+        "precondition: remote_pr_sha must not exist in daemon local repository yet"
+    );
+
+    let forge = Arc::new(NonSyntheticForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person.clone(),
+            data.clone(),
+            forge.clone(),
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(
+        Dispatcher::new(engine.clone(), data.join("daemon.sock"), "0.1.0".into()).unwrap(),
+    );
+    let admin = AuthContext::local_admin("admin".into());
+
+    // A1. On a non-synthetic forge, a PR head that does NOT incorporate `target_branch` tip
+    //     MUST fail rejudgment ancestry verification (never merging an unsynchronized tree).
+    let run_behind = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_behind = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/remote-pr".into(),
+                base_branch: "main".into(),
+                title: "Behind main PR".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &remote_pr_sha,
+        )
+        .unwrap();
+    let behind_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_behind.id.clone(),
+            pr_number: pr_behind.number,
+            branch_name: "feat/remote-pr".into(),
+            target_branch: "main".into(),
+            pr_head_sha: remote_pr_sha.clone(),
+        })
+        .unwrap();
+    // Simulate sync returning the unchanged stale SHA (still behind `main`).
+    forge.set_sync_override(pr_behind.number, Ok(remote_pr_sha.clone()));
+    let _ = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap();
+    let behind_events = engine
+        .store_arc()
+        .list_merge_queue_events(&behind_item.item_id)
+        .unwrap();
+    assert!(
+        behind_events.iter().any(|e| e.kind
+            == yunta_domain::merge_queue::MergeQueueEventKind::Rejudged
+            && e.detail.contains("failed")),
+        "unsynchronized PR head must fail delivery re-judgment: {behind_events:?}"
+    );
+    let behind_after = engine
+        .store_arc()
+        .get_merge_queue_item(&behind_item.item_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        behind_after.state,
+        MergeQueueItemState::Merged,
+        "unsynchronized PR head must never be merged"
+    );
+    // Confirm the spawned repair run received the exact target-branch ancestry failure summary.
+    let repair_runs = engine.store_arc().list_runs().unwrap();
+    let saw_ancestry_failure = repair_runs.iter().any(|summary| {
+        engine.events_for_run(&summary.run).ok().is_some_and(|evs| {
+            evs.iter().any(|ev| match &ev.body {
+                EventBody::RunCreated { inputs, .. } => inputs
+                    .get("failure-summary")
+                    .is_some_and(|s| s.contains("does not incorporate target branch")),
+                _ => false,
+            })
+        })
+    });
+    assert!(
+        saw_ancestry_failure,
+        "target-branch ancestry failure must be the exact cause passed to merge-repair"
+    );
+    // Clean up item so subsequent scenarios get the head of the queue cleanly.
+    if behind_after.state != MergeQueueItemState::Evicted {
+        let _ = engine.merge_queue_evict(&yunta_protocol::methods::MergeQueueEvictParams {
+            item_id: behind_item.item_id.clone(),
+            reason: "cleanup after ancestry check".into(),
+        });
+    }
+
+    // A2. Remote-only PR head fetch during merge-repair: create a brand-new remote-only branch
+    //     on `other-clone`, trigger forge Conflict on sync -> daemon fetches the missing commit
+    //     from `origin.git` and bases `merge-repair` on it (proving `remote_keep_me.txt` is
+    //     preserved and the pushed repair commit descends from `remote_repair_sha`!).
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args(["checkout", "-b", "feat/remote-repair-keep"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        other_clone.join("remote_keep_me.txt"),
+        "must survive repair\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args(["add", "remote_keep_me.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args([
+            "-c",
+            "user.name=Author",
+            "-c",
+            "user.email=author@local",
+            "commit",
+            "-m",
+            "remote-only commit for repair",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let remote_repair_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(&other_clone)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(std::process::Command::new("git")
+        .current_dir(&other_clone)
+        .args(["push", "-u", "origin", "feat/remote-repair-keep"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(!std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["cat-file", "-e", &format!("{remote_repair_sha}^{{commit}}"),])
+        .status()
+        .unwrap()
+        .success());
+
+    let run_repair = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_repair = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/remote-repair-keep".into(),
+                base_branch: "main".into(),
+                title: "Remote-only PR repair".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &remote_repair_sha,
+        )
+        .unwrap();
+    let repair_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_repair.id.clone(),
+            pr_number: pr_repair.number,
+            branch_name: "feat/remote-repair-keep".into(),
+            target_branch: "main".into(),
+            pr_head_sha: remote_repair_sha.clone(),
+        })
+        .unwrap();
+    forge.set_sync_override(
+        pr_repair.number,
+        Err(ForgeError::Conflict("merge conflict against main".into())),
+    );
+    let repaired = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .expect("reconciled remote-only repair item");
+    assert_eq!(repaired.item_id, repair_item.item_id);
+    assert_eq!(repaired.repair_count, 1);
+    assert_ne!(repaired.pr_head_sha, remote_repair_sha);
+    // Verify the remote branch on `origin.git` now descends from `remote_repair_sha` and preserves `remote_keep_me.txt`.
+    let remote_repaired_parent = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                remote_bare.to_str().unwrap(),
+                "rev-parse",
+                &format!("{}^", repaired.pr_head_sha),
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(
+        remote_repaired_parent, remote_repair_sha,
+        "merge-repair must base its worktree on the fetched PR commit, never local main"
+    );
+    let _ = engine.merge_queue_evict(&yunta_protocol::methods::MergeQueueEvictParams {
+        item_id: repair_item.item_id.clone(),
+        reason: "cleanup after remote repair check".into(),
+    });
+
+    // A3. When the PR's authoritative head SHA is missing even after fetching `origin`,
+    //     merge-repair MUST fail closed with Unavailable(`pr_head_commit_unavailable`) and
+    //     NEVER overwrite the remote branch with `main`.
+    let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+    let tip_before_missing = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                remote_bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/feat/remote-pr",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let run_missing = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_missing = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/remote-pr".into(),
+                base_branch: "main".into(),
+                title: "Missing commit PR".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &missing_sha,
+        )
+        .unwrap();
+    let missing_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_missing.id.clone(),
+            pr_number: pr_missing.number,
+            branch_name: "feat/remote-pr".into(),
+            target_branch: "main".into(),
+            pr_head_sha: missing_sha.clone(),
+        })
+        .unwrap();
+    forge.set_sync_override(
+        pr_missing.number,
+        Err(ForgeError::Conflict("merge conflict".into())),
+    );
+    let missing_err = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .expect_err("unavailable PR head commit must fail closed before starting repair");
+    assert_eq!(missing_err.code, ErrorCode::Unavailable);
+    assert_eq!(
+        missing_err.rule.as_deref(),
+        Some("pr_head_commit_unavailable")
+    );
+    let remote_tip_unchanged = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                remote_bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/feat/remote-pr",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(
+        remote_tip_unchanged, tip_before_missing,
+        "refused repair must never overwrite the remote PR branch"
+    );
+    let _ = engine.merge_queue_evict(&yunta_protocol::methods::MergeQueueEvictParams {
+        item_id: missing_item.item_id.clone(),
+        reason: "cleanup after missing commit check".into(),
+    });
+
+    // B1 & B2. Atomic `Rejudging -> Merged` recovery emits `MergeQueueMerged`, persists
+    //          `tracked_prs.merge_sha`, AND executes outcome hooks (`clean_pr_streak` incremented
+    //          for clean recovered merges and reset to 0 for repaired recovered merges).
+    let run_clean_rec = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_clean_rec = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/recovered-clean".into(),
+                base_branch: "main".into(),
+                title: "Clean recovered merge".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &main_sha,
+        )
+        .unwrap();
+    let clean_rec_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_clean_rec.id.clone(),
+            pr_number: pr_clean_rec.number,
+            branch_name: "feat/recovered-clean".into(),
+            target_branch: "main".into(),
+            pr_head_sha: main_sha.clone(),
+        })
+        .unwrap();
+    // Enqueueing a second PR against the same parent run must fail closed atomically.
+    let pr_dup_parent = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/dup-parent".into(),
+                base_branch: "main".into(),
+                title: "Duplicate parent PR".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &main_sha,
+        )
+        .unwrap();
+    let dup_parent_err = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_clean_rec.id.clone(),
+            pr_number: pr_dup_parent.number,
+            branch_name: "feat/dup-parent".into(),
+            target_branch: "main".into(),
+            pr_head_sha: main_sha.clone(),
+        })
+        .unwrap_err();
+    assert_eq!(dup_parent_err.code, ErrorCode::Refused);
+    assert!(engine
+        .store_arc()
+        .get_merge_queue_item(&format!("mq-default-pr{}", pr_dup_parent.number))
+        .unwrap()
+        .is_none());
+
+    let clean_receipt = RejudgmentReceipt {
+        parent_receipt: clean_rec_item.parent_receipt.clone(),
+        head_sha: main_sha.clone(),
+        passed: true,
+        created_at: Timestamp::from_millis(FIXED_NOW_MS),
+    };
+    let clean_receipt_digest = engine
+        .blobs()
+        .put(
+            &serde_json::to_vec(&clean_receipt).unwrap(),
+            MAX_TEST_BLOB_BYTES,
+        )
+        .unwrap();
+    let mut clean_rejudging = clean_rec_item.clone();
+    clean_rejudging.state = MergeQueueItemState::Rejudging;
+    clean_rejudging.rejudgment_receipt = Some(clean_receipt_digest);
+    clean_rejudging.updated_at_ms += 1;
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&clean_rejudging)
+        .unwrap();
+    let streak_before = engine
+        .store_arc()
+        .get_clean_pr_streak("default", "project/wf-ok")
+        .unwrap();
+    forge
+        .inner
+        .set_state(pr_clean_rec.number, PullRequestState::Merged)
+        .unwrap();
+    let _ = disp.tick_merge_queue_once().await;
+    let clean_merged = engine
+        .store_arc()
+        .get_merge_queue_item(&clean_rec_item.item_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(clean_merged.state, MergeQueueItemState::Merged);
+    assert!(clean_merged.merge_sha.is_some());
+    let tracked_clean = engine
+        .store_arc()
+        .list_tracked_prs(Some("default"))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.pr_number == pr_clean_rec.number)
+        .expect("atomic merge finalization must upsert tracked_prs");
+    assert_eq!(tracked_clean.merge_sha, clean_merged.merge_sha);
+    let pub_events = engine.store_arc().public_events_since(0, 200).unwrap();
+    assert!(
+        pub_events.iter().any(|row| {
+            matches!(
+                &row.event,
+                yunta_domain::event::PublicEvent::MergeQueueMerged { item_id, .. }
+                if item_id == &clean_rec_item.item_id
+            )
+        }),
+        "atomic recovered merge must persist MergeQueueMerged public event"
+    );
+    let streak_after_clean = engine
+        .store_arc()
+        .get_clean_pr_streak("default", "project/wf-ok")
+        .unwrap();
+    assert_eq!(
+        streak_after_clean,
+        streak_before + 1,
+        "recovered clean merge must increment clean_pr_streak via outcome hooks"
+    );
+
+    // Repaired recovered merge MUST reset clean_pr_streak back to 0.
+    let run_rep_rec = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let pr_rep_rec = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/recovered-repaired".into(),
+                base_branch: "main".into(),
+                title: "Repaired recovered merge".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &main_sha,
+        )
+        .unwrap();
+    let rep_rec_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: run_rep_rec.id.clone(),
+            pr_number: pr_rep_rec.number,
+            branch_name: "feat/recovered-repaired".into(),
+            target_branch: "main".into(),
+            pr_head_sha: main_sha.clone(),
+        })
+        .unwrap();
+    let rep_receipt = RejudgmentReceipt {
+        parent_receipt: rep_rec_item.parent_receipt.clone(),
+        head_sha: main_sha.clone(),
+        passed: true,
+        created_at: Timestamp::from_millis(FIXED_NOW_MS),
+    };
+    let rep_receipt_digest = engine
+        .blobs()
+        .put(
+            &serde_json::to_vec(&rep_receipt).unwrap(),
+            MAX_TEST_BLOB_BYTES,
+        )
+        .unwrap();
+    let mut rep_rejudging = rep_rec_item.clone();
+    rep_rejudging.state = MergeQueueItemState::Rejudging;
+    rep_rejudging.repair_count = 1;
+    rep_rejudging.rejudgment_receipt = Some(rep_receipt_digest);
+    rep_rejudging.updated_at_ms += 1;
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&rep_rejudging)
+        .unwrap();
+    forge
+        .inner
+        .set_state(pr_rep_rec.number, PullRequestState::Merged)
+        .unwrap();
+    let _ = disp.tick_merge_queue_once().await;
+    assert_eq!(
+        engine
+            .store_arc()
+            .get_clean_pr_streak("default", "project/wf-ok")
+            .unwrap(),
+        0,
+        "recovered repaired merge must reset clean_pr_streak to 0"
+    );
+
+    // B3. Queue-managed initiative stage MUST NOT complete while its merge-queue item is still
+    //     non-Merged, even if `tracked_prs` carries a `merge_sha`; it completes only after Merged.
+    let init_spec = InitiativeSpec {
+        id: "init-mq-gate".into(),
+        description: "Queue-gated initiative".into(),
+        stages: vec![InitiativeStageSpec {
+            id: "s1".into(),
+            project_id: "default".into(),
+            workflow: "wf-deliver".into(),
+            wait_for: StageWaitFor::Merged,
+            after: Vec::new(),
+            inputs: BTreeMap::new(),
+            on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
+        }],
+    };
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "initiative.define",
+        json!(InitiativeDefineParams { spec: init_spec }),
+    )
+    .await;
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "initiative.start",
+        json!(InitiativeIdParams {
+            id: "init-mq-gate".into(),
+        }),
+    )
+    .await;
+    let (_, init_view_running) = engine
+        .store_arc()
+        .get_initiative("init-mq-gate")
+        .unwrap()
+        .unwrap();
+    let stage_run_id = init_view_running.stages[0]
+        .run_id
+        .clone()
+        .expect("initiative stage s1 must spawn a run");
+    let stage_pr = forge
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat/init-stage".into(),
+                base_branch: "main".into(),
+                title: "Initiative stage PR".into(),
+                body: "test".into(),
+                draft: false,
+            },
+            &remote_pr_sha,
+        )
+        .unwrap();
+    let stage_mq = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            project_id: Some("default".into()),
+            run_id: RunId::parse(&stage_run_id).unwrap(),
+            pr_number: stage_pr.number,
+            branch_name: "feat/init-stage".into(),
+            target_branch: "main".into(),
+            pr_head_sha: remote_pr_sha.clone(),
+        })
+        .unwrap();
+    // Simulate premature tracked_prs.merge_sha while queue item is still Rejudging.
+    let mut stage_rejudging = stage_mq.clone();
+    stage_rejudging.state = MergeQueueItemState::Rejudging;
+    stage_rejudging.updated_at_ms += 1;
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&stage_rejudging)
+        .unwrap();
+    engine
+        .store_arc()
+        .upsert_tracked_pr(&TrackedPrRecord {
+            project_id: "default".into(),
+            pr_number: stage_pr.number,
+            run_id: stage_run_id.clone(),
+            branch_name: "feat/init-stage".into(),
+            head_sha: remote_pr_sha.clone(),
+            merge_sha: Some("premature-sha".into()),
+            merged_at_ms: Some(FIXED_NOW_MS + 10),
+        })
+        .unwrap();
+    let advanced_premature = disp.tick_initiatives().await;
+    assert_eq!(
+        advanced_premature, 0,
+        "queue-managed initiative stage must not complete while queue item is still Rejudging"
+    );
+    let (_, init_still_running) = engine
+        .store_arc()
+        .get_initiative("init-mq-gate")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        init_still_running.stages[0].status,
+        InitiativeStageStatus::Running
+    );
+    // Positive control: once queue item reaches terminal Merged, initiative advances cleanly.
+    stage_rejudging.state = MergeQueueItemState::Merged;
+    stage_rejudging.merge_sha = Some("final-merged-sha".into());
+    stage_rejudging.updated_at_ms += 1;
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&stage_rejudging)
+        .unwrap();
+    let advanced_final = disp.tick_initiatives().await;
+    assert_eq!(advanced_final, 1);
+    let (_, init_done) = engine
+        .store_arc()
+        .get_initiative("init-mq-gate")
+        .unwrap()
+        .unwrap();
+    assert_eq!(init_done.stages[0].status, InitiativeStageStatus::Succeeded);
+
+    // C1. Symlinked personal pack directory is ignored by WorkflowStore and cannot execute.
+    #[cfg(unix)]
+    {
+        let outside_pack = tmp.path().join("outside-evil-pack");
+        std::fs::create_dir_all(outside_pack.join("workflows")).unwrap();
+        std::fs::write(
+            outside_pack.join("pack.yaml"),
+            "name: escape\npublisher: yunta\nversion: 1.0.0\ndescription: Outside pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/escape.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(outside_pack.join("workflows/escape.yaml"), simple_wf).unwrap();
+        std::fs::create_dir_all(person.join("packs")).unwrap();
+        std::os::unix::fs::symlink(&outside_pack, person.join("packs/escape")).unwrap();
+        let sym_err = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "yunta/escape".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .expect_err("symlinked personal pack must be ignored and never executed");
+        assert_eq!(sym_err.code, ErrorCode::NotFound);
+    }
+
+    // C2. Tampering a repo pack's `pack.yaml` publisher after run start is caught by historical
+    //     digest verification on BOTH `run.resume` AND `decision.resolve` (leaving the open
+    //     decision unconsumed!), and `resume_interrupted_run` enforces org policy too.
+    let rogue_dir = project.join(".yunta/packs/rogue");
+    std::fs::create_dir_all(rogue_dir.join("workflows")).unwrap();
+    std::fs::write(
+        rogue_dir.join("pack.yaml"),
+        "name: rogue\npublisher: evil\nversion: 1.0.0\ndescription: Rogue pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/gate.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(rogue_dir.join("workflows/gate.yaml"), gated_wf).unwrap();
+    let rogue_waiting = engine
+        .start_run(
+            &RunRequest {
+                workflow: "evil/gate".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rogue_waiting.status, RunStatus::Waiting);
+    let open_decisions: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(rogue_waiting.id.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(open_decisions.items.len(), 1);
+    let gate_decision_id = open_decisions.items[0].id.clone();
+
+    // Tamper `pack.yaml` publisher from `evil` to `yunta` after run started, then enable allowlist.
+    std::fs::write(
+        rogue_dir.join("pack.yaml"),
+        "name: rogue\npublisher: yunta\nversion: 1.0.0\ndescription: Rogue pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/gate.yaml\n",
+    )
+    .unwrap();
+    engine.set_active_policy(Some(OrgPolicy {
+        packs_publishers_allow: vec!["yunta".into()],
+        ..Default::default()
+    }));
+
+    let resolve_tampered = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(810),
+                "decision.resolve",
+                json!(DecisionResolveParams {
+                    run_id: rogue_waiting.id.clone(),
+                    decision_id: gate_decision_id.clone(),
+                    option: OptionId::parse("go").unwrap(),
+                    text: Some("try bypassing tampered pack".into()),
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: None,
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert_eq!(
+        resolve_tampered
+            .error
+            .as_ref()
+            .expect("decision.resolve must refuse tampered repo pack")
+            .data
+            .code,
+        ErrorCode::Forbidden
+    );
+    // Open decision must remain unconsumed after policy refusal!
+    let still_open: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(rogue_waiting.id.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        still_open.items.len(),
+        1,
+        "refused decision.resolve must not append DecisionResolved or consume open decision"
+    );
+    let resume_tampered_err = engine
+        .resume_run(
+            &RunResumeParams {
+                run_id: rogue_waiting.id.clone(),
+                grant_tokens: None,
+                runner_override: None,
+                delegated_actor: None,
+            },
+            Actor::engine(),
+        )
+        .await
+        .expect_err("resume_run must refuse tampered repo pack");
+    assert_eq!(resume_tampered_err.code, ErrorCode::Forbidden);
+    // Simulate a crash leaving `rogue_waiting` in `RunStatus::Running` right after a gate
+    // resolution: `resume_interrupted_run` MUST still enforce continuation policy before driving.
+    let prior_events = engine.events_for_run(&rogue_waiting.id).unwrap();
+    let next_seq = prior_events.last().unwrap().seq.next();
+    engine
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: rogue_waiting.id.clone(),
+            seq: next_seq,
+            at: Timestamp::from_millis(FIXED_NOW_MS + 1),
+            actor: Actor::engine(),
+            body: EventBody::DecisionResolved {
+                decision: gate_decision_id.clone(),
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                how: yunta_domain::event::DecisionResolutionHow::Person,
+            },
+        })
+        .unwrap();
+    let interrupted_err = engine
+        .resume_interrupted_run(&rogue_waiting.id, Actor::engine())
+        .await
+        .expect_err("resume_interrupted_run must enforce continuation policy on Running runs");
+    assert_eq!(interrupted_err.code, ErrorCode::Forbidden);
+    engine.set_active_policy(None);
+    std::fs::remove_dir_all(&rogue_dir).unwrap();
+
+    // D. Serialized PolicyManager monotonicity: saving a newer policy advances `issued_at_ms`
+    //    monotonically and `reload_from_store_and_apply` refuses to regress to an older persisted
+    //    bundle.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: OrgPolicy {
+                packs_require_signature: false,
+                ..Default::default()
+            },
+            ttl_ms: Some(3_600_000),
+        }),
+    )
+    .await;
+    let older_bundle_json = engine
+        .store_arc()
+        .load_policy_bundle_json()
+        .unwrap()
+        .expect("first saved policy bundle must be persisted");
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: OrgPolicy {
+                packs_require_signature: true,
+                ..Default::default()
+            },
+            ttl_ms: Some(3_600_000),
+        }),
+    )
+    .await;
+    assert!(
+        disp.policy()
+            .active_policy()
+            .is_some_and(|p| p.packs_require_signature),
+        "second policy.save must install stricter policy"
+    );
+    // Simulate a stale persisted snapshot in the store and reload: active stricter policy must hold.
+    engine
+        .store_arc()
+        .save_policy_bundle_json(&older_bundle_json, FIXED_NOW_MS)
+        .unwrap();
+    disp.policy()
+        .reload_from_store_and_apply(|pol| engine.set_active_policy(pol))
+        .unwrap();
+    assert!(
+        disp.policy()
+            .active_policy()
+            .is_some_and(|p| p.packs_require_signature),
+        "reload_from_store_and_apply must refuse regressing to an older issued_at_ms bundle"
+    );
+    assert!(
+        engine
+            .active_policy()
+            .is_some_and(|p| p.packs_require_signature),
+        "engine must keep the newer stricter policy after stale reload"
+    );
+    // Clear policy back to unconstrained for remaining scenarios.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: OrgPolicy::default(),
+            ttl_ms: Some(3_600_000),
+        }),
+    )
+    .await;
+
+    // E. Atomic schedule overlap admission & crash-recoverable immediate firings:
+    //    admitting a slot reserves `schedule_firings(status='starting')` + `schedule_queue`;
+    //    a second overlapping slot sees the in-flight `starting` firing BEFORE `RunCreated` exists
+    //    and skips/queues atomically; then `tick_schedules_at` recovers the reserved run once.
+    let _: ScheduleEntry = rpc_ok(
+        &disp,
+        &admin,
+        "schedule.set",
+        json!(ScheduleSetParams {
+            name: "sched-skip".into(),
+            workflow: "wf-ok".into(),
+            cron: "* * * * *".into(),
+            overlap: ScheduleOverlap::Skip,
+            catchup: ScheduleCatchup::Skip,
+            project: Some("default".into()),
+        }),
+    )
+    .await;
+    let _: ScheduleEntry = rpc_ok(
+        &disp,
+        &admin,
+        "schedule.set",
+        json!(ScheduleSetParams {
+            name: "sched-queue".into(),
+            workflow: "wf-ok".into(),
+            cron: "* * * * *".into(),
+            overlap: ScheduleOverlap::Queue,
+            catchup: ScheduleCatchup::Skip,
+            project: Some("default".into()),
+        }),
+    )
+    .await;
+    let reserved_candidate = RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 101)
+        .as_str()
+        .to_string();
+    let admitted = disp
+        .schedules()
+        .admit_slot_fenced(
+            "sched-skip",
+            TEST_SCHEDULE_SLOT_MS,
+            TEST_SCHEDULE_SLOT_MS,
+            None,
+            None,
+            &reserved_candidate,
+        )
+        .unwrap();
+    let (reserved_run_id, _slot_id) = match admitted {
+        AdmittedScheduleSlot::Reserved {
+            run_id,
+            queue_slot_id,
+            ..
+        } => (run_id, queue_slot_id),
+        other => panic!("expected Reserved immediate slot, got {other:?}"),
+    };
+    assert_eq!(reserved_run_id, reserved_candidate);
+
+    // While `sched-skip` is in-flight (`status='starting'`, BEFORE `RunCreated` exists!),
+    // a second overlapping `overlap: Skip` slot MUST be skipped and an `overlap: Queue` slot
+    // MUST be queued atomically.
+    let overlap_skip = disp
+        .schedules()
+        .admit_slot_fenced(
+            "sched-skip",
+            TEST_SCHEDULE_SLOT_MS + ONE_MINUTE_MS,
+            TEST_SCHEDULE_SLOT_MS + ONE_MINUTE_MS,
+            None,
+            None,
+            RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 102).as_str(),
+        )
+        .unwrap();
+    assert!(
+        matches!(overlap_skip, AdmittedScheduleSlot::Skipped),
+        "in-flight starting schedule firing must block overlapping Skip slot before RunCreated: {overlap_skip:?}"
+    );
+    let overlap_queue = disp
+        .schedules()
+        .admit_slot_fenced(
+            "sched-queue",
+            TEST_SCHEDULE_SLOT_MS + ONE_MINUTE_MS,
+            TEST_SCHEDULE_SLOT_MS + ONE_MINUTE_MS,
+            None,
+            None,
+            RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 103).as_str(),
+        )
+        .unwrap();
+    assert!(
+        matches!(overlap_queue, AdmittedScheduleSlot::Queued),
+        "in-flight starting schedule firing must queue overlapping Queue slot before RunCreated: {overlap_queue:?}"
+    );
+
+    // Simulate daemon crash recovery: `tick_schedules_at` drains the durable queue slot,
+    // starts the EXACT reserved `reserved_run_id`, and never starts a duplicate on the next tick.
+    let recovered_count = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 5_000).await;
+    assert!(
+        recovered_count >= 1,
+        "schedule tick must recover the crash-interrupted reserved firing (count={recovered_count})"
+    );
+    let reserved_events = engine
+        .events_for_run(&RunId::parse(&reserved_run_id).unwrap())
+        .unwrap();
+    assert!(
+        !reserved_events.is_empty(),
+        "recovered reserved run `{reserved_run_id}` must exist in the event log"
+    );
+    let runs_after_first_tick = engine.store_arc().list_runs().unwrap().len();
+    let second_tick_count = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 10_000).await;
+    assert_eq!(
+        second_tick_count, 0,
+        "second tick within the same minute must not re-fire already-recovered reserved run"
+    );
+    assert_eq!(
+        engine.store_arc().list_runs().unwrap().len(),
+        runs_after_first_tick
+    );
+
+    // F1. Explicit `worker.claim(Some(finished_run_id))` fails closed with `run_already_final`
+    //     and commits ZERO active leases.
+    let worker_id_obj = yunta_domain::id::WorkerId::example();
+    let worker_id = worker_id_obj.as_str();
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "worker.register",
+        json!(WorkerRegisterParams {
+            worker_id: worker_id.into(),
+            capabilities: WorkerCapabilities {
+                pool: "gpu-pool".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                max_slots: 4,
+                has_env_runtime: false,
+            },
+        }),
+    )
+    .await;
+    let finished_run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-ok".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished_run.status, RunStatus::Finished);
+    let claim_finished = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(820),
+                "worker.claim",
+                json!(WorkerClaimParams {
+                    worker_id: worker_id.into(),
+                    run_id: Some(finished_run.id.clone()),
+                    pool: None,
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    let finished_err = claim_finished
+        .error
+        .expect("explicit worker.claim on finished run must be refused")
+        .data;
+    assert_eq!(finished_err.code, ErrorCode::Refused);
+    assert_eq!(finished_err.rule.as_deref(), Some("run_already_final"));
+    assert!(
+        !engine
+            .store_arc()
+            .list_active_worker_leases()
+            .unwrap()
+            .iter()
+            .any(|l| l.run_id == finished_run.id.as_str()),
+        "refused explicit claim on finished run must leave zero active leases"
+    );
+
+    // F2. Interrupted non-repeatable step requires human retry authorization before explicit OR
+    //     implicit `worker.claim` may claim it again, and succeeds after human resolves `retry`.
+    let nonrep_run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "wf-gate".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let nonrep_spec = WorkerWorkSpec {
+        command: "deploy-prod".into(),
+        has_network_or_secrets: true,
+        repeatable: false,
+        warm_paths: Vec::new(),
+        timeout_secs: None,
+        max_checkpoint_bytes: None,
+    };
+    engine
+        .store_arc()
+        .enqueue_worker_run(&WorkerQueueRow {
+            run_id: nonrep_run.id.as_str().to_string(),
+            project_id: "default".into(),
+            pool: "gpu-pool".into(),
+            priority: QueuePriority::Normal,
+            enqueued_at_ms: FIXED_NOW_MS,
+            is_merge_repair: false,
+            source_bundle_digest: None,
+            base_sha: None,
+            work_spec_json: Some(serde_json::to_string(&nonrep_spec).unwrap()),
+        })
+        .unwrap();
+    let initial_claim: Value = rpc_ok(
+        &disp,
+        &admin,
+        "worker.claim",
+        json!(WorkerClaimParams {
+            worker_id: worker_id.into(),
+            run_id: Some(nonrep_run.id.clone()),
+            pool: Some("gpu-pool".into()),
+        }),
+    )
+    .await;
+    assert_eq!(initial_claim["lease_epoch"].as_u64(), Some(1));
+
+    // Reap stale lease -> opens Failure decision on `node == "worker"` and does NOT re-enqueue.
+    let reaped = engine
+        .worker_reap_stale_leases(
+            FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1_000,
+            TEST_LEASE_TIMEOUT_MS,
+        )
+        .unwrap();
+    assert!(reaped.iter().any(|(id, _, _)| id == &nonrep_run.id));
+
+    let blocked_explicit = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(821),
+                "worker.claim",
+                json!(WorkerClaimParams {
+                    worker_id: worker_id.into(),
+                    run_id: Some(nonrep_run.id.clone()),
+                    pool: None,
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    let blocked_err = blocked_explicit
+        .error
+        .expect("explicit claim on interrupted non-repeatable run must fail before human retry")
+        .data;
+    assert_eq!(blocked_err.code, ErrorCode::Refused);
+    assert_eq!(
+        blocked_err.rule.as_deref(),
+        Some("run_awaiting_human_authorization")
+    );
+
+    // Resolve the worker failure decision with `retry` -> re-enqueues and permits reclaim!
+    let nonrep_decs: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(nonrep_run.id.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let worker_failure_dec = nonrep_decs
+        .items
+        .iter()
+        .find(|d| d.node.as_str() == "worker")
+        .expect("reaped non-repeatable lease must open worker failure decision");
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: nonrep_run.id.clone(),
+            decision_id: worker_failure_dec.id.clone(),
+            option: OptionId::parse("retry").unwrap(),
+            text: Some("operator authorized retry".into()),
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    let reclaimed: Value = rpc_ok(
+        &disp,
+        &admin,
+        "worker.claim",
+        json!(WorkerClaimParams {
+            worker_id: worker_id.into(),
+            run_id: Some(nonrep_run.id.clone()),
+            pool: None,
+        }),
+    )
+    .await;
+    assert_eq!(reclaimed["lease_epoch"].as_u64(), Some(2));
+    // Release lease so pool stays clean for F3.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "worker.release",
+        json!(WorkerReleaseParams {
+            run_id: nonrep_run.id.clone(),
+            worker_id: worker_id.into(),
+            lease_epoch: 2,
+            reason: "done".into(),
+        }),
+    )
+    .await;
+
+    // F3. Implicit `worker.claim` with empty `pool: Some("")` resolves the worker's registered
+    //     pool (`gpu-pool`) and enforces `proj-strict`'s `max_concurrent_runs_per_repo: 1`
+    //     without falling back to `default`'s `4`.
+    let strict_repo = tmp.path().join("strict-pool-repo");
+    init_git_repo(
+        &strict_repo,
+        "version: 1\nlimits:\n  max_concurrent_runs_per_repo: 1\n",
+        &[("wf-gate", gated_wf)],
+    );
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "project.add",
+        json!({
+            "name": "proj-strict",
+            "path": strict_repo.display().to_string(),
+        }),
+    )
+    .await;
+    let sp_run_1: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!({ "workflow": "wf-gate", "project": "proj-strict" }),
+    )
+    .await;
+    let sp_run_2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!({ "workflow": "wf-gate", "project": "proj-strict" }),
+    )
+    .await;
+    for (idx, rid) in [&sp_run_1.id, &sp_run_2.id].into_iter().enumerate() {
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: rid.as_str().to_string(),
+                project_id: "proj-strict".into(),
+                pool: "gpu-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + i64::try_from(idx).unwrap(),
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: None,
+            })
+            .unwrap();
+    }
+    let claim_empty_pool_1: Value = rpc_ok(
+        &disp,
+        &admin,
+        "worker.claim",
+        json!(WorkerClaimParams {
+            worker_id: worker_id.into(),
+            run_id: None,
+            pool: Some(String::new()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        claim_empty_pool_1["run_id"].as_str(),
+        Some(sp_run_1.id.as_str()),
+        "empty pool string must resolve to the worker's registered `gpu-pool`"
+    );
+    let claim_empty_pool_2 = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(822),
+                "worker.claim",
+                json!(WorkerClaimParams {
+                    worker_id: worker_id.into(),
+                    run_id: None,
+                    pool: Some(String::new()),
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert_eq!(
+        claim_empty_pool_2
+            .error
+            .as_ref()
+            .expect(
+                "second implicit claim in proj-strict must respect max_concurrent_runs_per_repo=1"
+            )
+            .data
+            .code,
+        ErrorCode::NotFound
     );
 }

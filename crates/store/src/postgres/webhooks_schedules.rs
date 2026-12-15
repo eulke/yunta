@@ -373,6 +373,220 @@ impl PostgresStore {
         })
     }
 
+    async fn has_overlapping_schedule_run_pg(
+        tx: &deadpool_postgres::Transaction<'_>,
+        project_id: &str,
+        workflow: &str,
+        exclude_slot: Option<(&str, i64)>,
+    ) -> Result<bool, StoreError> {
+        if workflow.is_empty() {
+            return Ok(false);
+        }
+        let live_run = tx
+            .query_opt(
+                "SELECT 1
+                 FROM runs r
+                 LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                 WHERE r.workflow = $1
+                   AND r.status NOT IN ('finished', 'closed')
+                   AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = $2
+                 LIMIT 1",
+                &[&workflow, &project_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        if live_run.is_some() {
+            return Ok(true);
+        }
+        let rows = tx
+            .query(
+                "SELECT sf.schedule_name, sf.fire_at_ms, s.spec_json
+                 FROM schedule_firings sf
+                 JOIN schedules s ON s.id = sf.schedule_name
+                 WHERE sf.status = 'starting' AND s.project_id = $1",
+                &[&project_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        for row in rows {
+            let s_name: String = row.get(0);
+            let s_fire: i64 = row.get(1);
+            let s_spec: String = row.get(2);
+            if let Some((ex_name, ex_fire)) = exclude_slot {
+                if s_name == ex_name && s_fire == ex_fire {
+                    continue;
+                }
+            }
+            let (other_wf, _) = crate::server_state::extract_schedule_workflow_and_overlap(&s_spec);
+            if other_wf == workflow {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Atomically verifies schedule ownership/generation, evaluates overlap admission against
+    /// live runs and in-flight starting firings, advances `last_fired_ms`, and either skips,
+    /// enqueues, or reserves a crash-recoverable immediate firing inside one serialized PG tx.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_schedule_slot_fenced(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+        candidate_run_id: &str,
+    ) -> Result<crate::server_state::AdmitScheduleSlotResult, StoreError> {
+        let pool = self.pool();
+        let n = schedule_name.to_string();
+        let allowed = allowed_project.map(ToString::to_string);
+        let cand = candidate_run_id.to_string();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule_admit'), 0)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
+            let row = tx
+                .query_opt(
+                    "SELECT project_id, spec_json, generation FROM schedules WHERE id = $1 FOR UPDATE",
+                    &[&n],
+                )
+                .await
+                .map_err(pg_err)?;
+            let Some(row) = row else {
+                return Ok(crate::server_state::AdmitScheduleSlotResult::NotFound);
+            };
+            let project_id: String = row.get(0);
+            let spec_json: String = row.get(1);
+            let generation: i64 = row.get(2);
+            if let Some(ref allowed_proj) = allowed {
+                if &project_id != allowed_proj {
+                    return Ok(crate::server_state::AdmitScheduleSlotResult::ForbiddenOwner(
+                        project_id,
+                    ));
+                }
+            }
+            if let Some(exp_gen) = expected_generation {
+                if generation != exp_gen {
+                    return Ok(crate::server_state::AdmitScheduleSlotResult::StaleGeneration);
+                }
+            }
+            let Some(updated_spec_json) =
+                advance_schedule_spec_last_fired(&spec_json, &project_id, fire_at_ms)?
+            else {
+                return Ok(crate::server_state::AdmitScheduleSlotResult::ForbiddenOwner(
+                    project_id,
+                ));
+            };
+            let existing = tx
+                .query_opt(
+                    "SELECT 1 FROM schedule_firings WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if existing.is_some() {
+                return Ok(crate::server_state::AdmitScheduleSlotResult::AlreadyClaimed);
+            }
+            let (workflow, overlap) =
+                crate::server_state::extract_schedule_workflow_and_overlap(&updated_spec_json);
+            let has_overlap = if overlap == "allow" {
+                false
+            } else {
+                Self::has_overlapping_schedule_run_pg(&tx, &project_id, &workflow, None).await?
+            };
+            tx.execute(
+                "UPDATE schedules SET spec_json = $2 WHERE id = $1 AND project_id = $3 AND generation = $4::BIGINT",
+                &[&n, &updated_spec_json, &project_id, &generation],
+            )
+            .await
+            .map_err(pg_err)?;
+
+            if has_overlap && overlap == "skip" {
+                tx.execute(
+                    "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                     VALUES ($1, $2::BIGINT, NULL, 'skipped')",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+                tx.commit().await.map_err(pg_err)?;
+                return Ok(crate::server_state::AdmitScheduleSlotResult::Skipped {
+                    project_id,
+                    spec_json: updated_spec_json,
+                    generation,
+                });
+            }
+            if has_overlap && overlap == "queue" {
+                tx.execute(
+                    "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                     VALUES ($1, $2::BIGINT, NULL, 'queued')",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+                tx.execute(
+                    "INSERT INTO schedule_queue
+                     (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+                     VALUES ($1, $2, $3::BIGINT, $4::BIGINT, $5::BIGINT)
+                     ON CONFLICT (schedule_name, fire_at_ms) DO NOTHING",
+                    &[&n, &project_id, &generation, &fire_at_ms, &queued_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+                tx.commit().await.map_err(pg_err)?;
+                return Ok(crate::server_state::AdmitScheduleSlotResult::Queued {
+                    project_id,
+                    spec_json: updated_spec_json,
+                    generation,
+                });
+            }
+            tx.execute(
+                "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                 VALUES ($1, $2::BIGINT, $3, 'starting')",
+                &[&n, &fire_at_ms, &cand],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "INSERT INTO schedule_queue
+                 (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+                 VALUES ($1, $2, $3::BIGINT, $4::BIGINT, $5::BIGINT)
+                 ON CONFLICT (schedule_name, fire_at_ms) DO NOTHING",
+                &[&n, &project_id, &generation, &fire_at_ms, &queued_at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+            let qrow = tx
+                .query_one(
+                    "SELECT id FROM schedule_queue WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            let queue_slot_id: i64 = qrow.get(0);
+            tx.commit().await.map_err(pg_err)?;
+            Ok(crate::server_state::AdmitScheduleSlotResult::Reserved {
+                project_id,
+                spec_json: updated_spec_json,
+                generation,
+                run_id: cand,
+                queue_slot_id,
+            })
+        })
+    }
+
     /// Records the created `run_id` and status for a claimed firing slot, preserving any
     /// previously reserved `run_id` when `run_id` is `None`.
     pub fn record_schedule_firing_run(
@@ -475,6 +689,12 @@ impl PostgresStore {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
             tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule_admit'), 0)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
                 &[&n],
             )
@@ -499,20 +719,21 @@ impl PostgresStore {
             {
                 return Ok(crate::server_state::DeferredScheduleReservation::Stale);
             }
-            let sched_matches = tx
+            let sched_row = tx
                 .query_opt(
-                    "SELECT 1 FROM schedules WHERE id = $1 AND project_id = $2 AND generation = $3::BIGINT FOR SHARE",
+                    "SELECT spec_json FROM schedules WHERE id = $1 AND project_id = $2 AND generation = $3::BIGINT FOR SHARE",
                     &[&n, &proj, &expected_generation],
                 )
                 .await
                 .map_err(pg_err)?;
-            if sched_matches.is_none() {
+            let Some(sched_r) = sched_row else {
                 tx.execute("DELETE FROM schedule_queue WHERE id = $1::BIGINT", &[&slot_id])
                     .await
                     .map_err(pg_err)?;
                 tx.commit().await.map_err(pg_err)?;
                 return Ok(crate::server_state::DeferredScheduleReservation::Stale);
-            }
+            };
+            let spec_json: String = sched_r.get(0);
             let firing = tx
                 .query_opt(
                     "SELECT run_id, status FROM schedule_firings
@@ -521,7 +742,8 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            if let Some(fr) = firing {
+            let mut existing_reserved_rid: Option<String> = None;
+            if let Some(ref fr) = firing {
                 let existing_rid: Option<String> = fr.get(0);
                 let status: String = fr.get(1);
                 if let Some(existing_rid) = existing_rid.filter(|s| !s.trim().is_empty()) {
@@ -547,11 +769,34 @@ impl PostgresStore {
                             ),
                         );
                     }
-                    tx.commit().await.map_err(pg_err)?;
-                    return Ok(crate::server_state::DeferredScheduleReservation::Reserved(
-                        existing_rid,
-                    ));
+                    existing_reserved_rid = Some(existing_rid);
                 }
+            }
+            let (workflow, overlap) =
+                crate::server_state::extract_schedule_workflow_and_overlap(&spec_json);
+            if overlap != "allow"
+                && Self::has_overlapping_schedule_run_pg(
+                    &tx,
+                    &proj,
+                    &workflow,
+                    Some((&n, fire_at_ms)),
+                )
+                .await?
+            {
+                return Ok(crate::server_state::DeferredScheduleReservation::Busy);
+            }
+            if let Some(existing_rid) = existing_reserved_rid {
+                tx.execute(
+                    "UPDATE schedule_firings SET status = 'starting'
+                     WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+                tx.commit().await.map_err(pg_err)?;
+                return Ok(crate::server_state::DeferredScheduleReservation::Reserved(
+                    existing_rid,
+                ));
             }
             let row = tx
                 .query_one(

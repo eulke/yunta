@@ -2247,10 +2247,24 @@ impl Engine {
             ("person", self.person_root.join("packs")),
         ];
         for (scope, root) in candidates {
-            let Ok(canon_root) = std::fs::canonicalize(&root) else {
-                continue;
+            let lexically_under_root = wf_path.starts_with(&root);
+            let canon_root_opt = std::fs::canonicalize(&root).ok();
+            let rel = match canon_root_opt.as_ref() {
+                Some(canon_root) => match canon_wf.strip_prefix(canon_root) {
+                    Ok(r) => Some((canon_root, r)),
+                    Err(_) if lexically_under_root => {
+                        // Symlinked pack or workflow escaping its pack root must fail closed
+                        // rather than silently suppressing pack provenance.
+                        return (Some(format!("{scope}:..symlink-escape..")), None);
+                    }
+                    Err(_) => None,
+                },
+                None if lexically_under_root => {
+                    return (Some(format!("{scope}:..symlink-escape..")), None);
+                }
+                None => None,
             };
-            let Ok(rel) = canon_wf.strip_prefix(&canon_root) else {
+            let Some((canon_root, rel)) = rel else {
                 continue;
             };
             let Some(std::path::Component::Normal(dir_os)) = rel.components().next() else {
@@ -3727,6 +3741,53 @@ impl Engine {
                         ));
                     }
                     if !org.packs_publishers_allow.is_empty() {
+                        let safe_pack_dir = crate::workflows::ensure_no_symlink_escape_under(
+                            &self.project_root,
+                            &["packs", pack_name],
+                        )
+                        .map_err(|err| {
+                            ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("packs_publisher_denied"),
+                                format!(
+                                    "cannot safely inspect repository pack `packs/{pack_name}`: {}",
+                                    err.fix
+                                ),
+                            )
+                        })?;
+                        if enforce_historical_digest {
+                            let Some(rec_digest) = expected_digest else {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("packs_publisher_denied"),
+                                    format!(
+                                        "historical run from repository pack `packs/{pack_name}` lacks recorded pack digest for policy verification"
+                                    ),
+                                ));
+                            };
+                            let actual_digest =
+                                self.packs.hash_pack_dir(&safe_pack_dir).map_err(|err| {
+                                    ProtocolError::new(
+                                        ErrorCode::Forbidden,
+                                        Some("packs_publisher_denied"),
+                                        format!(
+                                            "cannot hash repository pack `packs/{pack_name}` to verify historical provenance: {}",
+                                            err.fix
+                                        ),
+                                    )
+                                })?;
+                            if &actual_digest != rec_digest {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("packs_publisher_denied"),
+                                    format!(
+                                        "repository pack `packs/{pack_name}` contents changed since run start (expected `{}`, found `{}`)",
+                                        rec_digest.as_str(),
+                                        actual_digest.as_str()
+                                    ),
+                                ));
+                            }
+                        }
                         let safe_manifest = crate::workflows::ensure_no_symlink_escape_under(
                             &self.project_root,
                             &["packs", pack_name, "pack.yaml"],
@@ -5679,9 +5740,13 @@ impl Engine {
     }
 
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
-        let mut checked_gen = self
-            .policy_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let (initial_pol, mut checked_gen) = self.active_policy_snapshot();
+        if let Some(ref org) = initial_pol {
+            let initial_state = self.fold_run_state(run_id)?;
+            if initial_state.status == RunStatus::Running {
+                self.validate_run_continuation_policy_with_org(run_id, &initial_state, org)?;
+            }
+        }
         let Some(mut checked) = self.checked_workflow_for_run(run_id) else {
             return Ok(());
         };
@@ -5694,10 +5759,14 @@ impl Engine {
             if self.is_shutting_down() {
                 return Ok(());
             }
-            let current_gen = self
-                .policy_generation
-                .load(std::sync::atomic::Ordering::Acquire);
+            let (live_pol, current_gen) = self.active_policy_snapshot();
             if current_gen != checked_gen {
+                if let Some(ref org) = live_pol {
+                    let live_state = self.fold_run_state(run_id)?;
+                    if live_state.status == RunStatus::Running {
+                        self.validate_run_continuation_policy_with_org(run_id, &live_state, org)?;
+                    }
+                }
                 let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
                     return Ok(());
                 };
@@ -6701,6 +6770,12 @@ impl Engine {
                 None
             };
 
+        let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
+            && params.option.as_str() == "stop";
+        if !will_stop_run {
+            self.validate_run_continuation_policy(&params.run_id, &state)?;
+        }
+
         let resolved_body = EventBody::DecisionResolved {
             decision: params.decision_id.clone(),
             option: params.option.clone(),
@@ -6847,6 +6922,46 @@ impl Engine {
                         },
                     )?;
                     return self.get_run(&params.run_id);
+                }
+                if open_dec.node.as_str() == "worker" && params.option.as_str() == "retry" {
+                    // Human authorized retrying an interrupted non-repeatable worker step:
+                    // re-enqueue the run into `worker_queue` preserving its lease metadata so
+                    // workers may claim it again cleanly.
+                    if let Ok(Some(lease_row)) =
+                        self.store.get_worker_lease_row(params.run_id.as_str())
+                    {
+                        let project_id = self
+                            .store
+                            .get_run_project(params.run_id.as_str())
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "default".to_string());
+                        let pool = self
+                            .store
+                            .list_worker_nodes()
+                            .ok()
+                            .and_then(|nodes| {
+                                nodes
+                                    .into_iter()
+                                    .find(|n| n.worker_id == lease_row.worker_id)
+                                    .map(|n| n.capabilities.pool)
+                            })
+                            .unwrap_or_else(|| "linux-default".to_string());
+                        // best-effort: re-enqueue authorized retry step onto worker_queue.
+                        let _ =
+                            self.store
+                                .enqueue_worker_run(&yunta_store::traits::WorkerQueueRow {
+                                    run_id: params.run_id.as_str().to_string(),
+                                    project_id,
+                                    pool,
+                                    priority: yunta_domain::cluster::QueuePriority::High,
+                                    enqueued_at_ms: (self.clock)().as_millis(),
+                                    is_merge_repair: false,
+                                    source_bundle_digest: lease_row.source_bundle_digest,
+                                    base_sha: lease_row.base_sha,
+                                    work_spec_json: lease_row.work_spec_json,
+                                });
+                    }
                 }
                 if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
                     if let Some(target) = &opt.to {
@@ -7356,84 +7471,104 @@ impl Engine {
         Ok(())
     }
 
+    fn validate_run_continuation_policy(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+    ) -> Result<(), ProtocolError> {
+        let Some(org) = self.active_policy() else {
+            return Ok(());
+        };
+        self.validate_run_continuation_policy_with_org(run_id, state, &org)
+    }
+
+    fn validate_run_continuation_policy_with_org(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        org: &OrgPolicy,
+    ) -> Result<(), ProtocolError> {
+        self.enforce_packs_require_signature(Some(org))?;
+        let allow_person = !self.is_remote_mode();
+        let (recorded_pack_origin, recorded_pack_digest) = self
+            .events_for_run(run_id)
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter().find_map(|ev| match ev.body {
+                    EventBody::RunCreated {
+                        workflow_pack,
+                        workflow_pack_digest,
+                        ..
+                    } => Some((workflow_pack, workflow_pack_digest)),
+                    _ => None,
+                })
+            })
+            .unwrap_or((None, None));
+        let wf_path = self.run_workflow_path(run_id).or_else(|| {
+            state.workflow.as_ref().and_then(|wf_name| {
+                self.workflows
+                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)
+                    .ok()
+                    .map(|(_, _, p)| p)
+            })
+        });
+        let wf = if let Some(cached) = self.workflow_for_run(run_id) {
+            cached
+        } else {
+            let wf_name = state
+                .workflow
+                .as_ref()
+                .ok_or_else(|| ProtocolError::not_found("workflow", run_id.as_str()))?;
+            self.workflows
+                .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
+                .1
+        };
+        if recorded_pack_origin.is_none()
+            && wf_path.is_none()
+            && state
+                .workflow
+                .as_ref()
+                .is_some_and(|w| w.as_str().contains('/'))
+        {
+            let rule = if org.packs_require_signature {
+                "packs_require_signature"
+            } else {
+                "packs_publisher_denied"
+            };
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some(rule),
+                format!(
+                    "cannot verify pack provenance for historical pack workflow `{}` on continuation",
+                    state.workflow.as_ref().map_or("", |w| w.as_str())
+                ),
+            ));
+        }
+        self.enforce_workflow_pack_policy(
+            wf_path.as_deref(),
+            &wf,
+            recorded_pack_origin.as_deref(),
+            recorded_pack_digest.as_ref(),
+            true,
+            allow_person,
+            Some(org),
+        )?;
+        validate_policy_for_run(
+            &wf,
+            &state.config,
+            &self.workflows,
+            allow_person,
+            self.external_sandbox,
+            org,
+        )
+    }
+
     /// Validates policy, pack signatures, runner override, and token cap ceilings before
     /// consuming a delegated bridge replay key for `run.resume`.
     pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
         let state = self.load_existing_run_state(&params.run_id)?;
         if let Some(org) = self.active_policy() {
-            self.enforce_packs_require_signature(Some(&org))?;
-            let allow_person = !self.is_remote_mode();
-            let (recorded_pack_origin, recorded_pack_digest) = self
-                .events_for_run(&params.run_id)
-                .ok()
-                .and_then(|evs| {
-                    evs.into_iter().find_map(|ev| match ev.body {
-                        EventBody::RunCreated {
-                            workflow_pack,
-                            workflow_pack_digest,
-                            ..
-                        } => Some((workflow_pack, workflow_pack_digest)),
-                        _ => None,
-                    })
-                })
-                .unwrap_or((None, None));
-            let wf_path = self.run_workflow_path(&params.run_id).or_else(|| {
-                state.workflow.as_ref().and_then(|wf_name| {
-                    self.workflows
-                        .get_with_path_scoped(wf_name.as_str(), None, allow_person)
-                        .ok()
-                        .map(|(_, _, p)| p)
-                })
-            });
-            let wf = if let Some(cached) = self.workflow_for_run(&params.run_id) {
-                cached
-            } else {
-                let wf_name = state
-                    .workflow
-                    .as_ref()
-                    .ok_or_else(|| ProtocolError::not_found("workflow", params.run_id.as_str()))?;
-                self.workflows
-                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
-                    .1
-            };
-            if recorded_pack_origin.is_none()
-                && wf_path.is_none()
-                && state
-                    .workflow
-                    .as_ref()
-                    .is_some_and(|w| w.as_str().contains('/'))
-            {
-                let rule = if org.packs_require_signature {
-                    "packs_require_signature"
-                } else {
-                    "packs_publisher_denied"
-                };
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some(rule),
-                    format!(
-                        "cannot verify pack provenance for historical pack workflow `{}` on resume",
-                        state.workflow.as_ref().map_or("", |w| w.as_str())
-                    ),
-                ));
-            }
-            self.enforce_workflow_pack_policy(
-                wf_path.as_deref(),
-                &wf,
-                recorded_pack_origin.as_deref(),
-                recorded_pack_digest.as_ref(),
-                true,
-                allow_person,
-                Some(&org),
-            )?;
-            validate_policy_for_run(
-                &wf,
-                &state.config,
-                &self.workflows,
-                allow_person,
-                self.external_sandbox,
-                &org,
-            )?;
+            self.validate_run_continuation_policy_with_org(&params.run_id, &state, &org)?;
             if let Some(ref ovr) = params.runner_override {
                 validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
             }
@@ -7596,80 +7731,8 @@ impl Engine {
             ));
         }
         if let Some(org) = self.active_policy() {
-            self.enforce_packs_require_signature(Some(&org))?;
             let state = self.load_existing_run_state(&params.run_id)?;
-            let allow_person = !self.is_remote_mode();
-            let (recorded_pack_origin, recorded_pack_digest) = self
-                .events_for_run(&params.run_id)
-                .ok()
-                .and_then(|evs| {
-                    evs.into_iter().find_map(|ev| match ev.body {
-                        EventBody::RunCreated {
-                            workflow_pack,
-                            workflow_pack_digest,
-                            ..
-                        } => Some((workflow_pack, workflow_pack_digest)),
-                        _ => None,
-                    })
-                })
-                .unwrap_or((None, None));
-            let wf_path = self.run_workflow_path(&params.run_id).or_else(|| {
-                state.workflow.as_ref().and_then(|wf_name| {
-                    self.workflows
-                        .get_with_path_scoped(wf_name.as_str(), None, allow_person)
-                        .ok()
-                        .map(|(_, _, p)| p)
-                })
-            });
-            let wf = if let Some(cached) = self.workflow_for_run(&params.run_id) {
-                cached
-            } else {
-                let wf_name = state
-                    .workflow
-                    .as_ref()
-                    .ok_or_else(|| ProtocolError::not_found("workflow", params.run_id.as_str()))?;
-                self.workflows
-                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
-                    .1
-            };
-            if recorded_pack_origin.is_none()
-                && wf_path.is_none()
-                && state
-                    .workflow
-                    .as_ref()
-                    .is_some_and(|w| w.as_str().contains('/'))
-            {
-                let rule = if org.packs_require_signature {
-                    "packs_require_signature"
-                } else {
-                    "packs_publisher_denied"
-                };
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some(rule),
-                    format!(
-                        "cannot verify pack provenance for historical pack workflow `{}` on resume",
-                        state.workflow.as_ref().map_or("", |w| w.as_str())
-                    ),
-                ));
-            }
-            self.enforce_workflow_pack_policy(
-                wf_path.as_deref(),
-                &wf,
-                recorded_pack_origin.as_deref(),
-                recorded_pack_digest.as_ref(),
-                true,
-                allow_person,
-                Some(&org),
-            )?;
-            validate_policy_for_run(
-                &wf,
-                &state.config,
-                &self.workflows,
-                allow_person,
-                self.external_sandbox,
-                &org,
-            )?;
+            self.validate_run_continuation_policy_with_org(&params.run_id, &state, &org)?;
             if let Some(ref ovr) = params.runner_override {
                 validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
             }
@@ -8693,6 +8756,7 @@ impl Engine {
         if state.status != RunStatus::Running {
             return Ok(());
         }
+        self.validate_run_continuation_policy(run_id, &state)?;
         if state.nodes.values().any(|ns| ns.in_flight) {
             self.append_next(
                 run_id,
@@ -9089,21 +9153,23 @@ impl Engine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
-        if let Ok(tracked_prs) = self.store.list_tracked_prs(Some(project_key)) {
-            if let Some(existing_tracked) = tracked_prs
-                .iter()
-                .find(|p| p.run_id == params.run_id.as_str() && p.pr_number != params.pr_number)
-            {
-                return Err(ProtocolError::refused(
-                    "parent_pr_mismatch",
-                    format!(
-                        "parent run `{}` is already bound to tracked PR #{} and cannot authorize PR #{}",
-                        params.run_id.as_str(),
-                        existing_tracked.pr_number,
-                        params.pr_number
-                    ),
-                ));
-            }
+        let tracked_prs = self
+            .store
+            .list_tracked_prs(Some(project_key))
+            .map_err(store_err)?;
+        if let Some(existing_tracked) = tracked_prs
+            .iter()
+            .find(|p| p.run_id == params.run_id.as_str() && p.pr_number != params.pr_number)
+        {
+            return Err(ProtocolError::refused(
+                "parent_pr_mismatch",
+                format!(
+                    "parent run `{}` is already bound to tracked PR #{} and cannot authorize PR #{}",
+                    params.run_id.as_str(),
+                    existing_tracked.pr_number,
+                    params.pr_number
+                ),
+            ));
         }
         crate::merge_queue::verify_live_pr_for_queue_item(
             self.forge.as_ref(),
@@ -9744,6 +9810,35 @@ impl Engine {
                                 }
                                 continue;
                             }
+                            if let Err(receipt_reason) =
+                                crate::merge_queue::validate_passing_rejudgment_receipt(
+                                    self.blobs.as_ref(),
+                                    &item,
+                                )
+                            {
+                                if crate::merge_queue::evict_item_fenced(
+                                    store,
+                                    self.forge.as_ref(),
+                                    &yunta_protocol::methods::MergeQueueEvictParams {
+                                        item_id: item.item_id.clone(),
+                                        reason: format!(
+                                            "PR #{} merged externally without valid passing rejudgment receipt: {receipt_reason}",
+                                            item.pr_number
+                                        ),
+                                    },
+                                    now,
+                                    prev_rev,
+                                    yunta_domain::merge_queue::MergeQueueItemState::Rejudging,
+                                    check_lock,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                                {
+                                    *watcher_changed = true;
+                                }
+                                continue;
+                            }
                             let Some(merge_sha) = pr
                                 .merge_commit_sha
                                 .as_deref()
@@ -9757,6 +9852,18 @@ impl Engine {
                                 );
                                 continue;
                             };
+                            let initial_head = store
+                                .list_merge_queue_events(&item.item_id)
+                                .ok()
+                                .and_then(|evs| {
+                                    evs.into_iter().find_map(|ev| {
+                                        (ev.kind
+                                            == yunta_domain::merge_queue::MergeQueueEventKind::Enqueued)
+                                            .then_some(ev.sha)
+                                            .flatten()
+                                    })
+                                })
+                                .unwrap_or_else(|| item.pr_head_sha.clone());
                             let mut merged = item;
                             let receipt_clone = merged.rejudgment_receipt.clone();
                             let detail = format!(
@@ -9775,6 +9882,7 @@ impl Engine {
                             )
                             .unwrap_or(false)
                             {
+                                self.record_merge_queue_outcome_hooks(&merged, &initial_head);
                                 *watcher_changed = true;
                             }
                         }
@@ -9963,11 +10071,14 @@ impl Engine {
                         .unwrap_or(&cur_item.pr_head_sha)
                         .to_string();
                     let expected_git_base = self
-                        .workspace
-                        .git()
-                        .rev_parse(&self.project_root, &format!("{expected_sha}^{{commit}}"))
+                        .resolve_pr_head_commit(&cur_item.branch_name, &expected_sha, true)
                         .ok()
-                        .or_else(|| child_state.inputs.get("repair-base-sha").cloned());
+                        .or_else(|| {
+                            (self.forge.uses_synthetic_sync_shas()
+                                && expected_sha.starts_with("sync-pr"))
+                            .then(|| child_state.inputs.get("repair-base-sha").cloned())
+                            .flatten()
+                        });
                     let provenance_matches =
                         child_state.inputs.get("parent-run-id").map(String::as_str)
                             == Some(cur_item.run_id.as_str())
@@ -10019,7 +10130,9 @@ impl Engine {
                         cur_rev = syncing.updated_at_ms;
                         cur_item = syncing;
                         *watcher_changed = true;
-                        let git_lease_sha = if expected_sha.starts_with("sync-pr") {
+                        let git_lease_sha = if self.forge.uses_synthetic_sync_shas()
+                            && expected_sha.starts_with("sync-pr")
+                        {
                             child_state.base_sha.as_str()
                         } else {
                             expected_sha.as_str()
@@ -10267,6 +10380,7 @@ impl Engine {
                         &format!("forge sync conflict: {}", sync_err.fix),
                         now,
                         &check_lock,
+                        watcher_changed_out,
                     )
                     .await?;
                 return Ok(handled);
@@ -10339,6 +10453,7 @@ impl Engine {
                     &failure_summary,
                     now,
                     &check_lock,
+                    watcher_changed_out,
                 )
                 .await?;
             return Ok(handled);
@@ -10440,9 +10555,12 @@ impl Engine {
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
         let mut evidence_errors: Vec<String> = Vec::new();
         let allow_person = !self.is_remote_mode();
+        let mut target_commit_opt: Option<String> = None;
         let report = match self.resolve_target_branch_commit(&item.target_branch) {
             Ok(target_commit) => {
-                self.load_config_report_for_target_commit(allow_person, &target_commit)
+                let rep = self.load_config_report_for_target_commit(allow_person, &target_commit);
+                target_commit_opt = Some(target_commit);
+                rep
             }
             Err(err) => {
                 evidence_errors.push(format!(
@@ -10742,45 +10860,7 @@ impl Engine {
         }
 
         let git = self.workspace.git();
-        let synced_commit_spec = format!("{synced_sha}^{{commit}}");
-        let checkout_ref = match git.rev_parse(&self.project_root, &synced_commit_spec) {
-            Ok(sha) => Ok(sha),
-            Err(err)
-                if self.forge.uses_synthetic_sync_shas() && synced_sha.starts_with("sync-pr") =>
-            {
-                git.rev_parse(
-                    &self.project_root,
-                    &format!("refs/heads/{}^{{commit}}", item.branch_name),
-                )
-                .map_err(|branch_err| format!("{err}; branch `{}`: {branch_err}", item.branch_name))
-            }
-            Err(err) => {
-                // Attempt to fetch the synced PR commit from the configured forge remote if present.
-                let remote = &cfg.forge.remote;
-                if git
-                    .run(&self.project_root, &["remote", "get-url", "--", remote])
-                    .is_ok()
-                {
-                    let remote_auth = self.remote_git_auth();
-                    let fetch_refspec = format!(
-                        "+refs/heads/{}:refs/remotes/{remote}/{}",
-                        item.branch_name, item.branch_name
-                    );
-                    // best-effort: fetch updated PR branch commit from remote before re-resolving SHA.
-                    let _ = git.fetch_with_auth(
-                        &self.project_root,
-                        remote,
-                        &fetch_refspec,
-                        &remote_auth,
-                    );
-                    git.rev_parse(&self.project_root, &synced_commit_spec)
-                        .map_err(|e| e.to_string())
-                } else {
-                    Err(err.to_string())
-                }
-            }
-        };
-        let commit_sha = match checkout_ref {
+        let commit_sha = match self.resolve_pr_head_commit(&item.branch_name, synced_sha, true) {
             Ok(sha) => sha,
             Err(reason) => {
                 return (
@@ -10789,6 +10869,25 @@ impl Engine {
                 );
             }
         };
+        if !self.forge.uses_synthetic_sync_shas() {
+            if let Some(ref target_commit) = target_commit_opt {
+                if git
+                    .run(
+                        &self.project_root,
+                        &["merge-base", "--is-ancestor", target_commit, &commit_sha],
+                    )
+                    .is_err()
+                {
+                    return (
+                        false,
+                        format!(
+                            "synced PR commit `{commit_sha}` does not incorporate target branch `{}` commit `{target_commit}`",
+                            item.target_branch
+                        ),
+                    );
+                }
+            }
+        }
 
         if specs.is_empty() && gone_checks.is_empty() {
             return (true, String::new());
@@ -10912,6 +11011,63 @@ impl Engine {
         }
     }
 
+    /// Resolves and verifies the exact authoritative Git commit for `pr_head_sha`, fetching
+    /// `+refs/heads/{branch_name}` from the configured forge remote if absent locally.
+    ///
+    /// Never silently falls back to stale local branches or `target_branch` on real forges;
+    /// synthetic `sync-pr*` fallback is restricted strictly to test doubles declaring
+    /// [`yunta_forge::port::ForgePort::uses_synthetic_sync_shas`].
+    fn resolve_pr_head_commit(
+        &self,
+        branch_name: &str,
+        pr_head_sha: &str,
+        allow_synthetic_branch_fallback: bool,
+    ) -> Result<String, String> {
+        if !self.project_root.join(".git").exists() {
+            return Err("project root is not a Git repository".to_string());
+        }
+        let git = self.workspace.git();
+        let commit_spec = format!("{pr_head_sha}^{{commit}}");
+        match git.rev_parse(&self.project_root, &commit_spec) {
+            Ok(sha) => Ok(sha),
+            Err(err)
+                if allow_synthetic_branch_fallback
+                    && self.forge.uses_synthetic_sync_shas()
+                    && pr_head_sha.starts_with("sync-pr") =>
+            {
+                git.rev_parse(
+                    &self.project_root,
+                    &format!("refs/heads/{branch_name}^{{commit}}"),
+                )
+                .map_err(|branch_err| format!("{err}; branch `{branch_name}`: {branch_err}"))
+            }
+            Err(err) => {
+                let cfg = self.load_config();
+                let remote = &cfg.forge.remote;
+                if git
+                    .run(&self.project_root, &["remote", "get-url", "--", remote])
+                    .is_ok()
+                {
+                    let remote_auth = self.remote_git_auth();
+                    let fetch_refspec =
+                        format!("+refs/heads/{branch_name}:refs/remotes/{remote}/{branch_name}");
+                    // best-effort: fetch remote PR branch commit before re-verifying SHA.
+                    let _ = git.fetch_with_auth(
+                        &self.project_root,
+                        remote,
+                        &fetch_refspec,
+                        &remote_auth,
+                    );
+                    git.rev_parse(&self.project_root, &commit_spec)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(err.to_string())
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn handle_merge_queue_repair_or_evict<F>(
         &self,
         mut item: yunta_domain::merge_queue::MergeQueueItem,
@@ -10920,6 +11076,7 @@ impl Engine {
         failure_summary: &str,
         now: Timestamp,
         check_lock: &F,
+        watcher_changed_out: &mut bool,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError>
     where
         F: Fn() -> Result<bool, ProtocolError>,
@@ -10994,24 +11151,30 @@ impl Engine {
             });
 
         if let Some(wf_name) = repair_wf {
-            let repair_base_sha = self
-                .workspace
-                .git()
-                .rev_parse(
-                    &self.project_root,
-                    &format!("{}^{{commit}}", item.pr_head_sha),
-                )
-                .or_else(|_| {
-                    self.workspace.git().rev_parse(
-                        &self.project_root,
-                        &format!("refs/heads/{}^{{commit}}", item.branch_name),
-                    )
-                })
-                .ok()
-                .or_else(|| Some(guard_baseline_sha.clone()));
-            let diff_base = repair_base_sha
-                .clone()
-                .unwrap_or_else(|| guard_baseline_sha.clone());
+            let diff_base = match self.resolve_pr_head_commit(
+                &item.branch_name,
+                &item.pr_head_sha,
+                true,
+            ) {
+                Ok(sha) => sha,
+                Err(_)
+                    if self.forge.uses_synthetic_sync_shas()
+                        && item.pr_head_sha.starts_with("sync-pr") =>
+                {
+                    guard_baseline_sha.clone()
+                }
+                Err(reason) => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("pr_head_commit_unavailable"),
+                        format!(
+                            "cannot start merge-repair for PR #{}: authoritative head commit `{}` is unavailable in Git ({reason})",
+                            item.pr_number, item.pr_head_sha
+                        ),
+                    ));
+                }
+            };
+            let repair_base_sha = Some(diff_base.clone());
             let mut inputs = BTreeMap::new();
             inputs.insert("parent-run-id".to_string(), item.run_id.clone());
             inputs.insert("pr-number".to_string(), item.pr_number.to_string());
@@ -11195,10 +11358,13 @@ impl Engine {
                 }
                 cur_rev = bound_repair.updated_at_ms;
                 item = bound_repair;
+                *watcher_changed_out = true;
                 if !check_lock()? {
                     return Ok(None);
                 }
-                let git_lease_sha = if expected_pr_sha.starts_with("sync-pr") {
+                let git_lease_sha = if self.forge.uses_synthetic_sync_shas()
+                    && expected_pr_sha.starts_with("sync-pr")
+                {
                     diff_base.as_str()
                 } else {
                     expected_pr_sha.as_str()
@@ -11643,7 +11809,7 @@ impl Engine {
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
-        self.worker_claim_inner(params, false, None, &BTreeMap::new())
+        self.worker_claim_inner(params, false, None, &BTreeMap::new(), false)
     }
 
     /// Claims a queued run constrained to `project_scope` when `Some`, preventing a
@@ -11653,18 +11819,21 @@ impl Engine {
         params: &yunta_protocol::methods::WorkerClaimParams,
         project_scope: Option<&str>,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
-        self.worker_claim_inner(params, false, project_scope, &BTreeMap::new())
+        self.worker_claim_inner(params, false, project_scope, &BTreeMap::new(), false)
     }
 
     /// Claims a queued run atomically while enforcing per-project `max_concurrent_runs_per_repo`
     /// limits resolved from each candidate project's own effective configuration.
+    ///
+    /// Projects absent from `per_project_limits` are skipped rather than inheriting the default
+    /// repository's concurrency limit.
     pub fn worker_claim_scoped_with_limits(
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
         project_scope: Option<&str>,
         per_project_limits: &BTreeMap<String, u32>,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
-        self.worker_claim_inner(params, false, project_scope, per_project_limits)
+        self.worker_claim_inner(params, false, project_scope, per_project_limits, true)
     }
 
     fn worker_claim_inner(
@@ -11673,6 +11842,7 @@ impl Engine {
         allow_steal_active: bool,
         project_scope: Option<&str>,
         per_project_limits: &BTreeMap<String, u32>,
+        strict_project_limits: bool,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
         let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
@@ -11704,6 +11874,17 @@ impl Engine {
             }
             let max_concurrent = if allow_steal_active {
                 None
+            } else if strict_project_limits {
+                let Some(&limit) = per_project_limits.get(owner) else {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("project_limit_unresolved"),
+                        format!(
+                            "cannot claim run `{explicit_run}`: effective concurrency limit for project `{owner}` is unavailable"
+                        ),
+                    ));
+                };
+                Some(limit.max(1))
             } else {
                 Some(
                     per_project_limits
@@ -11735,6 +11916,23 @@ impl Engine {
                         ErrorCode::Conflict,
                         Some("already_leased"),
                         format!("run `{explicit_run}` already has an active worker lease"),
+                    ));
+                }
+                yunta_store::traits::ExplicitClaimOutcome::RunNotFound => {
+                    return Err(ProtocolError::not_found("run", explicit_run.as_str()));
+                }
+                yunta_store::traits::ExplicitClaimOutcome::RunTerminal(status) => {
+                    return Err(ProtocolError::refused(
+                        "run_already_final",
+                        format!("run `{explicit_run}` is already `{status}` and cannot be leased"),
+                    ));
+                }
+                yunta_store::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization => {
+                    return Err(ProtocolError::refused(
+                        "run_awaiting_human_authorization",
+                        format!(
+                            "run `{explicit_run}` has an unresolved interruption or failure decision awaiting human authorization"
+                        ),
                     ));
                 }
                 yunta_store::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
@@ -11769,11 +11967,16 @@ impl Engine {
                     .map(|n| n.capabilities.pool)
                     .unwrap_or_else(|| "linux-default".to_string()),
             };
-            let default_max_concurrent = self
-                .load_config()
-                .limits
-                .max_concurrent_runs_per_repo
-                .max(1);
+            let fallback_max_concurrent = if strict_project_limits {
+                None
+            } else {
+                Some(
+                    self.load_config()
+                        .limits
+                        .max_concurrent_runs_per_repo
+                        .max(1),
+                )
+            };
             let Some(claimed) = self
                 .store
                 .claim_next_queued_run_atomic(
@@ -11782,7 +11985,7 @@ impl Engine {
                     &params.worker_id,
                     now_ms,
                     per_project_limits,
-                    default_max_concurrent,
+                    fallback_max_concurrent,
                 )
                 .map_err(store_err)?
             else {
@@ -11800,14 +12003,20 @@ impl Engine {
         };
 
         let epoch = yunta_domain::id::LeaseEpoch(lease.lease_epoch);
-        self.append_next(
+        if let Err(err) = self.append_next(
             &run_id,
             Actor::engine(),
             EventBody::WorkerLeased {
                 worker_id: wid,
                 lease_epoch: epoch,
             },
-        )?;
+        ) {
+            // best-effort: roll back committed active lease so a concurrent close or failure never leaks a slot.
+            let _ = self
+                .store
+                .force_release_worker_lease(run_id.as_str(), lease.lease_epoch);
+            return Err(err);
+        }
         let checkpoint_digest = self.latest_checkpoint_digest(&run_id)?;
         let work_spec = work_spec_json
             .as_deref()
@@ -12445,7 +12654,7 @@ impl Engine {
             } else {
                 "heartbeat_timeout".to_string()
             };
-            self.append_next(
+            if let Err(append_err) = self.append_next(
                 &run_id,
                 Actor::engine(),
                 EventBody::WorkerLost {
@@ -12453,7 +12662,15 @@ impl Engine {
                     lease_epoch: yunta_domain::id::LeaseEpoch(lease.lease_epoch),
                     cause,
                 },
-            )?;
+            ) {
+                tracing::warn!(
+                    run_id = %run_id.as_str(),
+                    error = %append_err.fix,
+                    "stale worker lease released for run that can no longer accept WorkerLost; skipping re-enqueue"
+                );
+                reaped.push((run_id, lease.worker_id, lease.lease_epoch));
+                continue;
+            }
 
             if non_repeatable_effect {
                 self.open_interrupted_non_repeatable_decision(&run_id, work_spec.as_ref())?;
@@ -12521,6 +12738,7 @@ impl Engine {
             true,
             None,
             &BTreeMap::new(),
+            false,
         )?;
         Ok((claimed.lease, latest_ckpt))
     }

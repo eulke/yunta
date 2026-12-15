@@ -176,12 +176,30 @@ pub enum ExplicitClaimOutcome {
     Claimed(ClaimedQueuedRun),
     /// Run already holds an active lease and stealing is disallowed.
     AlreadyLeased,
+    /// Run does not exist in `runs`.
+    RunNotFound,
+    /// Run is already in a terminal status (`finished` or `closed`).
+    RunTerminal(String),
+    /// Run has an unresolved failure decision or inactive non-repeatable lease awaiting human review.
+    RunAwaitingHumanAuthorization,
     /// Owning project already reached its `max_concurrent_runs_per_repo` lease limit.
     ProjectConcurrencyLimitReached {
         project_id: String,
         active: u32,
         limit: u32,
     },
+}
+
+/// Outcome of atomically inserting/updating a merge queue item while enforcing exclusive
+/// `(project_id, run_id) -> pr_number` parent binding and persisting `tracked_prs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueMergeQueueOutcome {
+    /// Item was committed (inserted or CAS-updated) along with its `tracked_prs` binding.
+    Committed,
+    /// Concurrent writer already created or mutated `item_id` (caller should retry/reload).
+    CasConflict,
+    /// Parent run is already bound in `tracked_prs` or `merge_queue_items` to another PR number.
+    ParentPrMismatch(u64),
 }
 
 /// Active worker lease record including optional source bundle and work metadata.

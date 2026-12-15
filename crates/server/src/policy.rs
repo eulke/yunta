@@ -205,6 +205,9 @@ pub fn inspect_persisted_policy_bundle(
 pub struct PolicyManager {
     keypair: PolicyKeyPair,
     inner: Mutex<PolicyInner>,
+    /// Serializes store reload, save, and engine propagation so concurrent peer notifications
+    /// cannot overwrite a newer saved policy with a stale persisted snapshot.
+    sync_lock: Mutex<()>,
     /// Counter of remote policy fetches performed during run steps (always 0).
     step_network_calls: AtomicU64,
 }
@@ -222,6 +225,7 @@ impl PolicyManager {
         Self {
             keypair,
             inner: Mutex::new(PolicyInner::default()),
+            sync_lock: Mutex::new(()),
             step_network_calls: AtomicU64::new(0),
         }
     }
@@ -266,6 +270,7 @@ impl PolicyManager {
         Ok(Self {
             keypair,
             inner: Mutex::new(inner),
+            sync_lock: Mutex::new(()),
             step_network_calls: AtomicU64::new(0),
         })
     }
@@ -312,6 +317,10 @@ impl PolicyManager {
     /// policy bundle, returning a typed [`PolicyAttachError`] distinguishing key mismatch
     /// from signature tampering.
     pub fn attach_store_typed(&self, store: Arc<ControlStore>) -> Result<(), PolicyAttachError> {
+        let _sync_guard = self
+            .sync_lock
+            .lock()
+            .map_err(|_| PolicyAttachError::Store(lock_err()))?;
         let persisted_json = store
             .load_policy_bundle_json()
             .map_err(|err| PolicyAttachError::Store(store_err(err)))?;
@@ -351,6 +360,16 @@ impl PolicyManager {
     /// Reloads the persisted signed policy bundle from the attached [`ControlStore`]
     /// (for example after receiving a cross-pod PostgreSQL invalidation notification).
     pub fn reload_from_store(&self) -> Result<(), ProtocolError> {
+        self.reload_from_store_and_apply(|_| {})
+    }
+
+    /// Serializes store reload + verification + engine propagation under [`Self::sync_lock`],
+    /// refusing to regress an already-installed newer `issued_at_ms` bundle.
+    pub fn reload_from_store_and_apply<F>(&self, apply: F) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(Option<OrgPolicy>),
+    {
+        let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         let store = {
             let guard = self.inner.lock().map_err(|_| lock_err())?;
             guard.store.clone()
@@ -362,44 +381,84 @@ impl PolicyManager {
         let loaded =
             inspect_persisted_policy_bundle(persisted_json.as_deref(), Some(&self.keypair))
                 .map_err(PolicyAttachError::into_protocol_error)?;
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        guard.bundle = loaded.map(|mut b| {
-            if let Some(ref upper) = guard.ceiling {
-                b.policy = OrgPolicy::clamp_lower(upper, &b.policy);
+        let active_pol = {
+            let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+            let current_issued = guard.bundle.as_ref().map(|b| b.issued_at_ms);
+            let should_install = match (&loaded, current_issued) {
+                (Some(new_b), Some(cur_ts)) => new_b.issued_at_ms >= cur_ts,
+                (None, Some(_)) => false,
+                _ => true,
+            };
+            if should_install {
+                guard.bundle = loaded.map(|mut b| {
+                    if let Some(ref upper) = guard.ceiling {
+                        b.policy = OrgPolicy::clamp_lower(upper, &b.policy);
+                    }
+                    b
+                });
+                guard.rate_limiter = None;
             }
-            b
-        });
-        guard.rate_limiter = None;
+            guard.bundle.as_ref().map(|b| b.policy.clone())
+        };
+        apply(active_pol);
         Ok(())
     }
 
     /// Signs, installs, and durably persists a new policy bundle at `now_ms`.
     pub fn save_policy(
         &self,
-        mut policy: OrgPolicy,
+        policy: OrgPolicy,
         now_ms: i64,
         ttl_ms: Option<i64>,
         gateway_enabled: bool,
     ) -> Result<PolicyStatusView, ProtocolError> {
+        self.save_policy_and_apply(policy, now_ms, ttl_ms, gateway_enabled, |_| {})
+    }
+
+    /// Signs, durably persists, installs, and propagates a new policy bundle atomically under
+    /// [`Self::sync_lock`], advancing `issued_at_ms` monotonically past any installed bundle.
+    pub fn save_policy_and_apply<F>(
+        &self,
+        mut policy: OrgPolicy,
+        now_ms: i64,
+        ttl_ms: Option<i64>,
+        gateway_enabled: bool,
+        apply: F,
+    ) -> Result<PolicyStatusView, ProtocolError>
+    where
+        F: FnOnce(Option<OrgPolicy>),
+    {
+        let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_POLICY_TTL_MS).max(1);
-        let expires_at_ms = now_ms.saturating_add(ttl);
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        if let Some(ref upper) = guard.ceiling {
-            policy = OrgPolicy::clamp_lower(upper, &policy);
-        }
-        let bundle = self.keypair.sign_bundle(policy, now_ms, expires_at_ms);
-        let bundle_json = serde_json::to_string(&bundle)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        if let Some((ref data_dir, seed)) = guard.pending_key_persist {
-            persist_ephemeral_signing_seed(data_dir, seed)?;
-            guard.pending_key_persist = None;
-        }
-        if let Some(ref db) = guard.store {
-            db.save_policy_bundle_json(&bundle_json, now_ms)
-                .map_err(store_err)?;
-        }
-        guard.bundle = Some(bundle);
-        Ok(self.build_status_view(&guard, gateway_enabled))
+        let (view, active_pol) = {
+            let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+            if let Some(ref upper) = guard.ceiling {
+                policy = OrgPolicy::clamp_lower(upper, &policy);
+            }
+            let effective_issued_ms = guard.bundle.as_ref().map_or(now_ms, |prev| {
+                now_ms.max(prev.issued_at_ms.saturating_add(1))
+            });
+            let expires_at_ms = effective_issued_ms.saturating_add(ttl);
+            let bundle = self
+                .keypair
+                .sign_bundle(policy, effective_issued_ms, expires_at_ms);
+            let bundle_json = serde_json::to_string(&bundle).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+            })?;
+            if let Some((ref data_dir, seed)) = guard.pending_key_persist {
+                persist_ephemeral_signing_seed(data_dir, seed)?;
+                guard.pending_key_persist = None;
+            }
+            if let Some(ref db) = guard.store {
+                db.save_policy_bundle_json(&bundle_json, effective_issued_ms)
+                    .map_err(store_err)?;
+            }
+            let active = Some(bundle.policy.clone());
+            guard.bundle = Some(bundle);
+            (self.build_status_view(&guard, gateway_enabled), active)
+        };
+        apply(active_pol);
+        Ok(view)
     }
 
     /// Installs an externally signed policy bundle after verifying its Ed25519 signature and expiry.
@@ -409,6 +468,7 @@ impl PolicyManager {
         public_key_bytes: &[u8; 32],
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
+        let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         verify_policy_bundle(&bundle, public_key_bytes, now_ms).map_err(|err| {
             ProtocolError::new(
                 ErrorCode::Refused,

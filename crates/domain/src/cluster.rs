@@ -105,18 +105,19 @@ pub fn select_next_wfq(
         queue,
         active_per_project,
         &BTreeMap::new(),
-        max_concurrent_per_repo,
+        Some(max_concurrent_per_repo),
     )
 }
 
 /// Variant of [`select_next_wfq`] supporting per-project effective concurrency limits
-/// (`per_project_limits`), falling back to `default_max_concurrent_per_repo` when a project
-/// has no override entry.
+/// (`per_project_limits`). When `fallback_max_concurrent_per_repo` is `None`, entries whose
+/// project has no resolved entry in `per_project_limits` are skipped rather than inheriting
+/// another repository's cap.
 pub fn select_next_wfq_with_limits(
     queue: &[PoolQueueEntry],
     active_per_project: &BTreeMap<String, u32>,
     per_project_limits: &BTreeMap<String, u32>,
-    default_max_concurrent_per_repo: u32,
+    fallback_max_concurrent_per_repo: Option<u32>,
 ) -> Option<usize> {
     let mut best: Option<(usize, (u32, QueuePriority, i64))> = None;
     for (idx, entry) in queue.iter().enumerate() {
@@ -124,11 +125,14 @@ pub fn select_next_wfq_with_limits(
             .get(&entry.project_id)
             .copied()
             .unwrap_or(0);
-        let base_cap = per_project_limits
+        let Some(base_cap_raw) = per_project_limits
             .get(&entry.project_id)
             .copied()
-            .unwrap_or(default_max_concurrent_per_repo)
-            .max(1);
+            .or(fallback_max_concurrent_per_repo)
+        else {
+            continue;
+        };
+        let base_cap = base_cap_raw.max(1);
         let burst = u32::from(
             entry.priority == QueuePriority::Urgent
                 || (entry.priority == QueuePriority::High && entry.is_merge_repair),

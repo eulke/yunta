@@ -10,7 +10,7 @@ use yunta_domain::event::PublicEvent;
 use yunta_domain::id::{Digest, RunId, Timestamp};
 use yunta_domain::merge_queue::{
     check_merge_repair_reapproval, MergeQueueConfig, MergeQueueEventKind, MergeQueueItem,
-    MergeQueueItemState, MergeQueueMode, MergeRepairSpec, StaleApprovalPolicy, TrackedPrRecord,
+    MergeQueueItemState, MergeQueueMode, MergeRepairSpec, StaleApprovalPolicy,
 };
 use yunta_forge::port::{CommitCheckSpec, ForgePort};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -132,23 +132,32 @@ pub fn enqueue_item(
         repair_expected_sha: None,
         updated_at_ms,
     };
-    let persisted = match prev_state_and_rev {
-        None => store
-            .insert_merge_queue_item_if_absent(&item)
-            .map_err(store_err)?,
-        Some((prev_state, prev_rev)) => store
-            .cas_upsert_merge_queue_item(&item, prev_rev, Some(prev_state))
-            .map_err(store_err)?,
-    };
-    if !persisted {
-        return Err(ProtocolError::conflict(
-            "merge_queue_concurrent_update",
-            serde_json::json!({ "item_id": item.item_id }),
-            format!(
-                "merge queue item `{}` changed concurrently during enqueue; retry",
-                item.item_id
-            ),
-        ));
+    let expected_existing = prev_state_and_rev.map(|(st, rev)| (rev, st));
+    match store
+        .enqueue_merge_queue_item_with_parent_binding_atomic(&item, expected_existing)
+        .map_err(store_err)?
+    {
+        yunta_store::traits::EnqueueMergeQueueOutcome::Committed => {}
+        yunta_store::traits::EnqueueMergeQueueOutcome::CasConflict => {
+            return Err(ProtocolError::conflict(
+                "merge_queue_concurrent_update",
+                serde_json::json!({ "item_id": item.item_id }),
+                format!(
+                    "merge queue item `{}` changed concurrently during enqueue; retry",
+                    item.item_id
+                ),
+            ));
+        }
+        yunta_store::traits::EnqueueMergeQueueOutcome::ParentPrMismatch(bound_pr) => {
+            return Err(ProtocolError::refused(
+                "parent_pr_mismatch",
+                format!(
+                    "parent run `{}` is already bound to PR #{bound_pr} and cannot authorize PR #{}",
+                    params.run_id.as_str(),
+                    params.pr_number
+                ),
+            ));
+        }
     }
     store
         .append_merge_queue_event(
@@ -162,17 +171,6 @@ pub fn enqueue_item(
             Some(&params.pr_head_sha),
             None,
         )
-        .map_err(store_err)?;
-    store
-        .upsert_tracked_pr(&TrackedPrRecord {
-            project_id,
-            pr_number: params.pr_number,
-            run_id: params.run_id.as_str().to_string(),
-            branch_name: params.branch_name.clone(),
-            head_sha: params.pr_head_sha.clone(),
-            merge_sha: None,
-            merged_at_ms: None,
-        })
         .map_err(store_err)?;
     Ok(item)
 }
@@ -900,9 +898,9 @@ pub(crate) fn verify_live_pr_for_queue_item(
     Ok(live_pr)
 }
 
-/// Persists terminal merge evidence (`tracked_prs`, `Merged` audit entry, and `MergeQueueMerged`
-/// public event) before atomically transitioning `Rejudging -> Merged` so crashes between any
-/// step remain idempotently recoverable on the next watcher tick without duplicating events.
+/// Atomically transitions `Rejudging -> Merged` alongside `tracked_prs`, the `Merged` audit
+/// entry, and `PublicEvent::MergeQueueMerged` + webhook outbox delivery in a single database
+/// transaction so crashes can never lose webhooks or expose premature merge state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_merged_evidence_and_state(
     store: &ControlStore,
@@ -914,55 +912,57 @@ pub(crate) fn finalize_merged_evidence_and_state(
     audit_detail: &str,
     now: Timestamp,
 ) -> Result<bool, ProtocolError> {
-    store
-        .upsert_tracked_pr(&TrackedPrRecord {
-            project_id: item.project_id.clone(),
-            pr_number: item.pr_number,
-            run_id: item.run_id.clone(),
-            branch_name: item.branch_name.clone(),
-            head_sha: synced_sha.to_string(),
-            merge_sha: Some(merge_sha.to_string()),
-            merged_at_ms: Some(now.as_millis()),
-        })
-        .map_err(store_err)?;
-    let already_recorded = store
-        .list_merge_queue_events(&item.item_id)
-        .map_err(store_err)?
-        .into_iter()
-        .any(|ev| ev.kind == MergeQueueEventKind::Merged && ev.sha.as_deref() == Some(merge_sha));
-    if !already_recorded {
-        store
-            .append_merge_queue_event(
-                &item.item_id,
-                now.as_millis(),
-                MergeQueueEventKind::Merged,
-                audit_detail,
-                Some(merge_sha),
-                receipt_digest,
-            )
-            .map_err(store_err)?;
-        store
-            .publish_public_event(
-                now.as_millis(),
-                &item.run_id,
-                &PublicEvent::MergeQueueMerged {
-                    item_id: item.item_id.clone(),
-                    pr_number: item.pr_number,
-                    merge_sha: merge_sha.to_string(),
-                },
-            )
-            .map_err(store_err)?;
-    }
     item.state = MergeQueueItemState::Merged;
     item.merge_sha = Some(merge_sha.to_string());
     item.updated_at_ms = next_updated_at_ms(expected_rejudging_rev, now);
     store
-        .cas_upsert_merge_queue_item(
+        .finalize_merge_queue_item_merged_atomic(
             item,
             expected_rejudging_rev,
-            Some(MergeQueueItemState::Rejudging),
+            synced_sha,
+            merge_sha,
+            receipt_digest,
+            audit_detail,
+            now.as_millis(),
         )
         .map_err(store_err)
+}
+
+/// Validates that `item`'s persisted [`RejudgmentReceipt`] blob exists, hashes cleanly, passes,
+/// and binds `item.pr_head_sha` and `item.parent_receipt`.
+pub(crate) fn validate_passing_rejudgment_receipt<B: BlobStore>(
+    blobs: &B,
+    item: &MergeQueueItem,
+) -> Result<RejudgmentReceipt, String> {
+    let Some(ref digest) = item.rejudgment_receipt else {
+        return Err("missing RejudgmentReceipt digest on queue item".to_string());
+    };
+    let bytes = blobs
+        .get(digest)
+        .map_err(|e| format!("missing RejudgmentReceipt blob `{}`: {e}", digest.as_str()))?;
+    let actual = Digest::of_bytes(&bytes);
+    if &actual != digest {
+        return Err(format!(
+            "RejudgmentReceipt blob digest mismatch: expected `{}`, got `{}`",
+            digest.as_str(),
+            actual.as_str()
+        ));
+    }
+    let receipt: RejudgmentReceipt = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid RejudgmentReceipt JSON: {e}"))?;
+    if !receipt.passed {
+        return Err("RejudgmentReceipt did not pass".to_string());
+    }
+    if receipt.parent_receipt != item.parent_receipt {
+        return Err("RejudgmentReceipt `parent_receipt` does not match queue item".to_string());
+    }
+    if receipt.head_sha != item.pr_head_sha {
+        return Err(format!(
+            "RejudgmentReceipt `head_sha` `{}` does not match item head `{}`",
+            receipt.head_sha, item.pr_head_sha
+        ));
+    }
+    Ok(receipt)
 }
 
 /// Syncs `item`'s PR branch against `target_branch` strictly through the forge API
@@ -1348,10 +1348,19 @@ pub fn verify_queue_item<B: BlobStore>(
                                     .to_string(),
                             );
                         }
-                        if item.state == MergeQueueItemState::Merged && !r.passed {
-                            problems.push(
-                                "merged queue item carries a failing RejudgmentReceipt".to_string(),
-                            );
+                        if item.state == MergeQueueItemState::Merged {
+                            if !r.passed {
+                                problems.push(
+                                    "merged queue item carries a failing RejudgmentReceipt"
+                                        .to_string(),
+                                );
+                            }
+                            if r.head_sha != item.pr_head_sha {
+                                problems.push(format!(
+                                    "rejudgment receipt `head_sha` `{}` does not match merged item head `{}`",
+                                    r.head_sha, item.pr_head_sha
+                                ));
+                            }
                         }
                         parsed_receipt = Some(r);
                     }

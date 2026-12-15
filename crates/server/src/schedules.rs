@@ -15,6 +15,24 @@ use yunta_store::server_state::QueuedScheduleSlot;
 
 use crate::cron::CronSchedule;
 
+/// Result of atomically evaluating schedule ownership, overlap admission, and durable slot reservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmittedScheduleSlot {
+    /// Firing slot was already claimed or schedule generation advanced concurrently.
+    AlreadyClaimed,
+    /// Overlap policy `skip` suppressed the firing because a live or starting run exists.
+    Skipped,
+    /// Overlap policy `queue` deferred the firing into `schedule_queue`.
+    Queued,
+    /// Slot was claimed and durably reserved with a crash-recoverable `schedule_queue` entry.
+    Reserved {
+        entry: ScheduleEntry,
+        generation: i64,
+        run_id: String,
+        queue_slot_id: i64,
+    },
+}
+
 /// Persistent schedule registry backed durably by a [`ControlStore`].
 pub struct ScheduleStore {
     store: Arc<ControlStore>,
@@ -331,6 +349,73 @@ impl ScheduleStore {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         entry.project = Some(project_id);
         Ok(Some((entry, generation)))
+    }
+
+    /// Atomically verifies `allowed_project` / `expected_generation`, evaluates overlap against
+    /// live runs and in-flight starting firings, and either skips, queues, or reserves a
+    /// crash-recoverable immediate firing slot.
+    pub fn admit_slot_fenced(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+        candidate_run_id: &str,
+    ) -> Result<AdmittedScheduleSlot, ProtocolError> {
+        let parse_entry =
+            |project_id: String, raw_json: String| -> Result<ScheduleEntry, ProtocolError> {
+                let mut entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+                })?;
+                entry.project = Some(project_id);
+                Ok(entry)
+            };
+        match self
+            .store
+            .admit_schedule_slot_fenced(
+                name,
+                fire_at_ms,
+                queued_at_ms,
+                allowed_project,
+                expected_generation,
+                candidate_run_id,
+            )
+            .map_err(store_err)?
+        {
+            yunta_store::server_state::AdmitScheduleSlotResult::NotFound => {
+                Err(ProtocolError::not_found("schedule", name))
+            }
+            yunta_store::server_state::AdmitScheduleSlotResult::ForbiddenOwner(owner) => {
+                Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!("schedule `{name}` belongs to project `{owner}`"),
+                ))
+            }
+            yunta_store::server_state::AdmitScheduleSlotResult::StaleGeneration
+            | yunta_store::server_state::AdmitScheduleSlotResult::AlreadyClaimed => {
+                Ok(AdmittedScheduleSlot::AlreadyClaimed)
+            }
+            yunta_store::server_state::AdmitScheduleSlotResult::Skipped { .. } => {
+                Ok(AdmittedScheduleSlot::Skipped)
+            }
+            yunta_store::server_state::AdmitScheduleSlotResult::Queued { .. } => {
+                Ok(AdmittedScheduleSlot::Queued)
+            }
+            yunta_store::server_state::AdmitScheduleSlotResult::Reserved {
+                project_id,
+                spec_json,
+                generation,
+                run_id,
+                queue_slot_id,
+            } => Ok(AdmittedScheduleSlot::Reserved {
+                entry: parse_entry(project_id, spec_json)?,
+                generation,
+                run_id,
+                queue_slot_id,
+            }),
+        }
     }
 
     /// Records the resulting run id and firing status (`started`, `skipped`, `queued`, `failed`)

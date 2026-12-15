@@ -1577,6 +1577,193 @@ impl SqliteStore {
         Ok(affected > 0)
     }
 
+    /// Atomically verifies exclusive `(project_id, run_id) -> pr_number` parent binding across
+    /// `tracked_prs` and `merge_queue_items`, inserts or CAS-updates `merge_queue_items`, and
+    /// persists the `tracked_prs` binding inside a single immediate SQLite transaction.
+    pub fn enqueue_merge_queue_item_with_parent_binding_atomic(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        expected_existing: Option<(i64, yunta_domain::merge_queue::MergeQueueItemState)>,
+    ) -> Result<crate::traits::EnqueueMergeQueueOutcome, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pr_i = i64::try_from(item.pr_number).unwrap_or(0);
+        let tracked_conflict: Option<i64> = tx
+            .prepare_cached(
+                "SELECT pr_number FROM tracked_prs
+                 WHERE project_id = ?1 AND run_id = ?2 AND pr_number != ?3
+                 LIMIT 1",
+            )?
+            .query_row(params![item.project_id, item.run_id, pr_i], |r| r.get(0))
+            .optional()?;
+        if let Some(bound_pr) = tracked_conflict {
+            return Ok(crate::traits::EnqueueMergeQueueOutcome::ParentPrMismatch(
+                u64::try_from(bound_pr).unwrap_or(0),
+            ));
+        }
+        let existing_items: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT pr_number, body_json FROM merge_queue_items
+                 WHERE project_id = ?1 AND pr_number != ?2",
+            )?;
+            let rows = stmt.query_map(params![item.project_id, pr_i], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (other_pr, raw) in existing_items {
+            if let Ok(other) =
+                serde_json::from_str::<yunta_domain::merge_queue::MergeQueueItem>(&raw)
+            {
+                if other.run_id == item.run_id {
+                    return Ok(crate::traits::EnqueueMergeQueueOutcome::ParentPrMismatch(
+                        u64::try_from(other_pr).unwrap_or(0),
+                    ));
+                }
+            }
+        }
+        let body_json = serde_json::to_string(item)?;
+        let affected = if let Some((exp_rev, exp_state)) = expected_existing {
+            tx.prepare_cached(
+                "UPDATE merge_queue_items
+                 SET project_id = ?2, pr_number = ?3, state = ?4, updated_at_ms = ?5, body_json = ?6
+                 WHERE item_id = ?1 AND updated_at_ms = ?7 AND state = ?8",
+            )?
+            .execute(params![
+                item.item_id,
+                item.project_id,
+                pr_i,
+                item.state.as_str(),
+                item.updated_at_ms,
+                body_json,
+                exp_rev,
+                exp_state.as_str(),
+            ])?
+        } else {
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO merge_queue_items
+                 (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                item.item_id,
+                item.project_id,
+                pr_i,
+                item.state.as_str(),
+                item.updated_at_ms,
+                body_json,
+            ])?
+        };
+        if affected == 0 {
+            return Ok(crate::traits::EnqueueMergeQueueOutcome::CasConflict);
+        }
+        tx.prepare_cached(
+            "INSERT INTO tracked_prs (project_id, pr_number, run_id, merged_at_ms, branch_name, head_sha, merge_sha)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL)
+             ON CONFLICT(project_id, pr_number) DO UPDATE SET
+               run_id = excluded.run_id,
+               branch_name = excluded.branch_name,
+               head_sha = excluded.head_sha",
+        )?
+        .execute(params![
+            item.project_id,
+            pr_i,
+            item.run_id,
+            item.branch_name,
+            item.pr_head_sha,
+        ])?;
+        tx.commit()?;
+        Ok(crate::traits::EnqueueMergeQueueOutcome::Committed)
+    }
+
+    /// Atomically transitions a `Rejudging` queue item to `Merged`, upserts `tracked_prs`,
+    /// appends the `Merged` audit event, and publishes `PublicEvent::MergeQueueMerged` into
+    /// `public_events` + webhook `outbox` inside one immediate SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_merge_queue_item_merged_atomic(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        expected_rejudging_rev: i64,
+        synced_sha: &str,
+        merge_sha: &str,
+        receipt_digest: Option<&Digest>,
+        audit_detail: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pr_i = i64::try_from(item.pr_number).unwrap_or(0);
+        let body_json = serde_json::to_string(item)?;
+        let affected = tx
+            .prepare_cached(
+                "UPDATE merge_queue_items
+                 SET project_id = ?2, pr_number = ?3, state = ?4, updated_at_ms = ?5, body_json = ?6
+                 WHERE item_id = ?1 AND updated_at_ms = ?7 AND state = ?8",
+            )?
+            .execute(params![
+                item.item_id,
+                item.project_id,
+                pr_i,
+                yunta_domain::merge_queue::MergeQueueItemState::Merged.as_str(),
+                item.updated_at_ms,
+                body_json,
+                expected_rejudging_rev,
+                yunta_domain::merge_queue::MergeQueueItemState::Rejudging.as_str(),
+            ])?;
+        if affected == 0 {
+            return Ok(false);
+        }
+        tx.prepare_cached(
+            "INSERT INTO tracked_prs (project_id, pr_number, run_id, merged_at_ms, branch_name, head_sha, merge_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project_id, pr_number) DO UPDATE SET
+               run_id = excluded.run_id,
+               merged_at_ms = excluded.merged_at_ms,
+               branch_name = excluded.branch_name,
+               head_sha = excluded.head_sha,
+               merge_sha = excluded.merge_sha",
+        )?
+        .execute(params![
+            item.project_id,
+            pr_i,
+            item.run_id,
+            at_ms,
+            item.branch_name,
+            synced_sha,
+            merge_sha,
+        ])?;
+        let audit_body = serde_json::to_string(&serde_json::json!({
+            "detail": audit_detail,
+            "sha": merge_sha,
+            "receipt_digest": receipt_digest.map(Digest::as_str),
+        }))?;
+        tx.prepare_cached(
+            "INSERT INTO merge_queue_events (item_id, at_ms, kind, body_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            item.item_id,
+            at_ms,
+            yunta_domain::merge_queue::MergeQueueEventKind::Merged.as_str(),
+            audit_body,
+        ])?;
+        let pub_ev = yunta_domain::event::PublicEvent::MergeQueueMerged {
+            item_id: item.item_id.clone(),
+            pr_number: item.pr_number,
+            merge_sha: merge_sha.to_string(),
+        };
+        let pub_json = serde_json::to_string(&pub_ev)?;
+        crate::server_state::append_public_event_in_tx(
+            &tx,
+            at_ms,
+            pub_ev.kind_name(),
+            &item.run_id,
+            &pub_json,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Returns `true` when `digest` is currently referenced by any row in `object_refs`.
     pub fn is_object_referenced(&self, digest: &Digest) -> Result<bool, StoreError> {
         let conn = self.lock()?;
@@ -2184,6 +2371,16 @@ impl SqliteStore {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run_status: Option<String> = tx
+            .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?;
+        let Some(status) = run_status else {
+            return Ok(crate::traits::ExplicitClaimOutcome::RunNotFound);
+        };
+        if status == "finished" || status == "closed" {
+            return Ok(crate::traits::ExplicitClaimOutcome::RunTerminal(status));
+        }
         let existing: Option<ExistingLeaseRow> = tx
             .prepare_cached(
                 "SELECT active, lease_epoch, source_bundle_digest, base_sha, work_spec_json
@@ -2217,6 +2414,29 @@ impl SqliteStore {
                 })
             })
             .optional()?;
+        if !allow_steal_active {
+            let has_open_failure_decision: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT 1 FROM decisions WHERE run_id = ?1 AND kind = 'failure' LIMIT 1",
+                )?
+                .query_row([run_id], |r| r.get(0))
+                .optional()?;
+            if has_open_failure_decision.is_some() {
+                return Ok(crate::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization);
+            }
+            if queued.is_none() {
+                let inactive_non_repeatable = existing
+                    .as_ref()
+                    .and_then(|e| e.work_spec_json.as_deref())
+                    .and_then(|raw| {
+                        serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw).ok()
+                    })
+                    .is_some_and(|spec| spec.has_network_or_secrets && !spec.repeatable);
+                if inactive_non_repeatable {
+                    return Ok(crate::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization);
+                }
+            }
+        }
         let starter_project: Option<String> = tx
             .prepare_cached("SELECT project_id FROM run_starters WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
@@ -2328,7 +2548,7 @@ impl SqliteStore {
         worker_id: &str,
         leased_at_ms: i64,
         per_project_limits: &std::collections::BTreeMap<String, u32>,
-        default_max_concurrent: u32,
+        fallback_max_concurrent: Option<u32>,
     ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
         struct CandidateQueueRow {
             run_id: String,
@@ -2353,8 +2573,15 @@ impl SqliteStore {
                         wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
                         COALESCE(wl.lease_epoch, 0), wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
                  FROM worker_queue wq
+                 JOIN runs r ON r.run_id = wq.run_id
                  LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
-                 WHERE wq.pool = ?1 AND COALESCE(wl.active, 0) = 0
+                 WHERE wq.pool = ?1
+                   AND r.status NOT IN ('finished', 'closed')
+                   AND COALESCE(wl.active, 0) = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM decisions d
+                       WHERE d.run_id = wq.run_id AND d.kind = 'failure'
+                   )
                  ORDER BY wq.enqueued_at_ms ASC",
             )?;
             let rows = stmt.query_map([pool], |r| {
@@ -2425,7 +2652,7 @@ impl SqliteStore {
             &entries,
             &active_per_project,
             per_project_limits,
-            default_max_concurrent,
+            fallback_max_concurrent,
         ) else {
             return Ok(None);
         };
@@ -2533,13 +2760,34 @@ impl SqliteStore {
         &self,
         run_id: &str,
     ) -> Result<Option<crate::traits::ActiveWorkerLeaseRow>, StoreError> {
+        self.get_worker_lease_row_inner(run_id, true)
+    }
+
+    /// Returns the most recent worker lease row (active or inactive) for `run_id`, if any.
+    pub fn get_worker_lease_row(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::traits::ActiveWorkerLeaseRow>, StoreError> {
+        self.get_worker_lease_row_inner(run_id, false)
+    }
+
+    fn get_worker_lease_row_inner(
+        &self,
+        run_id: &str,
+        active_only: bool,
+    ) -> Result<Option<crate::traits::ActiveWorkerLeaseRow>, StoreError> {
         let conn = self.lock()?;
+        let sql = if active_only {
+            "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
+                    source_bundle_digest, base_sha, work_spec_json
+             FROM worker_leases WHERE run_id = ?1 AND active = 1"
+        } else {
+            "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
+                    source_bundle_digest, base_sha, work_spec_json
+             FROM worker_leases WHERE run_id = ?1"
+        };
         let row = conn
-            .prepare_cached(
-                "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
-                        source_bundle_digest, base_sha, work_spec_json
-                 FROM worker_leases WHERE run_id = ?1 AND active = 1",
-            )?
+            .prepare_cached(sql)?
             .query_row([run_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,

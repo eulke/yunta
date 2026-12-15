@@ -156,6 +156,222 @@ impl PostgresStore {
         })
     }
 
+    /// Atomically verifies exclusive `(project_id, run_id) -> pr_number` parent binding across
+    /// `tracked_prs` and `merge_queue_items`, inserts or CAS-updates `merge_queue_items`, and
+    /// persists the `tracked_prs` binding inside one serialized PostgreSQL transaction.
+    pub fn enqueue_merge_queue_item_with_parent_binding_atomic(
+        &self,
+        item: &MergeQueueItem,
+        expected_existing: Option<(i64, yunta_domain::merge_queue::MergeQueueItemState)>,
+    ) -> Result<crate::traits::EnqueueMergeQueueOutcome, StoreError> {
+        let pool = self.pool();
+        let it = item.clone();
+        let state = it.state.as_str().to_string();
+        let body = serde_json::to_string(&it)?;
+        let pr_i = i64::try_from(it.pr_number).unwrap_or(0);
+        let lock_key = format!("{}:{}", it.project_id, it.run_id);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_mq_parent'), hashtext($1))",
+                &[&lock_key],
+            )
+            .await
+            .map_err(pg_err)?;
+            let tracked_conflict = tx
+                .query_opt(
+                    "SELECT pr_number FROM tracked_prs
+                     WHERE project_id = $1 AND run_id = $2 AND pr_number != $3::BIGINT
+                     LIMIT 1",
+                    &[&it.project_id, &it.run_id, &pr_i],
+                )
+                .await
+                .map_err(pg_err)?;
+            if let Some(row) = tracked_conflict {
+                let bound_pr: i64 = row.get(0);
+                return Ok(crate::traits::EnqueueMergeQueueOutcome::ParentPrMismatch(
+                    u64::try_from(bound_pr).unwrap_or(0),
+                ));
+            }
+            let existing_rows = tx
+                .query(
+                    "SELECT pr_number, body_json FROM merge_queue_items
+                     WHERE project_id = $1 AND pr_number != $2::BIGINT",
+                    &[&it.project_id, &pr_i],
+                )
+                .await
+                .map_err(pg_err)?;
+            for row in existing_rows {
+                let other_pr: i64 = row.get(0);
+                let raw: String = row.get(1);
+                if let Ok(other) = serde_json::from_str::<MergeQueueItem>(&raw) {
+                    if other.run_id == it.run_id {
+                        return Ok(crate::traits::EnqueueMergeQueueOutcome::ParentPrMismatch(
+                            u64::try_from(other_pr).unwrap_or(0),
+                        ));
+                    }
+                }
+            }
+            let affected = if let Some((exp_rev, exp_state)) = expected_existing {
+                let exp_state_s = exp_state.as_str().to_string();
+                tx.execute(
+                    "UPDATE merge_queue_items
+                     SET project_id = $2, pr_number = $3::BIGINT, state = $4, updated_at_ms = $5::BIGINT, body_json = $6
+                     WHERE item_id = $1 AND updated_at_ms = $7::BIGINT AND state = $8",
+                    &[
+                        &it.item_id,
+                        &it.project_id,
+                        &pr_i,
+                        &state,
+                        &it.updated_at_ms,
+                        &body,
+                        &exp_rev,
+                        &exp_state_s,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?
+            } else {
+                tx.execute(
+                    "INSERT INTO merge_queue_items
+                     (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+                     VALUES ($1, $2, $3::BIGINT, $4, $5::BIGINT, $6)
+                     ON CONFLICT (item_id) DO NOTHING",
+                    &[
+                        &it.item_id,
+                        &it.project_id,
+                        &pr_i,
+                        &state,
+                        &it.updated_at_ms,
+                        &body,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?
+            };
+            if affected == 0 {
+                return Ok(crate::traits::EnqueueMergeQueueOutcome::CasConflict);
+            }
+            tx.execute(
+                "INSERT INTO tracked_prs
+                 (project_id, pr_number, run_id, merged_at_ms, branch_name, head_sha, merge_sha)
+                 VALUES ($1, $2::BIGINT, $3, NULL, $4, $5, NULL)
+                 ON CONFLICT (project_id, pr_number) DO UPDATE SET
+                   run_id = EXCLUDED.run_id,
+                   branch_name = EXCLUDED.branch_name,
+                   head_sha = EXCLUDED.head_sha",
+                &[
+                    &it.project_id,
+                    &pr_i,
+                    &it.run_id,
+                    &it.branch_name,
+                    &it.pr_head_sha,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(crate::traits::EnqueueMergeQueueOutcome::Committed)
+        })
+    }
+
+    /// Atomically transitions a `Rejudging` queue item to `Merged`, upserts `tracked_prs`,
+    /// appends the `Merged` audit event, and publishes `PublicEvent::MergeQueueMerged` into
+    /// `public_events` + webhook `outbox` inside one PostgreSQL transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_merge_queue_item_merged_atomic(
+        &self,
+        item: &MergeQueueItem,
+        expected_rejudging_rev: i64,
+        synced_sha: &str,
+        merge_sha: &str,
+        receipt_digest: Option<&Digest>,
+        audit_detail: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let it = item.clone();
+        let pr_i = i64::try_from(it.pr_number).unwrap_or(0);
+        let body = serde_json::to_string(&it)?;
+        let synced_s = synced_sha.to_string();
+        let merge_s = merge_sha.to_string();
+        let merged_state = yunta_domain::merge_queue::MergeQueueItemState::Merged
+            .as_str()
+            .to_string();
+        let rejudging_state = yunta_domain::merge_queue::MergeQueueItemState::Rejudging
+            .as_str()
+            .to_string();
+        let audit_kind = MergeQueueEventKind::Merged.as_str().to_string();
+        let audit_body = serde_json::to_string(&serde_json::json!({
+            "detail": audit_detail,
+            "sha": merge_sha,
+            "receipt_digest": receipt_digest.map(Digest::as_str),
+        }))?;
+        let pub_ev = PublicEvent::MergeQueueMerged {
+            item_id: it.item_id.clone(),
+            pr_number: it.pr_number,
+            merge_sha: merge_s.clone(),
+        };
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let affected = tx
+                .execute(
+                    "UPDATE merge_queue_items
+                     SET project_id = $2, pr_number = $3::BIGINT, state = $4, updated_at_ms = $5::BIGINT, body_json = $6
+                     WHERE item_id = $1 AND updated_at_ms = $7::BIGINT AND state = $8",
+                    &[
+                        &it.item_id,
+                        &it.project_id,
+                        &pr_i,
+                        &merged_state,
+                        &it.updated_at_ms,
+                        &body,
+                        &expected_rejudging_rev,
+                        &rejudging_state,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            if affected == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO tracked_prs
+                 (project_id, pr_number, run_id, merged_at_ms, branch_name, head_sha, merge_sha)
+                 VALUES ($1, $2::BIGINT, $3, $4::BIGINT, $5, $6, $7)
+                 ON CONFLICT (project_id, pr_number) DO UPDATE SET
+                   run_id = EXCLUDED.run_id,
+                   merged_at_ms = EXCLUDED.merged_at_ms,
+                   branch_name = EXCLUDED.branch_name,
+                   head_sha = EXCLUDED.head_sha,
+                   merge_sha = EXCLUDED.merge_sha",
+                &[
+                    &it.project_id,
+                    &pr_i,
+                    &it.run_id,
+                    &at_ms,
+                    &it.branch_name,
+                    &synced_s,
+                    &merge_s,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "INSERT INTO merge_queue_events (item_id, at_ms, kind, body_json)
+                 VALUES ($1, $2::BIGINT, $3, $4)",
+                &[&it.item_id, &at_ms, &audit_kind, &audit_body],
+            )
+            .await
+            .map_err(pg_err)?;
+            insert_public_event_in_tx(&tx, at_ms, &it.run_id, &pub_ev).await?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(true)
+        })
+    }
+
     /// Loads one [`MergeQueueItem`] by `item_id`.
     pub fn get_merge_queue_item(
         &self,

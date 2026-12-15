@@ -447,6 +447,42 @@ impl ControlStore {
         )
     }
 
+    pub fn enqueue_merge_queue_item_with_parent_binding_atomic(
+        &self,
+        item: &MergeQueueItem,
+        expected_existing: Option<(i64, yunta_domain::merge_queue::MergeQueueItemState)>,
+    ) -> Result<crate::traits::EnqueueMergeQueueOutcome, StoreError> {
+        dispatch_store!(
+            self,
+            enqueue_merge_queue_item_with_parent_binding_atomic(item, expected_existing)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_merge_queue_item_merged_atomic(
+        &self,
+        item: &MergeQueueItem,
+        expected_rejudging_rev: i64,
+        synced_sha: &str,
+        merge_sha: &str,
+        receipt_digest: Option<&Digest>,
+        audit_detail: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            finalize_merge_queue_item_merged_atomic(
+                item,
+                expected_rejudging_rev,
+                synced_sha,
+                merge_sha,
+                receipt_digest,
+                audit_detail,
+                at_ms
+            )
+        )
+    }
+
     pub fn get_merge_queue_item(
         &self,
         item_id: &str,
@@ -616,7 +652,7 @@ impl ControlStore {
         worker_id: &str,
         leased_at_ms: i64,
         per_project_limits: &std::collections::BTreeMap<String, u32>,
-        default_max_concurrent: u32,
+        fallback_max_concurrent: Option<u32>,
     ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
         dispatch_store!(
             self,
@@ -626,7 +662,7 @@ impl ControlStore {
                 worker_id,
                 leased_at_ms,
                 per_project_limits,
-                default_max_concurrent
+                fallback_max_concurrent
             )
         )
     }
@@ -640,6 +676,13 @@ impl ControlStore {
         run_id: &str,
     ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
         dispatch_store!(self, get_worker_lease_with_meta(run_id))
+    }
+
+    pub fn get_worker_lease_row(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
+        dispatch_store!(self, get_worker_lease_row(run_id))
     }
 
     pub fn is_object_scoped_to_run(
@@ -930,6 +973,28 @@ impl ControlStore {
                 fire_at_ms,
                 allowed_project,
                 expected_generation
+            )
+        )
+    }
+
+    pub fn admit_schedule_slot_fenced(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+        candidate_run_id: &str,
+    ) -> Result<crate::server_state::AdmitScheduleSlotResult, StoreError> {
+        dispatch_store!(
+            self,
+            admit_schedule_slot_fenced(
+                schedule_name,
+                fire_at_ms,
+                queued_at_ms,
+                allowed_project,
+                expected_generation,
+                candidate_run_id
             )
         )
     }

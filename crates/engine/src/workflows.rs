@@ -483,13 +483,8 @@ impl WorkflowStore {
         }
 
         for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-            let wf_dir = if place == WorkflowPlace::Project {
-                let Ok(safe_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
-                    continue;
-                };
-                safe_dir
-            } else {
-                pack_dir.join("workflows")
+            let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                continue;
             };
             if !wf_dir.is_dir() {
                 continue;
@@ -500,9 +495,7 @@ impl WorkflowStore {
             let mut wf_paths: Vec<PathBuf> = wf_entries.flatten().map(|e| e.path()).collect();
             wf_paths.sort();
             for path in wf_paths {
-                if place == WorkflowPlace::Project
-                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-                {
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
                 }
                 if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
@@ -698,23 +691,15 @@ impl WorkflowStore {
                     }
                 }
             }
-            for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-                let is_project = place == WorkflowPlace::Project;
-                let wf_dir = if is_project {
-                    let Ok(safe_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"])
-                    else {
-                        continue;
-                    };
-                    safe_dir
-                } else {
-                    pack_dir.join("workflows")
+            for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+                let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                    continue;
                 };
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if is_project
-                            && std::fs::symlink_metadata(&path)
-                                .is_ok_and(|m| m.file_type().is_symlink())
+                        if std::fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.file_type().is_symlink())
                         {
                             continue;
                         }
@@ -1169,7 +1154,10 @@ impl WorkflowStore {
             roots.push((repo_packs, WorkflowPlace::Project));
         }
         if allow_person {
-            roots.push((self.person_root.join("packs"), WorkflowPlace::Person));
+            if let Ok(person_packs) = ensure_no_symlink_escape_under(&self.person_root, &["packs"])
+            {
+                roots.push((person_packs, WorkflowPlace::Person));
+            }
         }
         for (packs_root, place) in roots {
             if !packs_root.is_dir() {
@@ -1188,9 +1176,7 @@ impl WorkflowStore {
                     {
                         return false;
                     }
-                    if place == WorkflowPlace::Project
-                        && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
-                    {
+                    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                         return false;
                     }
                     p.is_dir()
@@ -1199,10 +1185,7 @@ impl WorkflowStore {
             dirs.sort();
             for pack_dir in dirs {
                 let manifest = pack_dir.join("pack.yaml");
-                if place == WorkflowPlace::Project
-                    && std::fs::symlink_metadata(&manifest)
-                        .is_ok_and(|m| m.file_type().is_symlink())
-                {
+                if std::fs::symlink_metadata(&manifest).is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
                 }
                 if !manifest.is_file() {
@@ -1239,12 +1222,9 @@ impl WorkflowStore {
         allow_person: bool,
     ) -> Option<(WorkflowPlace, PathBuf)> {
         let resolve_pack_wf =
-            |place: &WorkflowPlace, dir: &Path, filename: &str| -> Option<PathBuf> {
-                let candidate = if *place == WorkflowPlace::Project {
-                    ensure_no_symlink_escape_under(dir, &["workflows", filename]).ok()?
-                } else {
-                    dir.join("workflows").join(filename)
-                };
+            |_place: &WorkflowPlace, dir: &Path, filename: &str| -> Option<PathBuf> {
+                let candidate =
+                    ensure_no_symlink_escape_under(dir, &["workflows", filename]).ok()?;
                 candidate.is_file().then_some(candidate)
             };
         let packs = self.pack_dirs(allow_person);

@@ -40,6 +40,8 @@ struct ServerState {
     last_merge_method: Option<String>,
     delayed_sync_polls_remaining: usize,
     delayed_sync_target_sha: Option<String>,
+    keep_unchanged_on_update_branch: bool,
+    compare_behind_by: Option<u64>,
     cyclic_review_link: bool,
     reviews: Vec<Value>,
     comments: Vec<String>,
@@ -385,7 +387,7 @@ fn handle_req(
                     json!({"message": "temporarily unavailable"}).to_string(),
                 );
             }
-            if g.delayed_sync_target_sha.is_none() {
+            if !g.keep_unchanged_on_update_branch && g.delayed_sync_target_sha.is_none() {
                 g.pr_head_sha = "sha-synced".to_string();
                 g.pr_etag = "\"pr-etag-2\"".to_string();
             }
@@ -394,6 +396,26 @@ fn handle_req(
                 Vec::new(),
                 json!({"message": "Updating"}).to_string(),
             )
+        }
+        ("GET", p) if p.starts_with("/repos/eulke/yunta/compare/") => {
+            if let Some(behind_by) = g.compare_behind_by {
+                let status = if behind_by == 0 {
+                    "identical"
+                } else {
+                    "behind"
+                };
+                (
+                    "200 OK".to_string(),
+                    Vec::new(),
+                    json!({"behind_by": behind_by, "status": status}).to_string(),
+                )
+            } else {
+                (
+                    "404 Not Found".to_string(),
+                    Vec::new(),
+                    json!({"message": "Not Found"}).to_string(),
+                )
+            }
         }
         ("PUT", "/repos/eulke/yunta/pulls/42/merge") => {
             if g.fail_merge_503 {
@@ -748,6 +770,42 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
         warm_synced, "sha-warm-synced",
         "warm-cache sync_pr_branch must revalidate stale prior SHA before polling 202 Accepted"
     );
+
+    // 3c. Exhausted 202 Accepted polling with unchanged SHA must verify target incorporation via
+    //     `/compare/{base}...{head}`: behind_by > 0 (or compare failure) returns retryable
+    //     Transport error, whereas behind_by == 0 succeeds cleanly with the unchanged head SHA.
+    {
+        let mut g = state.lock().unwrap();
+        g.keep_unchanged_on_update_branch = true;
+        g.delayed_sync_target_sha = None;
+        g.delayed_sync_polls_remaining = 0;
+        g.compare_behind_by = Some(2);
+    }
+    let behind_err = forge
+        .sync_pr_branch(42, "main")
+        .expect_err("unchanged SHA still behind target after 202 polling must fail closed");
+    assert!(
+        matches!(behind_err, ForgeError::Transport(ref msg) if msg.contains("still in progress")),
+        "expected retryable Transport error when compare reports behind_by > 0, got {behind_err:?}"
+    );
+    state.lock().unwrap().compare_behind_by = None;
+    let compare_missing_err = forge
+        .sync_pr_branch(42, "main")
+        .expect_err("unchanged SHA when compare API fails must fail closed");
+    assert!(
+        matches!(compare_missing_err, ForgeError::Transport(_)),
+        "expected retryable Transport error when compare API returns 404, got {compare_missing_err:?}"
+    );
+    state.lock().unwrap().compare_behind_by = Some(0);
+    let already_synced = forge
+        .sync_pr_branch(42, "main")
+        .expect("unchanged SHA confirmed behind_by == 0 must succeed");
+    assert_eq!(already_synced, "sha-warm-synced");
+    {
+        let mut g = state.lock().unwrap();
+        g.keep_unchanged_on_update_branch = false;
+        g.compare_behind_by = None;
+    }
 
     // 4. Draft PR with APPROVED review MUST NOT resolve to PullRequestState::Approved.
     let draft_pr = forge.get_pull_request(42).unwrap();

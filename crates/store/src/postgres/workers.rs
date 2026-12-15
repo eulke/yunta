@@ -398,6 +398,17 @@ impl PostgresStore {
             )
             .await
             .map_err(pg_err)?;
+            let run_row = tx
+                .query_opt("SELECT status FROM runs WHERE run_id = $1", &[&rid])
+                .await
+                .map_err(pg_err)?;
+            let Some(rr) = run_row else {
+                return Ok(crate::traits::ExplicitClaimOutcome::RunNotFound);
+            };
+            let run_status: String = rr.get(0);
+            if run_status == "finished" || run_status == "closed" {
+                return Ok(crate::traits::ExplicitClaimOutcome::RunTerminal(run_status));
+            }
             let existing = tx
                 .query_opt(
                     "SELECT active, source_bundle_digest, base_sha, work_spec_json
@@ -418,6 +429,32 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
+            if !allow_steal_active {
+                let open_failure = tx
+                    .query_opt(
+                        "SELECT 1 FROM decisions WHERE run_id = $1 AND kind = 'failure' LIMIT 1",
+                        &[&rid],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if open_failure.is_some() {
+                    return Ok(crate::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization);
+                }
+                if queued_peek.is_none() {
+                    let prev_spec: Option<String> = existing.as_ref().and_then(|r| r.get(3));
+                    let inactive_non_repeatable = prev_spec
+                        .as_deref()
+                        .and_then(|raw| {
+                            serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw).ok()
+                        })
+                        .is_some_and(|spec| spec.has_network_or_secrets && !spec.repeatable);
+                    if inactive_non_repeatable {
+                        return Ok(
+                            crate::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization,
+                        );
+                    }
+                }
+            }
             let starter_row = tx
                 .query_opt(
                     "SELECT project_id FROM run_starters WHERE run_id = $1",
@@ -525,7 +562,7 @@ impl PostgresStore {
         worker_id: &str,
         leased_at_ms: i64,
         per_project_limits: &std::collections::BTreeMap<String, u32>,
-        default_max_concurrent: u32,
+        fallback_max_concurrent: Option<u32>,
     ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
         let pool = self.pool();
         let p_name = pool_name.to_string();
@@ -547,8 +584,15 @@ impl PostgresStore {
                             wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
                             wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
                      FROM worker_queue wq
+                     JOIN runs r ON r.run_id = wq.run_id
                      LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
-                     WHERE wq.pool = $1 AND COALESCE(wl.active, FALSE) = FALSE
+                     WHERE wq.pool = $1
+                       AND r.status NOT IN ('finished', 'closed')
+                       AND COALESCE(wl.active, FALSE) = FALSE
+                       AND NOT EXISTS (
+                           SELECT 1 FROM decisions d
+                           WHERE d.run_id = wq.run_id AND d.kind = 'failure'
+                       )
                      ORDER BY wq.enqueued_at_ms ASC",
                     &[&p_name],
                 )
@@ -623,7 +667,7 @@ impl PostgresStore {
                 &entries,
                 &active_per_project,
                 &limits,
-                default_max_concurrent,
+                fallback_max_concurrent,
             ) else {
                 return Ok(None);
             };
@@ -740,18 +784,36 @@ impl PostgresStore {
         &self,
         run_id: &str,
     ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
+        self.get_worker_lease_row_inner(run_id, true)
+    }
+
+    /// Returns the most recent worker lease row (active or inactive) for `run_id`, if any.
+    pub fn get_worker_lease_row(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
+        self.get_worker_lease_row_inner(run_id, false)
+    }
+
+    fn get_worker_lease_row_inner(
+        &self,
+        run_id: &str,
+        active_only: bool,
+    ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
         let pool = self.pool();
         let rid = run_id.to_string();
         self.block_on(async move {
             let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
-                            source_bundle_digest, base_sha, work_spec_json
-                     FROM worker_leases WHERE run_id = $1 AND active = TRUE",
-                )
-                .await
-                .map_err(pg_err)?;
+            let sql = if active_only {
+                "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
+                        source_bundle_digest, base_sha, work_spec_json
+                 FROM worker_leases WHERE run_id = $1 AND active = TRUE"
+            } else {
+                "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
+                        source_bundle_digest, base_sha, work_spec_json
+                 FROM worker_leases WHERE run_id = $1"
+            };
+            let stmt = client.prepare_cached(sql).await.map_err(pg_err)?;
             let row = client.query_opt(&stmt, &[&rid]).await.map_err(pg_err)?;
             let Some(r) = row else {
                 return Ok(None);
