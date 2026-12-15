@@ -862,17 +862,26 @@ pub async fn execute_delivery_judge(
             .into_iter()
             .collect();
         let mut virgin_lease = if !required_envs.is_empty() {
-            Some(
-                crate::environments::provision_virgin_envs_for_delivery(
-                    engine,
-                    run_id,
-                    &state.config,
-                    &required_envs,
-                    &judge_tree_path,
-                    nonce,
-                )
-                .await?,
+            match crate::environments::provision_virgin_envs_for_delivery(
+                engine,
+                run_id,
+                &state.config,
+                &required_envs,
+                &judge_tree_path,
+                nonce,
             )
+            .await
+            {
+                Ok(lease) => Some(lease),
+                Err(err) => {
+                    if let Some(jt) = delivery_jt.take() {
+                        // best-effort: clean up temporary judgment tree after env provision error.
+                        let _ = engine.workspace().remove_tree(&jt.path);
+                        drop(jt);
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -1348,8 +1357,9 @@ pub async fn execute_open_pull_request(
             )?;
             head_branch = rebound;
         }
-        // Push bound branch if the configured git remote exists in this repo, using
-        // `--force-with-lease` when updating an existing pull request branch.
+        // Push bound branch if the configured git remote exists in this repo, using an
+        // explicit `--force-with-lease=refs/heads/<branch>:<last_pushed_sha>` on PR updates
+        // so rewritten history never overwrites reviewer commits or forge branch syncs.
         let remote = &state.config.forge.remote;
         if engine
             .workspace()
@@ -1357,13 +1367,17 @@ pub async fn execute_open_pull_request(
             .run(&tree, &["remote", "get-url", remote])
             .is_ok()
         {
-            let force_with_lease = existing_pr.is_some();
+            let expected_remote_sha = if existing_pr.is_some() {
+                engine.last_pushed_sha_for_run(run_id, &head_branch)
+            } else {
+                None
+            };
             let remote_auth = engine.remote_git_auth();
             if let Err(err) = engine.workspace().git().push_branch_with_auth(
                 &tree,
                 remote,
                 &head_branch,
-                force_with_lease,
+                expected_remote_sha.as_deref(),
                 &remote_auth,
             ) {
                 engine.append_next_event(
@@ -1382,6 +1396,7 @@ pub async fn execute_open_pull_request(
                 )?;
                 return Ok(());
             }
+            engine.record_run_pushed_sha(run_id, &head_branch, &head_commit);
         }
     }
 
@@ -1393,9 +1408,7 @@ pub async fn execute_open_pull_request(
             _ => None,
         });
 
-    let base_branch = pr_node
-        .and_then(|p| p.base.clone())
-        .unwrap_or_else(|| state.config.project_base.clone());
+    let base_branch = engine.resolve_default_base_branch(pr_node.and_then(|p| p.base.as_deref()));
     let draft = pr_node.is_some_and(|p| p.draft);
     let raw_title = pr_node
         .and_then(|p| p.title.clone())
@@ -2397,7 +2410,7 @@ async fn run_single_base_flake_pass(
         .join("r")
         .join(short_run_id(run_id))
         .join(format!("baseflake-{nonce}-p{pass}"));
-    let mut conf = build_command_confinement(&CommandConfinementInput {
+    let mut conf = match build_command_confinement(&CommandConfinementInput {
         tree: &jt.path,
         project_root: engine.project_root(),
         data_dir: engine.data_dir(),
@@ -2410,8 +2423,15 @@ async fn run_single_base_flake_pass(
         proxy: None,
         external_sandbox: engine.is_external_sandbox(),
         helper_binary: super::confinement::resolve_helper_binary(),
-    })
-    .ok()?;
+    }) {
+        Ok(c) => c,
+        Err(_) => {
+            // best-effort: clean up temporary base-flake worktree on confinement error.
+            let _ = engine.workspace().remove_tree(&jt.path);
+            drop(jt);
+            return None;
+        }
+    };
     if let Some(ref lease) = virgin_lease {
         super::confinement::apply_env_endpoints(
             &mut conf,

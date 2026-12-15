@@ -4816,27 +4816,7 @@ impl Dispatcher {
                     ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
                 })?
         } else {
-            let base_branch = target_engine
-                .forge()
-                .default_branch()
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    let cfg = target_engine.load_config();
-                    target_engine
-                        .workspace()
-                        .git()
-                        .default_remote_branch(target_engine.project_root(), &cfg.forge.remote)
-                })
-                .unwrap_or_else(|| {
-                    let cfg_base = target_engine.load_config().project_base;
-                    if cfg_base.trim().is_empty() {
-                        "main".to_string()
-                    } else {
-                        cfg_base
-                    }
-                });
+            let base_branch = target_engine.resolve_default_base_branch(None);
             let opened = target_engine
                 .forge()
                 .open_pull_request(

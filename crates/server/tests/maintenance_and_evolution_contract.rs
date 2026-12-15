@@ -177,6 +177,7 @@ fn build_drifted_maintenance_context(
         webhook_cfg,
         schedule_poll: Duration::from_secs(30),
         receipt_renderer: None,
+        remote_mode: false,
     };
 
     let ctx = MaintenanceContext {

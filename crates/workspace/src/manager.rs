@@ -190,8 +190,8 @@ impl WorkspaceManager {
         {
             Ok(sha) => Ok(sha),
             Err(err) => {
-                if is_head {
-                    if let Ok(Some(branch)) = self.git.current_branch(&self.repo_root) {
+                if let Ok(Some(branch)) = self.git.current_branch(&self.repo_root) {
+                    if is_head || base_ref == Some(branch.as_str()) {
                         return Err(WorkspaceError::UnbornRepository(format!(
                             "unborn branch `{branch}`"
                         )));
@@ -231,9 +231,14 @@ impl WorkspaceManager {
                         if let Some(parent) = dst.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
-                        if std::fs::symlink_metadata(&dst).is_ok() {
-                            // best-effort: replace existing file or symlink before recreating link.
-                            let _ = std::fs::remove_file(&dst);
+                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                            if dst_meta.file_type().is_dir() {
+                                // best-effort: replace tracked directory with symlink in snapshot worktree.
+                                let _ = std::fs::remove_dir_all(&dst);
+                            } else {
+                                // best-effort: replace existing file or symlink before recreating link.
+                                let _ = std::fs::remove_file(&dst);
+                            }
                         }
                         #[cfg(unix)]
                         std::os::unix::fs::symlink(&target, &dst)?;
@@ -249,10 +254,14 @@ impl WorkspaceManager {
                         if let Some(parent) = dst.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
-                        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink())
-                        {
-                            // best-effort: unlink prior symlink at destination before copying file.
-                            let _ = std::fs::remove_file(&dst);
+                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                            if dst_meta.file_type().is_dir() {
+                                // best-effort: replace tracked directory with regular file in snapshot worktree.
+                                let _ = std::fs::remove_dir_all(&dst);
+                            } else if dst_meta.file_type().is_symlink() {
+                                // best-effort: unlink prior symlink at destination before copying file.
+                                let _ = std::fs::remove_file(&dst);
+                            }
                         }
                         std::fs::copy(&src, &dst)?;
                     }
@@ -326,6 +335,15 @@ impl WorkspaceManager {
         let t0 = Instant::now();
         let safe = sanitize_tree_label(label);
         let tree_path = self.worktrees_root.join(format!("judge-{safe}"));
+        // Acquire the exclusive lease BEFORE mutating or adding the worktree so concurrent
+        // GC or colliding judgment calls cannot race during worktree checkout or warm linking.
+        let seq = JUDGMENT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lease = self.leases.acquire(
+            tree_path.clone(),
+            LeaseId::from_parts(0, u128::from(seq)),
+            format!("judge:{safe}"),
+            LeaseKind::Exclusive,
+        )?;
         if tree_path.exists() {
             self.unmount_tree_overlays(&tree_path);
             self.git.remove_worktree(&self.repo_root, &tree_path)?;
@@ -368,22 +386,12 @@ impl WorkspaceManager {
                 linked = linked.saturating_add(HermeticGit::link_warm_cache(&canon_src, &dst)?);
             }
         }
-        let seq = JUDGMENT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let lease = self
-            .leases
-            .acquire(
-                tree_path.clone(),
-                LeaseId::from_parts(0, u128::from(seq)),
-                format!("judge:{safe}"),
-                LeaseKind::Exclusive,
-            )
-            .ok();
         Ok(JudgmentTree {
             path: tree_path,
             commit: commit.to_string(),
             clone_duration: t0.elapsed(),
             cache_files_linked: linked,
-            _lease: lease,
+            _lease: Some(lease),
         })
     }
 

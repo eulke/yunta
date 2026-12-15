@@ -2746,6 +2746,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS,
         ),
         receipt_renderer: Some(receipt_renderer),
+        remote_mode: remote_listen,
     };
 
     if let Some((reason, initial_plan)) = maintenance_boot {

@@ -980,7 +980,7 @@ pub(crate) async fn eval_criterion_command(
         .join("r")
         .join(short_run)
         .join(format!("tool-eval-{nonce}"));
-    let conf = build_command_confinement(&CommandConfinementInput {
+    let conf = match build_command_confinement(&CommandConfinementInput {
         tree: &eval_tree,
         project_root: &engine.project_root,
         data_dir: &engine.data_dir,
@@ -993,8 +993,21 @@ pub(crate) async fn eval_criterion_command(
         proxy: None,
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-    })
-    .map_err(|e| format!("cannot build confinement: {e}"))?;
+    }) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(jt) = temp_judgment_tree.take() {
+                // best-effort: clean up temporary judgment tree after confinement error.
+                let _ = engine.workspace.remove_tree(&jt.path);
+                drop(jt);
+            }
+            if let Some(tmp_dir) = temp_fallback_dir {
+                // best-effort: clean up temporary non-git proof directory after confinement error.
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            }
+            return Err(format!("cannot build confinement: {e}"));
+        }
+    };
 
     let redactor = engine.active_redactor();
     let res = run_confined_command(

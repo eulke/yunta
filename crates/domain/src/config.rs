@@ -700,6 +700,7 @@ pub struct ConfigLayer {
     pub explicit_metrics_enabled: bool,
     pub explicit_merge_queue: bool,
     pub explicit_adoption_level: bool,
+    pub explicit_project_base: bool,
 }
 
 /// Parses a YAML configuration document with strict key checking and layer scope validation.
@@ -798,6 +799,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         reject_unknown_keys(pmap, &["base", "attributes"], "project")?;
         if let Some((_, base)) = pmap.get("base") {
             layer.config.project_base = base.as_str("project.base")?.to_string();
+            layer.explicit_project_base = true;
         }
     }
 
@@ -2351,6 +2353,7 @@ pub const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
     ".config/gh",
     ".config/gcloud",
     ".docker",
+    ".gradle/init.d",
     ".yunta",
     "Library/Keychains",
 ];
@@ -2361,6 +2364,7 @@ pub const KNOWN_CREDENTIAL_FILES: &[&str] = &[
     ".cargo/credentials.toml",
     ".git-credentials",
     ".gradle/gradle.properties",
+    ".gradle/init.gradle",
     ".m2/settings.xml",
     ".m2/settings-security.xml",
     ".netrc",
@@ -2576,7 +2580,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
     for layer in layers {
         let c = &layer.config;
-        if c.project_base != "main" {
+        if layer.explicit_project_base || c.project_base != "main" {
             out.project_base = c.project_base.clone();
         }
         out.commands.extend(c.commands.clone());

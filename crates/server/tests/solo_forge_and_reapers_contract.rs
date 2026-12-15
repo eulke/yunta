@@ -11,14 +11,17 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, Notify};
 use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::environment::{
     EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
 };
-use yunta_domain::event::{Actor, Surface};
+use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
 use yunta_domain::id::Timestamp;
 use yunta_domain::merge_queue::MergeQueueConfig;
 use yunta_domain::policy::OrgPolicy;
@@ -30,8 +33,16 @@ use yunta_protocol::methods::{
     WorkflowSaveParams, WorkflowSaveResult, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{ExpectedRevision, PreflightIssueKind, PreflightReport, WorkflowPlace};
+use yunta_protocol::views::{
+    ExpectedRevision, Page, PreflightIssueKind, PreflightReport, RunView, WorkflowPlace,
+};
+use yunta_providers::declaration::{CapabilitySet, ProviderKind};
+use yunta_providers::port::{
+    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent, SessionSpec,
+    StopReason as ProviderStopReason, Turn,
+};
 use yunta_sandbox::compose::ComposeBackend;
+use yunta_sandbox::confinement::SandboxBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::policy::PolicyManager;
@@ -52,6 +63,96 @@ fn init_git_repo(dir: &Path, with_commit: bool) {
 fn minimal_workflow_yaml() -> String {
     "version: 1\ndescription: Minimal check workflow\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  check:\n    kind: command\n    run: ok\n"
         .to_string()
+}
+
+fn blocking_agent_workflow_yaml() -> String {
+    concat!(
+        "version: 1\n",
+        "description: In-flight agent workflow for graceful shutdown test\n",
+        "defaults:\n",
+        "  on_failure: { \"*\": ask }\n",
+        "nodes:\n",
+        "  work:\n",
+        "    kind: agent\n",
+        "    runner: worker\n",
+        "    permissions: edit\n",
+        "    scope: tree\n",
+        "    prompt: \"Wait until interrupted by graceful shutdown\"\n",
+    )
+    .to_string()
+}
+
+struct ShutdownBlockingControl {
+    interrupted: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    turn_started: Arc<Notify>,
+    events_tx: std::sync::Mutex<Option<mpsc::Sender<SessionEvent>>>,
+}
+
+impl SessionControl for ShutdownBlockingControl {
+    fn send(&self, _turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+        self.turn_started.notify_one();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        self.interrupted.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.events_tx.lock().ok().and_then(|g| g.clone()) {
+            // Mirror real provider CLIs that emit `TurnEnded(Interrupted)` upon interrupt.
+            let _ = tx.try_send(SessionEvent::TurnEnded {
+                turn_id: "turn-1".to_string(),
+                stop_reason: ProviderStopReason::Interrupted,
+                usage: None,
+                response_text: String::new(),
+            });
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut tx) = self.events_tx.lock() {
+            let _ = tx.take();
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume_handle(&self) -> Option<String> {
+        Some("shutdown-handle-1".to_string())
+    }
+}
+
+struct ShutdownBlockingProvider {
+    interrupted: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    turn_started: Arc<Notify>,
+}
+
+impl ProviderRuntime for ShutdownBlockingProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Claude
+    }
+
+    fn open<'a>(&'a self, _spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        let interrupted = Arc::clone(&self.interrupted);
+        let closed = Arc::clone(&self.closed);
+        let turn_started = Arc::clone(&self.turn_started);
+        Box::pin(async move {
+            let (tx, rx) = mpsc::channel(4);
+            let control = Arc::new(ShutdownBlockingControl {
+                interrupted,
+                closed,
+                turn_started,
+                events_tx: std::sync::Mutex::new(Some(tx)),
+            });
+            Ok(Session {
+                control,
+                events: rx,
+                backend: SandboxBackend::External,
+                capabilities: CapabilitySet::default(),
+            })
+        })
+    }
 }
 
 async fn rpc_ok<T: serde::de::DeserializeOwned>(
@@ -210,6 +311,13 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         opened_pr.base_branch, "trunk",
         "draft workflow PR must target forge.default_branch() rather than hardcoded main"
     );
+    // Unified base-branch resolver resolves forge.default_branch() for regular PR steps too,
+    // while honoring an explicit node override.
+    assert_eq!(engine.resolve_default_base_branch(None), "trunk");
+    assert_eq!(
+        engine.resolve_default_base_branch(Some("release/2026")),
+        "release/2026"
+    );
 
     // 4. `policy.save` lazily persists `<data_dir>/signing.key` (`0600`) on first policy write.
     let _: Value = rpc_ok(
@@ -230,7 +338,57 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "policy.save must lazily persist signing.key"
     );
 
-    // 5. `Dispatcher::shutdown_async` tears down active Compose environments cleanly.
+    // 5. `Dispatcher::shutdown_async` interrupts & closes in-flight live sessions, freezes
+    //    active runs (preventing durable NodeFailed/SessionLost/RunStopped/TurnFinished writes
+    //    even when the provider emits `TurnEnded(Interrupted)`), and tears down Compose stacks.
+    std::fs::write(
+        project.join(".yunta/config.yaml"),
+        "version: 1\ncommands:\n  ok: \"true\"\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
+    std::fs::write(
+        project.join(".yunta/workflows/active.yaml"),
+        blocking_agent_workflow_yaml(),
+    )
+    .unwrap();
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let turn_started = Arc::new(Notify::new());
+    {
+        let i = Arc::clone(&interrupted);
+        let c = Arc::clone(&closed);
+        let t = Arc::clone(&turn_started);
+        engine.set_provider_factory(Arc::new(move |_| {
+            Box::new(ShutdownBlockingProvider {
+                interrupted: Arc::clone(&i),
+                closed: Arc::clone(&c),
+                turn_started: Arc::clone(&t),
+            })
+        }));
+    }
+    let disp_bg = Arc::clone(&disp);
+    let admin_bg = local_admin.clone();
+    let start_handle = tokio::spawn(async move {
+        let req = RpcRequest::new(
+            RpcId::Number(99),
+            "run.start",
+            json!(RunRequest {
+                workflow: "active".into(),
+                ..Default::default()
+            }),
+        );
+        disp_bg.handle_with_auth(req, Surface::Cli, &admin_bg).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), turn_started.notified())
+        .await
+        .expect("in-flight agent session did not reach turn_started");
+    let listed: Page<RunView> =
+        rpc_ok(&disp, &local_admin, "run.list", json!({ "all": false })).await;
+    assert_eq!(listed.items.len(), 1);
+    let active_run_id = listed.items[0].id.clone();
+    let events_before_shutdown = engine.events_for_run(&active_run_id).unwrap().len();
+
     let digest = "a".repeat(64);
     let mut services = BTreeMap::new();
     services.insert(
@@ -256,10 +414,85 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         .unwrap();
     assert_eq!(engine.compose_envs().active_count(), 1);
     disp.shutdown_async().await;
+    let start_resp = tokio::time::timeout(Duration::from_secs(10), start_handle)
+        .await
+        .expect("in-flight run.start must exit promptly during graceful shutdown")
+        .expect("join start task");
+    assert!(
+        start_resp.error.is_none(),
+        "graceful shutdown must unwind in-flight run.start cleanly: {:?}",
+        start_resp.error
+    );
+    assert!(
+        interrupted.load(Ordering::SeqCst),
+        "shutdown_async must interrupt live provider sessions"
+    );
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "shutdown_async must close live provider sessions"
+    );
     assert_eq!(
         engine.compose_envs().active_count(),
         0,
         "graceful dispatcher shutdown must release all active Compose stacks"
+    );
+    assert!(engine.is_shutting_down());
+    // Attempting to drive the run after shutdown must append ZERO failure/stop events.
+    engine
+        .drive_run(&active_run_id, Actor::engine())
+        .await
+        .unwrap();
+    let events_after_shutdown = engine.events_for_run(&active_run_id).unwrap();
+    assert_eq!(
+        events_after_shutdown.len(),
+        events_before_shutdown,
+        "graceful shutdown must not write durable failure, close, or stop events into running runs: {:?}",
+        &events_after_shutdown[events_before_shutdown..]
+    );
+    assert!(
+        !events_after_shutdown.iter().any(|ev| matches!(
+            ev.body,
+            EventBody::NodeFailed { .. }
+                | EventBody::SessionLost { .. }
+                | EventBody::SessionClosed { .. }
+                | EventBody::RunStopped { .. }
+        )),
+        "active run must remain clean for restart resume"
+    );
+    assert_eq!(
+        engine.get_run(&active_run_id).unwrap().status,
+        RunStatus::Running
+    );
+
+    // 5b. Untrusted project `forge.kind: github` MUST NOT unlock trusted token hosts when
+    //     trusted Person config explicitly disables GitHub (`forge.kind: none`).
+    let locked_person = tmp.path().join("person-forge-none");
+    let locked_repo = tmp.path().join("repo-forge-spoof");
+    std::fs::create_dir_all(&locked_person).unwrap();
+    std::fs::create_dir_all(locked_repo.join(".yunta")).unwrap();
+    std::fs::write(
+        locked_person.join("config.yaml"),
+        "version: 1\nforge:\n  kind: none\n",
+    )
+    .unwrap();
+    std::fs::write(
+        locked_repo.join(".yunta/config.yaml"),
+        "version: 1\nforge:\n  kind: github\n",
+    )
+    .unwrap();
+    init_git_repo(&locked_repo, true);
+    let locked_engine = Engine::open(
+        locked_repo,
+        locked_person,
+        tmp.path().join("locked-data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    assert!(
+        locked_engine.remote_git_auth().https_token.is_none(),
+        "untrusted project forge.kind: github must not unlock HTTPS tokens when trusted config sets forge.kind: none"
     );
 
     // 6. Unborn zero-commit git repo fails honestly on both `preflight` and `start_run`.
@@ -340,6 +573,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "~/.m2/settings.xml",
         "~/.m2/settings-security.xml",
         "~/.gradle/gradle.properties",
+        "~/.gradle/init.gradle",
+        "~/.gradle/init.d/creds.gradle",
     ] {
         let bad_yaml = format!("version: 1\npermissions:\n  read:\n    allow:\n      - {cred}\n");
         let parsed_bad = parse_config(&bad_yaml, ConfigScope::Project).unwrap();

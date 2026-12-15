@@ -329,7 +329,6 @@ impl GitHubForge {
                         api_base,
                         config,
                         cache: PerUrlEtagCache::default(),
-                        repo_info: None,
                     };
                     while let Some(cmd) = rx.recv().await {
                         match cmd {
@@ -542,7 +541,6 @@ struct AsyncGitHubClient {
     api_base: Url,
     config: GitHubForgeConfig,
     cache: PerUrlEtagCache,
-    repo_info: Option<GhRepoInfo>,
 }
 
 impl AsyncGitHubClient {
@@ -860,15 +858,12 @@ impl AsyncGitHubClient {
     }
 
     async fn fetch_repo_info(&mut self) -> Result<GhRepoInfo, ForgeError> {
-        if let Some(info) = &self.repo_info {
-            return Ok(info.clone());
-        }
+        // Use conditional ETag caching (`get_cached_page`) rather than permanent caching so
+        // repository `default_branch` or allowed merge-method changes take effect automatically.
         let url = self.repo_url("");
         let (body, _) = self.get_cached_page(&url, None).await?;
-        let info: GhRepoInfo = serde_json::from_str(&body)
-            .map_err(|e| ForgeError::Transport(format!("invalid GitHub repository JSON: {e}")))?;
-        self.repo_info = Some(info.clone());
-        Ok(info)
+        serde_json::from_str(&body)
+            .map_err(|e| ForgeError::Transport(format!("invalid GitHub repository JSON: {e}")))
     }
 
     async fn default_branch(&mut self) -> Result<String, ForgeError> {
@@ -1000,15 +995,9 @@ impl AsyncGitHubClient {
         const MAX_UPDATE_BRANCH_POLLS: u32 = 3;
 
         let pr_url = self.repo_url(&format!("/pulls/{number}"));
-        let prior_sha = match self
-            .cache
-            .get(&pr_url)
-            .and_then(|c| serde_json::from_str::<GhPullRequest>(&c.body).ok())
-            .map(|pr| pr.head.sha)
-        {
-            Some(sha) if !sha.is_empty() => Some(sha),
-            _ => Some(self.fetch_pr_head_sha(number).await?),
-        };
+        // Always refresh `prior_sha` via conditional ETag GET before `PUT /update-branch` so
+        // warm-but-stale cached PR snapshots cannot mask a `202 Accepted` async branch update.
+        let prior_sha = Some(self.fetch_pr_head_sha(number).await?);
 
         let url = self.repo_url(&format!("/pulls/{number}/update-branch"));
         let (status, headers, text) = self
@@ -1458,6 +1447,96 @@ mod tests {
             })),
             "merge"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_reviews_bounded_fails_closed_on_page_overflow_and_oversized_response_fails() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line.trim().is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    if path.contains("oversized") {
+                        let chunk = vec![b'a'; 1024 * 1024];
+                        let total = MAX_GITHUB_RESPONSE_BYTES + 1024 * 1024;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = w.write_all(hdr.as_bytes()).await;
+                        for _ in 0..=(MAX_GITHUB_RESPONSE_BYTES / chunk.len()) {
+                            if w.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    let next_page = if path.contains("page=2") { 3 } else { 2 };
+                    let link = format!(
+                        "<http://{addr}/repos/o/r/pulls/1/reviews?per_page=100&page={next_page}>; rel=\"next\""
+                    );
+                    let body = "[]";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLink: {link}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = w.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let api_base = Url::parse(&format!("http://{addr}")).unwrap();
+        let mut client = AsyncGitHubClient {
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            api_base,
+            config: GitHubForgeConfig::new("o", "r", "tok")
+                .with_api_base_url(format!("http://{addr}"))
+                .with_retries(0, 1),
+            cache: PerUrlEtagCache::default(),
+        };
+
+        let overflow = client.fetch_reviews_bounded(1, 2).await.unwrap_err();
+        assert!(
+            matches!(overflow, ForgeError::Transport(ref m) if m.contains("exceeded 2 pages")),
+            "pagination overflow must fail closed, got {overflow:?}"
+        );
+
+        let too_big = client
+            .send_request(
+                Method::GET,
+                &format!("http://{addr}/oversized"),
+                None,
+                None,
+                RetryPolicy::Never,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(too_big, ForgeError::Transport(ref m) if m.contains("exceeded")),
+            "oversized response must fail closed, got {too_big:?}"
+        );
+
+        srv.abort();
     }
 
     #[test]

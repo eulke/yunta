@@ -62,7 +62,7 @@ impl TreeLease {
 
 impl Drop for TreeLease {
     fn drop(&mut self) {
-        self.table.release(&self.tree, &self.id);
+        self.table.release_exact(&self.tree, &self.id);
     }
 }
 
@@ -127,11 +127,15 @@ impl LeaseTable {
     /// Releases a specific lease id on `tree`.
     pub fn release(&self, tree: &Path, id: &LeaseId) {
         let key = canonicalize_lease_key(tree);
+        self.release_exact(&key, id);
+    }
+
+    fn release_exact(&self, key: &Path, id: &LeaseId) {
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(list) = guard.get_mut(&key) {
+            if let Some(list) = guard.get_mut(key) {
                 list.retain(|entry| &entry.id != id);
                 if list.is_empty() {
-                    guard.remove(&key);
+                    guard.remove(key);
                 }
             }
         }
@@ -154,7 +158,29 @@ fn canonicalize_lease_key(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let mut cur = path;
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let abs = if normalized.is_absolute() {
+        normalized
+    } else if let Ok(cwd) = std::fs::canonicalize(".") {
+        cwd.join(normalized)
+    } else {
+        normalized
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut cur = abs.as_path();
     let mut tail = Vec::new();
     while let Some(parent) = cur.parent() {
         if let Some(name) = cur.file_name() {
@@ -168,7 +194,7 @@ fn canonicalize_lease_key(path: &Path) -> PathBuf {
         }
         cur = parent;
     }
-    path.to_path_buf()
+    abs
 }
 
 #[cfg(test)]

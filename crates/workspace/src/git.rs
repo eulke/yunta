@@ -160,11 +160,12 @@ impl HermeticGit {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty());
-        if let Some(tok) = active_token {
+        let allowed_hosts_csv = build_allowed_hosts_csv(&auth.token_hosts);
+        if let (Some(tok), Some(hosts_csv)) = (active_token, allowed_hosts_csv.as_deref()) {
             let token_path = write_ephemeral_token_file(&self.scratch_dir, tok)?;
             cmd.env("GIT_ASKPASS", &self.askpass_path)
                 .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &token_path)
-                .args(["-c", "credential.helper="]);
+                .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", hosts_csv);
             _token_file_guard = Some(token_path);
         }
         if let Some(ref sock) = auth.ssh_auth_sock {
@@ -174,7 +175,15 @@ impl HermeticGit {
             cmd.env("GIT_SSH_COMMAND", ssh_cmd);
         }
 
+        // Unconditionally disable repo-local credential helpers, HTTP redirects (preventing
+        // cross-host token forwarding), hooks, fsmonitor, and GPG signing.
         cmd.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "core.fsmonitor=false",
             "-c",
             &format!("core.hooksPath={}", self.empty_hooks_dir.display()),
             "-c",
@@ -188,9 +197,12 @@ impl HermeticGit {
 
         let output = cmd.output()?;
         drop(_token_file_guard);
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if let Some(tok) = active_token {
+            if stdout.contains(tok) {
+                stdout = stdout.replace(tok, "[REDACTED]");
+            }
             if stderr.contains(tok) {
                 stderr = stderr.replace(tok, "[REDACTED]");
             }
@@ -712,35 +724,34 @@ impl HermeticGit {
         remote: &str,
         branch: &str,
     ) -> Result<(), WorkspaceError> {
-        self.push_branch_with_auth(repo, remote, branch, false, &RemoteGitAuth::default())
+        self.push_branch_with_auth(repo, remote, branch, None, &RemoteGitAuth::default())
     }
 
     /// Pushes `branch` to `remote` from `repo` using hook-free authenticated remote git.
-    /// Set `force_with_lease` to `true` on PR branch re-pushes so rewritten history updates
-    /// safely without clobbering un-fetched remote commits.
+    ///
+    /// When `expected_remote_sha` is `Some(sha)`, passes an explicit
+    /// `--force-with-lease=refs/heads/<branch>:<sha>` so rewritten PR history updates only
+    /// when the remote branch still points at the exact commit Yunta last pushed (refusing
+    /// to overwrite reviewer commits or forge-merged updates even if fetched locally).
+    /// When `None`, performs a standard fast-forward push.
     pub fn push_branch_with_auth(
         &self,
         repo: &Path,
         remote: &str,
         branch: &str,
-        force_with_lease: bool,
+        expected_remote_sha: Option<&str>,
         auth: &RemoteGitAuth,
     ) -> Result<(), WorkspaceError> {
         validate_branch_name(branch)?;
         validate_remote_name(remote)?;
-        let effective_auth = self.filter_auth_for_remote(repo, remote, auth);
+        let effective_auth = self.filter_auth_for_remote(repo, remote, true, auth);
         let refspec = format!("HEAD:refs/heads/{branch}");
-        if force_with_lease {
+        if let Some(expected_sha) = expected_remote_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            validate_git_rev_arg(expected_sha)?;
+            let lease_arg = format!("--force-with-lease=refs/heads/{branch}:{expected_sha}");
             self.run_remote(
                 repo,
-                &[
-                    "push",
-                    "--force-with-lease",
-                    "--set-upstream",
-                    "--",
-                    remote,
-                    &refspec,
-                ],
+                &["push", &lease_arg, "--set-upstream", "--", remote, &refspec],
                 &effective_auth,
             )?;
         } else {
@@ -763,7 +774,7 @@ impl HermeticGit {
     ) -> Result<(), WorkspaceError> {
         validate_remote_name(remote)?;
         validate_git_rev_arg(refspec)?;
-        let effective_auth = self.filter_auth_for_remote(repo, remote, auth);
+        let effective_auth = self.filter_auth_for_remote(repo, remote, false, auth);
         self.run_remote(repo, &["fetch", "--", remote, refspec], &effective_auth)?;
         Ok(())
     }
@@ -789,12 +800,54 @@ impl HermeticGit {
         &self,
         repo: &Path,
         remote: &str,
+        is_push: bool,
         auth: &RemoteGitAuth,
     ) -> RemoteGitAuth {
-        let Ok(url_out) = self.run(repo, &["remote", "get-url", "--", remote]) else {
+        let args: &[&str] = if is_push {
+            &["remote", "get-url", "--push", "--all", "--", remote]
+        } else {
+            &["remote", "get-url", "--all", "--", remote]
+        };
+        let Ok(url_out) = self.run(repo, args) else {
             return RemoteGitAuth::default();
         };
-        filter_auth_for_url(url_out.stdout.trim(), auth)
+        let urls: Vec<&str> = url_out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if urls.is_empty() {
+            return RemoteGitAuth::default();
+        }
+        let filtered: Vec<RemoteGitAuth> =
+            urls.iter().map(|u| filter_auth_for_url(u, auth)).collect();
+        // Forward `https_token` ONLY if EVERY target URL is permitted to receive it so a
+        // multi-URL remote or secondary untrusted `pushurl` can never exfiltrate the token.
+        let all_allow_https = filtered.iter().all(|f| f.https_token.is_some());
+        let https_token = if all_allow_https {
+            filtered.first().and_then(|f| f.https_token.clone())
+        } else {
+            None
+        };
+        let mut token_hosts = Vec::new();
+        if all_allow_https {
+            for f in &filtered {
+                for h in &f.token_hosts {
+                    if !token_hosts.contains(h) {
+                        token_hosts.push(h.clone());
+                    }
+                }
+            }
+        }
+        let ssh_auth_sock = filtered.iter().find_map(|f| f.ssh_auth_sock.clone());
+        let git_ssh_command = filtered.iter().find_map(|f| f.git_ssh_command.clone());
+        RemoteGitAuth {
+            https_token,
+            ssh_auth_sock,
+            git_ssh_command,
+            token_hosts,
+        }
     }
 
     /// Returns per-file `(path, unified_diff)` entries between `base` and `to_rev` (or working tree).
@@ -898,6 +951,24 @@ impl HermeticGit {
                 &effective_auth,
             )?;
         } else {
+            // Re-pin `origin` strictly to `clean_origin` (clearing any stale multi-URL or pushurl
+            // entries) before fetching so a changed source location never sends credentials
+            // authorized for `clean_origin` to a previously cloned host.
+            self.run(
+                mirror_dir,
+                &[
+                    "config",
+                    "--replace-all",
+                    "--",
+                    "remote.origin.url",
+                    clean_origin,
+                ],
+            )?;
+            // best-effort: clear any stray pushurl on the read-only mirror remote.
+            let _ = self.run(
+                mirror_dir,
+                &["config", "--unset-all", "--", "remote.origin.pushurl"],
+            );
             self.run_remote(mirror_dir, &["fetch", "--prune", "origin"], &effective_auth)?;
         }
 
@@ -957,16 +1028,17 @@ fn filter_auth_for_url(raw_url: &str, auth: &RemoteGitAuth) -> RemoteGitAuth {
                 || host_lower
                     .as_deref()
                     .is_some_and(|h| auth.token_hosts.iter().any(|allowed| allowed == h));
-            let https_token = if allow_scheme && allow_host {
-                auth.https_token.clone()
-            } else {
-                None
+            let (https_token, token_hosts) = match (allow_scheme && allow_host, host_lower) {
+                (true, Some(host)) if auth.https_token.is_some() => {
+                    (auth.https_token.clone(), vec![host])
+                }
+                _ => (None, Vec::new()),
             };
             RemoteGitAuth {
                 https_token,
                 ssh_auth_sock: None,
                 git_ssh_command: None,
-                token_hosts: Vec::new(),
+                token_hosts,
             }
         }
         gix_url::Scheme::Ssh => RemoteGitAuth {
@@ -979,6 +1051,31 @@ fn filter_auth_for_url(raw_url: &str, auth: &RemoteGitAuth) -> RemoteGitAuth {
     }
 }
 
+/// Builds a comma-separated lowercase host allowlist for `YUNTA_GIT_ASKPASS_ALLOWED_HOSTS`,
+/// returning `None` when empty so `run_remote` never launches an unrestricted askpass helper.
+fn build_allowed_hosts_csv(hosts: &[String]) -> Option<String> {
+    let mut normalized = Vec::new();
+    for raw in hosts {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower.contains(',') || lower.contains('\n') || lower.contains('\r') {
+            continue;
+        }
+        if !normalized.contains(&lower) {
+            normalized.push(lower.clone());
+        }
+        if lower == "::1" && !normalized.iter().any(|h| h == "[::1]") {
+            normalized.push("[::1]".to_string());
+        } else if lower == "[::1]" && !normalized.iter().any(|h| h == "::1") {
+            normalized.push("::1".to_string());
+        }
+    }
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized.join(","))
+    }
+}
+
 /// Writes the fixed `GIT_ASKPASS` helper once into `scratch_dir` so concurrent network git calls
 /// never race on creating an executable script (`ETXTBSY`) and never interpolate token values
 /// into shell syntax.
@@ -988,7 +1085,31 @@ fn write_askpass_helper(scratch_dir: &Path) -> Result<PathBuf, WorkspaceError> {
     {
         use std::os::unix::fs::PermissionsExt;
         let script_path = scratch_dir.join("git-askpass.sh");
-        let body = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"x-access-token\" ;;\n  *) cat \"$YUNTA_GIT_ASKPASS_TOKEN_FILE\" ;;\nesac\n";
+        let body = concat!(
+            "#!/bin/sh\n",
+            "prompt=\"$1\"\n",
+            "case \"$prompt\" in\n",
+            "  \"Username for \"*) printf '%s\\n' \"x-access-token\" ;;\n",
+            "  \"Password for \"*)\n",
+            "    host=\"${prompt#*://}\"\n",
+            "    host=\"${host%%/*}\"\n",
+            "    host=\"${host%%\\'*}\"\n",
+            "    host=\"${host%% *}\"\n",
+            "    host=\"${host##*@}\"\n",
+            "    case \"$host\" in\n",
+            "      \\[*\\]:*) host=\"${host%%]:*}]\" ;;\n",
+            "      *:*) host=\"${host%%:*}\" ;;\n",
+            "    esac\n",
+            "    host=\"${host%:}\"\n",
+            "    host=$(printf '%s' \"$host\" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')\n",
+            "    case \",$YUNTA_GIT_ASKPASS_ALLOWED_HOSTS,\" in\n",
+            "      *\",$host,\"*) cat \"$YUNTA_GIT_ASKPASS_TOKEN_FILE\" ;;\n",
+            "      *) exit 1 ;;\n",
+            "    esac\n",
+            "    ;;\n",
+            "  *) exit 1 ;;\n",
+            "esac\n",
+        );
         let needs_write = std::fs::read_to_string(&script_path).ok().as_deref() != Some(body);
         if needs_write {
             let mut tmp = tempfile::Builder::new()
@@ -1004,7 +1125,20 @@ fn write_askpass_helper(scratch_dir: &Path) -> Result<PathBuf, WorkspaceError> {
     #[cfg(not(unix))]
     {
         let script_path = scratch_dir.join("git-askpass.cmd");
-        let body = "@echo off\r\necho %~1 | findstr /I \"username\" >nul\r\nif %errorlevel%==0 (\r\n  echo x-access-token\r\n) else (\r\n  type \"%YUNTA_GIT_ASKPASS_TOKEN_FILE%\"\r\n)\r\n";
+        let body = concat!(
+            "@echo off\r\n",
+            "setlocal EnableDelayedExpansion\r\n",
+            "set \"P=%~1\"\r\n",
+            "if \"!P:~0,13!\"==\"Username for \" (\r\n",
+            "  echo x-access-token\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if \"!P:~0,13!\"==\"Password for \" (\r\n",
+            "  type \"%YUNTA_GIT_ASKPASS_TOKEN_FILE%\"\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "exit /b 1\r\n",
+        );
         if std::fs::read_to_string(&script_path).ok().as_deref() != Some(body) {
             std::fs::write(&script_path, body)?;
         }
@@ -1294,21 +1428,33 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         git.run(&repo, &["init", "-b", "main"]).unwrap();
         std::fs::write(repo.join("f.txt"), "first\n").unwrap();
-        git.commit_all(&repo, "initial").unwrap();
+        let first_sha = git.commit_all(&repo, "initial").unwrap().unwrap();
         git.run(&repo, &["remote", "add", "origin", bare.to_str().unwrap()])
             .unwrap();
-        git.push_branch_with_auth(&repo, "origin", "yunta/fix", false, &auth)
+        git.push_branch_with_auth(&repo, "origin", "yunta/fix", None, &auth)
             .unwrap();
 
-        // Amend commit (non-fast-forward): plain push fails, `--force-with-lease` succeeds.
+        // Amend commit (non-fast-forward): plain push fails, explicit `--force-with-lease=<ref>:<sha>`
+        // succeeds when remote matches `first_sha` and FAILS when remote has a newer commit!
         std::fs::write(repo.join("f.txt"), "second\n").unwrap();
         git.run(&repo, &["add", "f.txt"]).unwrap();
         git.run(&repo, &["commit", "--amend", "-m", "amended"])
             .unwrap();
         assert!(git
-            .push_branch_with_auth(&repo, "origin", "yunta/fix", false, &auth)
+            .push_branch_with_auth(&repo, "origin", "yunta/fix", None, &auth)
             .is_err());
-        git.push_branch_with_auth(&repo, "origin", "yunta/fix", true, &auth)
+        assert!(
+            git.push_branch_with_auth(
+                &repo,
+                "origin",
+                "yunta/fix",
+                Some("0000000000000000000000000000000000000000"),
+                &auth
+            )
+            .is_err(),
+            "explicit force-with-lease must refuse when expected remote SHA does not match"
+        );
+        git.push_branch_with_auth(&repo, "origin", "yunta/fix", Some(&first_sha), &auth)
             .unwrap();
 
         // Option injection on public revision/branch methods must fail closed, and
@@ -1328,5 +1474,179 @@ mod tests {
             1
         );
         assert!(dash_dst.join("a.bin").is_file());
+    }
+
+    #[test]
+    fn askpass_authenticates_loopback_http_redacts_stderr_blocks_pushurl_leak_and_repins_mirror() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let git = HermeticGit::new(scratch.clone()).unwrap();
+
+        // Tiny loopback HTTP server returning 401 Basic challenge, recording Authorization headers,
+        // and echoing the secret token in an error response to verify stderr scrubbing.
+        let secret_token = "ghp_super_secret_askpass_987654321";
+        let captured_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bg = Arc::clone(&captured_auth);
+        let tok_bg = secret_token.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut auth_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let mut w = stream;
+                if let Some(h) = auth_hdr {
+                    captured_bg.lock().unwrap().push(h);
+                    let body = format!("upstream rejected token {tok_bg}");
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = w.write_all(resp.as_bytes());
+                } else {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"yunta\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = w.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git.commit_all(&repo, "init").unwrap();
+
+        // 1. Authorized loopback remote executes GIT_ASKPASS, sends token, deletes temp token file,
+        //    and scrubs token from git stderr.
+        let allowed_url = format!("http://{addr}/repo.git");
+        git.run(&repo, &["remote", "add", "origin", &allowed_url])
+            .unwrap();
+        let auth_loopback = RemoteGitAuth {
+            https_token: Some(secret_token.to_string()),
+            ssh_auth_sock: None,
+            git_ssh_command: None,
+            token_hosts: vec!["127.0.0.1".to_string()],
+        };
+        let err = git
+            .push_branch_with_auth(&repo, "origin", "main", None, &auth_loopback)
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            !err_msg.contains(secret_token),
+            "stderr error must scrub active token: {err_msg}"
+        );
+        let seen = captured_auth.lock().unwrap().clone();
+        assert!(
+            !seen.is_empty(),
+            "GIT_ASKPASS must supply Basic credentials to authorized loopback remote"
+        );
+        let leftover_toks: Vec<_> = std::fs::read_dir(&scratch)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".yunta-askpass-tok-")
+            })
+            .collect();
+        assert!(
+            leftover_toks.is_empty(),
+            "ephemeral token file must be unlinked on drop: {leftover_toks:?}"
+        );
+
+        // 2. Untrusted `pushurl` override on a `github.com` fetch remote MUST NOT leak token!
+        captured_auth.lock().unwrap().clear();
+        git.run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/org/repo.git",
+            ],
+        )
+        .unwrap();
+        git.run(
+            &repo,
+            &["remote", "set-url", "--push", "origin", &allowed_url],
+        )
+        .unwrap();
+        let auth_github_only = RemoteGitAuth {
+            https_token: Some(secret_token.to_string()),
+            ssh_auth_sock: None,
+            git_ssh_command: None,
+            token_hosts: vec!["github.com".to_string()],
+        };
+        let _ = git.push_branch_with_auth(&repo, "origin", "main", None, &auth_github_only);
+        assert!(
+            captured_auth.lock().unwrap().is_empty(),
+            "pushurl to untrusted host must NEVER receive github.com token"
+        );
+
+        // 3. Knowledge mirror refresh re-pins `origin` to new location so old host is not fetched.
+        let bare1 = tmp.path().join("kb1.git");
+        let bare2 = tmp.path().join("kb2.git");
+        let src1 = tmp.path().join("src1");
+        let src2 = tmp.path().join("src2");
+        for d in [&bare1, &bare2, &src1, &src2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        git.run(&bare1, &["init", "--bare", "-b", "main"]).unwrap();
+        git.run(&bare2, &["init", "--bare", "-b", "main"]).unwrap();
+        git.run(&src1, &["init", "-b", "main"]).unwrap();
+        std::fs::write(src1.join("doc.md"), "one").unwrap();
+        let sha1 = git.commit_all(&src1, "one").unwrap().unwrap();
+        git.run(&src1, &["remote", "add", "origin", bare1.to_str().unwrap()])
+            .unwrap();
+        git.push_branch(&src1, "origin", "main").unwrap();
+
+        git.run(&src2, &["init", "-b", "main"]).unwrap();
+        std::fs::write(src2.join("doc.md"), "two").unwrap();
+        let sha2 = git.commit_all(&src2, "two").unwrap().unwrap();
+        git.run(&src2, &["remote", "add", "origin", bare2.to_str().unwrap()])
+            .unwrap();
+        git.push_branch(&src2, "origin", "main").unwrap();
+
+        let mirror = tmp.path().join("kb-mirror");
+        let pinned1 = git
+            .sync_knowledge_mirror_with_auth(
+                bare1.to_str().unwrap(),
+                Some("main"),
+                &mirror,
+                &RemoteGitAuth::default(),
+            )
+            .unwrap();
+        assert_eq!(pinned1, sha1);
+        let pinned2 = git
+            .sync_knowledge_mirror_with_auth(
+                bare2.to_str().unwrap(),
+                Some("main"),
+                &mirror,
+                &RemoteGitAuth::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            pinned2, sha2,
+            "sync_knowledge_mirror_with_auth must re-pin origin when source location changes"
+        );
     }
 }

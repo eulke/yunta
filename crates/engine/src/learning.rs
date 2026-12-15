@@ -187,7 +187,7 @@ pub fn trigger_learning_proposals(
     // 1. Reject path traversal / forbidden `.git/**` / `spec/**` and enforce strict AST anti-weakening guard
     //    against the authoritative `base_branch` content (never trusting caller-supplied `before`).
     let cfg = engine.load_config();
-    let base_branch = cfg.project_base;
+    let base_branch = engine.resolve_default_base_branch(None);
     let judge_patterns = cfg.judges;
     let target_source = params
         .target_source_id
@@ -498,8 +498,8 @@ fn commit_learning_branch(
         let remote = engine.load_config().forge.remote;
         if git.run(&wt_path, &["remote", "get-url", &remote]).is_ok() {
             let remote_auth = engine.remote_git_auth();
-            // best-effort: push learning proposal branch when configured remote is reachable.
-            let _ = git.push_branch_with_auth(&wt_path, &remote, head_branch, true, &remote_auth);
+            // best-effort: fast-forward push learning proposal branch when configured remote is reachable.
+            let _ = git.push_branch_with_auth(&wt_path, &remote, head_branch, None, &remote_auth);
         }
         Ok(sha)
     })();

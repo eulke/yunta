@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 description = "Yunta command-line client, local daemon launcher, control MCP server, and internal session helpers."
 
+[features]
+default = []
+k8s = ["yunta-engine/k8s", "yunta-server/k8s"]
+
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true

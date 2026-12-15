@@ -722,6 +722,25 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
         "cold-cache sync_pr_branch must poll after 202 Accepted until head SHA advances"
     );
 
+    // 3b. Warm-but-stale cache `sync_pr_branch` MUST revalidate prior SHA before PUT /update-branch
+    //     so a PR that moved remotely since last cached still polls through 202 Accepted!
+    let _warmed = forge.get_pull_request(42).unwrap();
+    {
+        let mut g = state.lock().unwrap();
+        // Remote moved from `sha-after-delayed-202` -> `sha-remote-moved`, and PUT will advance it
+        // to `sha-warm-synced` on the 3rd GET (1st GET refreshes prior_sha to `sha-remote-moved`,
+        // 2nd GET still sees `sha-remote-moved`, 3rd GET sees `sha-warm-synced`).
+        g.pr_head_sha = "sha-remote-moved".to_string();
+        g.pr_etag = "\"pr-hard-moved\"".to_string();
+        g.delayed_sync_polls_remaining = 3;
+        g.delayed_sync_target_sha = Some("sha-warm-synced".to_string());
+    }
+    let warm_synced = forge.sync_pr_branch(42, "trunk").unwrap();
+    assert_eq!(
+        warm_synced, "sha-warm-synced",
+        "warm-cache sync_pr_branch must revalidate stale prior SHA before polling 202 Accepted"
+    );
+
     // 4. Draft PR with APPROVED review MUST NOT resolve to PullRequestState::Approved.
     let draft_pr = forge.get_pull_request(42).unwrap();
     assert!(draft_pr.draft);
@@ -746,7 +765,7 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
 
     // 6. Squash-only repository selects `"squash"` instead of hardcoded `"merge"`.
     let merge_sha = forge
-        .merge_pull_request_strict(42, "sha-after-delayed-202")
+        .merge_pull_request_strict(42, "sha-warm-synced")
         .unwrap();
     assert_eq!(merge_sha, "merge-commit-999");
     assert_eq!(
