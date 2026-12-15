@@ -1725,9 +1725,16 @@ fn check_walks(
     if ctx.profile == CheckProfile::UntrustedSafe {
         for (id, node) in &workflow.nodes {
             if let NodeKind::Gate(gate) = &node.kind {
+                // Assignments identify answers by ID. One disabled option does
+                // not rule out another option with the same ID.
                 let forward = gate.options.iter().filter(|opt| opt.to.is_none());
-                if forward.clone().any(can_offer) {
-                    for opt in forward.filter(|opt| !can_offer(opt)) {
+                let offered: BTreeSet<_> = forward
+                    .clone()
+                    .filter(|opt| can_offer(opt))
+                    .map(|opt| &opt.id)
+                    .collect();
+                if !offered.is_empty() {
+                    for opt in forward.filter(|opt| !offered.contains(&opt.id)) {
                         disabled_answers.insert((id, &opt.id));
                     }
                 }
@@ -2700,6 +2707,31 @@ nodes:
             "label: Fix,",
             "label: Fix, requires: 'open(\"major\") == 0',",
         ));
+    }
+
+    #[test]
+    fn disabled_duplicate_answers_cannot_erase_an_unguarded_walk() {
+        let workflow = crate::workflow::parse_workflow(
+            r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  run: {kind: command, script: "true"}
+  later:
+    kind: gate
+    after: [run]
+    options: [{id: ok, label: OK}, {id: ok, label: Disabled, requires: 'false'}]
+"#,
+        )
+        .unwrap();
+        let ctx = CheckContext {
+            profile: CheckProfile::UntrustedSafe,
+            ..Default::default()
+        };
+        let diagnostics = check_workflow(workflow, &Config::default(), &ctx).unwrap_err();
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.rule == CheckRule::UntrustedSafe
+                && d.node.as_ref().is_some_and(|id| id.as_str() == "run")));
     }
 
     #[test]
