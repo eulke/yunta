@@ -73,6 +73,7 @@ mod unix_contract {
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
             session_dir: Some(session_dir.to_path_buf()),
+            marker_dir: None,
             external: false,
             helper_binary: None,
         }
@@ -749,6 +750,7 @@ mod unix_contract {
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
             session_dir: Some(sess.clone()),
+            marker_dir: None,
             external: false,
             helper_binary: None,
         };

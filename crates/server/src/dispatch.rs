@@ -537,10 +537,13 @@ impl Dispatcher {
                 }
             }
         }));
-        // Sweep any stale Linux `bwrap` absent-path marker manifests left under `<data_dir>/r`
-        // by an earlier crashed daemon before opening new sessions.
-        // best-effort: stale crash-recovery sweep ignores unreadable entries.
-        let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
+        // Sweep any stale Linux `bwrap` absent-path marker manifests left under
+        // `<data_dir>/bwrap-markers` by an earlier crashed daemon before opening new sessions.
+        #[cfg(target_os = "linux")]
+        {
+            // best-effort: stale crash-recovery sweep ignores unreadable entries.
+            let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
+        }
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -3552,7 +3555,9 @@ impl Dispatcher {
                         .map(|r| r.backend.as_str().to_string())
                         .unwrap_or_else(|_| "unavailable".to_string());
                 let raw_cfg = target_engine.raw_config_text();
-                let config_redacted = redactor.redact(&raw_cfg);
+                let config_redacted = target_engine
+                    .active_redactor()
+                    .redact(&redactor.redact(&raw_cfg));
                 // Prefer structured daily rolling JSON logs under `<data_dir>/logs/daemon.log*`
                 // so `daemon.diagnose` captures all `tracing` records and prior-process entries;
                 // fall back to in-memory `daemon_log` when no rolling file exists (e.g. unit tests).
@@ -7004,4 +7009,84 @@ fn extract_endpoint_host(endpoint: &str) -> Option<String> {
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {
     serde_json::to_value(v)
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
+}
+
+#[cfg(test)]
+mod outbox_redactor_tests {
+    use super::*;
+
+    #[test]
+    fn outbox_redactor_includes_peer_project_engine_secrets_and_caches_compiled_redactor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        let person_a = tmp.path().join("person-a");
+        let person_b = tmp.path().join("person-b");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&repo_a).expect("repo_a");
+        std::fs::create_dir_all(&repo_b).expect("repo_b");
+        std::fs::create_dir_all(&person_a).expect("person_a");
+        std::fs::create_dir_all(&person_b).expect("person_b");
+        std::fs::create_dir_all(&data).expect("data");
+
+        let peer_secret = "PEER_CONFIG_SECRET_9876543210";
+        let secret_file = tmp.path().join("peer-secret.txt");
+        std::fs::write(&secret_file, peer_secret).expect("secret_file");
+        std::fs::write(
+            person_b.join("config.yaml"),
+            format!(
+                "version: 1\nsecrets:\n  PEER_TOK:\n    file: {}\n",
+                secret_file.display()
+            ),
+        )
+        .expect("person_b config");
+
+        let clock: yunta_engine::engine::Clock =
+            Arc::new(|| yunta_domain::id::Timestamp(1_700_000_000_000));
+        let engine_a = Arc::new(
+            yunta_engine::engine::Engine::open(
+                repo_a,
+                person_a,
+                data.clone(),
+                Arc::new(yunta_forge::port::InMemoryForge::default()),
+                Arc::clone(&clock),
+                false,
+            )
+            .expect("engine_a"),
+        );
+        let dispatcher = Dispatcher::new(
+            Arc::clone(&engine_a),
+            data.join("daemon.sock"),
+            "test".into(),
+        )
+        .expect("dispatcher");
+        let engine_b = Arc::new(
+            yunta_engine::engine::Engine::open(
+                repo_b,
+                person_b,
+                data.join("peer-b"),
+                Arc::new(yunta_forge::port::InMemoryForge::default()),
+                clock,
+                false,
+            )
+            .expect("peer engine_b"),
+        );
+        dispatcher
+            .project_engines
+            .lock()
+            .expect("lock project_engines")
+            .insert("proj-b".to_string(), Arc::clone(&engine_b));
+
+        let r1 = dispatcher.outbox.active_redactor();
+        let r2 = dispatcher.outbox.active_redactor();
+        assert!(
+            Arc::ptr_eq(&r1, &r2),
+            "unchanged outbox secrets/patterns must reuse cached SecretRedactor"
+        );
+        let scrubbed = r1.redact(&format!("leaked={peer_secret}"));
+        assert!(
+            !scrubbed.contains(peer_secret),
+            "outbox redactor must scrub peer project engine secrets: {scrubbed}"
+        );
+    }
 }

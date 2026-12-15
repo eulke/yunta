@@ -31,16 +31,24 @@ pub const MAX_SHELL_UNWRAP_DEPTH: usize = 8;
 /// Outcome of inspecting a parsed simple-command argv for a POSIX shell `-c` wrapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PosixShellUnwrap<'a> {
-    /// Program is not a POSIX shell `-c` invocation (evaluate argv normally).
-    NotShell,
+    /// Program is not a POSIX shell `-c` invocation; `prog_idx` is the index in `argv`
+    /// after stripping any leading `env` wrapper(s).
+    NotShell { prog_idx: usize },
     /// Recognized POSIX shell `-c` wrapper whose inner command script is safe to inspect.
-    Script(&'a str),
-    /// Recognized `env` or POSIX shell wrapper with unknown flags, trailing positional
-    /// arguments, or ambiguous syntax that must fail closed.
+    /// `has_env_mutations` is `true` whenever a leading `env` wrapper carried any
+    /// `NAME=VALUE` assignment or environment/directory-mutating flag (`-i`, `-u`, `-C`,
+    /// `--unset`, `--chdir`).
+    Script {
+        script: &'a str,
+        has_env_mutations: bool,
+    },
+    /// Recognized `env` or POSIX shell wrapper with unknown flags, attached `-o<opt>`,
+    /// missing option operands, or unsafe trailing positional arguments that must fail closed.
     Refused,
 }
 
-/// Returns `true` when `prog`'s basename is a supported POSIX shell executable.
+/// Returns `true` when `prog`'s basename (matched ASCII case-insensitively for macOS APFS)
+/// is a supported POSIX shell executable.
 #[must_use]
 pub fn is_posix_shell_name(prog: &str) -> bool {
     let Some(bin_name) = std::path::Path::new(prog)
@@ -49,44 +57,95 @@ pub fn is_posix_shell_name(prog: &str) -> bool {
     else {
         return false;
     };
-    matches!(bin_name, "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh")
+    matches!(
+        bin_name.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "yash"
+    )
+}
+
+fn is_safe_shell_arg0(arg0: &str) -> bool {
+    matches!(
+        arg0.to_ascii_lowercase().as_str(),
+        "_" | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "yash"
+            | "/bin/sh"
+            | "/bin/bash"
+            | "/bin/zsh"
+            | "/bin/dash"
+            | "/bin/ash"
+            | "/bin/ksh"
+            | "/bin/mksh"
+            | "/bin/yash"
+            | "/usr/bin/sh"
+            | "/usr/bin/bash"
+            | "/usr/bin/zsh"
+            | "/usr/bin/dash"
+            | "/usr/bin/ash"
+            | "/usr/bin/ksh"
+            | "/usr/bin/mksh"
+            | "/usr/bin/yash"
+    )
 }
 
 /// Unwraps leading `env` and POSIX shell `-c` wrappers from `argv` so command policies inspect
 /// the real inner script rather than stopping at `/bin/bash`. Fails closed (`Refused`) on
-/// unrecognized flags, missing option operands, or trailing positional `$1+` / non-shell `$0` args.
+/// unrecognized flags, attached `-o<opt>` clusters (which `zsh` parses without consuming the
+/// next argv word), missing option operands, or unsafe trailing positional `$0`/`$1+` args.
 #[must_use]
 pub fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> PosixShellUnwrap<'a> {
     let mut idx = 0usize;
-    // Strip arbitrarily chained leading `env` wrappers (`env env bash -c ...`).
+    let mut has_env_mutations = false;
+    // Strip arbitrarily chained leading `env` wrappers (`env env bash -c ...`), matching
+    // `env` case-insensitively for macOS APFS and continuing to parse `NAME=VALUE` after `--`.
     while let Some(&first) = argv.get(idx) {
         if !std::path::Path::new(first)
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n == "env")
+            .is_some_and(|n| n.eq_ignore_ascii_case("env"))
         {
             break;
         }
         idx += 1;
+        let mut end_of_opts = false;
         while let Some(&tok) = argv.get(idx) {
-            if tok == "--" {
+            if !end_of_opts && tok == "--" {
+                end_of_opts = true;
                 idx += 1;
-                break;
+                continue;
             }
-            if matches!(tok, "-i" | "-" | "-0" | "--null" | "--ignore-environment") {
-                idx += 1;
-            } else if matches!(tok, "-u" | "-C" | "--unset" | "--chdir") {
-                if argv.get(idx + 1).is_none() {
+            if !end_of_opts {
+                if matches!(tok, "-i" | "-" | "--ignore-environment") {
+                    has_env_mutations = true;
+                    idx += 1;
+                } else if matches!(tok, "-0" | "--null") {
+                    idx += 1;
+                } else if matches!(tok, "-u" | "-C" | "--unset" | "--chdir") {
+                    if argv.get(idx + 1).is_none() {
+                        return PosixShellUnwrap::Refused;
+                    }
+                    has_env_mutations = true;
+                    idx += 2;
+                } else if tok.starts_with("--unset=") || tok.starts_with("--chdir=") {
+                    has_env_mutations = true;
+                    idx += 1;
+                } else if matches!(tok, "--version" | "--help") && argv.get(idx + 1).is_none() {
+                    return PosixShellUnwrap::NotShell { prog_idx: 0 };
+                } else if tok.starts_with('-') {
                     return PosixShellUnwrap::Refused;
+                } else if tok.contains('=') {
+                    has_env_mutations = true;
+                    idx += 1;
+                } else {
+                    break;
                 }
-                idx += 2;
-            } else if tok.starts_with("--unset=") || tok.starts_with("--chdir=") {
-                idx += 1;
-            } else if matches!(tok, "--version" | "--help") && argv.get(idx + 1).is_none() {
-                return PosixShellUnwrap::NotShell;
-            } else if tok.starts_with('-') {
-                return PosixShellUnwrap::Refused;
             } else if tok.contains('=') {
+                has_env_mutations = true;
                 idx += 1;
             } else {
                 break;
@@ -94,11 +153,12 @@ pub fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> PosixShellUnwrap<'a> {
         }
     }
 
-    let Some(&prog) = argv.get(idx) else {
-        return PosixShellUnwrap::NotShell;
+    let prog_idx = idx;
+    let Some(&prog) = argv.get(prog_idx) else {
+        return PosixShellUnwrap::NotShell { prog_idx: 0 };
     };
     if !is_posix_shell_name(prog) {
-        return PosixShellUnwrap::NotShell;
+        return PosixShellUnwrap::NotShell { prog_idx };
     }
 
     idx += 1;
@@ -112,12 +172,18 @@ pub fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> PosixShellUnwrap<'a> {
             saw_double_dash = true;
             break;
         }
+        if !saw_c && matches!(tok, "--version" | "--help") && argv.get(idx + 1).is_none() {
+            return PosixShellUnwrap::NotShell { prog_idx };
+        }
         if matches!(tok, "--login" | "--noprofile" | "--norc") {
             idx += 1;
             continue;
         }
         if tok == "-o" || tok == "+o" {
-            if argv.get(idx + 1).is_none() {
+            let Some(&opt_name) = argv.get(idx + 1) else {
+                return PosixShellUnwrap::Refused;
+            };
+            if opt_name.is_empty() || opt_name.starts_with('-') || opt_name.starts_with('+') {
                 return PosixShellUnwrap::Refused;
             }
             idx += 2;
@@ -127,37 +193,56 @@ pub fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> PosixShellUnwrap<'a> {
             if short_flags.is_empty() || short_flags.starts_with('-') {
                 return PosixShellUnwrap::Refused;
             }
-            let mut opt_args = 0usize;
-            for ch in short_flags.chars() {
+            let chars: Vec<char> = short_flags.chars().collect();
+            let mut consumes_one_opt = false;
+            for (pos, &ch) in chars.iter().enumerate() {
                 match ch {
                     'c' => saw_c = true,
                     'l' | 'e' | 'u' | 'x' | 'i' | 'f' | 'a' | 'v' | 'h' | 'm' | 'p' => {}
-                    'o' => opt_args += 1,
+                    // Only permit `o` as the final character in a short-flag cluster (e.g.
+                    // `-euo pipefail`), because `zsh`/`dash`/`ksh` parse trailing characters
+                    // after `o` (`-opipefail`, `-oo`) as an attached option name consuming 0 args.
+                    'o' if pos + 1 == chars.len() => consumes_one_opt = true,
                     _ => return PosixShellUnwrap::Refused,
                 }
             }
-            if idx + opt_args >= argv.len() {
-                return PosixShellUnwrap::Refused;
+            if consumes_one_opt {
+                let Some(&opt_name) = argv.get(idx + 1) else {
+                    return PosixShellUnwrap::Refused;
+                };
+                if opt_name.is_empty() || opt_name.starts_with('-') || opt_name.starts_with('+') {
+                    return PosixShellUnwrap::Refused;
+                }
+                idx += 2;
+            } else {
+                idx += 1;
             }
-            idx += 1 + opt_args;
             continue;
         }
         if let Some(plus_flags) = tok.strip_prefix('+') {
             if plus_flags.is_empty() {
                 return PosixShellUnwrap::Refused;
             }
-            let mut opt_args = 0usize;
-            for ch in plus_flags.chars() {
+            let chars: Vec<char> = plus_flags.chars().collect();
+            let mut consumes_one_opt = false;
+            for (pos, &ch) in chars.iter().enumerate() {
                 match ch {
                     'l' | 'e' | 'u' | 'x' | 'i' | 'f' | 'a' | 'v' | 'h' | 'm' | 'p' => {}
-                    'o' => opt_args += 1,
+                    'o' if pos + 1 == chars.len() => consumes_one_opt = true,
                     _ => return PosixShellUnwrap::Refused,
                 }
             }
-            if idx + opt_args >= argv.len() {
-                return PosixShellUnwrap::Refused;
+            if consumes_one_opt {
+                let Some(&opt_name) = argv.get(idx + 1) else {
+                    return PosixShellUnwrap::Refused;
+                };
+                if opt_name.is_empty() || opt_name.starts_with('-') || opt_name.starts_with('+') {
+                    return PosixShellUnwrap::Refused;
+                }
+                idx += 2;
+            } else {
+                idx += 1;
             }
-            idx += 1 + opt_args;
             continue;
         }
         break;
@@ -173,19 +258,22 @@ pub fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> PosixShellUnwrap<'a> {
         if !saw_double_dash && (script.starts_with('-') || script.starts_with('+')) {
             return PosixShellUnwrap::Refused;
         }
-        // Reject `$1+` positional arguments and non-shell `$0` values so payloads cannot be
-        // smuggled via `sh -c 'eval "$1"' sh 'rm -rf /'` or `sh -c 'eval "$0"' 'rm -rf /'`.
+        // Reject `$1+` positional arguments and non-shell `$0` values (strictly matching a
+        // closed shell-name set rather than `Path::file_name()` so `#/sh` suffixes cannot pass).
         if argv.len() > idx + 2 {
             return PosixShellUnwrap::Refused;
         }
         if let Some(&arg0) = argv.get(idx + 1) {
-            if arg0 != "_" && !is_posix_shell_name(arg0) {
+            if !is_safe_shell_arg0(arg0) {
                 return PosixShellUnwrap::Refused;
             }
         }
-        PosixShellUnwrap::Script(script)
+        PosixShellUnwrap::Script {
+            script,
+            has_env_mutations,
+        }
     } else {
-        PosixShellUnwrap::NotShell
+        PosixShellUnwrap::NotShell { prog_idx }
     }
 }
 
@@ -1062,6 +1150,28 @@ impl CompiledCommandPolicy {
         CommandPolicyVerdict::Allow
     }
 
+    fn match_deny_argv(&self, argv: &[String]) -> Option<&str> {
+        let normalized = argv.join(" ");
+        if let Some(rule) = self.deny.matched_rule(argv, &normalized) {
+            return Some(rule);
+        }
+        // Also match against the lowercased executable basename so `/bin/rm -rf /` and
+        // macOS case-insensitive `/bin/RM -rf /` cannot bypass `rm -rf*` deny rules.
+        let first = argv.first()?;
+        let base = std::path::Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())?
+            .to_ascii_lowercase();
+        if base != *first {
+            let mut base_argv = Vec::with_capacity(argv.len());
+            base_argv.push(base);
+            base_argv.extend(argv.iter().skip(1).cloned());
+            let base_norm = base_argv.join(" ");
+            return self.deny.matched_rule(&base_argv, &base_norm);
+        }
+        None
+    }
+
     fn check_deny_and_unwrap(
         &self,
         raw: &str,
@@ -1075,7 +1185,7 @@ impl CompiledCommandPolicy {
                 ));
             }
             for cmd in &parsed.simple_commands {
-                if let Some(rule) = self.deny.matched_rule(&cmd.argv, &cmd.normalized) {
+                if let Some(rule) = self.match_deny_argv(&cmd.argv) {
                     return Some(format!(
                         "shell command `{raw}` denied by permissions.commands.deny rule `{rule}`"
                     ));
@@ -1086,13 +1196,23 @@ impl CompiledCommandPolicy {
             for cmd in &parsed.simple_commands {
                 let refs: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
                 match unwrap_posix_shell_argv(&refs) {
-                    PosixShellUnwrap::NotShell => {}
+                    PosixShellUnwrap::NotShell { prog_idx } => {
+                        if prog_idx > 0 && !self.deny.is_empty() {
+                            if let Some(stripped) = cmd.argv.get(prog_idx..) {
+                                if let Some(rule) = self.match_deny_argv(stripped) {
+                                    return Some(format!(
+                                        "shell command `{raw}` denied by permissions.commands.deny rule `{rule}`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     PosixShellUnwrap::Refused => {
                         return Some(format!(
                             "shell command `{raw}` rejected: unrecognized or unsafe POSIX shell wrapper"
                         ));
                     }
-                    PosixShellUnwrap::Script(inner) => {
+                    PosixShellUnwrap::Script { script: inner, .. } => {
                         if depth >= MAX_SHELL_UNWRAP_DEPTH {
                             return Some(format!(
                                 "shell command `{raw}` rejected: exceeds maximum shell `-c` nesting depth"
@@ -1280,8 +1400,18 @@ mod tests {
             "/bin/bash +e -c 'rm -rf /'",
             "/bin/bash -oo errexit pipefail -c 'rm -rf /'",
             "/usr/bin/env env bash -c 'rm -rf /'",
+            "/usr/bin/env -- X=1 /bin/bash -c 'rm -rf /'",
+            "/usr/bin/env -- X=1 rm -rf /",
+            "env rm -rf /",
+            "/bin/rm -rf /",
+            "/bin/SH -c 'rm -rf /'",
+            "/bin/BASH -c 'rm -rf /'",
+            "/usr/bin/ENV /bin/bash -c 'rm -rf /'",
+            "/bin/zsh -opipefail -c 'rm -rf /'",
+            "/bin/zsh -c -opipefail 'rm -rf /' 'cargo test'",
             "/bin/sh -c 'eval \"$1\"' sh 'rm -rf /'",
             "/bin/sh -c 'eval \"$0\"' 'rm -rf /'",
+            "/bin/sh -c 'eval \"$0\"' 'rm -rf ~ #/sh'",
         ] {
             assert!(
                 matches!(policy.evaluate(blocked), CommandPolicyVerdict::Deny(_)),

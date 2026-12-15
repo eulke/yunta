@@ -87,6 +87,11 @@ pub struct Confinement {
     /// Optional per-session scratch directory guaranteed readable even beneath an unreadable `data_dir`.
     #[serde(default)]
     pub session_dir: Option<PathBuf>,
+    /// Optional daemon-private directory (never exposed in `writable` or `readable`, typically
+    /// `<data_dir>/bwrap-markers`) used on Linux `bwrap` to hold ephemeral read-only placeholders
+    /// and crash-recovery marker manifests.
+    #[serde(default)]
+    pub marker_dir: Option<PathBuf>,
 }
 
 /// Active OS confinement backend recorded in `session_opened` and receipts.
@@ -142,7 +147,7 @@ pub enum SandboxError {
     },
     #[error("protected path `{path}` has {nlink} hard links; remove aliases before running")]
     HardlinkAlias { path: PathBuf, nlink: u64 },
-    #[error("protected path `{path}` traverses or targets an unsafe symlink: {detail}")]
+    #[error("protected path `{path}` traverses or targets an unsafe symlink: {detail}; replace the symlink with a regular file or directory copy, or move it outside the writable root")]
     ProtectedSymlinkEscape { path: PathBuf, detail: String },
     #[error("proxy error: {0}")]
     Proxy(String),
@@ -191,6 +196,29 @@ pub fn intermediate_ancestors(root: &Path, target: &Path) -> Vec<PathBuf> {
     let canon_root = canonicalize_best_effort(root);
     let canon_target = canonicalize_best_effort(target);
     let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut acc = canon_root;
+    let parts: Vec<_> = rel.components().collect();
+    if parts.len() <= 1 {
+        return out;
+    }
+    for comp in parts.iter().take(parts.len() - 1) {
+        acc.push(comp.as_os_str());
+        out.push(acc.clone());
+    }
+    out
+}
+
+/// Returns every ancestor directory strictly between `root` (exclusive) and `target` (exclusive)
+/// without following a symlink at `target`'s final path component, so macOS Seatbelt pins
+/// parent directories of nested in-tree symlinks (for example `tree/sub/CLAUDE.md -> ../notes.md`)
+/// against `rename` bypasses.
+pub(crate) fn intermediate_ancestors_preserving_leaf(root: &Path, target: &Path) -> Vec<PathBuf> {
+    let canon_root = canonicalize_best_effort(root);
+    let lexical_target = canonicalize_parent_preserving_leaf(target);
+    let Ok(rel) = lexical_target.strip_prefix(&canon_root) else {
         return Vec::new();
     };
     let mut out = Vec::new();

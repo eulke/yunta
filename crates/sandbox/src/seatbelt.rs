@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
-    verify_no_protected_symlink_escapes, Confinement, Network, ProxyEndpoint, SandboxBackend,
-    SandboxError, WrappedCommand,
+    intermediate_ancestors_preserving_leaf, verify_no_protected_symlink_escapes, Confinement,
+    Network, ProxyEndpoint, SandboxBackend, SandboxError, WrappedCommand,
 };
 
 /// Path to the macOS Seatbelt launcher binary.
@@ -130,7 +130,7 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
             escape_scheme(&lexical)
         ));
         for w in &canon_writable {
-            for ancestor in intermediate_ancestors(w, &lexical) {
+            for ancestor in intermediate_ancestors_preserving_leaf(w, &lexical) {
                 lines.push(format!(
                     "(deny file-write* (literal \"{}\"))",
                     escape_scheme(&ancestor)
@@ -466,6 +466,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:43210\"))"));
@@ -512,6 +513,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         let deny_yunta = profile
@@ -583,6 +585,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         let deny_data = profile
@@ -639,6 +642,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         let allow_cargo_glob = profile
@@ -692,11 +696,15 @@ mod tests {
         let agents_link = tree.join("AGENTS.md");
         std::os::unix::fs::symlink(&secret, &agents_link).expect("symlink");
 
-        // In-tree symlink (`CLAUDE.md -> notes.md`) must deny both lexical and canonical locations.
+        // Nested in-tree symlink (`sub/CLAUDE.md -> ../notes.md`) must deny both lexical and
+        // canonical locations AND pin its lexical intermediate ancestor `tree/sub` against rename.
         let in_tree_target = tree.join("notes.md");
         std::fs::write(&in_tree_target, "notes").expect("notes");
-        let in_tree_link = tree.join("CLAUDE.md");
-        std::os::unix::fs::symlink(&in_tree_target, &in_tree_link).expect("in-tree symlink");
+        let sub_dir = tree.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("sub");
+        let in_tree_link = sub_dir.join("CLAUDE.md");
+        std::os::unix::fs::symlink(Path::new("../notes.md"), &in_tree_link)
+            .expect("in-tree symlink");
 
         let conf = Confinement {
             tree: tree.clone(),
@@ -714,10 +722,12 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         let lexical_agents = canonicalize_parent_preserving_leaf(&agents_link);
         let lexical_claude = canonicalize_parent_preserving_leaf(&in_tree_link);
+        let canon_sub = canonicalize_best_effort(&sub_dir);
         let canon_notes = canonicalize_best_effort(&in_tree_target);
         assert!(
             profile.contains(&format!(
@@ -732,6 +742,13 @@ mod tests {
                 escape_scheme(&lexical_claude)
             )),
             "in-tree symlink lexical path must be write-denied:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                escape_scheme(&canon_sub)
+            )),
+            "nested in-tree symlink parent dir must be pinned against rename:\n{profile}"
         );
         assert!(
             profile.contains(&format!(

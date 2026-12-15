@@ -209,7 +209,9 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
     let mut has_globs = false;
 
     for raw in patterns {
-        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        let raw_trimmed = raw.trim();
+        let explicit_dir = raw_trimmed.ends_with('/');
+        let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
         if trimmed.is_empty() || trimmed.contains("..") {
             continue;
         }
@@ -219,7 +221,11 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
             && !trimmed.contains('{')
             && !trimmed.contains('}')
         {
-            out.insert(tree.join(trimmed));
+            if explicit_dir {
+                out.insert(tree.join(format!("{trimmed}/")));
+            } else {
+                out.insert(tree.join(trimmed));
+            }
             continue;
         }
         let mut static_prefix = Vec::new();
@@ -237,7 +243,7 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
         if !static_prefix.is_empty() {
             let joined = static_prefix.join("/");
             if trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*") {
-                out.insert(tree.join(&joined));
+                out.insert(tree.join(format!("{joined}/")));
             }
         }
         if let Ok(g) = globset::GlobBuilder::new(trimmed)
@@ -694,6 +700,11 @@ fn build_command_confinement_with_home(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
+        marker_dir: Some(
+            input
+                .data_dir
+                .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
+        ),
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
@@ -890,6 +901,11 @@ fn build_session_confinement_with_home(
         loopback_ipc: input.declaration.loopback_ipc,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
+        marker_dir: Some(
+            input
+                .data_dir
+                .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
+        ),
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })

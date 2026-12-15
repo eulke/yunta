@@ -6,6 +6,7 @@ Keep the run ID. Check `yunta status <run-id> --json` before you change anything
 | --- | --- |
 | Cannot connect locally | Check `yunta daemon status` and read the startup error. |
 | A schema blocks work | Preview migrations and back up the store before applying changes. |
+| A session fails on a symlinked protected path | Replace symlinked protected files or provider dotfiles (such as `~/.codex/config.toml` or `CLAUDE.md`) with a regular copy, or move the link outside the writable root. |
 | The provider runs out of quota | Restore access or select an allowed runner, then resume. |
 | A gate waits on a reviewer | Open `yunta decide <run-id>`. Resuming does not answer a gate. |
 | Old runs occupy disk space | Preview cleanup and check what must remain available for audit. |

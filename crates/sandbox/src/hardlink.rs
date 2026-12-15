@@ -18,6 +18,14 @@ pub fn verify_no_hardlink_aliases(protected: &[PathBuf]) -> Result<(), SandboxEr
             if !root.exists() {
                 continue;
             }
+            if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+                // In-tree symlinks (such as `CLAUDE.md -> notes.md`) must still have their
+                // canonical target checked for hardlink aliases (`nlink > 1`).
+                if let Ok(target) = std::fs::canonicalize(root) {
+                    check_path(&target)?;
+                }
+                continue;
+            }
             check_path(root)?;
         }
     }
@@ -96,4 +104,23 @@ fn is_git_objects_path(path: &Path) -> bool {
         prev_git = name == ".git";
     }
     false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_no_hardlink_aliases_catches_hardlinked_target_of_in_tree_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("notes.md");
+        let alias = tmp.path().join("alias.md");
+        let link = tmp.path().join("CLAUDE.md");
+        std::fs::write(&target, "protected").expect("write");
+        std::fs::hard_link(&target, &alias).expect("hard link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let err = verify_no_hardlink_aliases(&[link])
+            .expect_err("symlinked protected file pointing to hardlinked target must fail");
+        assert!(matches!(err, SandboxError::HardlinkAlias { nlink: 2, .. }));
+    }
 }

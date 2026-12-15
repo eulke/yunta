@@ -171,7 +171,7 @@ impl OutboxHub {
         }
     }
 
-    fn active_redactor(&self) -> Arc<SecretRedactor> {
+    pub(crate) fn active_redactor(&self) -> Arc<SecretRedactor> {
         self.redactor_fn
             .lock()
             .ok()

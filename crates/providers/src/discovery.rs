@@ -1093,6 +1093,7 @@ async fn probe_codex_model_list_once(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(temp_dir.to_path_buf()),
+        marker_dir: None,
         external: external_sandbox,
         helper_binary,
     };

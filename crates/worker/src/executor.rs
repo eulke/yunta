@@ -519,6 +519,7 @@ fn build_worker_confinement(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(session_tmp.to_path_buf()),
+        marker_dir: None,
         external: external_sandbox,
         helper_binary: None,
     }
