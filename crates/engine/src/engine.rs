@@ -6310,6 +6310,7 @@ impl Engine {
         interrupt: bool,
         actor: Actor,
     ) -> Result<(), ProtocolError> {
+        self.validate_steer_session(params)?;
         let events = self.events_for_run(&params.run_id)?;
         let mut state = RunState::default();
         for ev in &events {

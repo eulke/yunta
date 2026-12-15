@@ -230,20 +230,6 @@ impl OutboxHub {
         self.since_for_project_filtered(params, None, |_| true)
     }
 
-    /// Reads a page of public events filtered by `include_run` (for tenant-scoped callers),
-    /// advancing `next_cursor` across skipped foreign-project events within a bounded per-call
-    /// scan budget so scoped readers make steady progress without triggering full-table scans.
-    pub fn since_filtered<F>(
-        &self,
-        params: &EventsSinceParams,
-        include_run: F,
-    ) -> Result<EventsSincePage, ProtocolError>
-    where
-        F: Fn(&RunId) -> bool,
-    {
-        self.since_for_project_filtered(params, None, include_run)
-    }
-
     /// Reads a page of public events filtered by `include_run`, isolating persisted `reader`
     /// cursors in a dedicated per-project stream namespace when `project_scope` is `Some`.
     pub fn since_for_project_filtered<F>(

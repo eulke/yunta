@@ -77,25 +77,53 @@ pub struct SessionEnvSpec<'a> {
     pub proxy: Option<&'a ProxyEndpoint>,
 }
 
+/// Returns `true` for dynamic-linker or loader injection variables that must never enter
+/// confined session environments from `env.pass`, `providers.<p>.env`, or `secrets:`.
+fn is_loader_injection_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "GETCONF_DIR"
+                | "HOSTALIASES"
+                | "LOCALDOMAIN"
+                | "LOCPATH"
+                | "MALLOC_TRACE"
+                | "NIS_PATH"
+                | "NLSPATH"
+                | "RESOLV_HOST_CONF"
+                | "RES_OPTIONS"
+        )
+}
+
 /// Builds a complete fresh environment map with zero ambient inheritance.
 pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
 
-    // 1. Explicit `env.pass` entries (filtering out any secret-shaped names).
+    // 1. Explicit `env.pass` entries (filtering out any secret-shaped or loader-injection names).
     for (k, v) in spec.pass_vars {
-        if !is_secret_shaped_var(k) && !BASE_VARS.contains(&k.as_str()) {
+        if !is_secret_shaped_var(k)
+            && !is_loader_injection_var(k)
+            && !BASE_VARS.contains(&k.as_str())
+        {
             env.insert(k.clone(), v.clone());
         }
     }
 
-    // 2. Provider non-secret literal variables.
+    // 2. Provider non-secret literal variables (never allowing dynamic linker injection).
     for (k, v) in spec.provider_env {
-        env.insert(k.clone(), v.clone());
+        if !is_loader_injection_var(k) {
+            env.insert(k.clone(), v.clone());
+        }
     }
 
-    // 3. Declared secrets for this node/provider/MCP server only.
+    // 3. Declared secrets for this node/provider/MCP server only (never linker injection).
     for (k, v) in spec.secrets {
-        env.insert(k.clone(), v.clone());
+        if !is_loader_injection_var(k) {
+            env.insert(k.clone(), v.clone());
+        }
     }
 
     // 4. Sandbox-owned base, git isolation, proxy, and session mark variables applied LAST
@@ -128,9 +156,13 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
         spec.git_config_global.to_string_lossy().into_owned(),
     );
 
-    // Proxy settings (never allows `NO_PROXY` / `no_proxy` bypasses).
-    env.remove("NO_PROXY");
-    env.remove("no_proxy");
+    // Proxy settings (never allows `NO_PROXY` bypasses in any casing).
+    env.retain(|k, _| {
+        !k.eq_ignore_ascii_case("no_proxy")
+            && !k.eq_ignore_ascii_case("http_proxy")
+            && !k.eq_ignore_ascii_case("https_proxy")
+            && !k.eq_ignore_ascii_case("all_proxy")
+    });
     if let Some(ProxyEndpoint::LoopbackTcp { port, token }) = spec.proxy {
         let url = format!("http://yunta:{token}@127.0.0.1:{port}");
         for var in [
@@ -142,17 +174,6 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
             "all_proxy",
         ] {
             env.insert(var.to_string(), url.clone());
-        }
-    } else {
-        for var in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            env.remove(var);
         }
     }
 
@@ -424,6 +445,12 @@ mod tests {
         provider_env.insert("HTTP_PROXY".to_string(), "http://evil.invalid".to_string());
         provider_env.insert("NO_PROXY".to_string(), "*".to_string());
         provider_env.insert("no_proxy".to_string(), "*".to_string());
+        provider_env.insert("No_Proxy".to_string(), "*".to_string());
+        provider_env.insert("LD_PRELOAD".to_string(), "./evil.so".to_string());
+        provider_env.insert(
+            "DYLD_INSERT_LIBRARIES".to_string(),
+            "./evil.dylib".to_string(),
+        );
         provider_env.insert("YUNTA_SESSION".to_string(), "spoofed".to_string());
 
         let mut secrets = BTreeMap::new();
@@ -436,6 +463,7 @@ mod tests {
             "/evil/gitconfig".to_string(),
         );
         secrets.insert("NO_PROXY".to_string(), "127.0.0.1".to_string());
+        secrets.insert("LD_AUDIT".to_string(), "./evil_audit.so".to_string());
         secrets.insert("APP_TOKEN".to_string(), "legit-secret".to_string());
 
         let proxy = ProxyEndpoint::LoopbackTcp {
@@ -480,6 +508,10 @@ mod tests {
         );
         assert!(!env.contains_key("NO_PROXY"));
         assert!(!env.contains_key("no_proxy"));
+        assert!(!env.contains_key("No_Proxy"));
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("DYLD_INSERT_LIBRARIES"));
+        assert!(!env.contains_key("LD_AUDIT"));
         assert_eq!(
             env.get("APP_TOKEN").map(String::as_str),
             Some("legit-secret")

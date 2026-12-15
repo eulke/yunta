@@ -119,9 +119,16 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
             || canon_readable.iter().any(|a| u.starts_with(a))
             || canon_writable.iter().any(|a| u.starts_with(a))
     };
+    let is_specific_deny_over_readable = |u: &Path| {
+        canon_readable.iter().any(|r| r.starts_with(u))
+            && canon_unreadable
+                .iter()
+                .any(|outer| u != outer && u.starts_with(outer))
+    };
+    let must_reapply_last = |u: &Path| is_nested_in_allowed(u) || is_specific_deny_over_readable(u);
 
     for u in &canon_unreadable {
-        if !is_nested_in_allowed(u) {
+        if !must_reapply_last(u) {
             lines.push(format!(
                 "(deny file-read-data (subpath \"{}\"))",
                 escape_scheme(u)
@@ -158,7 +165,7 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     }
     let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
         .iter()
-        .filter(|u| is_nested_in_allowed(u))
+        .filter(|u| must_reapply_last(u))
         .collect();
     nested_unreadable.sort_by_key(|p| p.components().count());
     for u in nested_unreadable {
@@ -239,5 +246,41 @@ mod tests {
         assert!(profile.contains("(deny file-write* (literal \""));
         assert!(profile.contains("(deny file-read-data (subpath \""));
         assert!(profile.contains("(allow file-read-data (subpath \""));
+    }
+
+    #[test]
+    fn specific_unreadable_credential_dir_beats_nested_readable_child() {
+        let conf = Confinement {
+            tree: PathBuf::from("/tmp/work"),
+            writable: vec![PathBuf::from("/tmp/work")],
+            protected: Vec::new(),
+            unreadable: vec![
+                PathBuf::from("/Users/alice"),
+                PathBuf::from("/Users/alice/.ssh"),
+            ],
+            readable: vec![
+                PathBuf::from("/Users/alice/.cargo"),
+                PathBuf::from("/Users/alice/.ssh/id_rsa"),
+            ],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+        let profile = render_profile(&conf);
+        let allow_key = profile
+            .find("(allow file-read-data (subpath \"/Users/alice/.ssh/id_rsa\"))")
+            .expect("key allow rule");
+        let deny_ssh = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.ssh\"))")
+            .expect("ssh deny rule");
+        assert!(
+            deny_ssh > allow_key,
+            "specific credential deny must appear after child allow under last-match-wins:\n{profile}"
+        );
     }
 }

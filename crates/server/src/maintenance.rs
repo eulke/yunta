@@ -1092,20 +1092,33 @@ impl DaemonService {
                     _ => maint.ctx.project_root.as_path(),
                 };
                 let mut raw_cfg_parts = Vec::new();
-                if let Ok(text) = tokio::fs::read_to_string(&person_cfg_path).await {
-                    raw_cfg_parts.push(format!("# {}\n{text}", person_cfg_path.display()));
+                if !auth.remote {
+                    if let Ok(text) = tokio::fs::read_to_string(&person_cfg_path).await {
+                        raw_cfg_parts.push(format!("# {}\n{text}", person_cfg_path.display()));
+                    }
                 }
                 if !yunta_engine::workflows::is_unsafe_implicit_init_root(
                     effective_project_root,
                     &maint.ctx.person_dir,
                 ) {
-                    if let Ok(safe_cfg) = yunta_engine::workflows::ensure_no_symlink_escape_under(
-                        effective_project_root,
-                        &[".yunta", "config.yaml"],
-                    ) {
-                        if let Ok(text) = tokio::fs::read_to_string(&safe_cfg).await {
-                            raw_cfg_parts.push(format!("# {}\n{text}", safe_cfg.display()));
-                        }
+                    let proj_root = effective_project_root.to_path_buf();
+                    if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || {
+                        yunta_engine::workflows::read_confined_text_file(
+                            &proj_root,
+                            ".yunta/config.yaml",
+                        )
+                    })
+                    .await
+                    {
+                        let header = if auth.remote {
+                            ".yunta/config.yaml".to_string()
+                        } else {
+                            effective_project_root
+                                .join(".yunta/config.yaml")
+                                .display()
+                                .to_string()
+                        };
+                        raw_cfg_parts.push(format!("# {header}\n{text}"));
                     }
                 }
                 let config_redacted = redactor.redact(&raw_cfg_parts.join("\n\n"));

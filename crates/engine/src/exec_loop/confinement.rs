@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use yunta_domain::config::{Config, ReadMode};
+use yunta_domain::config::{Config, ReadMode, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::declaration::{
     antigravity_declaration, claude_declaration, codex_declaration,
@@ -15,17 +15,6 @@ use yunta_sandbox::env::{
     SessionEnvSpec,
 };
 use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
-
-/// Built-in credential directories denied even under `permissions.read.mode: open`.
-const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".kube",
-    ".config/gh",
-    ".config/gcloud",
-    ".docker",
-];
 
 /// Default host PATH fallback when `PATH` is absent from the daemon environment.
 const FALLBACK_PATH_VAR: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
@@ -810,13 +799,23 @@ fn build_session_confinement_with_home(
         toolchain_denied.push(expand_home_path(deny, &host_home));
     }
     if let Some(prog) = input.program_override {
-        readable.push(prog.to_path_buf());
+        if is_safe_readable_override(prog, &host_home, input.data_dir) {
+            readable.push(prog.to_path_buf());
+        }
         if let Some(resolved) =
             yunta_providers::discovery::resolve_provider_binary(prog, &path_var, &host_home)
         {
-            readable.push(resolved.launch_path.clone());
-            readable.push(resolved.canonical_path.clone());
-            readable.extend(resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied));
+            if is_safe_readable_override(&resolved.launch_path, &host_home, input.data_dir) {
+                readable.push(resolved.launch_path.clone());
+            }
+            if is_safe_readable_override(&resolved.canonical_path, &host_home, input.data_dir) {
+                readable.push(resolved.canonical_path.clone());
+            }
+            for dir in resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied) {
+                if is_safe_readable_override(&dir, &host_home, input.data_dir) {
+                    readable.push(dir);
+                }
+            }
         }
     } else if !input.declaration.binary.trim().is_empty() {
         if let Some(resolved) = yunta_providers::discovery::resolve_provider_binary(
@@ -882,10 +881,31 @@ pub fn apply_env_endpoints(
     }
 }
 
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
-    let canon_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let canon_home = std::fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
-    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let canon_cand = canonicalize_with_existing_ancestor(candidate);
+    let canon_home = canonicalize_with_existing_ancestor(host_home);
+    let canon_data = canonicalize_with_existing_ancestor(data_dir);
 
     // Reject `/`, `$HOME`, `data_dir`, and any ancestor of `$HOME` or `data_dir`.
     if canon_cand == Path::new("/")
@@ -895,15 +915,19 @@ fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path
     {
         return false;
     }
-    // Reject every well-known credential directory (and `~/.yunta`) as well as any ancestor/descendant.
+    // Reject any candidate equal to or inside well-known credential directories/files
+    // (including `~/.yunta`, `~/.cargo/credentials.toml`, and `~/Library/Keychains`).
+    // Enclosing trusted paths such as `~/.config` remain permitted because Seatbelt and bwrap
+    // re-apply nested `unreadable` entries (`~/.config/gh`, `~/.config/gcloud`) last.
     for cred in KNOWN_CREDENTIAL_DIRS
         .iter()
         .copied()
-        .chain(std::iter::once(".yunta"))
+        .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
+        .chain(std::iter::once("Library/Keychains"))
     {
         let cred_path = canon_home.join(cred);
-        let canon_cred = std::fs::canonicalize(&cred_path).unwrap_or(cred_path);
-        if canon_cand.starts_with(&canon_cred) || canon_cred.starts_with(&canon_cand) {
+        let canon_cred = canonicalize_with_existing_ancestor(&cred_path);
+        if canon_cand.starts_with(&canon_cred) {
             return false;
         }
     }
@@ -917,9 +941,14 @@ fn build_read_boundaries(
     project_root: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut unreadable = vec![data_dir.to_path_buf()];
-    // Unconditionally keep well-known credential directories unreadable across every ReadMode
-    // so `permissions.read.allow` can never punch holes through `~/.ssh`, `~/.aws`, etc.
-    for cred in KNOWN_CREDENTIAL_DIRS {
+    // Unconditionally keep well-known credential directories and files unreadable across every
+    // ReadMode so `permissions.read.allow` can never expose `~/.ssh`, `~/.aws`, `~/.yunta`,
+    // `~/.cargo/credentials.toml`, `~/.netrc`, etc.
+    for cred in KNOWN_CREDENTIAL_DIRS
+        .iter()
+        .copied()
+        .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
+    {
         unreadable.push(host_home.join(cred));
     }
     let mut readable = Vec::new();
@@ -1550,5 +1579,59 @@ mod tests {
             "explicit read_deny ~/.tool-versions must suppress ~/.tool-versions: {:?}",
             conf_deny.readable
         );
+    }
+
+    #[test]
+    fn build_read_boundaries_keeps_credentials_unreadable_in_all_modes_and_blocks_unsafe_overrides()
+    {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let project = tmp.path().join("repo");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::create_dir_all(home.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        for mode in [ReadMode::Open, ReadMode::PrivateHome, ReadMode::Allowlist] {
+            let mut cfg = Config::default();
+            cfg.permissions.read_mode = mode;
+            cfg.permissions.read_allow = vec![
+                "/".to_string(),
+                "~".to_string(),
+                "~/.ssh".to_string(),
+                "~/.ssh/id_rsa".to_string(),
+                "~/.yunta".to_string(),
+                "~/.cargo/credentials.toml".to_string(),
+                "~/.netrc".to_string(),
+                "~/.git-credentials".to_string(),
+                "~/Library/Keychains".to_string(),
+                "~/.config".to_string(),
+                "~/.cargo".to_string(),
+            ];
+            let (unreadable, readable) = build_read_boundaries(&cfg, &home, &data, &project);
+            assert!(unreadable.contains(&home.join(".ssh")));
+            assert!(unreadable.contains(&home.join(".yunta")));
+            assert!(unreadable.contains(&home.join(".config/gh")));
+            assert!(unreadable.contains(&home.join(".cargo/credentials.toml")));
+            assert!(unreadable.contains(&home.join(".netrc")));
+            assert!(!readable.contains(&PathBuf::from("/")));
+            assert!(!readable.contains(&home));
+            assert!(!readable.contains(&home.join(".ssh")));
+            assert!(!readable.contains(&home.join(".ssh/id_rsa")));
+            assert!(!readable.contains(&home.join(".yunta")));
+            assert!(!readable.contains(&home.join(".cargo/credentials.toml")));
+            assert!(!readable.contains(&home.join(".netrc")));
+            assert!(!readable.contains(&home.join("Library/Keychains")));
+            if mode != ReadMode::Open {
+                assert!(
+                    readable.contains(&home.join(".config")),
+                    "trusted ~/.config must remain readable while ~/.config/gh stays unreadable"
+                );
+                assert!(readable.contains(&home.join(".cargo")));
+            }
+        }
     }
 }

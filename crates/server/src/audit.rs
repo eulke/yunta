@@ -317,8 +317,9 @@ impl AuditLog {
     }
 
     /// Synchronously flushes all audit entries queued at the time of the call up to a
-    /// point-in-time sequence barrier, completing in at most two store commits even under
-    /// continuous concurrent traffic.
+    /// point-in-time sequence barrier, handing off rows enqueued concurrently by async
+    /// callers to the background Tokio flusher (or draining synchronously when no async
+    /// runtime is present) so no waiter is ever stranded.
     pub fn flush(&self) {
         flush_store(&self.store, &self.group_queue, &self.flushed_cv);
     }

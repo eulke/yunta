@@ -206,13 +206,21 @@ pub fn read_confined_text_file(base: &Path, rel: &str) -> Result<String, Protoco
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        opts.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
     }
     let mut file = opts.open(&safe_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ProtocolError::not_found("file", rel)
         } else {
-            ProtocolError::refused("path_symlink", format!("cannot open `{rel}`: {e}"))
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                return ProtocolError::refused("path_symlink", format!("cannot open `{rel}`: {e}"));
+            }
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                format!("cannot open `{rel}`: {e}"),
+            )
         }
     })?;
     let meta = file
@@ -1307,18 +1315,7 @@ fn detect_toolchain_read_allow() -> Vec<String> {
         return Vec::new();
     };
     let home_path = dirs.home_dir();
-    const KNOWN_TOOLCHAIN_DIRS: &[&str] = &[
-        ".cargo",
-        ".rustup",
-        ".nvm",
-        ".fnm",
-        ".pyenv",
-        ".volta",
-        ".bun",
-        ".asdf",
-        ".local/share/mise",
-    ];
-    KNOWN_TOOLCHAIN_DIRS
+    yunta_domain::config::KNOWN_PROJECT_TOOLCHAIN_READ_DIRS
         .iter()
         .filter(|rel| home_path.join(rel).is_dir())
         .map(|rel| format!("~/{rel}"))

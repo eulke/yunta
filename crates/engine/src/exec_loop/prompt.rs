@@ -246,7 +246,15 @@ pub(crate) fn load_and_render_prompt(
 fn load_prompt_file(engine: &Engine, run_id: &RunId, rel: &str) -> Option<String> {
     if let Some(wf_path) = engine.run_workflow_path(run_id) {
         let base = WorkflowStore::prompt_base_dir(&wf_path);
-        if let Ok(text) = crate::workflows::read_confined_text_file(&base, rel) {
+        if wf_path.starts_with(engine.person_root()) {
+            // Trusted person-scope workflow: allow symlinked personal prompt repositories.
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&candidate) {
+                    return Some(text);
+                }
+            }
+        } else if let Ok(text) = crate::workflows::read_confined_text_file(&base, rel) {
             return Some(text);
         }
     }
@@ -1197,14 +1205,19 @@ pub(crate) fn load_node_skills(
     let env = value_env_for_task(state, checked, current_task);
 
     let host_home = host_home_dir();
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    // Each entry carries `is_project`: untrusted project/repo skill roots enforce symlink-free
+    // containment (`O_NOFOLLOW`), while trusted personal skill paths preserve symlinked repos.
+    let mut search_dirs: Vec<(PathBuf, bool)> = Vec::new();
     if let Ok(proj_skills) = crate::workflows::ensure_no_symlink_escape_under(
         engine.project_root(),
         &[".yunta", "skills"],
     ) {
-        search_dirs.push(proj_skills);
+        search_dirs.push((proj_skills, true));
     }
     let remote_mode = engine.is_remote_mode();
+    if !remote_mode {
+        search_dirs.push((engine.person_root().join("skills"), false));
+    }
     for p in &state.config.skills_paths {
         let raw = Path::new(p);
         if remote_mode {
@@ -1212,17 +1225,17 @@ pub(crate) fn load_node_skills(
             if let Ok(safe_dir) =
                 crate::workflows::ensure_no_symlink_escape_relpath(engine.project_root(), p)
             {
-                search_dirs.push(safe_dir);
+                search_dirs.push((safe_dir, true));
             }
         } else if !p.starts_with('~') && raw.is_relative() {
             if let Ok(safe_dir) =
                 crate::workflows::ensure_no_symlink_escape_relpath(engine.project_root(), p)
             {
-                search_dirs.push(safe_dir);
+                search_dirs.push((safe_dir, true));
             }
         } else {
             let expanded = expand_home_path(p, &host_home);
-            search_dirs.push(expanded);
+            search_dirs.push((expanded, false));
         }
     }
     let mut pack_roots: Vec<(PathBuf, bool)> = Vec::new();
@@ -1251,7 +1264,7 @@ pub(crate) fn load_node_skills(
         let name = sk.name.as_str();
         let found = search_dirs
             .iter()
-            .find_map(|dir| read_skill_from_dir(dir, name))
+            .find_map(|(dir, is_project)| read_skill_from_dir(dir, name, *is_project))
             .or_else(|| {
                 let (pack_ns, skill_name) = name.split_once('/')?;
                 for (root, is_project) in &pack_roots {
@@ -1262,7 +1275,7 @@ pub(crate) fn load_node_skills(
                         Some(root.join(pack_ns).join("skills"))
                     };
                     if let Some(ref sdir) = direct_skills {
-                        if let Some(content) = read_skill_from_dir(sdir, skill_name) {
+                        if let Some(content) = read_skill_from_dir(sdir, skill_name, *is_project) {
                             return Some(content);
                         }
                     }
@@ -1292,7 +1305,9 @@ pub(crate) fn load_node_skills(
                             } else {
                                 pdir.join("skills")
                             };
-                            if let Some(content) = read_skill_from_dir(&sdir, skill_name) {
+                            if let Some(content) =
+                                read_skill_from_dir(&sdir, skill_name, *is_project)
+                            {
                                 return Some(content);
                             }
                         }
@@ -1311,17 +1326,32 @@ pub(crate) fn load_node_skills(
     out
 }
 
-fn read_skill_from_dir(dir: &Path, name: &str) -> Option<String> {
+fn read_skill_from_dir(dir: &Path, name: &str, is_project: bool) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
-    let nested_rel = format!("{name}/SKILL.md");
-    if let Ok(content) = crate::workflows::read_confined_text_file(dir, &nested_rel) {
-        return Some(content);
+    if is_project {
+        let nested_rel = format!("{name}/SKILL.md");
+        if let Ok(content) = crate::workflows::read_confined_text_file(dir, &nested_rel) {
+            return Some(content);
+        }
+        let flat_rel = format!("{name}.md");
+        if let Ok(content) = crate::workflows::read_confined_text_file(dir, &flat_rel) {
+            return Some(content);
+        }
+        return None;
     }
-    let flat_rel = format!("{name}.md");
-    if let Ok(content) = crate::workflows::read_confined_text_file(dir, &flat_rel) {
-        return Some(content);
+    let nested = dir.join(name).join("SKILL.md");
+    if nested.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&nested) {
+            return Some(content);
+        }
+    }
+    let flat = dir.join(format!("{name}.md"));
+    if flat.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&flat) {
+            return Some(content);
+        }
     }
     None
 }
@@ -2204,12 +2234,32 @@ mod tests {
             project.join(".yunta/skills/evil-skill/SKILL.md"),
         )
         .unwrap();
-        // 4. Pack workflow symlink inside project pack.
+        // 4. Pack workflow symlink inside a REAL registered project pack (with pack.yaml + safe workflow positive control).
+        std::fs::write(
+            project.join(".yunta/packs/evil-pack/pack.yaml"),
+            "name: evil-pack\nversion: 0.1.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".yunta/packs/evil-pack/workflows/safe.yaml"),
+            "version: 1\ndescription: Safe pack wf\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: command\n    script: \"true\"\n",
+        )
+        .unwrap();
         symlink(
             &outside_secret,
             project.join(".yunta/packs/evil-pack/workflows/leak.yaml"),
         )
         .unwrap();
+        // 4b. Trusted personal skill repo symlinked inside person_root/skills MUST still load.
+        let personal_skill_repo = dir.path().join("cloned-personal-skill");
+        std::fs::create_dir_all(&personal_skill_repo).unwrap();
+        std::fs::write(
+            personal_skill_repo.join("SKILL.md"),
+            "TRUSTED_PERSONAL_SYMLINK_SKILL",
+        )
+        .unwrap();
+        std::fs::create_dir_all(person.join("skills")).unwrap();
+        symlink(&personal_skill_repo, person.join("skills/linked-personal")).unwrap();
         // 5. Large safe context file to test blob ownership recording on truncation.
         let large_text = "x".repeat(40_000);
         std::fs::write(project.join("large-safe.txt"), &large_text).unwrap();
@@ -2238,6 +2288,11 @@ mod tests {
             "symlinked prompt file must be rejected"
         );
 
+        // Positive control: safe workflow in the same pack IS discoverable.
+        assert!(
+            engine.workflows().get("evil-pack/safe", None).is_ok(),
+            "safe workflow in evil-pack must be discoverable as positive control"
+        );
         // Symlinked pack workflow must fail.
         let pack_wf_err = engine
             .workflows()
@@ -2245,7 +2300,8 @@ mod tests {
             .expect_err("symlinked pack workflow must be rejected");
         assert!(!pack_wf_err.to_string().contains("TOP_SECRET_HOST_CONTENT"));
 
-        // Symlinked skill must never load host secret.
+        // Symlinked project skill must never load host secret, while trusted personal symlinked
+        // skill MUST continue to load.
         let wf = parse_workflow(
             "version: 1\ndescription: Skill check\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: command\n    script: \"true\"\n",
         )
@@ -2261,11 +2317,18 @@ mod tests {
             &engine,
             &state,
             &checked,
-            &[SkillRef {
-                span: SourceSpan::default(),
-                name: SkillName::parse("evil-skill").expect("skill"),
-                when: None,
-            }],
+            &[
+                SkillRef {
+                    span: SourceSpan::default(),
+                    name: SkillName::parse("evil-skill").expect("skill"),
+                    when: None,
+                },
+                SkillRef {
+                    span: SourceSpan::default(),
+                    name: SkillName::parse("linked-personal").expect("personal skill"),
+                    when: None,
+                },
+            ],
             None,
         );
         assert!(
@@ -2273,6 +2336,11 @@ mod tests {
                 .iter()
                 .all(|s| !s.content.contains("TOP_SECRET_HOST_CONTENT")),
             "symlinked project skill must never read outside secret"
+        );
+        assert!(
+            skills.iter().any(|s| s.name == "linked-personal"
+                && s.content.contains("TRUSTED_PERSONAL_SYMLINK_SKILL")),
+            "trusted personal symlinked skill must continue to load: {skills:?}"
         );
 
         // Symlinked context file must never be read by the daemon.

@@ -2147,7 +2147,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
 }
 
 #[tokio::test]
-async fn round3_hardening_exhaustiveness_cursor_suffix_call_policy_and_empty_blob_contract() {
+async fn operator_exhaustiveness_cursor_suffix_call_policy_empty_blob_and_steer_contract() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_a = tmp.path().join("repo-a");
     let repo_b = tmp.path().join("repo-b");
@@ -2444,6 +2444,7 @@ nodes:
     //    a `call` node targeting an unresolvable sub-workflow under an active org policy.
     let pol = OrgPolicy {
         network_ceiling: NetworkCeiling::None,
+        trusted_identity_mapping: true,
         ..OrgPolicy::default()
     };
     rpc_local(
@@ -2453,6 +2454,10 @@ nodes:
     )
     .await
     .unwrap();
+    disp.engine()
+        .store_arc()
+        .set_identity_mapping("slack", "U-STEER", "steer-user")
+        .unwrap();
     let call_pol_err = rpc_call(
         &disp,
         &runner_a,
@@ -2467,7 +2472,8 @@ nodes:
     assert_eq!(call_pol_err.code, ErrorCode::Refused);
     assert_eq!(call_pol_err.rule.as_deref(), Some("policy_unresolved_call"));
 
-    // 8. `session.steer` on a closed (final) run fails with `run_already_final`.
+    // 8. `session.steer` on a closed (final) run fails with `run_already_final` BEFORE writing
+    //    blobs or consuming delegated bridge replay keys.
     rpc_local(&disp, "run.close", json!({ "run_id": run_a.id }))
         .await
         .unwrap();
@@ -2482,6 +2488,123 @@ nodes:
         }),
     )
     .await
-    .expect_err("session.steer on closed run must fail");
-    assert_eq!(steer_err.rule.as_deref(), Some("run_finalized"));
+    .expect_err("direct session.steer on closed run must fail with run_already_final");
+    assert_eq!(steer_err.rule.as_deref(), Some("run_already_final"));
+
+    let bridge_relay =
+        AuthContext::remote_principal("slack-bridge".into(), Role::BridgeRelay, None);
+    let steer_delegated = DelegatedActor {
+        provider: "slack".into(),
+        external_account_id: "U-STEER".into(),
+        webhook_event_id: "ev-steer-final-1".into(),
+    };
+    let delegated_steer_err = rpc_call(
+        &disp,
+        &bridge_relay,
+        "session.steer",
+        json!({
+            "run_id": run_a.id,
+            "session_id": SessionId::example(),
+            "message": "late delegated steer",
+            "delegated_actor": steer_delegated
+        }),
+    )
+    .await
+    .expect_err("delegated session.steer on closed run must fail with run_already_final");
+    assert_eq!(
+        delegated_steer_err.rule.as_deref(),
+        Some("run_already_final")
+    );
+    // Retrying with the SAME webhook_event_id on active `run_b` must succeed (proving replay key
+    // was NOT burned by the rejected finalized-run steer).
+    rpc_call(
+        &disp,
+        &bridge_relay,
+        "session.steer",
+        json!({
+            "run_id": run_b.id,
+            "session_id": SessionId::example(),
+            "message": "active delegated steer",
+            "delegated_actor": steer_delegated
+        }),
+    )
+    .await
+    .expect("rejected finalized-run steer must not burn webhook_event_id");
+
+    // 9. Maintenance Mode enforces centralized `Method::requires_unscoped_operator()` via
+    //    `AuthContext::authorize`, rejecting project-scoped Admin tokens with `project_scope_denied`.
+    let maint_router = yunta_server::maintenance::DaemonService::new_maintenance(
+        yunta_server::maintenance::MaintenanceContext {
+            project_root: repo_a.clone(),
+            person_dir: person.clone(),
+            data_dir: data.clone(),
+            db_path: data.join("yunta.db"),
+            socket_path: tmp.path().join("maint.sock"),
+            actor_id: "local".into(),
+            external_sandbox: false,
+            forge: Arc::new(InMemoryForge::new()),
+            forge_factory: Some(Arc::new(MemoryForgeFactory)),
+            clock: fixed_clock(),
+            runtime_cfg: yunta_server::maintenance::DaemonRuntimeConfig::default(),
+            reason: "test maintenance".into(),
+            initial_plan: yunta_protocol::views::MigrationPlanView {
+                ready: false,
+                maintenance_mode: true,
+                schema_version: 1,
+                supported_schema_version: 1,
+                projection_version: 1,
+                supported_projection_version: 1,
+                items: Vec::new(),
+            },
+        },
+    );
+    for method in ["daemon.restart", "daemon.diagnose", "migration.apply"] {
+        let resp = maint_router
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(99), method, json!({})),
+                Surface::Cli,
+                &admin_a,
+            )
+            .await;
+        let err = resp
+            .error
+            .expect("Maintenance Mode must reject project-scoped Admin operator method");
+        assert_eq!(err.data.code, ErrorCode::Forbidden);
+        assert_eq!(err.data.rule.as_deref(), Some("project_scope_denied"));
+    }
+
+    // 10. `events.since` clamps oversized `limit: usize::MAX` at 1,000 rows on a 1,005-row outbox,
+    //     and `ScheduleRegistry::load_project_schedules_yaml` refuses symlinked `.yunta/schedules.yaml`.
+    for i in 0..1_005usize {
+        disp.outbox()
+            .record("run_progress", run_a.id.clone(), json!({ "seq": i }));
+    }
+    let clamped_page = rpc_call(
+        &disp,
+        &viewer_a,
+        "events.since",
+        json!({ "since": 0, "limit": usize::MAX }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        clamped_page["events"].as_array().unwrap().len(),
+        1_000,
+        "events.since must enforce hard 1,000-row ceiling on oversized limit"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_repo = tmp.path().join("sym-sched-repo");
+        let outside_sched = tmp.path().join("outside-schedules.yaml");
+        std::fs::write(&outside_sched, "schedules: []\n").unwrap();
+        std::fs::create_dir_all(sym_repo.join(".yunta")).unwrap();
+        std::os::unix::fs::symlink(&outside_sched, sym_repo.join(".yunta/schedules.yaml")).unwrap();
+        let sched_store = Arc::new(yunta_store::backend::ControlStore::open_in_memory().unwrap());
+        let sched_reg = yunta_server::schedules::ScheduleStore::with_store(sched_store);
+        let sched_err = sched_reg
+            .load_project_schedules_yaml(&sym_repo)
+            .expect_err("symlinked .yunta/schedules.yaml must be refused");
+        assert_eq!(sched_err.rule.as_deref(), Some("path_symlink"));
+    }
 }

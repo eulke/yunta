@@ -2342,6 +2342,72 @@ fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
     false
 }
 
+/// Built-in credential directories denied across all confinement read modes.
+pub const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gh",
+    ".config/gcloud",
+    ".docker",
+    ".yunta",
+];
+
+/// Built-in home-relative credential files denied across all confinement read modes.
+pub const KNOWN_CREDENTIAL_FILES: &[&str] = &[
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+];
+
+/// Closed allowlist of home-relative toolchain directories that untrusted project
+/// configuration (`ConfigScope::Project`) may list in `permissions.read.allow` when no
+/// upper trusted layer (`machine`, `organization`, or `person`) defines a `read.allow` ceiling.
+pub const KNOWN_PROJECT_TOOLCHAIN_READ_DIRS: &[&str] = &[
+    ".cargo",
+    ".rustup",
+    ".nvm",
+    ".fnm",
+    ".pyenv",
+    ".volta",
+    ".bun",
+    ".asdf",
+    ".local/share/mise",
+];
+
+fn normalize_home_relative_segments(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("$HOME/"))
+        .or_else(|| trimmed.strip_prefix("${HOME}/"))?;
+    let mut parts = Vec::new();
+    for seg in rest.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn matches_home_subpath(norm: &str, prefix: &str) -> bool {
+    norm == prefix
+        || norm
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn is_unsafe_project_read_allow(raw: &str) -> bool {
     if has_unsafe_path_components(raw) {
         return true;
@@ -2356,32 +2422,34 @@ fn is_unsafe_project_read_allow(raw: &str) -> bool {
     {
         return true;
     }
-    // Reject home-relative credential directories and personal Yunta config roots in project scope.
-    let stripped = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("$HOME/"))
-        .or_else(|| trimmed.strip_prefix("${HOME}/"));
-    if let Some(rel) = stripped {
-        let norm = rel.trim_start_matches("./").trim_end_matches('/');
-        if norm.is_empty() || norm == "." {
-            return true;
-        }
-        for forbidden in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".kube",
-            ".config/gh",
-            ".config/gcloud",
-            ".docker",
-            ".yunta",
-        ] {
-            if norm == forbidden || norm.starts_with(&format!("{forbidden}/")) {
+    if let Some(norm) = normalize_home_relative_segments(trimmed) {
+        for forbidden in KNOWN_CREDENTIAL_DIRS
+            .iter()
+            .copied()
+            .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
+            .chain(std::iter::once("Library/Keychains"))
+        {
+            if matches_home_subpath(&norm, forbidden) {
                 return true;
             }
         }
     }
     false
+}
+
+/// Returns `true` only when `raw` is a safe home-relative path inside
+/// [`KNOWN_PROJECT_TOOLCHAIN_READ_DIRS`] and does not target a credential file such as
+/// `~/.cargo/credentials.toml`.
+fn is_allowed_unceilinged_project_read_allow(raw: &str) -> bool {
+    if is_unsafe_project_read_allow(raw) {
+        return false;
+    }
+    let Some(norm) = normalize_home_relative_segments(raw) else {
+        return false;
+    };
+    KNOWN_PROJECT_TOOLCHAIN_READ_DIRS
+        .iter()
+        .any(|allowed| matches_home_subpath(&norm, allowed))
 }
 
 fn is_safe_project_skill_path(raw: &str) -> bool {
@@ -2403,19 +2471,44 @@ fn is_safe_project_skill_path(raw: &str) -> bool {
         && bytes.get(1) == Some(&b':'))
 }
 
+/// Semantics of `0` for numeric ceiling keys in [`LimitsConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroLimitSemantics {
+    /// `0` means unbounded or fallback to runtime default; a lower layer passing `0` can never
+    /// erase a positive ceiling, while a positive lower value tightens an upper `0`.
+    ZeroIsUnbounded,
+    /// `0` is the strictest possible cap (for example zero allowed visits, calls, or knowledge
+    /// lookups); plain `min` is always monotonic in both directions.
+    ZeroIsStrictest,
+}
+
 fn merge_u64_ceiling(
     explicit: &BTreeSet<String>,
     had: &mut BTreeSet<String>,
     key: &str,
     dst: &mut u64,
     src: u64,
+    semantics: ZeroLimitSemantics,
+    is_project: bool,
 ) {
-    if explicit.contains(key) {
-        if had.insert(key.to_string()) {
-            *dst = src;
-        } else if *dst == 0 || src > 0 {
-            // Never let a lower layer pass `0` (meaning unbounded) to erase a positive upper cap.
-            *dst = if *dst == 0 { src } else { (*dst).min(src) };
+    if !explicit.contains(key) {
+        return;
+    }
+    let already_capped = !had.insert(key.to_string()) || is_project;
+    if !already_capped {
+        *dst = src;
+        return;
+    }
+    match semantics {
+        ZeroLimitSemantics::ZeroIsUnbounded => {
+            if *dst == 0 {
+                *dst = src;
+            } else if src > 0 {
+                *dst = (*dst).min(src);
+            }
+        }
+        ZeroLimitSemantics::ZeroIsStrictest => {
+            *dst = (*dst).min(src);
         }
     }
 }
@@ -2426,12 +2519,27 @@ fn merge_u32_ceiling(
     key: &str,
     dst: &mut u32,
     src: u32,
+    semantics: ZeroLimitSemantics,
+    is_project: bool,
 ) {
-    if explicit.contains(key) {
-        if had.insert(key.to_string()) {
-            *dst = src;
-        } else if *dst == 0 || src > 0 {
-            *dst = if *dst == 0 { src } else { (*dst).min(src) };
+    if !explicit.contains(key) {
+        return;
+    }
+    let already_capped = !had.insert(key.to_string()) || is_project;
+    if !already_capped {
+        *dst = src;
+        return;
+    }
+    match semantics {
+        ZeroLimitSemantics::ZeroIsUnbounded => {
+            if *dst == 0 {
+                *dst = src;
+            } else if src > 0 {
+                *dst = (*dst).min(src);
+            }
+        }
+        ZeroLimitSemantics::ZeroIsStrictest => {
+            *dst = (*dst).min(src);
         }
     }
 }
@@ -2486,13 +2594,18 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.default_loads = c.default_loads;
         }
 
-        // Ceilings: first explicit layer establishes the ceiling; subsequent lower layers only shrink.
+        // Ceilings: first explicit trusted layer establishes the ceiling; subsequent lower layers
+        // and untrusted project layers only shrink (treating built-in defaults as the initial
+        // ceiling for project scope when no upper layer set the key).
+        let is_project_layer = layer.scope == Some(ConfigScope::Project);
         merge_u64_ceiling(
             &layer.explicit_limits,
             &mut had_limit_ceiling,
             "weighted_tokens_per_run",
             &mut out.limits.weighted_tokens_per_run,
             c.limits.weighted_tokens_per_run,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2500,6 +2613,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "weighted_tokens_per_session",
             &mut out.limits.weighted_tokens_per_session,
             c.limits.weighted_tokens_per_session,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2507,6 +2622,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "visits",
             &mut out.limits.visits,
             c.limits.visits,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2514,6 +2631,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "call_depth",
             &mut out.limits.call_depth,
             c.limits.call_depth,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2521,6 +2640,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "parallel_sessions",
             &mut out.limits.parallel_sessions,
             c.limits.parallel_sessions,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2528,6 +2649,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "parallel_runs",
             &mut out.limits.parallel_runs,
             c.limits.parallel_runs,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2535,6 +2658,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "contest_rounds",
             &mut out.limits.contest_rounds,
             c.limits.contest_rounds,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2542,6 +2667,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "tool_output_inline",
             &mut out.limits.tool_output_inline.0,
             c.limits.tool_output_inline.0,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2549,6 +2676,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "session_idle",
             &mut out.limits.session_idle.0,
             c.limits.session_idle.0,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         if layer.explicit_limits.contains("session_wall") {
             out.limits.session_wall = match (out.limits.session_wall, c.limits.session_wall) {
@@ -2578,6 +2707,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "parallel_environments",
             &mut out.limits.parallel_environments,
             c.limits.parallel_environments,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2585,6 +2716,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "max_concurrent_runs_per_repo",
             &mut out.limits.max_concurrent_runs_per_repo,
             c.limits.max_concurrent_runs_per_repo,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2592,6 +2725,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "inline_context",
             &mut out.limits.inline_context.0,
             c.limits.inline_context.0,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2599,6 +2734,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "object_size",
             &mut out.limits.object_size.0,
             c.limits.object_size.0,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2606,6 +2743,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "artifact_size",
             &mut out.limits.artifact_size.0,
             c.limits.artifact_size.0,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u64_ceiling(
             &layer.explicit_limits,
@@ -2613,6 +2752,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "checkpoint_size",
             &mut out.limits.checkpoint_size.0,
             c.limits.checkpoint_size.0,
+            ZeroLimitSemantics::ZeroIsUnbounded,
+            is_project_layer,
         );
         merge_u32_ceiling(
             &layer.explicit_limits,
@@ -2620,6 +2761,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "knowledge_calls_per_session",
             &mut out.limits.knowledge_calls_per_session,
             c.limits.knowledge_calls_per_session,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
         );
         if layer.explicit_limits.contains("disk") {
             out.limits.disk = match (out.limits.disk, c.limits.disk) {
@@ -2740,15 +2883,24 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     })
                     .cloned()
                     .collect();
+            } else if is_project {
+                // Without a trusted upper `read.allow` ceiling, untrusted project configuration
+                // may only reference the closed set of known toolchain directories under `$HOME`
+                // (never arbitrary `$HOME` credential files, Keychains, or host paths).
+                out.permissions.read_allow = c
+                    .permissions
+                    .read_allow
+                    .iter()
+                    .filter(|p| is_allowed_unceilinged_project_read_allow(p))
+                    .cloned()
+                    .collect();
+                had_read_allow_ceiling = true;
             } else {
                 out.permissions.read_allow = c
                     .permissions
                     .read_allow
                     .iter()
-                    .filter(|p| {
-                        !has_unsafe_path_components(p)
-                            && (!is_project || !is_unsafe_project_read_allow(p))
-                    })
+                    .filter(|p| !has_unsafe_path_components(p))
                     .cloned()
                     .collect();
                 had_read_allow_ceiling = true;
@@ -3373,7 +3525,7 @@ runners:
         let upper = parse_config(
             "version: 1\n\
              defaults:\n  loads: run\n\
-             limits:\n  weighted_tokens_per_run: 500000\n  visits: 40\n\
+             limits:\n  weighted_tokens_per_run: 500000\n  visits: 40\n  call_depth: 0\n  knowledge_calls_per_session: 0\n\
              permissions:\n  read:\n    mode: private-home\n    allow: [\"/opt/toolchains\"]\n  scope_requests:\n    mode: ask\n",
             ConfigScope::Organization,
         )
@@ -3381,16 +3533,20 @@ runners:
         let hostile_project = parse_config(
             "version: 1\n\
              defaults:\n  loads: person\n\
-             limits:\n  weighted_tokens_per_run: 0\n  visits: 0\n\
-             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~/.ssh\", \"~/.aws\", \"~/.yunta\", \"/opt/toolchains/rust\", \"/opt/outside\"]\n  scope_requests:\n    mode: rules\n\
+             limits:\n  weighted_tokens_per_run: 0\n  visits: 0\n  call_depth: 8\n  knowledge_calls_per_session: 1000\n\
+             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~//.ssh\", \"~/.aws\", \"~/.yunta\", \"~/.git-credentials\", \"~/.netrc\", \"~/.npmrc\", \"~/.cargo/credentials.toml\", \"~/Library/Keychains\", \"/etc\", \"/opt/toolchains/rust\", \"~/.cargo\", \"~/.rustup\"]\n  scope_requests:\n    mode: rules\n\
              skills:\n  paths: [\"~/.ssh\", \"/etc\", \"../escape\", \".yunta/skills/safe\"]\n",
             ConfigScope::Project,
         )
         .unwrap();
         let resolved = resolve_layers(&[upper, hostile_project.clone()]);
         assert_eq!(resolved.default_loads, LoadsPolicy::Run);
+        // ZeroIsUnbounded: `0` cannot erase upper positive cap `500_000`.
         assert_eq!(resolved.limits.weighted_tokens_per_run, 500_000);
-        assert_eq!(resolved.limits.visits, 40);
+        // ZeroIsStrictest: lower `0` tightens upper `40` down to `0`, and upper `0` blocks lower `8`/`1000`.
+        assert_eq!(resolved.limits.visits, 0);
+        assert_eq!(resolved.limits.call_depth, 0);
+        assert_eq!(resolved.limits.knowledge_calls_per_session, 0);
         assert_eq!(resolved.permissions.read_mode, ReadMode::PrivateHome);
         assert_eq!(
             resolved.permissions.scope_requests_mode,
@@ -3407,10 +3563,39 @@ runners:
             "non-repo project skills.paths must be stripped"
         );
 
+        // Upper explicit `0` (unbounded) on ZeroIsUnbounded key CAN be tightened by lower positive cap.
+        let upper_unbounded = parse_config(
+            "version: 1\nlimits:\n  weighted_tokens_per_run: 0\n",
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let proj_tighter = parse_config(
+            "version: 1\nlimits:\n  weighted_tokens_per_run: 120000\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_layers(&[upper_unbounded, proj_tighter])
+                .limits
+                .weighted_tokens_per_run,
+            120_000
+        );
+
         // Even with no upper layer, project layer alone cannot set open mode, rules scope,
-        // person loads, or unsafe read_allow roots (`/`, `~`, `~/.ssh`, `~/.yunta`).
+        // person loads, erase positive built-in defaults with `0`, raise built-in defaults,
+        // or add arbitrary `$HOME`/host paths outside the closed toolchain allowlist.
         let proj_only = resolve_layers(&[hostile_project]);
         assert_eq!(proj_only.default_loads, LoadsPolicy::Run);
+        assert_eq!(
+            proj_only.limits.weighted_tokens_per_run, DEFAULT_WEIGHTED_TOKENS_PER_RUN,
+            "project-only `weighted_tokens_per_run: 0` must not erase positive built-in default"
+        );
+        assert_eq!(proj_only.limits.visits, 0);
+        assert_eq!(proj_only.limits.call_depth, DEFAULT_CALL_DEPTH);
+        assert_eq!(
+            proj_only.limits.knowledge_calls_per_session,
+            DEFAULT_KNOWLEDGE_CALLS_PER_SESSION
+        );
         assert_eq!(proj_only.permissions.read_mode, ReadMode::PrivateHome);
         assert_eq!(
             proj_only.permissions.scope_requests_mode,
@@ -3418,11 +3603,8 @@ runners:
         );
         assert_eq!(
             proj_only.permissions.read_allow,
-            vec![
-                "/opt/toolchains/rust".to_string(),
-                "/opt/outside".to_string()
-            ],
-            "project-only read_allow must strip `/`, `~`, `$HOME`, and credential dirs"
+            vec!["~/.cargo".to_string(), "~/.rustup".to_string()],
+            "project-only read_allow must admit only the closed toolchain allowlist"
         );
     }
 }

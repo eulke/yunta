@@ -102,9 +102,16 @@ fn wrap_with_bin(
             || canon_readable.iter().any(|a| u.starts_with(a))
             || canon_writable.iter().any(|a| u.starts_with(a))
     };
+    let is_specific_deny_over_readable = |u: &Path| {
+        canon_readable.iter().any(|r| r.starts_with(u))
+            && canon_unreadable
+                .iter()
+                .any(|outer| u != outer && u.starts_with(outer))
+    };
+    let must_reapply_last = |u: &Path| is_nested_in_allowed(u) || is_specific_deny_over_readable(u);
 
     for canon in &canon_unreadable {
-        if !is_nested_in_allowed(canon) {
+        if !must_reapply_last(canon) {
             if canon.is_dir() {
                 bwrap_args.extend(["--tmpfs".to_string(), path_str(canon)]);
             } else if canon.is_file() {
@@ -183,7 +190,7 @@ fn wrap_with_bin(
     // enclosing and overlapping protected mounts.
     let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
         .iter()
-        .filter(|u| is_nested_in_allowed(u))
+        .filter(|u| must_reapply_last(u))
         .collect();
     nested_unreadable.sort_by_key(|p| p.components().count());
     for canon in nested_unreadable {
@@ -277,10 +284,18 @@ fn wrap_with_bin(
     bwrap_args.push(path_str(program));
     bwrap_args.extend(args.iter().cloned());
 
+    // Never pass untrusted `confinement.env` (e.g. `LD_PRELOAD`) to the unconfined `/usr/bin/bwrap`
+    // launcher process; sandboxed variables are injected strictly inside the namespace via
+    // `--clearenv --setenv`. Preserve only `YUNTA_SESSION` for host process-watchdog tracking.
+    let mut outer_env = BTreeMap::new();
+    if let Some(mark) = confinement.env.get("YUNTA_SESSION") {
+        outer_env.insert("YUNTA_SESSION".to_string(), mark.clone());
+    }
+
     Ok(WrappedCommand {
         program: bwrap_bin,
         args: bwrap_args,
-        env: confinement.env.clone(),
+        env: outer_env,
         cwd: canon_tree,
         backend: SandboxBackend::Bubblewrap,
         cleanup_markers,
@@ -595,6 +610,79 @@ mod tests {
                 }
             ),
             "expected Unavailable(bwrap), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_with_bin_keeps_outer_bwrap_env_minimal_and_reapplies_specific_unreadable_over_readable()
+    {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let home = tmp.path().join("home");
+        let ssh = home.join(".ssh");
+        let ssh_key = ssh.join("id_rsa");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::create_dir_all(&ssh).expect("mkdir ssh");
+        std::fs::write(&ssh_key, "PRIVATE").expect("write key");
+
+        let mut env = BTreeMap::new();
+        env.insert("YUNTA_SESSION".to_string(), "sess-42".to_string());
+        env.insert("LD_PRELOAD".to_string(), "./evil.so".to_string());
+        env.insert("CUSTOM_VAR".to_string(), "inside-only".to_string());
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: Vec::new(),
+            unreadable: vec![home.clone(), ssh.clone()],
+            readable: vec![ssh_key.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("wrap_with_bin");
+
+        assert_eq!(
+            wrapped.env.get("YUNTA_SESSION").map(String::as_str),
+            Some("sess-42")
+        );
+        assert!(
+            !wrapped.env.contains_key("LD_PRELOAD"),
+            "outer bwrap env must never carry LD_PRELOAD"
+        );
+        assert!(
+            !wrapped.env.contains_key("CUSTOM_VAR"),
+            "outer bwrap env must not inherit arbitrary inner session variables"
+        );
+
+        let canon_ssh = canonicalize_best_effort(&ssh);
+        let canon_key = canonicalize_best_effort(&ssh_key);
+        let key_bind_pos = wrapped
+            .args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_key))
+            .expect("readable key ro-bind");
+        let ssh_tmpfs_pos = wrapped
+            .args
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_ssh))
+            .expect("specific ssh tmpfs");
+        assert!(
+            ssh_tmpfs_pos > key_bind_pos,
+            "specific credential unreadable mount must be re-applied after child readable mount"
         );
     }
 }
