@@ -406,6 +406,7 @@ pub async fn execute_run_tasks(
                                 &current_head,
                                 &current_head,
                                 false,
+                                false,
                                 &runners,
                                 load_person_config,
                                 tasks_node,
@@ -501,6 +502,7 @@ pub async fn execute_run_tasks(
                                     saved_base(task).unwrap_or(&current_head),
                                     &current_head,
                                     true,
+                                    saved_base(task).is_some(),
                                     &runners,
                                     load_person_config,
                                     tasks_node,
@@ -671,30 +673,18 @@ pub async fn execute_run_tasks(
                                                     .git()
                                                     .cherry_pick_no_commit(task_tree, &commit)
                                                     .unwrap_or(false);
-                                                if let Some(spec) = accepted_spec.as_ref() {
-                                                    if let Some(tspec) = spec.tasks.get(&task.id) {
-                                                        for f in &tspec.files {
-                                                            if is_safe_tree_relative_path(&f.path) {
-                                                                let target =
-                                                                    task_tree.join(&f.path);
-                                                                if let Some(parent) =
-                                                                    target.parent()
-                                                                {
-                                                                    // best-effort: recreate parent dir for spec proof.
-                                                                    let _ =
-                                                                        tokio::fs::create_dir_all(
-                                                                            parent,
-                                                                        )
-                                                                        .await;
-                                                                }
-                                                                // best-effort: restore read-only spec proof file after reset.
-                                                                let _ = tokio::fs::write(
-                                                                    &target, &f.content,
-                                                                )
-                                                                .await;
-                                                            }
-                                                        }
+                                                if let Err(err) = materialize_proofs(
+                                                    task_tree,
+                                                    task,
+                                                    accepted_spec.as_ref(),
+                                                    false,
+                                                ) {
+                                                    if let Some(open) = live_session.take() {
+                                                        // best-effort: release the task after a rejected proof.
+                                                        let _ = open.close(engine).await;
                                                     }
+                                                    early_return = Some(Err(err));
+                                                    break;
                                                 }
                                                 sess.inv.base_commit = prev_head.clone();
                                                 sess.inv.closed_task_guards = closed_tasks.clone();
@@ -895,6 +885,50 @@ pub(crate) fn task_tree_label(plan: u64, node: &NodePath, task: &TaskId) -> Stri
     crate::workflows::sha256_hex(format!("{plan}/{node}/{task}").as_bytes())
 }
 
+/// A fresh checkout can contain the tracked predecessor of a proof. Replace it
+/// atomically without following links. A saved proof must still match the spec.
+fn materialize_proofs(
+    tree: &Path,
+    task: &TaskItem,
+    spec: Option<&SpecDocument>,
+    restored: bool,
+) -> Result<Vec<PathBuf>, ProtocolError> {
+    use std::io::Write;
+    let Some(proofs) = spec.and_then(|s| s.tasks.get(&task.id)) else {
+        return Ok(Vec::new());
+    };
+    let io_err =
+        |err: std::io::Error| ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string());
+    let mut protected = Vec::new();
+    for file in &proofs.files {
+        if !is_safe_tree_relative_path(&file.path) {
+            return Err(ProtocolError::refused(
+                "protected",
+                "proof path must stay inside the task tree",
+            ));
+        }
+        let target = crate::workflows::ensure_no_symlink_escape_relpath(tree, &file.path)?;
+        if restored && target.try_exists().map_err(io_err)? {
+            if crate::workflows::read_confined_text_file(tree, &file.path)? != file.content {
+                return Err(ProtocolError::refused(
+                    "protected",
+                    format!("restore the accepted proof at {}", file.path),
+                ));
+            }
+        } else {
+            let parent = target
+                .parent()
+                .ok_or_else(|| ProtocolError::invalid("proof", "missing proof parent"))?;
+            std::fs::create_dir_all(parent).map_err(io_err)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
+            tmp.write_all(file.content.as_bytes()).map_err(io_err)?;
+            tmp.persist(&target).map_err(|err| io_err(err.error))?;
+        }
+        protected.push(target);
+    }
+    Ok(protected)
+}
+
 fn restart_for_repair(
     engine: &Engine,
     session: &SessionInvocation,
@@ -962,6 +996,7 @@ async fn run_single_plan_task(
     base_commit: &str,
     integration_head: &str,
     isolated_tree: bool,
+    restored_tree: bool,
     runners: &[ResolvedRunner],
     load_person_config: bool,
     tasks_node: &yunta_domain::workflow::TasksNode,
@@ -1058,47 +1093,12 @@ async fn run_single_plan_task(
     }
 
     let parked_resume = find_parked_resume_candidate(plan_events, node, Some(&task.id));
-    // Materialize read-only `spec` proof files into the task tree before session open,
-    // strictly validating every path against traversal or absolute escapes.
-    let mut spec_protected_files = Vec::new();
-    if let Some(spec) = accepted_spec {
-        if let Some(tspec) = spec.tasks.get(&task.id) {
-            for f in &tspec.files {
-                if !is_safe_tree_relative_path(&f.path) {
-                    return Ok(TaskRunResult::Failed(Failure::Protected {
-                        paths: vec![(
-                            f.path.clone(),
-                            "spec proof file must be a safe relative path inside the worktree"
-                                .to_string(),
-                        )],
-                    }));
-                }
-                let target = crate::workflows::ensure_no_symlink_escape_relpath(tree, &f.path)?;
-                if (isolated_tree || parked_resume.is_some()) && target.try_exists().unwrap_or(true)
-                {
-                    if crate::workflows::read_confined_text_file(tree, &f.path)? != f.content {
-                        return Ok(TaskRunResult::Failed(Failure::Protected {
-                            paths: vec![(
-                                f.path.clone(),
-                                "proof differs from the accepted spec".into(),
-                            )],
-                        }));
-                    }
-                    spec_protected_files.push(target);
-                    continue;
-                }
-                if let Some(parent) = target.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
-                }
-                tokio::fs::write(&target, &f.content).await.map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                })?;
-                spec_protected_files.push(target);
-            }
-        }
-    }
+    let spec_protected_files = materialize_proofs(
+        tree,
+        task,
+        accepted_spec,
+        restored_tree || parked_resume.is_some(),
+    )?;
 
     let prompt_body = load_and_render_prompt(
         engine,
@@ -1206,17 +1206,6 @@ async fn run_single_plan_task(
             }
             // A no-op on an older detached base contributes nothing to the newer head.
             let commit = (final_sha != base_commit).then_some(final_sha);
-            if commit.is_some() {
-                // Keep the edits against the recorded base until integration is durable.
-                // A sibling can still stop this batch before this commit gets its turn.
-                engine
-                    .workspace()
-                    .git()
-                    .run(tree, &["reset", "--mixed", base_commit])
-                    .map_err(|err| {
-                        ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
-                    })?;
-            }
             Ok(TaskRunResult::Closed {
                 commit,
                 live_session,
@@ -1383,4 +1372,27 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
         waves.push(wave);
     }
     waves
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_proofs_replace_tracked_files_but_restored_edits_survive_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path();
+        let task = TasksDocument::example().tasks.pop().unwrap();
+        let spec = SpecDocument::example();
+        let proof = spec.tasks.get(&task.id).unwrap().files.first().unwrap();
+        let path = tree.join(&proof.path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "tracked").unwrap();
+        materialize_proofs(tree, &task, Some(&spec), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
+        materialize_proofs(tree, &task, Some(&spec), true).unwrap();
+        std::fs::write(&path, "unexpected edit").unwrap();
+        assert!(materialize_proofs(tree, &task, Some(&spec), true).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "unexpected edit");
+    }
 }

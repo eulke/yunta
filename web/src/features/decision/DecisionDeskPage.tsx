@@ -436,7 +436,7 @@ export function DecisionDeskPage({
             unstarted tasks alone may use {risk.estimate.toLocaleString()}.
           </p>
         )}
-        {!decision.open && (
+        {!decision.open && decision.resolved_option && (
           <div role="status" className="mt-2 flex flex-wrap items-center gap-2 text-label">
             <span className="text-tone-success-fg">
               Recorded {decision.resolved_option} for {decision.kind} · {decision.id.slice(-6)}

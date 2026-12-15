@@ -26,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 shellexpand.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
@@ -39,7 +40,6 @@ walkdir.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -8,18 +8,17 @@ use std::io;
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
 
-use yunta_sandbox::env::{is_loader_injection_var, is_secret_shaped_var};
+use crate::env::{is_loader_injection_var, is_secret_shaped_var};
 
 pub(super) fn configure(
     env: &mut BTreeMap<String, String>,
     scratch: &Path,
-    data_dir: &Path,
-) -> io::Result<()> {
-    let templates = data_dir.join("cache-templates");
+    templates: &Path,
+) -> io::Result<Option<tempfile::TempDir>> {
     match templates.symlink_metadata() {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
-        Ok(meta) if !meta.is_dir() => return Err(invalid(&templates)),
+        Ok(meta) if !meta.is_dir() => return Err(invalid(templates)),
         _ => {}
     }
     let private = tempfile::Builder::new()
@@ -51,9 +50,7 @@ pub(super) fn configure(
             target.to_str().ok_or_else(|| invalid(&target))?.into(),
         );
     }
-    // The enclosing session owns scratch until every confined process exits.
-    drop(private.keep());
-    Ok(())
+    Ok(Some(private))
 }
 
 fn invalid(path: &Path) -> io::Error {
@@ -73,7 +70,7 @@ fn copy_template(source: &Path, target: &Path) -> io::Result<()> {
         if meta.is_dir() {
             fs::create_dir(&dst)?;
         } else if meta.is_file() && meta.nlink() == 1 {
-            reflink_copy::reflink_or_copy(path, &dst)?;
+            fs::copy(path, &dst)?;
             fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         } else if meta.is_symlink() && path != source {
             let link = fs::read_link(path)?;
@@ -98,7 +95,7 @@ mod tests {
         let home = tmp.path();
         let templates = home.join("cache-templates");
         let mut env = BTreeMap::new();
-        configure(&mut env, home, home).unwrap();
+        assert!(configure(&mut env, home, &templates).unwrap().is_none());
         assert!(env.is_empty());
         fs::create_dir_all(templates.join("TOOL_HOME/index")).unwrap();
         fs::create_dir(templates.join("OTHER_CACHE")).unwrap();
@@ -109,7 +106,7 @@ mod tests {
             templates.join("TOOL_HOME/packages"),
         )
         .unwrap();
-        configure(&mut env, home, home).unwrap();
+        let guard = configure(&mut env, home, &templates).unwrap();
         let first = Path::new(env.get("TOOL_HOME").unwrap());
         assert!(first.starts_with(home.canonicalize().unwrap()));
         assert_eq!(
@@ -118,16 +115,18 @@ mod tests {
         );
         fs::write(first.join("index/state"), "edited").unwrap();
         let mut next = BTreeMap::from([("OTHER_CACHE".into(), "configured".into())]);
-        configure(&mut next, home, home).unwrap();
+        let _second_guard = configure(&mut next, home, &templates).unwrap();
         let second = Path::new(next.get("TOOL_HOME").unwrap());
         assert_ne!(first, second);
+        assert!(Path::new(env.get("OTHER_CACHE").unwrap()).is_dir());
+        drop(guard);
+        assert!(!first.exists());
         assert_eq!(
             fs::read_to_string(second.join("index/state")).unwrap(),
             "clean"
         );
         assert_eq!(fs::read_to_string(seed).unwrap(), "clean");
         assert_eq!(next.get("OTHER_CACHE").unwrap(), "configured");
-        assert!(Path::new(env.get("OTHER_CACHE").unwrap()).is_dir());
     }
 
     #[test]
@@ -159,7 +158,7 @@ mod tests {
                 _ => fs::create_dir(source).unwrap(),
             }
             assert!(
-                configure(&mut BTreeMap::new(), base, base).is_err(),
+                configure(&mut BTreeMap::new(), base, &templates).is_err(),
                 "{key}"
             );
         }

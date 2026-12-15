@@ -79,7 +79,7 @@ pub struct SessionEnvSpec<'a> {
 
 /// Returns `true` for dynamic-linker or loader injection variables that must never enter
 /// confined session environments from `env.pass`, `providers.<p>.env`, or `secrets:`.
-pub fn is_loader_injection_var(key: &str) -> bool {
+pub(crate) fn is_loader_injection_var(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.starts_with("LD_")
         || upper.starts_with("DYLD_")

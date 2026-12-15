@@ -642,7 +642,7 @@ fn build_command_confinement_with_home(
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
     let pass_vars = collect_pass_vars(input.config);
 
-    let mut env = build_session_env(&SessionEnvSpec {
+    let env = build_session_env(&SessionEnvSpec {
         home: &host_home,
         tmpdir: input.session_dir,
         git_config_global: &gitconfig,
@@ -671,8 +671,6 @@ fn build_command_confinement_with_home(
         input.project_root,
         input.tree,
     );
-    #[cfg(unix)]
-    super::cache::configure(&mut env, input.session_dir, input.data_dir)?;
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
@@ -710,6 +708,7 @@ fn build_command_confinement_with_home(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
+        cache_templates: Some(input.data_dir.join("cache-templates")),
         marker_dir: Some(
             input
                 .data_dir
@@ -764,7 +763,7 @@ fn build_session_confinement_with_home(
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
     let pass_vars = collect_pass_vars(input.config);
 
-    let mut env = build_session_env(&SessionEnvSpec {
+    let env = build_session_env(&SessionEnvSpec {
         home: &host_home,
         tmpdir: input.session_dir,
         git_config_global: &gitconfig,
@@ -803,8 +802,6 @@ fn build_session_confinement_with_home(
         input.project_root,
         input.tree,
     );
-    #[cfg(unix)]
-    super::cache::configure(&mut env, input.session_dir, input.data_dir)?;
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());
@@ -906,6 +903,7 @@ fn build_session_confinement_with_home(
         loopback_ipc: input.declaration.loopback_ipc,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
+        cache_templates: Some(input.data_dir.join("cache-templates")),
         marker_dir: Some(
             input
                 .data_dir

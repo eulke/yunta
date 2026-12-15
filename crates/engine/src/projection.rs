@@ -280,6 +280,10 @@ pub fn project_run_view(
         }
     }
 
+    for summary in decision_summaries.values_mut() {
+        summary.open = state.open_decisions.contains_key(&summary.id);
+    }
+
     // Process exit and pending human input are independent. Several questions can share a session.
     for session in sessions_map.values_mut() {
         session.parked = state.parked_sessions.contains_key(&session.id);
@@ -447,6 +451,7 @@ pub fn project_decision_view<B: BlobStore>(
             }
             EventBody::RunFinished { .. } | EventBody::RunClosed => {
                 run_finished = true;
+                open = false;
             }
             EventBody::SessionOpened {
                 session,

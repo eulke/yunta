@@ -126,7 +126,7 @@ export function DecisionBar({
       >
         {resolveError ? (
           <div role="alert" className="mb-2">
-            <p>Your answer is recorded. Check the run before trying to resume.</p>
+            <p>This decision is closed. Check the recorded option and run status.</p>
             <ErrorBanner error={resolveError} />
           </div>
         ) : null}
@@ -134,8 +134,13 @@ export function DecisionBar({
           <div className="flex items-center gap-2 text-label text-tone-success-fg">
             <CheckCircle2 className="h-4 w-4" />
             <span>
-              Resolved with{" "}
-              <strong className="font-mono">{decision.resolved_option ?? "decision"}</strong>
+              {decision.resolved_option ? (
+                <>
+                  Resolved with <strong className="font-mono">{decision.resolved_option}</strong>
+                </>
+              ) : (
+                "Closed without a decision"
+              )}
             </span>
           </div>
           {decision.resolved_text ? (

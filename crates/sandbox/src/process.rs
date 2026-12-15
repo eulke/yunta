@@ -316,6 +316,7 @@ pub struct ConfinedChild {
     live_pid: Arc<AtomicU32>,
     live_mark: Arc<String>,
     swept: Arc<AtomicBool>,
+    _cache: Option<tempfile::TempDir>,
     cleanup_markers: Vec<PathBuf>,
 }
 
@@ -369,6 +370,7 @@ impl ConfinedChild {
             live_pid,
             live_mark,
             swept,
+            _cache: wrapped.cache,
             cleanup_markers: wrapped.cleanup_markers,
         })
     }

@@ -1074,6 +1074,21 @@ impl OpenTaskSession {
                     } else {
                         None
                     };
+                    // Preserve edits on their recorded base until the run integrates them.
+                    // A repair or shutdown can pause even after the task commit is created.
+                    if self.inv.keep_open_for_integration && commit_sha.is_some() {
+                        engine
+                            .workspace()
+                            .git()
+                            .run(&self.inv.tree, &["reset", "--mixed", &self.inv.base_commit])
+                            .map_err(|err| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("workspace"),
+                                    err.to_string(),
+                                )
+                            })?;
+                    }
                     let outputs = self
                         .tool_state
                         .lock()

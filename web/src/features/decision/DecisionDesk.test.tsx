@@ -495,7 +495,7 @@ describe("DecisionBar 2-step confirmation", () => {
         containerRef={barRef}
       />,
     );
-    expect(screen.getByText(/Your answer is recorded/)).toBeTruthy();
+    expect(screen.getByText(/This decision is closed/)).toBeTruthy();
     expect(screen.getByText(/Paused task tree is missing/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /sign approve/i })).toBeNull();
 

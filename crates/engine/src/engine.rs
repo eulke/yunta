@@ -5425,19 +5425,85 @@ impl Engine {
             text: text_digest,
             how: DecisionResolutionHow::Person,
         };
-        if let Some(expected_rev) = expected_revision {
-            let next_seq = Seq::new(expected_rev.saturating_add(1)).map_err(|_| {
-                ProtocolError::invalid("expected_revision", "expected_revision overflowed")
-            })?;
-            let ev = Event {
-                run: params.run_id.clone(),
-                seq: next_seq,
-                at: (self.clock)(),
-                actor: actor.clone(),
-                body: resolved_body,
-            };
-            match self.store.append(&ev) {
-                Ok(()) => self.emit_run_event(&params.run_id),
+        // The last answer unblocks scheduling. Make its grant or waiver visible
+        // in the same transaction so another driver cannot observe half a reply.
+        let mut batch = vec![(actor.clone(), resolved_body)];
+        match open_dec.kind {
+            DecisionKind::Scope => {
+                let sess = open_dec
+                    .parked_session
+                    .clone()
+                    .unwrap_or_else(SessionId::example);
+                batch.push((
+                    actor.clone(),
+                    EventBody::ScopeDecided {
+                        decision: Some(params.decision_id.clone()),
+                        session: sess,
+                        granted: params.option.as_str() == "approve",
+                        by: actor.id.clone(),
+                    },
+                ));
+            }
+            DecisionKind::Contest => {
+                let open_idx = events
+                    .iter()
+                    .rposition(|ev| {
+                        matches!(
+                            &ev.body,
+                            EventBody::DecisionOpened { decision, .. }
+                                if decision == &params.decision_id
+                        )
+                    })
+                    .unwrap_or(events.len());
+                let requests = events.get(..open_idx).unwrap_or_default();
+                let contested_crit = requests
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match &ev.body {
+                        EventBody::CriterionContested {
+                            node,
+                            criterion,
+                            decision: Some(id),
+                            ..
+                        } if node == &open_dec.node && id == &params.decision_id => {
+                            Some(criterion.clone())
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        // A request without an ID can only own its immediately following decision.
+                        match &requests.last()?.body {
+                            EventBody::CriterionContested {
+                                node,
+                                criterion,
+                                decision: None,
+                                ..
+                            } if node == &open_dec.node => Some(criterion.clone()),
+                            _ => None,
+                        }
+                    });
+                batch.push((
+                    actor.clone(),
+                    EventBody::ContestResolved {
+                        decision: params.decision_id.clone(),
+                        accepted_criterion: (params.option.as_str() == "approve")
+                            .then_some(contested_crit)
+                            .flatten(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+        if expected_revision.is_some() || batch.len() > 1 {
+            let expected_rev = state.last_seq;
+            match self.store.append_checked_batch(
+                &params.run_id,
+                expected_rev,
+                (self.clock)(),
+                batch,
+            ) {
+                Ok(Some(_)) => self.emit_run_event(&params.run_id),
+                Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
                     return Err(ProtocolError::conflict(
@@ -5454,7 +5520,7 @@ impl Engine {
                 Err(err) => return Err(store_err(err)),
             }
         } else {
-            self.append_next(&params.run_id, actor.clone(), resolved_body)?;
+            self.append_next_batch_raw(&params.run_id, batch)?;
         }
 
         match open_dec.kind {
@@ -5557,71 +5623,7 @@ impl Engine {
                     }
                 }
             }
-            DecisionKind::Scope => {
-                let sess = open_dec
-                    .parked_session
-                    .clone()
-                    .unwrap_or_else(SessionId::example);
-                self.append_next(
-                    &params.run_id,
-                    actor.clone(),
-                    EventBody::ScopeDecided {
-                        decision: Some(params.decision_id.clone()),
-                        session: sess,
-                        granted: params.option.as_str() == "approve",
-                        by: actor.id.clone(),
-                    },
-                )?;
-            }
-            DecisionKind::Contest => {
-                let open_idx = events
-                    .iter()
-                    .rposition(|ev| {
-                        matches!(
-                            &ev.body,
-                            EventBody::DecisionOpened { decision, .. }
-                                if decision == &params.decision_id
-                        )
-                    })
-                    .unwrap_or(events.len());
-                let requests = events.get(..open_idx).unwrap_or_default();
-                let contested_crit = requests
-                    .iter()
-                    .rev()
-                    .find_map(|ev| match &ev.body {
-                        EventBody::CriterionContested {
-                            node,
-                            criterion,
-                            decision: Some(id),
-                            ..
-                        } if node == &open_dec.node && id == &params.decision_id => {
-                            Some(criterion.clone())
-                        }
-                        _ => None,
-                    })
-                    .or_else(|| {
-                        // A request without an ID can only own its immediately following decision.
-                        match &requests.last()?.body {
-                            EventBody::CriterionContested {
-                                node,
-                                criterion,
-                                decision: None,
-                                ..
-                            } if node == &open_dec.node => Some(criterion.clone()),
-                            _ => None,
-                        }
-                    });
-                self.append_next(
-                    &params.run_id,
-                    actor.clone(),
-                    EventBody::ContestResolved {
-                        decision: params.decision_id.clone(),
-                        accepted_criterion: (params.option.as_str() == "approve")
-                            .then_some(contested_crit)
-                            .flatten(),
-                    },
-                )?;
-            }
+            DecisionKind::Scope | DecisionKind::Contest => {}
             DecisionKind::Reopen => {
                 if params.option.as_str() != "keep" {
                     if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {

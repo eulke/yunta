@@ -1,11 +1,9 @@
 //! Real execution loop modules driving `Engine::drive_run`.
 //!
-//! Splits private tool caches (`cache`), confinement/proxy setup (`confinement`), workspace/command/delivery judgment
+//! Splits confinement/proxy setup (`confinement`), workspace/command/delivery judgment
 //! (`judge`), prompt compilation & handover (`prompt`), closing judgment (`closing`),
 //! parallel task execution (`tasks`), and core agent sessions (`session`) into cohesive units.
 
-#[cfg(unix)]
-mod cache;
 pub mod closing;
 pub mod confinement;
 pub mod judge;
@@ -70,13 +68,40 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    let mut open = BTreeSet::new();
     for ev in events {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                ..
+            } => {
+                out.clear();
+                open.clear();
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: yunta_domain::document::DocumentKind::Spec,
+                ..
+            } => {
+                out.retain(|id: &String| !id.starts_with("spec:"));
+                open.clear();
+            }
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind: yunta_domain::event::DecisionKind::Contest,
+                ..
+            } => {
+                open.insert(decision);
+            }
+            _ => {}
+        }
         if let EventBody::ContestResolved {
             accepted_criterion: Some(crit),
-            ..
+            decision,
         } = &ev.body
         {
-            out.insert(crit.clone());
+            if open.remove(decision) || !(crit.starts_with("task:") || crit.starts_with("spec:")) {
+                out.insert(crit.clone());
+            }
         }
     }
     out
@@ -369,5 +394,52 @@ impl EngineRuntimeHandle {
             f(run_id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::document::DocumentKind;
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{NodePath, OutputName, Seq, Timestamp};
+
+    #[test]
+    fn replacement_tasks_cannot_inherit_waivers_or_late_replies_for_reused_ids() {
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor: Actor::engine(),
+            body,
+        };
+        let open = EventBody::DecisionOpened {
+            decision: DecisionId::example(),
+            decision_kind: DecisionKind::Contest,
+            node: NodePath::parse("implement").unwrap(),
+            menu: Vec::new(),
+            commit: None,
+            expires_at: None,
+            parked_session: None,
+            discarded_auto: None,
+        };
+        let replace = EventBody::DocumentAccepted {
+            node: NodePath::parse("plan").unwrap(),
+            visit: 2,
+            output: OutputName::example(),
+            doc_kind: DocumentKind::Tasks,
+            digest: Digest::example(),
+            session: None,
+        };
+        let reply = EventBody::ContestResolved {
+            decision: DecisionId::example(),
+            accepted_criterion: Some("task:edit:c1".into()),
+        };
+        let mut events = vec![event(1, open.clone()), event(2, reply.clone())];
+        assert!(collect_accepted_contested_criteria(&events).contains("task:edit:c1"));
+        events.push(event(3, replace.clone()));
+        assert!(collect_accepted_contested_criteria(&events).is_empty());
+        let late = [event(1, open), event(2, replace), event(3, reply)];
+        assert!(collect_accepted_contested_criteria(&late).is_empty());
     }
 }

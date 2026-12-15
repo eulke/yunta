@@ -392,6 +392,7 @@ mod tests {
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
