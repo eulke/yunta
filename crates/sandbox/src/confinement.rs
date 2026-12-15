@@ -293,6 +293,25 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
     }
 
     for p in &confinement.protected {
+        // Reject raw `..` components inside any protected path rooted under a writable tree
+        // before lexical normalization can collapse `symlink/../file`.
+        for (raw_root, canon_root) in &roots {
+            let raw_rel = p
+                .strip_prefix(raw_root)
+                .ok()
+                .or_else(|| p.strip_prefix(canon_root).ok());
+            if let Some(rel_raw) = raw_rel {
+                if rel_raw
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(SandboxError::ProtectedSymlinkEscape {
+                        path: p.clone(),
+                        detail: "protected path contains parent-dir traversal".to_string(),
+                    });
+                }
+            }
+        }
         let mut best: Option<(&Path, PathBuf)> = None;
         for (raw_root, canon_root) in &roots {
             if let Some(rel) = relative_path_within_root(raw_root, canon_root, p) {
@@ -367,18 +386,25 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
                                     link_target.as_path(),
                                 )
                             };
+                        // Allow leading `..` on relative links (ascending already-pinned ancestors
+                        // of `cur`) before descending normal components, but forbid any `..` after
+                        // a normal component (or anywhere in an absolute target) so an unpinned
+                        // intermediate directory like `dir_a` in `dir_a/../notes.md` cannot be
+                        // swapped for a symlink at runtime inside macOS Seatbelt.
+                        let mut seen_normal = link_target.is_absolute();
                         for hop_comp in hop_iter_path.components() {
                             match hop_comp {
                                 std::path::Component::CurDir => continue,
                                 std::path::Component::ParentDir => {
-                                    if hop_cur == canon_root
+                                    if seen_normal
+                                        || hop_cur == canon_root
                                         || !hop_cur.pop()
                                         || !hop_cur.starts_with(canon_root)
                                     {
                                         return Err(SandboxError::ProtectedSymlinkEscape {
                                             path: p.clone(),
                                             detail: format!(
-                                                "symlink hop `{}` escapes root `{}`",
+                                                "symlink hop `{}` escapes root `{}` or traverses `..` after a path component",
                                                 link_target.display(),
                                                 canon_root.display()
                                             ),
@@ -386,7 +412,10 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
                                     }
                                     continue;
                                 }
-                                std::path::Component::Normal(part) => hop_cur.push(part),
+                                std::path::Component::Normal(part) => {
+                                    seen_normal = true;
+                                    hop_cur.push(part);
+                                }
                                 _ => {
                                     return Err(SandboxError::ProtectedSymlinkEscape {
                                         path: p.clone(),
@@ -422,7 +451,9 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
                                 detail: format!("dangling or unreadable symlink: {err}"),
                             }
                         })?;
-                        if target != hop_cur || !target.starts_with(canon_root) {
+                        if !same_filesystem_entry(&target, &hop_cur)
+                            || !target.starts_with(canon_root)
+                        {
                             return Err(SandboxError::ProtectedSymlinkEscape {
                                 path: p.clone(),
                                 detail: format!(
@@ -441,6 +472,23 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
         }
     }
     Ok(())
+}
+
+/// Checks whether `a` and `b` denote the same filesystem entry (falling back to `(dev, ino)`
+/// equality on Unix so case-insensitive volumes like macOS APFS accept casing differences in
+/// direct single-hop in-tree symlinks while still rejecting any target mismatch).
+fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
 }
 
 /// Wraps `(program, args)` in the active operating-system sandbox for `confinement`.

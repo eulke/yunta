@@ -2164,4 +2164,110 @@ mod tests {
             wrapped.args
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_absent_protected_registry_hit_preserves_kind_syncs_disk_and_rejects_symlinks() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let tree = td.path().join("tree");
+        let session = td.path().join("session");
+        let marker_dir = td.path().join("bwrap-markers");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&session).expect("session");
+
+        let mk_conf = |protected: Vec<PathBuf>| Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
+            protected,
+            unreadable: Vec::new(),
+            readable: vec![tree.clone(), session.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: Some(session.clone()),
+            marker_dir: Some(marker_dir.clone()),
+        };
+
+        // Session 1 acquires absent `tree/shared` as a file placeholder (not yet materialized).
+        let w1 = wrap_with_bin(
+            &mk_conf(vec![tree.join("shared")]),
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("session 1 wrap");
+        let canon_shared = canonicalize_best_effort(&tree.join("shared"));
+        let ph1 = w1
+            .args
+            .windows(3)
+            .find(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_shared))
+            .map(|w| PathBuf::from(&w[1]))
+            .expect("session 1 ro-bind");
+        assert!(ph1.is_file(), "session 1 must allocate file placeholder");
+
+        // Session 2 concurrently requests `tree/shared/` while still NotFound on disk;
+        // registry hit must preserve session 1's committed file kind to avoid ENOTDIR/EISDIR.
+        let w2 = wrap_with_bin(
+            &mk_conf(vec![tree.join("shared/")]),
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("session 2 wrap");
+        let ph2 = w2
+            .args
+            .windows(3)
+            .find(|w| w[0] == "--ro-bind" && w[2] == path_str(&canon_shared))
+            .map(|w| PathBuf::from(&w[1]))
+            .expect("session 2 ro-bind");
+        assert!(
+            ph2.is_file(),
+            "concurrent registry hit while unmaterialized must keep committed file kind"
+        );
+
+        // If a symlink is planted at the tracked mountpoint, direct acquisition fails closed.
+        let decoys = td.path().join("decoy.txt");
+        std::fs::write(&decoys, "decoy").expect("decoy");
+        std::os::unix::fs::symlink(&decoys, &canon_shared).expect("plant symlink");
+        let sym_err = classify_and_acquire_protected_target(&canon_shared, false);
+        assert!(
+            matches!(sym_err, Err(SandboxError::ProtectedSymlinkEscape { .. })),
+            "symlink at tracked absent mountpoint must fail closed on registry hit"
+        );
+        std::fs::remove_file(&canon_shared).expect("remove symlink");
+
+        // Once disk materializes as a directory, registry hit syncs disk kind (`is_dir = true`).
+        std::fs::create_dir(&canon_shared).expect("materialize dir");
+        let synced = classify_and_acquire_protected_target(&canon_shared, false)
+            .expect("synced dir acquisition");
+        assert!(
+            matches!(
+                synced,
+                ProtectedTargetState::AbsentPlaceholder { is_dir: true }
+            ),
+            "registry hit must sync materialized disk directory kind"
+        );
+        release_marker(&canon_shared);
+
+        for m in &w2.cleanup_markers {
+            release_marker(m);
+        }
+        // Refcount > 0 after w2 releases (w1 still active), so directory still exists.
+        assert!(canon_shared.exists());
+        for m in &w1.cleanup_markers {
+            release_marker(m);
+        }
+        assert!(
+            !canon_shared.exists(),
+            "final release must remove empty materialized marker directory"
+        );
+    }
 }

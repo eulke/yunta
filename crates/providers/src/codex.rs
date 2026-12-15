@@ -1511,6 +1511,31 @@ mod tests {
                 "unknown-shell-flag",
                 json!(["/bin/bash", "--rcfile", "/tmp/x", "-c", "cargo test"]),
             ),
+            (
+                "ansi-c-bash32-u-nul-bypass",
+                json!("/bin/bash -c $'echo ok\\u0000;rm -rf /'"),
+            ),
+            (
+                "ansi-c-bash32-u-comment-bypass",
+                json!("/bin/bash -c $'echo ok \\u0023;rm -rf /'"),
+            ),
+            (
+                "ansi-c-bash32-u-quote-bypass",
+                json!("/bin/bash -c $'echo \\u0027;rm -rf /;echo \\u0027'"),
+            ),
+            (
+                "ansi-c-dash-hex-bypass",
+                json!("/bin/sh -c $'echo ok \\x23;rm -rf /'"),
+            ),
+            (
+                "ansi-c-dash-octal-c-wrapper",
+                json!("/bin/sh -c $'echo ok \\043;rm -rf /'"),
+            ),
+            (
+                "ansi-c-zsh-eval-after-nul",
+                json!("/bin/zsh -c \"eval \\$'true\\0;r\\\"\\\"m -rf /'\""),
+            ),
+            ("eval-quote-split-rm", json!("eval \"r\"\"m -rf /\"")),
         ] {
             for (label, broker) in [("allow+deny", &policy), ("deny-only", &deny_only_policy)] {
                 let (_, dec) = evaluate_codex_approval(
@@ -1653,6 +1678,24 @@ mod tests {
                 "default empty policy must allow legitimate shell wrapper `{id}`"
             );
         }
+        // Standalone `$'\0'` delimiter idioms also remain allowed under deny-only policies.
+        let (_, deny_only_nul) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "deny-only-read-nul",
+                "command": "find . -print0 | while IFS= read -r -d $'\\0' f; do echo \"$f\"; done",
+                "networkApprovalContext": null
+            }),
+            "deny-only-read-nul",
+            &deny_only_policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(
+            deny_only_nul,
+            PermissionDecision::Allow,
+            "deny-only policy must still allow benign read -d $'\\0' pipeline"
+        );
         // Legitimate string-form `bash -lc 'cargo test --quiet'` with benign `$0` still passes allowlist.
         let (_, str_ok) = evaluate_codex_approval(
             "item/commandExecution/requestApproval",

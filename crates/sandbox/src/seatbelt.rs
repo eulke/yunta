@@ -815,10 +815,38 @@ mod tests {
             .expect("transient exit");
         let transient_conf = Confinement {
             protected: vec![transient_exit],
-            ..conf
+            ..conf.clone()
         };
         assert!(matches!(
             wrap(&transient_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // Real unpinned intermediate directory with trailing `..` (`dir_a/../notes.md` and
+        // absolute `<canon_tree>/dir_a/../notes.md`) must also fail closed so the confined
+        // process cannot rename `dir_a` and replace it with a symlink at runtime.
+        let real_dir_dotdot = tree.join("real-dir-dotdot.md");
+        std::os::unix::fs::symlink(Path::new("dir_a/../notes.md"), &real_dir_dotdot)
+            .expect("real_dir_dotdot");
+        let real_dir_conf = Confinement {
+            protected: vec![real_dir_dotdot],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&real_dir_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        let canon_tree = std::fs::canonicalize(&tree).expect("canon tree");
+        let abs_dir_dotdot = tree.join("abs-dir-dotdot.md");
+        std::os::unix::fs::symlink(canon_tree.join("dir_a/../notes.md"), &abs_dir_dotdot)
+            .expect("abs_dir_dotdot");
+        let abs_dir_conf = Confinement {
+            protected: vec![abs_dir_dotdot],
+            ..conf
+        };
+        assert!(matches!(
+            wrap(&abs_dir_conf, Path::new("/bin/sh"), &[]),
             Err(SandboxError::ProtectedSymlinkEscape { .. })
         ));
     }
