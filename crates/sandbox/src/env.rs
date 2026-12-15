@@ -149,12 +149,25 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     );
     env.insert("PATH".to_string(), spec.path_var.to_string());
 
-    // Hermetic git config inside the box so git never tries to read `~/.gitconfig`.
+    // Hermetic git config inside the box so git never tries to read `~/.gitconfig` and
+    // repo-local `.git/config` `commit.gpgsign=true` / `tag.gpgsign=true` never breaks
+    // confined commits when gpg-agent is unreachable inside the sandbox.
+    env.retain(|k, _| {
+        !k.eq_ignore_ascii_case("git_config_count")
+            && !k.to_ascii_uppercase().starts_with("GIT_CONFIG_KEY_")
+            && !k.to_ascii_uppercase().starts_with("GIT_CONFIG_VALUE_")
+            && !k.eq_ignore_ascii_case("git_config_parameters")
+    });
     env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env.insert(
         "GIT_CONFIG_GLOBAL".to_string(),
         spec.git_config_global.to_string_lossy().into_owned(),
     );
+    env.insert("GIT_CONFIG_COUNT".to_string(), "2".to_string());
+    env.insert("GIT_CONFIG_KEY_0".to_string(), "commit.gpgsign".to_string());
+    env.insert("GIT_CONFIG_VALUE_0".to_string(), "false".to_string());
+    env.insert("GIT_CONFIG_KEY_1".to_string(), "tag.gpgsign".to_string());
+    env.insert("GIT_CONFIG_VALUE_1".to_string(), "false".to_string());
 
     // Proxy settings (never allows `NO_PROXY` bypasses in any casing).
     env.retain(|k, _| {
@@ -199,7 +212,7 @@ pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf
     std::fs::write(&excludes, "")?;
     std::fs::write(&attributes, "")?;
     let body = format!(
-        "[core]\n\texcludesFile = {}\n\tattributesFile = {}\n\thooksPath = {}\n",
+        "[core]\n\texcludesFile = {}\n\tattributesFile = {}\n\thooksPath = {}\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n",
         excludes.display(),
         attributes.display(),
         session_dir.join("empty-hooks").display()
@@ -760,6 +773,32 @@ mod tests {
             env.get("APP_TOKEN").map(String::as_str),
             Some("legit-secret")
         );
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("commit.gpgsign")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_1").map(String::as_str),
+            Some("tag.gpgsign")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_1").map(String::as_str),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn write_session_git_config_disables_commit_and_tag_gpgsign() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = write_session_git_config(tmp.path()).unwrap();
+        let text = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(text.contains("[commit]\n\tgpgsign = false\n"));
+        assert!(text.contains("[tag]\n\tgpgsign = false\n"));
     }
 
     #[test]

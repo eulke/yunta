@@ -15,7 +15,7 @@ use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest, PortBinding};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, KillContainerOptionsBuilder,
-    RemoveContainerOptionsBuilder,
+    ListContainersOptions, ListNetworksOptions, RemoveContainerOptionsBuilder,
 };
 use bollard::{Docker, API_DEFAULT_VERSION};
 use bytesize::ByteSize;
@@ -435,6 +435,7 @@ impl ComposeEnvManager {
                     stack_id,
                     run_id,
                     spec,
+                    &self.state_root,
                     &env_dir,
                     bind_host_tcp,
                 )
@@ -576,6 +577,133 @@ impl ComposeEnvManager {
                 self.provision_async(&run_id, &spec, &allowed).await
             }
         }
+    }
+
+    /// Tears down every currently tracked active environment stack (used on graceful daemon shutdown).
+    pub async fn release_all_async(&self) -> Vec<TeardownReport> {
+        let stack_ids: Vec<String> = self
+            .active
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut reports = Vec::new();
+        for stack_id in stack_ids {
+            if let Ok(rep) = self.release_async(&stack_id).await {
+                reports.push(rep);
+            }
+        }
+        reports
+    }
+
+    /// Reaps orphaned Docker/Podman containers and networks carrying label `com.yunta.stack`
+    /// that do not belong to any currently active or reserving stack (for example left behind
+    /// after a daemon crash or `SIGKILL`), scoped to this manager's `state_root` (or unlabeled
+    /// stacks lacking `com.yunta.state_root`) so separate concurrent daemons on the same container
+    /// host never interfere with each other. Returns the number of reaped containers and networks.
+    pub async fn reap_orphaned_stacks_async(&self) -> usize {
+        let ComposeBackend::Bollard { ref endpoint } = self.backend() else {
+            return 0;
+        };
+        let Ok(docker) = connect_bollard(endpoint.as_deref()) else {
+            return 0;
+        };
+        let my_root = canonical_state_root_label(&self.state_root);
+        let live_stacks = self.live_or_reserving_stack_ids();
+        let mut filters: HashMap<String, Vec<String>> = HashMap::new();
+        filters.insert("label".to_string(), vec!["com.yunta.stack".to_string()]);
+
+        let mut reaped = 0usize;
+        if let Ok(containers) = docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: Some(filters.clone()),
+                ..Default::default()
+            }))
+            .await
+        {
+            let candidates: Vec<(String, String)> = containers
+                .into_iter()
+                .filter_map(|c| {
+                    let labels = c.labels.as_ref()?;
+                    let stack_label = labels.get("com.yunta.stack")?;
+                    if let Some(owner_root) = labels.get("com.yunta.state_root") {
+                        if owner_root != &my_root {
+                            return None;
+                        }
+                    }
+                    if live_stacks.contains(stack_label) {
+                        return None;
+                    }
+                    Some((stack_label.clone(), c.id?))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                // Re-check live stacks right before killing in case provisioning started concurrently.
+                let fresh_live = self.live_or_reserving_stack_ids();
+                let orphan_cids: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|(stack_label, _)| !fresh_live.contains(stack_label))
+                    .map(|(_, cid)| cid)
+                    .collect();
+                if !orphan_cids.is_empty() {
+                    let removed = cleanup_bollard_resources(
+                        &docker,
+                        orphan_cids.iter().map(String::as_str),
+                        None,
+                    )
+                    .await;
+                    reaped = reaped.saturating_add(removed);
+                }
+            }
+        }
+
+        if let Ok(networks) = docker
+            .list_networks(Some(ListNetworksOptions {
+                filters: Some(filters),
+            }))
+            .await
+        {
+            let fresh_live = self.live_or_reserving_stack_ids();
+            for net in networks {
+                let Some(labels) = net.labels.as_ref() else {
+                    continue;
+                };
+                let Some(stack_label) = labels.get("com.yunta.stack") else {
+                    continue;
+                };
+                if let Some(owner_root) = labels.get("com.yunta.state_root") {
+                    if owner_root != &my_root {
+                        continue;
+                    }
+                }
+                if fresh_live.contains(stack_label) {
+                    continue;
+                }
+                let target = net.id.as_deref().or(net.name.as_deref());
+                if let Some(id_or_name) = target {
+                    if docker.remove_network(id_or_name).await.is_ok() {
+                        reaped = reaped.saturating_add(1);
+                    }
+                }
+            }
+        }
+        reaped
+    }
+
+    fn live_or_reserving_stack_ids(&self) -> std::collections::BTreeSet<String> {
+        // Hold BOTH locks simultaneously in the exact same order (`active` then `reserving`)
+        // used by `provision_reserved` so a stack transferring from `reserving` to `active`
+        // can never be missed between locks.
+        let mut ids = std::collections::BTreeSet::new();
+        let active_guard = self.active.lock();
+        let reserving_guard = self.reserving.lock();
+        if let Ok(active) = active_guard {
+            ids.extend(active.keys().cloned());
+        }
+        if let Ok(reserving) = reserving_guard {
+            ids.extend(reserving.keys().cloned());
+        }
+        ids
     }
 
     /// Tears down every active stack whose `max_total_ttl` has elapsed.
@@ -764,22 +892,74 @@ struct BollardProvisioned {
     forwarder_tasks: Vec<JoinHandle<()>>,
 }
 
+fn canonical_state_root_label(state_root: &Path) -> String {
+    let canon = canonicalize_existing_ancestor(state_root);
+    yunta_domain::id::Digest::of_bytes(canon.to_string_lossy().as_bytes())
+        .as_str()
+        .to_string()
+}
+
+/// Resolves symlinked ancestors (for example `/tmp` vs `/private/tmp` on macOS) even when
+/// `path` itself does not yet exist on disk.
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let abs = if normalized.is_absolute() {
+        normalized
+    } else if let Ok(cwd) = std::fs::canonicalize(".") {
+        cwd.join(normalized)
+    } else {
+        normalized
+    };
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    abs
+}
+
 async fn provision_bollard_stack(
     endpoint: Option<&str>,
     stack_id: &str,
     run_id: &str,
     spec: &EnvironmentSpec,
+    state_root: &Path,
     env_dir: &Path,
     bind_host_tcp: bool,
 ) -> Result<BollardProvisioned, ComposeError> {
     let docker = connect_bollard(endpoint)?;
     let safe_stack = sanitize_oci_name(stack_id);
     let net_name = format!("yunta-net-{safe_stack}");
+    let state_root_label = canonical_state_root_label(state_root);
 
     let mut net_labels = HashMap::new();
     net_labels.insert("com.yunta.run".to_string(), run_id.to_string());
     net_labels.insert("com.yunta.env".to_string(), spec.name.clone());
     net_labels.insert("com.yunta.stack".to_string(), stack_id.to_string());
+    net_labels.insert("com.yunta.state_root".to_string(), state_root_label.clone());
 
     docker
         .create_network(NetworkCreateRequest {
@@ -819,6 +999,7 @@ async fn provision_bollard_stack(
             labels.insert("com.yunta.env".to_string(), spec.name.clone());
             labels.insert("com.yunta.stack".to_string(), stack_id.to_string());
             labels.insert("com.yunta.service".to_string(), svc_name.clone());
+            labels.insert("com.yunta.state_root".to_string(), state_root_label.clone());
 
             let env_list: Vec<String> = svc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
             let nano_cpus = parse_nano_cpus(&svc.resources.cpu);
@@ -1118,7 +1299,7 @@ async fn cleanup_bollard_resources<'a>(
     docker: &Docker,
     container_ids: impl IntoIterator<Item = &'a str>,
     network_name: Option<&str>,
-) {
+) -> usize {
     let kill_opts = KillContainerOptionsBuilder::new().signal("SIGKILL").build();
     let rm_opts = RemoveContainerOptionsBuilder::new()
         .force(true)
@@ -1130,15 +1311,16 @@ async fn cleanup_bollard_resources<'a>(
         async move {
             // best-effort: immediately SIGKILL disposable test container to avoid 10s SIGTERM grace wait.
             let _ = docker.kill_container(cid, Some(kill_opts)).await;
-            // best-effort: force remove container and anonymous volumes on teardown.
-            let _ = docker.remove_container(cid, Some(rm_opts)).await;
+            usize::from(docker.remove_container(cid, Some(rm_opts)).await.is_ok())
         }
     });
-    futures_util::future::join_all(futs).await;
+    let mut removed: usize = futures_util::future::join_all(futs).await.into_iter().sum();
     if let Some(net) = network_name {
-        // best-effort: remove isolated bridge network once containers are detached.
-        let _ = docker.remove_network(net).await;
+        if docker.remove_network(net).await.is_ok() {
+            removed = removed.saturating_add(1);
+        }
     }
+    removed
 }
 
 fn short_stack_dir_name(stack_id: &str) -> String {
@@ -1510,5 +1692,229 @@ mod tests {
             "socket path `{}` must stay well under macOS 104-byte sun_path limit",
             sock.display()
         );
+    }
+
+    #[tokio::test]
+    async fn release_all_async_tears_down_every_active_stack_and_reaper_is_safe_on_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ComposeEnvManager::new(ComposeBackend::InMemory, tmp.path().to_path_buf(), 4);
+        let digest = "a".repeat(64);
+        let spec_for = |name: &str| {
+            let mut services = BTreeMap::new();
+            services.insert(
+                "db".to_string(),
+                yunta_domain::environment::EnvServiceSpec {
+                    image: format!("ghcr.io/org/db@sha256:{digest}"),
+                    port: 5432,
+                    env: BTreeMap::new(),
+                    readiness: None,
+                    resources: yunta_domain::environment::EnvServiceResources::default(),
+                },
+            );
+            EnvironmentSpec {
+                name: name.to_string(),
+                max_total_ttl_secs: yunta_domain::environment::DEFAULT_ENV_MAX_TTL_SECS,
+                reset_strategy: EnvResetStrategy::Recreate,
+                seed_command: None,
+                services,
+            }
+        };
+
+        let p1 = mgr
+            .provision_async("run-1", &spec_for("pg"), &["ghcr.io".to_string()])
+            .await
+            .unwrap();
+        let p2 = mgr
+            .provision_async("run-2", &spec_for("redis"), &["ghcr.io".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(mgr.active_count(), 2);
+        assert_eq!(mgr.reap_orphaned_stacks_async().await, 0);
+
+        let reports = mgr.release_all_async().await;
+        assert_eq!(reports.len(), 2);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!p1.compose_path.exists());
+        assert!(!p2.compose_path.exists());
+    }
+
+    #[tokio::test]
+    async fn bollard_orphan_reaper_isolates_state_root_protects_live_and_counts_actual_removals() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_root = tmp.path().join("envs-not-yet-created");
+        let my_root_label = canonical_state_root_label(&state_root);
+        std::fs::create_dir_all(&state_root).unwrap();
+        assert_eq!(my_root_label, canonical_state_root_label(&state_root));
+
+        let killed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let removed_cids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let removed_nets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let my_label_bg = my_root_label.clone();
+        let killed_bg = Arc::clone(&killed);
+        let removed_cids_bg = Arc::clone(&removed_cids);
+        let removed_nets_bg = Arc::clone(&removed_nets);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let my_lbl = my_label_bg.clone();
+                let killed = Arc::clone(&killed_bg);
+                let removed_cids = Arc::clone(&removed_cids_bg);
+                let removed_nets = Arc::clone(&removed_nets_bg);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                    }
+
+                    let route = path.split('?').next().unwrap_or(path);
+                    let (status, body) = if method == "GET" && route.ends_with("/containers/json") {
+                        (
+                            "200 OK",
+                            serde_json::json!([
+                                {
+                                    "Id": "cid-orphan-mine",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-dead__pg",
+                                        "com.yunta.state_root": my_lbl
+                                    }
+                                },
+                                {
+                                    "Id": "cid-orphan-fail",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-dead__pg",
+                                        "com.yunta.state_root": my_lbl
+                                    }
+                                },
+                                {
+                                    "Id": "cid-live-mine",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-live__pg",
+                                        "com.yunta.state_root": my_lbl
+                                    }
+                                },
+                                {
+                                    "Id": "cid-other-daemon",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-other__pg",
+                                        "com.yunta.state_root": "sha256:otherdaemon"
+                                    }
+                                }
+                            ])
+                            .to_string(),
+                        )
+                    } else if method == "POST" && route.ends_with("/kill") {
+                        let segs: Vec<&str> = route.split('/').collect();
+                        if let Some(cid) = segs.get(segs.len().saturating_sub(2)) {
+                            killed.lock().unwrap().push((*cid).to_string());
+                        }
+                        ("204 No Content", String::new())
+                    } else if method == "DELETE" && route.contains("/containers/") {
+                        if let Some(cid) = route.rsplit('/').next() {
+                            removed_cids.lock().unwrap().push(cid.to_string());
+                            if cid == "cid-orphan-fail" {
+                                (
+                                    "500 Internal Server Error",
+                                    "{\"message\":\"busy\"}".to_string(),
+                                )
+                            } else {
+                                ("204 No Content", String::new())
+                            }
+                        } else {
+                            ("204 No Content", String::new())
+                        }
+                    } else if method == "GET" && route.ends_with("/networks") {
+                        (
+                            "200 OK",
+                            serde_json::json!([
+                                {
+                                    "Id": "net-orphan-mine",
+                                    "Name": "yunta-net-dead",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-dead__pg",
+                                        "com.yunta.state_root": my_lbl
+                                    }
+                                },
+                                {
+                                    "Id": "net-live-mine",
+                                    "Name": "yunta-net-live",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-live__pg",
+                                        "com.yunta.state_root": my_lbl
+                                    }
+                                },
+                                {
+                                    "Id": "net-other-daemon",
+                                    "Name": "yunta-net-other",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-other__pg",
+                                        "com.yunta.state_root": "sha256:otherdaemon"
+                                    }
+                                }
+                            ])
+                            .to_string(),
+                        )
+                    } else if method == "DELETE" && route.contains("/networks/") {
+                        if let Some(nid) = route.rsplit('/').next() {
+                            removed_nets.lock().unwrap().push(nid.to_string());
+                        }
+                        ("204 No Content", String::new())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = w.write_all(resp.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let mgr = ComposeEnvManager::new(
+            ComposeBackend::Bollard {
+                endpoint: Some(format!("http://{addr}")),
+            },
+            state_root.clone(),
+            2,
+        );
+        mgr.reserving
+            .lock()
+            .unwrap()
+            .insert("env__run-live__pg".to_string(), ());
+
+        let reaped = mgr.reap_orphaned_stacks_async().await;
+        srv.abort();
+
+        assert_eq!(
+            reaped, 2,
+            "must count only succeeded removals (1 ok container + 1 ok network; failed 500 container excluded)"
+        );
+        let mut got_killed = killed.lock().unwrap().clone();
+        got_killed.sort();
+        assert_eq!(got_killed, vec!["cid-orphan-fail", "cid-orphan-mine"]);
+        let mut got_removed = removed_cids.lock().unwrap().clone();
+        got_removed.sort();
+        assert_eq!(got_removed, vec!["cid-orphan-fail", "cid-orphan-mine"]);
+        assert_eq!(*removed_nets.lock().unwrap(), vec!["net-orphan-mine"]);
     }
 }

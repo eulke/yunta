@@ -382,6 +382,75 @@ pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config 
     )
 }
 
+fn load_explicit_project_base_for(project_root: &Path, person_root: &Path) -> Option<String> {
+    let mut specs = vec![
+        (
+            PathBuf::from("/etc/yunta/config.yaml"),
+            ConfigScope::Machine,
+        ),
+        (person_root.join("config.yaml"), ConfigScope::Person),
+    ];
+    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root) {
+        specs.push((
+            project_root.join(".yunta/config.yaml"),
+            ConfigScope::Project,
+        ));
+    }
+    let mut explicit = None;
+    for (path, scope) in specs {
+        let raw = if scope == ConfigScope::Project {
+            read_project_config_layer_raw(project_root)
+        } else {
+            read_config_layer_raw(&path)
+        };
+        let (_, parsed) = parse_config_layer_raw(&raw, path, scope);
+        if let Some(layer) = parsed {
+            if layer.explicit_project_base {
+                let trimmed = layer.config.project_base.trim();
+                if !trimmed.is_empty() {
+                    explicit = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    explicit
+}
+
+fn resolve_default_base_branch_blocking(
+    explicit_node_base: Option<&str>,
+    project_root: &Path,
+    person_root: &Path,
+    forge: &Arc<dyn ForgePort>,
+    workspace: &WorkspaceManager,
+) -> String {
+    if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
+        return node_base.to_string();
+    }
+    if let Some(cfg_base) = load_explicit_project_base_for(project_root, person_root) {
+        return cfg_base;
+    }
+    if let Some(forge_default) = forge
+        .default_branch()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return forge_default;
+    }
+    let cfg = load_effective_config(project_root, person_root);
+    if let Some(remote_head) = workspace
+        .git()
+        .default_remote_branch(project_root, &cfg.forge.remote)
+    {
+        return remote_head;
+    }
+    if cfg.project_base.trim().is_empty() {
+        "main".to_string()
+    } else {
+        cfg.project_base
+    }
+}
+
 /// Returns `true` when `project_root/.yunta` resolves to the same directory as `person_root`
 /// (for example when `project_root` is `$HOME`), preventing the personal configuration file from
 /// being re-parsed as a project layer or overwritten by project-scope writes.
@@ -685,10 +754,12 @@ pub struct Engine {
     cached_resolved_secrets: Arc<Mutex<VecDeque<String>>>,
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
+    run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
     worker_control_signals:
         Arc<Mutex<BTreeMap<RunId, Vec<yunta_domain::cluster::WorkerControlSignal>>>>,
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Engine {
@@ -811,9 +882,11 @@ impl Engine {
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
+            run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
             external_sandbox,
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -898,9 +971,11 @@ impl Engine {
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             run_prs: Arc::clone(&self.run_prs),
+            run_pushed_shas: Arc::clone(&self.run_pushed_shas),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
             external_sandbox: self.external_sandbox,
             remote_mode: Arc::clone(&self.remote_mode),
+            shutting_down: Arc::clone(&self.shutting_down),
         })
     }
 
@@ -1165,6 +1240,7 @@ impl Engine {
             run_environments: Arc::clone(&self.run_environments),
             rag: Arc::clone(&self.rag),
             external_sandbox: self.external_sandbox,
+            shutting_down: Arc::clone(&self.shutting_down),
         }
     }
 
@@ -1247,8 +1323,8 @@ impl Engine {
         }
     }
 
-    /// Returns a cloned handle to the configured forge port for `spawn_blocking` calls.
-    pub(crate) fn forge_arc(&self) -> Arc<dyn ForgePort> {
+    /// Returns a cloned handle to the configured [`ForgePort`] for `spawn_blocking` calls.
+    pub fn forge_arc(&self) -> Arc<dyn ForgePort> {
         Arc::clone(&self.forge)
     }
 
@@ -1366,18 +1442,179 @@ impl Engine {
         }
     }
 
-    /// Appends `body` as the next sequential event on `run_id` (callable from `exec_loop`).
+    fn pushed_refs_sidecar_path(&self, run_id: &RunId) -> PathBuf {
+        self.data_dir
+            .join("runs")
+            .join(run_id.as_str())
+            .join("pushed-refs.json")
+    }
+
+    /// Returns the commit SHA Yunta last pushed for `(run_id, branch)`, checking in-memory
+    /// cache, the durable `<data_dir>/runs/<run_id>/pushed-refs.json` sidecar (written right
+    /// after git push succeeds before any forge call), and finally the event log only when
+    /// `branch` still matches the run's bound branch (never returning a SHA from an older
+    /// branch after `BranchRebound`).
+    pub fn last_pushed_sha_for_run(&self, run_id: &RunId, branch: &str) -> Option<String> {
+        if let Some(sha) = self
+            .run_pushed_shas
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(run_id.clone(), branch.to_string())).cloned())
+        {
+            return Some(sha);
+        }
+        let sidecar_path = self.pushed_refs_sidecar_path(run_id);
+        if let Ok(raw) = std::fs::read_to_string(&sidecar_path) {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                if let Some(sha) = map.get(branch).filter(|s| !s.trim().is_empty()).cloned() {
+                    if let Ok(mut m) = self.run_pushed_shas.lock() {
+                        m.insert((run_id.clone(), branch.to_string()), sha.clone());
+                    }
+                    return Some(sha);
+                }
+            }
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        let bound_branch = events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::BranchRebound { new_branch, .. } => Some(new_branch.as_str()),
+            EventBody::BranchBound { branch_name, .. } => Some(branch_name.as_str()),
+            _ => None,
+        });
+        if bound_branch != Some(branch) {
+            return None;
+        }
+        let pr_idx = events
+            .iter()
+            .rposition(|ev| matches!(ev.body, EventBody::PullRequestOpened { .. }))?;
+        if events.get(pr_idx + 1..).is_some_and(|tail| {
+            tail.iter()
+                .any(|ev| matches!(ev.body, EventBody::BranchRebound { .. }))
+        }) {
+            return None;
+        }
+        let sha = events
+            .get(..pr_idx)?
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.body {
+                EventBody::DeliveryJudged { commit, .. } if !commit.trim().is_empty() => {
+                    Some(commit.clone())
+                }
+                EventBody::CommitRecorded { sha, .. } if !sha.trim().is_empty() => {
+                    Some(sha.clone())
+                }
+                _ => None,
+            })?;
+        if let Ok(mut m) = self.run_pushed_shas.lock() {
+            m.insert((run_id.clone(), branch.to_string()), sha.clone());
+        }
+        Some(sha)
+    }
+
+    /// Durably records the commit SHA Yunta just pushed for `(run_id, branch)` in memory and
+    /// atomically in `<data_dir>/runs/<run_id>/pushed-refs.json` so daemon restarts or forge
+    /// failures between git push and `PullRequestOpened` never lose the lease expectation.
+    pub fn record_run_pushed_sha(&self, run_id: &RunId, branch: &str, sha: &str) {
+        if let Ok(mut m) = self.run_pushed_shas.lock() {
+            m.insert((run_id.clone(), branch.to_string()), sha.to_string());
+        }
+        let sidecar_path = self.pushed_refs_sidecar_path(run_id);
+        let Some(parent) = sidecar_path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let mut map: BTreeMap<String, String> = std::fs::read_to_string(&sidecar_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        map.insert(branch.to_string(), sha.to_string());
+        let Ok(encoded) = serde_json::to_vec(&map) else {
+            return;
+        };
+        if let Ok(mut tmp) = tempfile::Builder::new()
+            .prefix(".pushed-refs-")
+            .tempfile_in(parent)
+        {
+            use std::io::Write;
+            if tmp.write_all(&encoded).is_ok() {
+                // best-effort: atomically persist pushed-refs sidecar for restart lease recovery.
+                let _ = tmp.persist(&sidecar_path);
+            }
+        }
+    }
+
+    /// Returns `true` if `sha` is an exact commit authored by this run (`CommitRecorded` or
+    /// `DeliveryJudged`, strictly excluding `RunCreated.base_sha`), used to recover safely
+    /// from a crash right between git push and sidecar persistence without ever overwriting
+    /// reviewer or forge-synced commits.
+    #[must_use]
+    pub fn is_commit_authored_by_run(&self, run_id: &RunId, sha: &str) -> bool {
+        let trimmed = sha.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(events) = self.events_for_run(run_id) else {
+            return false;
+        };
+        let base_sha = events.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { base_sha, .. } => Some(base_sha.trim()),
+            _ => None,
+        });
+        if base_sha == Some(trimmed) {
+            return false;
+        }
+        events.iter().any(|ev| match &ev.body {
+            EventBody::CommitRecorded { sha: s, .. } => s.trim() == trimmed,
+            EventBody::DeliveryJudged { commit, .. } => commit.trim() == trimmed,
+            _ => false,
+        })
+    }
+
+    /// Returns `true` once graceful daemon shutdown has begun on this engine.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Appends `body` as the next sequential event on `run_id` from automated execution loops
+    /// (`exec_loop` / `drive_run`), refusing writes once graceful daemon shutdown has begun.
     pub(crate) fn append_next_event(
         &self,
         run_id: &RunId,
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
+        if self.is_shutting_down() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("daemon_shutting_down"),
+                "daemon is shutting down",
+            ));
+        }
         self.append_next(run_id, actor, body).map(|_| ())
     }
 
-    /// Appends `items` sequentially inside one atomic SQLite transaction on `run_id`.
+    /// Appends `items` sequentially inside one atomic SQLite transaction on `run_id` from
+    /// automated execution loops, refusing writes once graceful daemon shutdown has begun.
     pub(crate) fn append_next_events(
+        &self,
+        run_id: &RunId,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        if self.is_shutting_down() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("daemon_shutting_down"),
+                "daemon is shutting down",
+            ));
+        }
+        self.append_next_batch_raw(run_id, items)
+    }
+
+    fn append_next_batch_raw(
         &self,
         run_id: &RunId,
         items: Vec<(Actor, EventBody)>,
@@ -1412,6 +1649,149 @@ impl Engine {
     pub fn flush_storage(&self) {
         // best-effort: checkpoint SQLite WAL on graceful daemon shutdown.
         let _ = self.store.checkpoint_wal();
+    }
+
+    /// Resolves the target base branch for pull requests: explicit node override -> explicitly
+    /// configured `project.base` -> forge `default_branch()` -> git remote `HEAD` -> `"main"`.
+    pub fn resolve_default_base_branch(&self, explicit_node_base: Option<&str>) -> String {
+        resolve_default_base_branch_blocking(
+            explicit_node_base,
+            &self.project_root,
+            &self.person_root,
+            &self.forge,
+            &self.workspace,
+        )
+    }
+
+    /// Async wrapper over [`Self::resolve_default_base_branch`] running config, forge, and git
+    /// lookups on Tokio's blocking pool so async RPC and execution handlers never stall worker
+    /// threads.
+    pub async fn resolve_default_base_branch_async(
+        &self,
+        explicit_node_base: Option<&str>,
+    ) -> String {
+        if let Some(node_base) = explicit_node_base.map(str::trim).filter(|s| !s.is_empty()) {
+            return node_base.to_string();
+        }
+        let project_root = self.project_root.clone();
+        let person_root = self.person_root.clone();
+        let forge = Arc::clone(&self.forge);
+        let workspace = self.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_default_base_branch_blocking(
+                None,
+                &project_root,
+                &person_root,
+                &forge,
+                &workspace,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| "main".to_string())
+    }
+
+    /// Builds host-filtered remote Git credentials from trusted Machine/Person config
+    /// (`forge.token`) or daemon `GITHUB_TOKEN`/`GH_TOKEN`, plus ambient
+    /// `SSH_AUTH_SOCK`/`GIT_SSH_COMMAND`.
+    ///
+    /// Never reads `forge.kind`, `forge.token`, or trusted token hosts from untrusted
+    /// Project `.yunta/config.yaml` or `.git/config`.
+    pub fn remote_git_auth(&self) -> yunta_workspace::git::RemoteGitAuth {
+        let trusted_cfg = load_trusted_machine_person_config(
+            Path::new("/etc/yunta/config.yaml"),
+            &self.person_root,
+        );
+
+        let token = trusted_cfg
+            .forge
+            .token
+            .as_ref()
+            .and_then(|src| yunta_sandbox::env::resolve_secret_source(src).ok())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GITHUB_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("GH_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+
+        let mut hosts = Vec::new();
+        if trusted_cfg.forge.kind.eq_ignore_ascii_case("github") {
+            hosts.push("github.com".to_string());
+            if let Ok(api_url) = std::env::var("YUNTA_GITHUB_API_URL") {
+                if let Ok(parsed) = url::Url::parse(api_url.trim()) {
+                    if let Some(host) = parsed.host_str() {
+                        hosts.push(host.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        if let Some(ref trusted_repo) = trusted_cfg.forge.repo {
+            if let Ok(parsed) = url::Url::parse(trusted_repo.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    hosts.push(host.to_ascii_lowercase());
+                }
+            }
+        }
+        let (https_token, token_hosts) = match token {
+            Some(tok) if !hosts.is_empty() => (Some(tok), hosts),
+            _ => (None, Vec::new()),
+        };
+        yunta_workspace::git::RemoteGitAuth::from_ambient(https_token, token_hosts)
+    }
+
+    /// Gracefully marks the engine as shutting down (freezing in-flight run loops so no
+    /// spurious failure events or verdicts are appended during restart), concurrently
+    /// interrupts and closes all live provider sessions, tears down active Compose and
+    /// Kubernetes environments, stops the background forge worker, and checkpoints WAL.
+    pub async fn shutdown_async(&self) {
+        /// Per-session interrupt timeout in seconds before proceeding to force-close.
+        const SESSION_INTERRUPT_TIMEOUT_SECS: u64 = 2;
+        /// Per-session close timeout in seconds during graceful daemon shutdown.
+        const SESSION_CLOSE_TIMEOUT_SECS: u64 = 3;
+
+        // Flip shutting_down FIRST so any running exec-loop or session task observing the
+        // interrupt/teardown exits quietly without writing NodeFailed or RunStopped events.
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let handles: Vec<LiveSessionHandle> = {
+            if let Ok(mut map) = self.live_sessions.lock() {
+                let keys: Vec<SessionId> = map.keys().cloned().collect();
+                keys.into_iter()
+                    .filter_map(|sid| map.remove(&sid))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        futures_util::future::join_all(handles.into_iter().map(|handle| async move {
+            // best-effort: give the active turn a brief interrupt window before closing the session.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(SESSION_INTERRUPT_TIMEOUT_SECS),
+                handle.control.interrupt(),
+            )
+            .await;
+            // best-effort: close the provider process under a dedicated timeout so a stuck interrupt cannot skip close.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(SESSION_CLOSE_TIMEOUT_SECS),
+                handle.control.close(),
+            )
+            .await;
+        }))
+        .await;
+        // best-effort: tear down active Compose environments provisioned by this engine.
+        let _ = self.compose_envs.release_all_async().await;
+        // best-effort: tear down active Kubernetes environments provisioned by this engine.
+        let _ = self.k8s_envs.release_all_async().await;
+        let forge = Arc::clone(&self.forge);
+        // best-effort: join the background forge HTTP worker thread off the Tokio runtime.
+        let _ = tokio::task::spawn_blocking(move || forge.shutdown_blocking()).await;
+        self.flush_storage();
     }
 
     /// Returns the project root path.
@@ -1581,8 +1961,8 @@ impl Engine {
             &res.result_digest,
         );
         let item_count = u32::try_from(res.chunks.len()).unwrap_or(u32::MAX);
-        // best-effort: append KnowledgeConsulted when the run is open and accepting events.
-        let _ = self.append_next(
+        // best-effort: append KnowledgeConsulted when the run is open and not shutting down.
+        let _ = self.append_next_event(
             &ctx.run_id,
             Actor::engine(),
             EventBody::KnowledgeConsulted {
@@ -2145,7 +2525,9 @@ impl Engine {
         params: &KnowledgeSyncParams,
     ) -> Result<KnowledgeSyncResult, ProtocolError> {
         self.knowledge
-            .sync(self.workspace.git(), params.source_id.as_deref())
+            .sync_with_auth(self.workspace.git(), params.source_id.as_deref(), || {
+                self.remote_git_auth()
+            })
     }
 
     /// Resolves and compiles federated knowledge sources under RBAC and byte-budget rules.
@@ -2153,7 +2535,10 @@ impl Engine {
         &self,
         params: &KnowledgeResolveParams,
     ) -> Result<KnowledgeResolveResult, ProtocolError> {
-        self.knowledge.resolve(params, Some(self.workspace.git()))
+        self.knowledge
+            .resolve_with_auth(params, Some(self.workspace.git()), || {
+                self.remote_git_auth()
+            })
     }
 
     /// Searches mounted federated knowledge sources with RBAC enforcement.
@@ -2161,7 +2546,10 @@ impl Engine {
         &self,
         params: &KnowledgeSearchParams,
     ) -> Result<KnowledgeSearchResult, ProtocolError> {
-        self.knowledge.search(params, Some(self.workspace.git()))
+        self.knowledge
+            .search_with_auth(params, Some(self.workspace.git()), || {
+                self.remote_git_auth()
+            })
     }
 
     /// Reads an RBAC-authorized knowledge document slice with 1-based line ranges.
@@ -2169,7 +2557,10 @@ impl Engine {
         &self,
         params: &KnowledgeGetParams,
     ) -> Result<KnowledgeGetResult, ProtocolError> {
-        self.knowledge.get(params, Some(self.workspace.git()))
+        self.knowledge
+            .get_with_auth(params, Some(self.workspace.git()), || {
+                self.remote_git_auth()
+            })
     }
 
     /// Registers an immutable `(provider, external_account_id) -> oidc_subject` mapping.
@@ -3963,10 +4354,13 @@ impl Engine {
             ProtocolError::invalid("workflow_check", msg)
         })?;
 
-        let base_raw = self
-            .workspace
-            .resolve_base(req.base.as_deref())
-            .unwrap_or_else(|_| "0000000000000000000000000000000000000000".to_string());
+        let base_raw = match self.workspace.resolve_base(req.base.as_deref()) {
+            Ok(sha) => sha,
+            Err(err @ yunta_workspace::git::WorkspaceError::UnbornRepository(_)) => {
+                return Err(ws_err(err));
+            }
+            Err(_) => "0000000000000000000000000000000000000000".to_string(),
+        };
 
         let run_id = self.next_run_id();
         let effective_base = if req.with_changes && self.project_root.join(".git").exists() {
@@ -4100,6 +4494,19 @@ impl Engine {
     /// Drives a run forward through deterministic scheduler steps until it finishes,
     /// stops, or waits for a decision.
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
+        match Box::pin(self.drive_run_inner(run_id, actor)).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if self.is_shutting_down()
+                    || err.rule.as_deref() == Some("daemon_shutting_down") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
         let Some(checked) = self.checked_workflow_for_run(run_id) else {
             return Ok(());
         };
@@ -4109,6 +4516,9 @@ impl Engine {
 
         let mut finished = false;
         for _ in 0..256 {
+            if self.is_shutting_down() {
+                return Ok(());
+            }
             let state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
                 break;
@@ -4121,6 +4531,9 @@ impl Engine {
 
             let mut waited = false;
             for step in steps {
+                if self.is_shutting_down() {
+                    return Ok(());
+                }
                 match step {
                     Step::LeaseTree { node, writable, .. } => {
                         crate::exec_loop::judge::execute_lease_tree(
@@ -4183,7 +4596,7 @@ impl Engine {
                     Step::ResolveExpiredDecision {
                         decision, option, ..
                     } => {
-                        self.append_next(
+                        self.append_next_event(
                             run_id,
                             Actor::engine(),
                             EventBody::DecisionResolved {
@@ -4205,7 +4618,7 @@ impl Engine {
                         let dec_id = self.next_decision_id();
                         let np =
                             NodePath::parse(gate.as_str()).unwrap_or_else(|_| NodePath::example());
-                        self.append_next(
+                        self.append_next_event(
                             run_id,
                             Actor::engine(),
                             EventBody::DecisionOpened {
@@ -4220,7 +4633,7 @@ impl Engine {
                             },
                         )?;
                         if auto_by_fit {
-                            self.append_next(
+                            self.append_next_event(
                                 run_id,
                                 Actor::engine(),
                                 EventBody::DecisionResolved {
@@ -4241,7 +4654,7 @@ impl Engine {
                         rule,
                         ..
                     } => {
-                        self.append_next(
+                        self.append_next_event(
                             run_id,
                             Actor::engine(),
                             EventBody::NodeRouted {
@@ -4265,7 +4678,7 @@ impl Engine {
                             } else {
                                 DecisionKind::Failure
                             };
-                        self.append_next(
+                        self.append_next_event(
                             run_id,
                             Actor::engine(),
                             EventBody::DecisionOpened {
@@ -4337,6 +4750,9 @@ impl Engine {
                         .await?;
                     }
                     Step::CheckpointToBlob { .. } => {}
+                }
+                if self.is_shutting_down() {
+                    return Ok(());
                 }
             }
             if waited {
@@ -7287,11 +7703,17 @@ impl Engine {
                 // Attempt to fetch the synced PR commit from the configured forge remote if present.
                 let remote = &cfg.forge.remote;
                 if git
-                    .run(&self.project_root, &["remote", "get-url", remote])
+                    .run(&self.project_root, &["remote", "get-url", "--", remote])
                     .is_ok()
                 {
+                    let remote_auth = self.remote_git_auth();
                     // best-effort: fetch updated PR branch commit from remote before re-resolving SHA.
-                    let _ = git.run(&self.project_root, &["fetch", remote, &item.branch_name]);
+                    let _ = git.fetch_with_auth(
+                        &self.project_root,
+                        remote,
+                        &item.branch_name,
+                        &remote_auth,
+                    );
                     git.rev_parse(&self.project_root, synced_sha)
                         .map_err(|e| e.to_string())
                 } else {
@@ -9347,7 +9769,7 @@ impl Engine {
         actor: Actor,
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
-        let mut appended = self.append_next_events(run_id, vec![(actor, body)])?;
+        let mut appended = self.append_next_batch_raw(run_id, vec![(actor, body)])?;
         appended.pop().ok_or_else(|| {
             ProtocolError::new(
                 ErrorCode::Internal,
@@ -10127,7 +10549,12 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
 }
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+    match err {
+        err @ yunta_workspace::git::WorkspaceError::UnbornRepository(_) => {
+            ProtocolError::invalid("unborn_repository", err.to_string())
+        }
+        other => ProtocolError::new(ErrorCode::Internal, Some("workspace"), other.to_string()),
+    }
 }
 
 /// Closed allowlist of execution-progress events a remote worker may append under its lease.

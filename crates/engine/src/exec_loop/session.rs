@@ -599,6 +599,10 @@ impl OpenTaskSession {
         let mut local_attempts = 0u32;
 
         loop {
+            // Stop immediately during graceful daemon shutdown without writing failure or stop events.
+            if engine.is_shutting_down() {
+                return Ok((None, Some(VisitOutcome::Parked)));
+            }
             // Stop immediately if the run was externally stopped, finished, or closed.
             if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
                 if latest.status == yunta_domain::event::RunStatus::Stopped
@@ -672,6 +676,9 @@ impl OpenTaskSession {
                 })
                 .await
             {
+                if engine.is_shutting_down() {
+                    return Ok((None, Some(VisitOutcome::Parked)));
+                }
                 return Ok((
                     None,
                     Some(VisitOutcome::Failed(Failure::Session {
@@ -810,6 +817,13 @@ impl OpenTaskSession {
                         break;
                     }
                 }
+            }
+
+            // Re-check graceful daemon shutdown right after the turn stream ends so an
+            // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
+            // `NodeFailed`, `SessionLost`, or loops into a steering turn.
+            if engine.is_shutting_down() {
+                return Ok((None, Some(VisitOutcome::Parked)));
             }
 
             // Re-check run status right after the turn stream ends so an external
@@ -1202,7 +1216,7 @@ pub(crate) async fn run_confined_session(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| "default".to_string());
-    let kb_res = engine.knowledge().materialize_for_run(
+    let kb_res = engine.knowledge().materialize_for_run_with_auth(
         &knowledge_ro_dir,
         &KnowledgeResolveParams {
             project_id: Some(project_id.clone()),
@@ -1211,6 +1225,7 @@ pub(crate) async fn run_confined_session(
             budget_bytes: None,
         },
         Some(engine.workspace().git()),
+        || engine.remote_git_auth(),
     );
     let materialized_knowledge = kb_res.ok();
     let has_on_demand_knowledge = engine
@@ -2040,6 +2055,9 @@ pub(crate) async fn run_confined_session(
                         p.close().await;
                     }
                     drop(tool_server);
+                    if engine.is_shutting_down() {
+                        return Ok(VisitOutcome::Parked);
+                    }
                     return Ok(VisitOutcome::Failed(Failure::Session {
                         cause: DomainSessionFailureCause::RefusedFinal {
                             detail: format!("failed to open `{}` session: {err}", runner.name),
@@ -2070,7 +2088,7 @@ pub(crate) async fn run_confined_session(
                 .clone()
                 .or_else(|| runner.model.clone())
                 .unwrap_or_else(|| "auto".to_string());
-            engine.append_next_event(
+            if let Err(err) = engine.append_next_event(
                 &inv.run_id,
                 Actor::engine(),
                 EventBody::SessionOpened {
@@ -2083,11 +2101,23 @@ pub(crate) async fn run_confined_session(
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
                 },
-            )?;
+            ) {
+                // best-effort: close newly opened provider session before unwinding.
+                let _ = session.control.close().await;
+                if let Some(p) = proxy {
+                    p.close().await;
+                }
+                drop(tool_server);
+                if engine.is_shutting_down() || err.rule.as_deref() == Some("daemon_shutting_down")
+                {
+                    return Ok(VisitOutcome::Parked);
+                }
+                return Err(err);
+            }
             let mut degraded_caps_logged = BTreeSet::new();
             if let Some(why) = pending_degraded_why.take() {
                 degraded_caps_logged.insert("resume".to_string());
-                engine.append_next_event(
+                if let Err(err) = engine.append_next_event(
                     &inv.run_id,
                     Actor::engine(),
                     EventBody::CapabilityDegraded {
@@ -2095,7 +2125,20 @@ pub(crate) async fn run_confined_session(
                         capability: "resume".to_string(),
                         why,
                     },
-                )?;
+                ) {
+                    // best-effort: close newly opened provider session before unwinding.
+                    let _ = session.control.close().await;
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    drop(tool_server);
+                    if engine.is_shutting_down()
+                        || err.rule.as_deref() == Some("daemon_shutting_down")
+                    {
+                        return Ok(VisitOutcome::Parked);
+                    }
+                    return Err(err);
+                }
             }
 
             let initial_prompt = if attempted_native_resume {
@@ -2158,9 +2201,32 @@ pub(crate) async fn run_confined_session(
                 degraded_caps_logged,
             };
 
-            let (fallback_cause, session_result) = open
+            let (fallback_cause, session_result) = match open
                 .drive_turns(engine, initial_prompt, inv.max_attempts)
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    // Always unregister the live session and close provider/proxy/tool resources
+                    // before unwinding so neither shutdown nor store/judgment errors leak child
+                    // processes or stale `live_sessions` entries.
+                    open.teardown_without_event(engine).await;
+                    if engine.is_shutting_down()
+                        || err.rule.as_deref() == Some("daemon_shutting_down")
+                    {
+                        return Ok(VisitOutcome::Parked);
+                    }
+                    return Err(err);
+                }
+            };
+
+            // If graceful daemon shutdown began while this session was live, release local
+            // resources without writing durable failure/close/stop events so the restarted
+            // daemon can resume the interrupted run cleanly.
+            if engine.is_shutting_down() {
+                open.teardown_without_event(engine).await;
+                return Ok(VisitOutcome::Parked);
+            }
 
             // If an operator stopped or closed the run while this session was live,
             // exit cleanly without triggering native-resume retry or fallback runners.

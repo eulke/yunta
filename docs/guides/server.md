@@ -28,7 +28,7 @@ The server exposes HTTP/HTTPS and WebSocket endpoints:
 - `GET /.well-known/yunta-oidc` — public OIDC issuer and client discovery metadata for `yunta login`.
 - `POST /gateway/v1/messages` (and `/gateway/messages`, `/gateway/v1/responses`, `/gateway/v1/chat/completions`) — optional streaming model gateway endpoint (enabled with `--gateway-upstream` or `YUNTA_GATEWAY_UPSTREAM`).
 
-The daemon persists its Ed25519 signing seed at `<data_dir>/signing.key` (`0600`) on first startup unless overridden by `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE`. Operational state—hashed tokens, protocol audit logs, registered projects, schedules and firing history, webhook endpoints and delivery outbox, public events and reader cursors, run starters, signed policy bundles, and UTC spend buckets—persists in the configured control store (SQLite locally or PostgreSQL in clustered deployments) across daemon restarts.
+Remote and PostgreSQL daemons persist their Ed25519 signing seed at `<data_dir>/signing.key` (`0600`) on first startup unless overridden by `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE`. Pure local solo daemons (without `--listen` or `--postgres-url`) keep an ephemeral in-memory signing keypair until `policy.save` persists an organization policy bundle, writing `<data_dir>/signing.key` lazily on demand, and advertise enterprise capabilities (`remote`, `cluster`, `merge_queue`, `initiatives`) only when remote/PostgreSQL mode or local queue/initiative state is configured. Operational state—hashed tokens, protocol audit logs, registered projects, schedules and firing history, webhook endpoints and delivery outbox, public events and reader cursors, run starters, signed policy bundles, and UTC spend buckets—persists in the configured control store (SQLite locally or PostgreSQL in clustered deployments) across daemon restarts. Live Kubernetes cluster environment provisioning is compiled in only when `yunta-engine` is built with the opt-in `k8s` Cargo feature.
 
 When terminating TLS at a reverse proxy in front of `--listen`, set `YUNTA_TRUSTED_PROXIES` to a comma-separated list of proxy IPs or CIDRs (defaults to loopback `127.0.0.0/8,::1/128`, or set `none` to disable proxy header trust). Only peers matching `YUNTA_TRUSTED_PROXIES` may assert `X-Forwarded-Proto: https` for `Secure` cookies and `wss://` Content-Security-Policy headers.
 
@@ -69,7 +69,7 @@ yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" mcp
 
 ## Remote workflow edits
 
-Remote servers do not maintain a personal workflow layer. Saving a workflow to the `person` place over a remote connection fails with `refused`. Saving a valid workflow to `project` opens (or updates) a draft pull request through the configured forge rather than writing directly to the default branch.
+Remote servers do not maintain a personal workflow layer. Saving a workflow to the `person` place over a remote connection fails with `refused`. Saving a valid workflow to `project` opens (or updates) a draft pull request targeting the repository's resolved default base branch through the configured forge rather than writing directly to the default branch.
 
 ## Schedules, webhooks, backups, restore, and diagnostics
 

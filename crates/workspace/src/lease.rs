@@ -35,6 +35,7 @@ pub struct LeaseTable {
 }
 
 /// Active lease guard returned by [`LeaseTable::acquire`]. Releases on drop.
+#[derive(Debug)]
 pub struct TreeLease {
     table: LeaseTable,
     tree: PathBuf,
@@ -61,7 +62,7 @@ impl TreeLease {
 
 impl Drop for TreeLease {
     fn drop(&mut self) {
-        self.table.release(&self.tree, &self.id);
+        self.table.release_exact(&self.tree, &self.id);
     }
 }
 
@@ -79,21 +80,22 @@ impl LeaseTable {
         holder: impl Into<String>,
         kind: LeaseKind,
     ) -> Result<TreeLease, WorkspaceError> {
+        let key = canonicalize_lease_key(&tree);
         let holder = holder.into();
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| WorkspaceError::LeaseConflict {
-                tree: tree.clone(),
+                tree: key.clone(),
                 holder: "poisoned lock".to_string(),
             })?;
 
-        let list = guard.entry(tree.clone()).or_default();
+        let list = guard.entry(key.clone()).or_default();
         match kind {
             LeaseKind::Shared => {
                 if let Some(writer) = list.iter().find(|l| l.kind == LeaseKind::Exclusive) {
                     return Err(WorkspaceError::LeaseConflict {
-                        tree,
+                        tree: key,
                         holder: writer.holder.clone(),
                     });
                 }
@@ -101,7 +103,7 @@ impl LeaseTable {
             LeaseKind::Exclusive => {
                 if let Some(existing) = list.first() {
                     return Err(WorkspaceError::LeaseConflict {
-                        tree,
+                        tree: key,
                         holder: existing.holder.clone(),
                     });
                 }
@@ -116,7 +118,7 @@ impl LeaseTable {
 
         Ok(TreeLease {
             table: self.clone(),
-            tree,
+            tree: key,
             id,
             kind,
         })
@@ -124,11 +126,16 @@ impl LeaseTable {
 
     /// Releases a specific lease id on `tree`.
     pub fn release(&self, tree: &Path, id: &LeaseId) {
+        let key = canonicalize_lease_key(tree);
+        self.release_exact(&key, id);
+    }
+
+    fn release_exact(&self, key: &Path, id: &LeaseId) {
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(list) = guard.get_mut(tree) {
+            if let Some(list) = guard.get_mut(key) {
                 list.retain(|entry| &entry.id != id);
                 if list.is_empty() {
-                    guard.remove(tree);
+                    guard.remove(key);
                 }
             }
         }
@@ -136,12 +143,58 @@ impl LeaseTable {
 
     /// Returns the number of active leases currently held on `tree`.
     pub fn active_count(&self, tree: &Path) -> usize {
+        let key = canonicalize_lease_key(tree);
         self.inner
             .lock()
             .ok()
-            .and_then(|g| g.get(tree).map(Vec::len))
+            .and_then(|g| g.get(&key).map(Vec::len))
             .unwrap_or(0)
     }
+}
+
+/// Canonicalizes a workspace tree path so symlink aliases (for example `/tmp` vs `/private/tmp`)
+/// always map to the same [`LeaseTable`] key even before a leaf directory exists.
+fn canonicalize_lease_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let abs = if normalized.is_absolute() {
+        normalized
+    } else if let Ok(cwd) = std::fs::canonicalize(".") {
+        cwd.join(normalized)
+    } else {
+        normalized
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    abs
 }
 
 #[cfg(test)]
@@ -198,5 +251,40 @@ mod tests {
             .is_err());
         drop(w);
         assert_eq!(table.active_count(&tree), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalizes_symlink_aliases_to_same_lease_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_tree = tmp.path().join("real-tree");
+        let alias_tree = tmp.path().join("alias-tree");
+        std::fs::create_dir_all(&real_tree).unwrap();
+        std::os::unix::fs::symlink(&real_tree, &alias_tree).unwrap();
+
+        let table = LeaseTable::new();
+        let lease = table
+            .acquire(
+                real_tree.clone(),
+                LeaseId::from_parts(2, 1),
+                "writer-a",
+                LeaseKind::Exclusive,
+            )
+            .unwrap();
+        assert_eq!(table.active_count(&alias_tree), 1);
+        assert!(
+            table
+                .acquire(
+                    alias_tree.clone(),
+                    LeaseId::from_parts(2, 2),
+                    "writer-b",
+                    LeaseKind::Exclusive,
+                )
+                .is_err(),
+            "symlink alias must collide with canonical lease key"
+        );
+        drop(lease);
+        assert_eq!(table.active_count(&real_tree), 0);
+        assert_eq!(table.active_count(&alias_tree), 0);
     }
 }

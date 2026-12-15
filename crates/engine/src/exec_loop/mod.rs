@@ -257,6 +257,7 @@ pub struct EngineRuntimeHandle {
     >,
     pub rag: Arc<crate::rag::RagBroker>,
     pub external_sandbox: bool,
+    pub shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EngineRuntimeHandle {
@@ -335,13 +336,24 @@ impl EngineRuntimeHandle {
             .map_err(crate::engine::store_error_to_protocol)
     }
 
-    /// Appends `body` atomically as the next sequential event on `run_id`.
+    /// Appends `body` atomically as the next sequential event on `run_id`, refusing writes
+    /// once graceful daemon shutdown has begun.
     pub fn append_next_event(
         &self,
         run_id: &RunId,
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
+        if self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("daemon_shutting_down"),
+                "daemon is shutting down",
+            ));
+        }
         let at = (self.clock)();
         let appended = self
             .store

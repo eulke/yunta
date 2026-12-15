@@ -918,9 +918,9 @@ pub(crate) async fn eval_criterion_command(
     let short_run = short_run_id(run_id);
     let nonce = next_temp_nonce();
     let has_git = engine.project_root.join(".git").exists();
-    let (eval_tree, temp_judgment_tree) = match target {
-        CommandEvalTarget::CurrentTree => (current_tree.to_path_buf(), None),
-        CommandEvalTarget::Base if !has_git => (current_tree.to_path_buf(), None),
+    let (eval_tree, mut temp_judgment_tree, temp_fallback_dir) = match target {
+        CommandEvalTarget::CurrentTree => (current_tree.to_path_buf(), None, None),
+        CommandEvalTarget::Base if !has_git => (current_tree.to_path_buf(), None, None),
         CommandEvalTarget::Base => {
             // Never link build caches from an untrusted session worktree into a base judgment tree.
             let jt = engine
@@ -933,7 +933,7 @@ pub(crate) async fn eval_criterion_command(
                 )
                 .map_err(|e| format!("cannot prepare base judgment tree: {e}"))?;
             let p = jt.path.clone();
-            (p, Some(jt.path))
+            (p, Some(jt), None)
         }
         CommandEvalTarget::ProofOverBase { files } if !has_git => {
             let dir = engine
@@ -955,7 +955,7 @@ pub(crate) async fn eval_criterion_command(
                     .await
                     .map_err(|e| format!("cannot write proof file `{rel}`: {e}"))?;
             }
-            (dir.clone(), Some(dir))
+            (dir.clone(), None, Some(dir))
         }
         CommandEvalTarget::ProofOverBase { files } => {
             let jt = engine
@@ -971,7 +971,7 @@ pub(crate) async fn eval_criterion_command(
                 )
                 .map_err(|e| format!("cannot prepare proof judgment tree: {e}"))?;
             let p = jt.path.clone();
-            (p, Some(jt.path))
+            (p, Some(jt), None)
         }
     };
 
@@ -980,7 +980,7 @@ pub(crate) async fn eval_criterion_command(
         .join("r")
         .join(short_run)
         .join(format!("tool-eval-{nonce}"));
-    let conf = build_command_confinement(&CommandConfinementInput {
+    let conf = match build_command_confinement(&CommandConfinementInput {
         tree: &eval_tree,
         project_root: &engine.project_root,
         data_dir: &engine.data_dir,
@@ -993,8 +993,21 @@ pub(crate) async fn eval_criterion_command(
         proxy: None,
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-    })
-    .map_err(|e| format!("cannot build confinement: {e}"))?;
+    }) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(jt) = temp_judgment_tree.take() {
+                // best-effort: clean up temporary judgment tree after confinement error.
+                let _ = engine.workspace.remove_tree(&jt.path);
+                drop(jt);
+            }
+            if let Some(tmp_dir) = temp_fallback_dir {
+                // best-effort: clean up temporary non-git proof directory after confinement error.
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            }
+            return Err(format!("cannot build confinement: {e}"));
+        }
+    };
 
     let redactor = engine.active_redactor();
     let res = run_confined_command(
@@ -1007,9 +1020,14 @@ pub(crate) async fn eval_criterion_command(
     )
     .await;
 
-    if let Some(tmp_path) = temp_judgment_tree {
-        // best-effort: clean up temporary judgment tree after criterion evaluation.
-        let _ = engine.workspace.remove_tree(&tmp_path);
+    if let Some(jt) = temp_judgment_tree.take() {
+        // best-effort: clean up temporary judgment tree while still holding its lease.
+        let _ = engine.workspace.remove_tree(&jt.path);
+        drop(jt);
+    }
+    if let Some(tmp_dir) = temp_fallback_dir {
+        // best-effort: clean up temporary non-git proof directory after criterion evaluation.
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 
     match res {

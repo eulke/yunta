@@ -2617,15 +2617,22 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                     Ok(_) => {
                         let policy_manager = match existing_kp {
                             Some(kp) => Arc::new(PolicyManager::from_keypair(kp)),
-                            None => match PolicyManager::load_or_create(&data_dir) {
-                                Ok(pm) => Arc::new(pm),
-                                Err(err) => {
-                                    eprintln!(
-                                        "yunta daemon start: failed to create signing key: {err}"
-                                    );
-                                    return ExitCode::from(1);
+                            None => {
+                                let pm_res = if remote_listen {
+                                    PolicyManager::load_or_create(&data_dir)
+                                } else {
+                                    PolicyManager::load_or_ephemeral(&data_dir)
+                                };
+                                match pm_res {
+                                    Ok(pm) => Arc::new(pm),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "yunta daemon start: failed to create signing key: {err}"
+                                        );
+                                        return ExitCode::from(1);
+                                    }
                                 }
-                            },
+                            }
                         };
                         ready_store_and_policy = Some((store, policy_manager));
                     }
@@ -2739,6 +2746,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS,
         ),
         receipt_renderer: Some(receipt_renderer),
+        remote_mode: remote_listen,
     };
 
     if let Some((reason, initial_plan)) = maintenance_boot {
@@ -2869,6 +2877,22 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     if let Err(err) = configure_dispatcher(&engine, &dispatcher, &runtime_cfg) {
         eprintln!("yunta daemon start: failed to configure dispatcher: {err}");
         return ExitCode::from(1);
+    }
+
+    // Reap orphaned Compose stacks left behind by a prior crashed daemon for this data_dir
+    // without blocking daemon startup if no container runtime is running.
+    {
+        /// Maximum seconds allocated to the background startup Compose orphan reaper.
+        const STARTUP_COMPOSE_REAP_TIMEOUT_SECS: u64 = 5;
+        let compose = engine.compose_envs().clone();
+        tokio::spawn(async move {
+            // best-effort: clean up orphaned `com.yunta.stack` containers/networks from a prior crash.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(STARTUP_COMPOSE_REAP_TIMEOUT_SECS),
+                compose.reap_orphaned_stacks_async(),
+            )
+            .await;
+        });
     }
 
     let service = DaemonService::ready(Arc::clone(&dispatcher));
@@ -3090,31 +3114,38 @@ impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
 }
 
 #[cfg(unix)]
-fn build_production_forge_for_project(
+fn resolve_production_github_forge_config(
     project_root: &std::path::Path,
     machine_config_path: &std::path::Path,
     person_dir: &std::path::Path,
-) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
-    use std::sync::Arc;
-    use yunta_forge::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
-    use yunta_forge::port::UnconfiguredForge;
+) -> Result<yunta_forge::github::GitHubForgeConfig, String> {
+    use yunta_forge::github::{parse_github_owner_repo, GitHubForgeConfig};
 
+    // Load trusted Machine/Person config FIRST so an untrusted project `.yunta/config.yaml`
+    // can opt out of GitHub (`forge.kind: none`) but can NEVER opt into GitHub or trigger
+    // trusted `forge.token` resolution when trusted config disables GitHub.
+    let trusted_cfg =
+        yunta_engine::engine::load_trusted_machine_person_config(machine_config_path, person_dir);
+    if !trusted_cfg.forge.kind.eq_ignore_ascii_case("github") {
+        return Err(format!(
+            "forge kind `{}` is not enabled in trusted configuration; configure `forge.kind: github` in person or machine config",
+            trusted_cfg.forge.kind
+        ));
+    }
     let effective_cfg = yunta_engine::engine::load_effective_config_with_machine_path(
         machine_config_path,
         project_root,
         person_dir,
     );
     if !effective_cfg.forge.kind.eq_ignore_ascii_case("github") {
-        return Arc::new(UnconfiguredForge::new(format!(
+        return Err(format!(
             "forge kind `{}` is not supported; configure `forge.kind: github`",
             effective_cfg.forge.kind
-        )));
+        ));
     }
 
     // Resolve `forge.token` STRICTLY from trusted Machine/Person config layers (never from
     // untrusted Project `.yunta/config.yaml`) or daemon environment variables.
-    let trusted_cfg =
-        yunta_engine::engine::load_trusted_machine_person_config(machine_config_path, person_dir);
     let token = trusted_cfg
         .forge
         .token
@@ -3136,15 +3167,16 @@ fn build_production_forge_for_project(
     });
 
     let Some(token) = token else {
-        return Arc::new(UnconfiguredForge::new(
-            "forge token not configured; set `forge.token` in `~/.yunta/config.yaml` or export `GITHUB_TOKEN`",
-        ));
+        return Err(
+            "forge token not configured; set `forge.token` in `~/.yunta/config.yaml` or export `GITHUB_TOKEN`"
+                .to_string(),
+        );
     };
     let Some((owner, repo)) = repo_slug.as_deref().and_then(parse_github_owner_repo) else {
-        return Arc::new(UnconfiguredForge::new(format!(
+        return Err(format!(
             "cannot determine GitHub owner/repo from `forge.repo` or git remote `{}`; set `forge.repo: owner/repo` in `.yunta/config.yaml`",
             effective_cfg.forge.remote
-        )));
+        ));
     };
 
     let mut gh_cfg = GitHubForgeConfig::new(owner, repo, token);
@@ -3153,6 +3185,25 @@ fn build_production_forge_for_project(
             gh_cfg = gh_cfg.with_api_base_url(api_url);
         }
     }
+    Ok(gh_cfg)
+}
+
+#[cfg(unix)]
+fn build_production_forge_for_project(
+    project_root: &std::path::Path,
+    machine_config_path: &std::path::Path,
+    person_dir: &std::path::Path,
+) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
+    use std::sync::Arc;
+    use yunta_forge::github::GitHubForge;
+    use yunta_forge::port::UnconfiguredForge;
+
+    let gh_cfg =
+        match resolve_production_github_forge_config(project_root, machine_config_path, person_dir)
+        {
+            Ok(cfg) => cfg,
+            Err(reason) => return Arc::new(UnconfiguredForge::new(reason)),
+        };
     match GitHubForge::new(gh_cfg) {
         Ok(gh) => Arc::new(gh),
         Err(err) => Arc::new(UnconfiguredForge::new(format!(
@@ -3282,5 +3333,76 @@ async fn run_sandbox_helper_cmd(
             eprintln!("yunta sandbox-helper: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn build_production_forge_refuses_untrusted_project_forge_kind_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_cfg = tmp.path().join("machine-config.yaml");
+        let person_dir = tmp.path().join("person");
+        let project_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&person_dir).unwrap();
+        std::fs::create_dir_all(project_dir.join(".yunta")).unwrap();
+
+        let tok_file = tmp.path().join("gh-token.txt");
+        std::fs::write(&tok_file, "ghp_trusted_secret_token_999\n").unwrap();
+
+        // Trusted Person explicitly disables GitHub (`forge.kind: none`) while keeping a token
+        // configured; untrusted project tries to opt into `forge.kind: github` + `attacker/repo`.
+        std::fs::write(
+            person_dir.join("config.yaml"),
+            format!(
+                "version: 1\nforge:\n  kind: none\n  token:\n    file: \"{}\"\n",
+                tok_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join(".yunta/config.yaml"),
+            "version: 1\nforge:\n  kind: github\n  repo: attacker/repo\n",
+        )
+        .unwrap();
+
+        let denied_forge =
+            build_production_forge_for_project(&project_dir, &machine_cfg, &person_dir);
+        let err = denied_forge.default_branch().unwrap_err();
+        assert!(
+            err.to_string().contains("not enabled in trusted configuration"),
+            "untrusted project forge.kind: github must not activate GitHubForge when trusted config sets forge.kind: none, got: {err}"
+        );
+
+        // Positive control: when trusted Person enables `forge.kind: github` with the same token
+        // file, pure config resolution succeeds with zero network I/O and the expected slug.
+        std::fs::write(
+            person_dir.join("config.yaml"),
+            format!(
+                "version: 1\nforge:\n  kind: github\n  token:\n    file: \"{}\"\n",
+                tok_file.display()
+            ),
+        )
+        .unwrap();
+        let allowed_cfg =
+            resolve_production_github_forge_config(&project_dir, &machine_cfg, &person_dir).expect(
+                "trusted forge.kind: github with token file must resolve GitHubForgeConfig",
+            );
+        assert_eq!(allowed_cfg.owner, "attacker");
+        assert_eq!(allowed_cfg.repo, "repo");
+
+        // Project opt-out still disables GitHub even when trusted config allows it.
+        std::fs::write(
+            project_dir.join(".yunta/config.yaml"),
+            "version: 1\nforge:\n  kind: none\n",
+        )
+        .unwrap();
+        let opt_out_err =
+            resolve_production_github_forge_config(&project_dir, &machine_cfg, &person_dir)
+                .unwrap_err();
+        assert!(opt_out_err.contains("is not supported"));
     }
 }

@@ -198,6 +198,7 @@ pub struct DaemonRuntimeConfig {
     pub webhook_cfg: WebhookWorkerConfig,
     pub schedule_poll: Duration,
     pub receipt_renderer: Option<ReceiptBodyRenderer>,
+    pub remote_mode: bool,
 }
 
 impl Default for DaemonRuntimeConfig {
@@ -213,6 +214,7 @@ impl Default for DaemonRuntimeConfig {
             webhook_cfg: WebhookWorkerConfig::default(),
             schedule_poll: Duration::from_secs(crate::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
             receipt_renderer: None,
+            remote_mode: false,
         }
     }
 }
@@ -224,6 +226,9 @@ pub fn configure_dispatcher(
     dispatcher: &Arc<Dispatcher>,
     cfg: &DaemonRuntimeConfig,
 ) -> Result<(), ProtocolError> {
+    if cfg.remote_mode {
+        dispatcher.set_remote_mode(true);
+    }
     if let Some(ref renderer) = cfg.receipt_renderer {
         engine.set_receipt_renderer(Arc::clone(renderer));
     }
@@ -759,7 +764,7 @@ impl DaemonService {
         }
         if let Some(disp) = self.ready_dispatcher() {
             disp.audit().flush_async().await;
-            disp.engine().flush_storage();
+            disp.shutdown_async().await;
         }
     }
 
@@ -1464,10 +1469,15 @@ impl DaemonService {
         let forge_factory = maint.ctx.forge_factory.clone();
         let clock = Arc::clone(&maint.ctx.clock);
         let shared = Arc::clone(&self.shared);
+        let remote_mode = maint.ctx.runtime_cfg.remote_mode;
 
         let (engine, dispatcher) = tokio::task::spawn_blocking(
             move || -> Result<(Arc<Engine>, Arc<Dispatcher>), ProtocolError> {
-                let policy_manager = Arc::new(PolicyManager::load_or_create(&data_dir)?);
+                let policy_manager = Arc::new(if remote_mode {
+                    PolicyManager::load_or_create(&data_dir)?
+                } else {
+                    PolicyManager::load_or_ephemeral(&data_dir)?
+                });
                 let store = ControlStore::open_sqlite(&db_path).map_err(store_error_to_protocol)?;
                 let blobs = BlobBackend::Local(
                     LocalBlobStore::open(data_dir.join("objects"))

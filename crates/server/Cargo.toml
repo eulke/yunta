@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 description = "Local Unix-socket JSON-RPC 2.0 daemon, method dispatcher, in-memory voice ring, subscription fan-out, and graceful restart."
 
+[features]
+default = []
+k8s = ["yunta-engine/k8s"]
+
 [dependencies]
 axum.workspace = true
 axum-extra.workspace = true

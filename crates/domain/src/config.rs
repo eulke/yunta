@@ -700,6 +700,7 @@ pub struct ConfigLayer {
     pub explicit_metrics_enabled: bool,
     pub explicit_merge_queue: bool,
     pub explicit_adoption_level: bool,
+    pub explicit_project_base: bool,
 }
 
 /// Parses a YAML configuration document with strict key checking and layer scope validation.
@@ -797,7 +798,26 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         let pmap = proj.as_mapping("project")?;
         reject_unknown_keys(pmap, &["base", "attributes"], "project")?;
         if let Some((_, base)) = pmap.get("base") {
-            layer.config.project_base = base.as_str("project.base")?.to_string();
+            let base_str = base.as_str("project.base")?.trim();
+            if base_str.is_empty()
+                || base_str.starts_with('-')
+                || base_str.contains("..")
+                || base_str.contains("@{")
+                || base_str.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\')
+                })
+            {
+                return Err(YamlError::at(
+                    "invalid-project-base",
+                    base.span,
+                    "`project.base` must be a safe git branch or revision name without leading `-`, whitespace, or ref-syntax metacharacters",
+                    None,
+                ));
+            }
+            layer.config.project_base = base_str.to_string();
+            layer.explicit_project_base = true;
         }
     }
 
@@ -2351,6 +2371,7 @@ pub const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
     ".config/gh",
     ".config/gcloud",
     ".docker",
+    ".gradle/init.d",
     ".yunta",
     "Library/Keychains",
 ];
@@ -2360,6 +2381,11 @@ pub const KNOWN_CREDENTIAL_FILES: &[&str] = &[
     ".cargo/credentials",
     ".cargo/credentials.toml",
     ".git-credentials",
+    ".gradle/gradle.properties",
+    ".gradle/init.gradle",
+    ".gradle/init.gradle.kts",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
     ".netrc",
     ".npmrc",
     ".pypirc",
@@ -2378,6 +2404,15 @@ pub const KNOWN_PROJECT_TOOLCHAIN_READ_DIRS: &[&str] = &[
     ".bun",
     ".asdf",
     ".local/share/mise",
+    "go",
+    ".npm",
+    ".pnpm-store",
+    ".cache/uv",
+    ".cache/pip",
+    ".local/bin",
+    ".m2",
+    ".gradle",
+    ".rbenv",
 ];
 
 fn normalize_home_relative_segments(raw: &str) -> Option<String> {
@@ -2564,7 +2599,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
     for layer in layers {
         let c = &layer.config;
-        if c.project_base != "main" {
+        if layer.explicit_project_base || c.project_base != "main" {
             out.project_base = c.project_base.clone();
         }
         out.commands.extend(c.commands.clone());

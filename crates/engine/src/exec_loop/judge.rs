@@ -790,8 +790,13 @@ pub async fn execute_delivery_judge(
 
     let nonce = next_temp_nonce();
     // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
-    // never from an untrusted session worktree) when inside a git repo.
-    let (judge_tree_path, clone_ms, cleanup_tree) = if engine.project_root().join(".git").exists() {
+    // never from an untrusted session worktree) when inside a git repo. Keep `delivery_jt` alive
+    // until cleanup so its exclusive `TreeLease` protects the worktree from concurrent GC.
+    let (judge_tree_path, clone_ms, mut delivery_jt) = if engine
+        .project_root()
+        .join(".git")
+        .exists()
+    {
         let label = format!("{}-{delivery_point}-{nonce}", short_run_id(run_id));
         let jt = engine
             .workspace()
@@ -799,13 +804,11 @@ pub async fn execute_delivery_judge(
             .map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
             })?;
-        (
-            jt.path,
-            u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-            true,
-        )
+        let path = jt.path.clone();
+        let ms = u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0);
+        (path, ms, Some(jt))
     } else {
-        (engine.resolve_tree_for_run(run_id), 0, false)
+        (engine.resolve_tree_for_run(run_id), 0, None)
     };
 
     let mut results = Vec::new();
@@ -859,17 +862,26 @@ pub async fn execute_delivery_judge(
             .into_iter()
             .collect();
         let mut virgin_lease = if !required_envs.is_empty() {
-            Some(
-                crate::environments::provision_virgin_envs_for_delivery(
-                    engine,
-                    run_id,
-                    &state.config,
-                    &required_envs,
-                    &judge_tree_path,
-                    nonce,
-                )
-                .await?,
+            match crate::environments::provision_virgin_envs_for_delivery(
+                engine,
+                run_id,
+                &state.config,
+                &required_envs,
+                &judge_tree_path,
+                nonce,
             )
+            .await
+            {
+                Ok(lease) => Some(lease),
+                Err(err) => {
+                    if let Some(jt) = delivery_jt.take() {
+                        // best-effort: clean up temporary judgment tree after env provision error.
+                        let _ = engine.workspace().remove_tree(&jt.path);
+                        drop(jt);
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -901,9 +913,10 @@ pub async fn execute_delivery_judge(
                 if let Some(ref lease) = virgin_lease {
                     crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
                 }
-                if cleanup_tree {
-                    // best-effort: clean up temporary judgment tree after error.
-                    let _ = engine.workspace().remove_tree(&judge_tree_path);
+                if let Some(jt) = delivery_jt.take() {
+                    // best-effort: clean up temporary judgment tree after error while still holding its lease.
+                    let _ = engine.workspace().remove_tree(&jt.path);
+                    drop(jt);
                 }
                 return Err(err);
             }
@@ -937,9 +950,10 @@ pub async fn execute_delivery_judge(
                 if let Some(ref lease) = virgin_lease {
                     crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
                 }
-                if cleanup_tree {
-                    // best-effort: clean up temporary judgment tree after error.
-                    let _ = engine.workspace().remove_tree(&judge_tree_path);
+                if let Some(jt) = delivery_jt.take() {
+                    // best-effort: clean up temporary judgment tree after error while still holding its lease.
+                    let _ = engine.workspace().remove_tree(&jt.path);
+                    drop(jt);
                 }
                 return Err(err);
             }
@@ -1219,10 +1233,11 @@ pub async fn execute_delivery_judge(
         });
     }
 
-    // Clean up temporary judgment tree.
-    if cleanup_tree {
+    // Clean up temporary judgment tree while still holding its lease, then drop the lease.
+    if let Some(jt) = delivery_jt.take() {
         // best-effort: remove temporary delivery judgment tree after verdicts are recorded.
-        let _ = engine.workspace().remove_tree(&judge_tree_path);
+        let _ = engine.workspace().remove_tree(&jt.path);
+        drop(jt);
     }
 
     // Record real verdicts in the append-only event log.
@@ -1328,6 +1343,8 @@ pub async fn execute_open_pull_request(
         .or_else(|| engine.run_branch_name(run_id))
         .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
 
+    let existing_pr = engine.existing_pr_for_run(run_id);
+
     if let Some(tree) = engine.run_worktree_path(run_id) {
         if let Ok(Some(rebound)) = engine.workspace().detect_branch_rebind(&tree, &head_branch) {
             engine.append_next_event(
@@ -1340,19 +1357,101 @@ pub async fn execute_open_pull_request(
             )?;
             head_branch = rebound;
         }
-        // Push bound branch if the configured git remote exists in this repo.
-        let remote = &state.config.forge.remote;
-        if engine
-            .workspace()
-            .git()
-            .run(&tree, &["remote", "get-url", remote])
-            .is_ok()
-        {
-            if let Err(err) = engine
-                .workspace()
-                .git()
-                .push_branch(&tree, remote, &head_branch)
-            {
+        // Push bound branch if the configured git remote exists in this repo, using an
+        // explicit `--force-with-lease=refs/heads/<branch>:<last_pushed_sha>` on PR updates
+        // so rewritten history never overwrites reviewer commits or forge branch syncs.
+        let remote = state.config.forge.remote.clone();
+        let git_for_push = engine.workspace().git().clone();
+        let tree_for_push = tree.clone();
+        let remote_for_check = remote.clone();
+        let has_remote = tokio::task::spawn_blocking(move || {
+            git_for_push
+                .run(
+                    &tree_for_push,
+                    &["remote", "get-url", "--", &remote_for_check],
+                )
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if has_remote {
+            // Look up the last pushed SHA unconditionally (never gating on `existing_pr`):
+            // on a never-pushed branch this returns `None` (strict fast-forward push), while
+            // after a prior push followed by a forge failure or daemon restart before
+            // `PullRequestOpened` it recovers the exact persisted lease from `pushed-refs.json`.
+            // Push strictly the judged `head_commit` SHA (never ambient worktree `HEAD`) so
+            // an unjudged manual amend can never reach the remote under a verified receipt.
+            let expected_remote_sha = engine.last_pushed_sha_for_run(run_id, &head_branch);
+            let remote_auth = engine.remote_git_auth();
+            let git_push = engine.workspace().git().clone();
+            let tree_push = tree.clone();
+            let remote_push = remote.clone();
+            let commit_push = head_commit.clone();
+            let branch_push = head_branch.clone();
+            let expected_push = expected_remote_sha.clone();
+            let auth_push = remote_auth.clone();
+            let mut push_res = tokio::task::spawn_blocking(move || {
+                git_push.push_commit_with_auth(
+                    &tree_push,
+                    &remote_push,
+                    &commit_push,
+                    &branch_push,
+                    expected_push.as_deref(),
+                    &auth_push,
+                )
+            })
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+
+            // Crash-recovery fallback: if a push hit a stale-lease or non-fast-forward refusal
+            // and the remote branch tip is an exact commit authored by THIS run (meaning a prior
+            // crash occurred right between git push and sidecar persistence, never a reviewer
+            // commit or base SHA), retry once with that exact verified commit SHA as the lease.
+            if push_res.is_err() {
+                let git_ls = engine.workspace().git().clone();
+                let tree_ls = tree.clone();
+                let remote_ls = remote.clone();
+                let branch_ls = head_branch.clone();
+                let auth_ls = remote_auth.clone();
+                let remote_tip = tokio::task::spawn_blocking(move || {
+                    git_ls
+                        .ls_remote_branch_sha_with_auth(&tree_ls, &remote_ls, &branch_ls, &auth_ls)
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(tip_sha) = remote_tip {
+                    if expected_remote_sha.as_deref() != Some(tip_sha.as_str())
+                        && engine.is_commit_authored_by_run(run_id, &tip_sha)
+                    {
+                        let git_retry = engine.workspace().git().clone();
+                        let tree_retry = tree.clone();
+                        let remote_retry = remote.clone();
+                        let commit_retry = head_commit.clone();
+                        let branch_retry = head_branch.clone();
+                        let tip_for_retry = tip_sha.clone();
+                        let auth_retry = remote_auth;
+                        push_res = tokio::task::spawn_blocking(move || {
+                            git_retry.push_commit_with_auth(
+                                &tree_retry,
+                                &remote_retry,
+                                &commit_retry,
+                                &branch_retry,
+                                Some(&tip_for_retry),
+                                &auth_retry,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string())
+                        })?;
+                    }
+                }
+            }
+
+            if let Err(err) = push_res {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -1369,6 +1468,7 @@ pub async fn execute_open_pull_request(
                 )?;
                 return Ok(());
             }
+            engine.record_run_pushed_sha(run_id, &head_branch, &head_commit);
         }
     }
 
@@ -1380,9 +1480,9 @@ pub async fn execute_open_pull_request(
             _ => None,
         });
 
-    let base_branch = pr_node
-        .and_then(|p| p.base.clone())
-        .unwrap_or_else(|| state.config.project_base.clone());
+    let base_branch = engine
+        .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
+        .await;
     let draft = pr_node.is_some_and(|p| p.draft);
     let raw_title = pr_node
         .and_then(|p| p.title.clone())
@@ -1407,7 +1507,6 @@ pub async fn execute_open_pull_request(
             render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
         });
 
-    let existing_pr = engine.existing_pr_for_run(run_id);
     let forge = engine.forge_arc();
     let head_commit_for_pr = head_commit.clone();
     let title_for_pr = title.clone();
@@ -2385,7 +2484,7 @@ async fn run_single_base_flake_pass(
         .join("r")
         .join(short_run_id(run_id))
         .join(format!("baseflake-{nonce}-p{pass}"));
-    let mut conf = build_command_confinement(&CommandConfinementInput {
+    let mut conf = match build_command_confinement(&CommandConfinementInput {
         tree: &jt.path,
         project_root: engine.project_root(),
         data_dir: engine.data_dir(),
@@ -2398,8 +2497,15 @@ async fn run_single_base_flake_pass(
         proxy: None,
         external_sandbox: engine.is_external_sandbox(),
         helper_binary: super::confinement::resolve_helper_binary(),
-    })
-    .ok()?;
+    }) {
+        Ok(c) => c,
+        Err(_) => {
+            // best-effort: clean up temporary base-flake worktree on confinement error.
+            let _ = engine.workspace().remove_tree(&jt.path);
+            drop(jt);
+            return None;
+        }
+    };
     if let Some(ref lease) = virgin_lease {
         super::confinement::apply_env_endpoints(
             &mut conf,

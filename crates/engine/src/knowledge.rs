@@ -21,7 +21,7 @@ use yunta_protocol::methods::{
     KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult,
     KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncResult,
 };
-use yunta_workspace::git::HermeticGit;
+use yunta_workspace::git::{HermeticGit, RemoteGitAuth};
 
 use crate::workflows::sha256_hex;
 
@@ -129,8 +129,23 @@ impl KnowledgeRegistry {
         git: &HermeticGit,
         source_id: Option<&str>,
     ) -> Result<KnowledgeSyncResult, ProtocolError> {
+        self.sync_with_auth(git, source_id, RemoteGitAuth::default)
+    }
+
+    /// Syncs Git mirrors using lazily resolved host-filtered remote credentials and SSH forwarding.
+    ///
+    /// `auth_fn` is invoked at most once and only when a `KnowledgeSourceKind::Git` source
+    /// actually needs a network sync so local-only sources never invoke credential helpers.
+    pub fn sync_with_auth(
+        &self,
+        git: &HermeticGit,
+        source_id: Option<&str>,
+        auth_fn: impl FnOnce() -> RemoteGitAuth,
+    ) -> Result<KnowledgeSyncResult, ProtocolError> {
         let merged = self.merged_specs()?;
         let mut synced = Vec::new();
+        let mut auth_provider = Some(auth_fn);
+        let mut cached_auth: Option<RemoteGitAuth> = None;
         for (id, spec) in merged {
             if let Some(filter) = source_id {
                 if id != filter {
@@ -142,8 +157,18 @@ impl KnowledgeRegistry {
                 KnowledgeSourceKind::Git => {
                     self.validate_git_location(&spec.location)?;
                     let mirror_dir = self.mirror_dir_for(&id);
+                    let auth = cached_auth.get_or_insert_with(|| {
+                        auth_provider
+                            .take()
+                            .map_or_else(RemoteGitAuth::default, |f| f())
+                    });
                     let sha = git
-                        .sync_knowledge_mirror(&spec.location, spec.git_ref.as_deref(), &mirror_dir)
+                        .sync_knowledge_mirror_with_auth(
+                            &spec.location,
+                            spec.git_ref.as_deref(),
+                            &mirror_dir,
+                            auth,
+                        )
                         .map_err(|e| {
                             ProtocolError::new(
                                 ErrorCode::Internal,
@@ -188,11 +213,21 @@ impl KnowledgeRegistry {
         params: &KnowledgeResolveParams,
         git: Option<&HermeticGit>,
     ) -> Result<KnowledgeResolveResult, ProtocolError> {
+        self.resolve_with_auth(params, git, RemoteGitAuth::default)
+    }
+
+    /// Resolves and compiles authorized knowledge documents using lazily resolved remote credentials.
+    pub fn resolve_with_auth(
+        &self,
+        params: &KnowledgeResolveParams,
+        git: Option<&HermeticGit>,
+        auth_fn: impl FnOnce() -> RemoteGitAuth,
+    ) -> Result<KnowledgeResolveResult, ProtocolError> {
         let project_id = params.project_id.as_deref().unwrap_or("default");
         let budget = params
             .budget_bytes
             .unwrap_or(DEFAULT_KNOWLEDGE_INJECT_BUDGET);
-        let (all_docs, pins) = self.load_all_documents(git)?;
+        let (all_docs, pins) = self.load_all_documents(git, auth_fn)?;
         let compiled = compile_knowledge(
             &all_docs,
             project_id,
@@ -211,7 +246,18 @@ impl KnowledgeRegistry {
         params: &KnowledgeResolveParams,
         git: Option<&HermeticGit>,
     ) -> Result<KnowledgeResolveResult, ProtocolError> {
-        let resolved = self.resolve(params, git)?;
+        self.materialize_for_run_with_auth(ro_dir, params, git, RemoteGitAuth::default)
+    }
+
+    /// Compiles knowledge using lazily resolved remote git credentials and writes `knowledge.md` into `ro_dir`.
+    pub fn materialize_for_run_with_auth(
+        &self,
+        ro_dir: &Path,
+        params: &KnowledgeResolveParams,
+        git: Option<&HermeticGit>,
+        auth_fn: impl FnOnce() -> RemoteGitAuth,
+    ) -> Result<KnowledgeResolveResult, ProtocolError> {
+        let resolved = self.resolve_with_auth(params, git, auth_fn)?;
         std::fs::create_dir_all(ro_dir).map_err(io_err)?;
         std::fs::write(ro_dir.join("knowledge.md"), &resolved.compiled.markdown).map_err(io_err)?;
         Ok(resolved)
@@ -223,6 +269,16 @@ impl KnowledgeRegistry {
         params: &KnowledgeSearchParams,
         git: Option<&HermeticGit>,
     ) -> Result<KnowledgeSearchResult, ProtocolError> {
+        self.search_with_auth(params, git, RemoteGitAuth::default)
+    }
+
+    /// Executes RBAC-enforced keyword search using lazily resolved remote credentials.
+    pub fn search_with_auth(
+        &self,
+        params: &KnowledgeSearchParams,
+        git: Option<&HermeticGit>,
+        auth_fn: impl FnOnce() -> RemoteGitAuth,
+    ) -> Result<KnowledgeSearchResult, ProtocolError> {
         let project_id = params.project_id.as_deref().unwrap_or("default");
         let limit = params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
         let tokens: Vec<String> = params
@@ -232,7 +288,7 @@ impl KnowledgeRegistry {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let (all_docs, pins) = self.load_all_documents(git)?;
+        let (all_docs, pins) = self.load_all_documents(git, auth_fn)?;
         let pin_map: BTreeMap<&str, Option<&str>> = pins
             .iter()
             .map(|p| (p.source_id.as_str(), p.pinned_sha.as_deref()))
@@ -295,8 +351,18 @@ impl KnowledgeRegistry {
         params: &KnowledgeGetParams,
         git: Option<&HermeticGit>,
     ) -> Result<KnowledgeGetResult, ProtocolError> {
+        self.get_with_auth(params, git, RemoteGitAuth::default)
+    }
+
+    /// Reads an RBAC-authorized document slice using lazily resolved remote credentials.
+    pub fn get_with_auth(
+        &self,
+        params: &KnowledgeGetParams,
+        git: Option<&HermeticGit>,
+        auth_fn: impl FnOnce() -> RemoteGitAuth,
+    ) -> Result<KnowledgeGetResult, ProtocolError> {
         let project_id = params.project_id.as_deref().unwrap_or("default");
-        let (all_docs, pins) = self.load_all_documents(git)?;
+        let (all_docs, pins) = self.load_all_documents(git, auth_fn)?;
         let Some(doc) = all_docs
             .iter()
             .find(|d| d.source_id == params.source_id && d.path == params.path)
@@ -354,7 +420,7 @@ impl KnowledgeRegistry {
 
     /// Returns current [`KnowledgePin`] provenance records for all mounted sources.
     pub fn current_pins(&self) -> Result<Vec<KnowledgePin>, ProtocolError> {
-        let (_, pins) = self.load_all_documents(None)?;
+        let (_, pins) = self.load_all_documents(None, RemoteGitAuth::default)?;
         Ok(pins)
     }
 
@@ -367,10 +433,13 @@ impl KnowledgeRegistry {
     fn load_all_documents(
         &self,
         git: Option<&HermeticGit>,
+        auth_fn: impl FnOnce() -> RemoteGitAuth,
     ) -> Result<(Vec<KnowledgeDocument>, Vec<KnowledgePin>), ProtocolError> {
         let merged = self.merged_specs()?;
         let mut all_docs = Vec::new();
         let mut pins = Vec::new();
+        let mut auth_provider = Some(auth_fn);
+        let mut cached_auth: Option<RemoteGitAuth> = None;
 
         for (id, spec) in merged {
             if spec.kind == KnowledgeSourceKind::Rag {
@@ -383,11 +452,17 @@ impl KnowledgeRegistry {
                     let mirror_dir = self.mirror_dir_for(&id);
                     if !mirror_dir.join(".git").exists() {
                         if let Some(g) = git {
+                            let auth = cached_auth.get_or_insert_with(|| {
+                                auth_provider
+                                    .take()
+                                    .map_or_else(RemoteGitAuth::default, |f| f())
+                            });
                             let sha = g
-                                .sync_knowledge_mirror(
+                                .sync_knowledge_mirror_with_auth(
                                     &spec.location,
                                     spec.git_ref.as_deref(),
                                     &mirror_dir,
+                                    auth,
                                 )
                                 .map_err(|e| {
                                     ProtocolError::new(

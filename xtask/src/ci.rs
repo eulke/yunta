@@ -103,6 +103,12 @@ pub(crate) const JOBS: &[Job] = &[
                 env: &[],
                 portable: true,
             },
+            Step::Shell {
+                name: "opt-in k8s feature clippy and cluster tests",
+                run: "cargo clippy -p yunta-engine --features k8s --all-targets --locked -- -D warnings && cargo test -p yunta-engine --features k8s --lib cluster --locked",
+                env: &[],
+                portable: true,
+            },
             Step::Action {
                 uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
                 with: &[("command", "check bans licenses sources")],
