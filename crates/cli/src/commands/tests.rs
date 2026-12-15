@@ -1291,7 +1291,8 @@ fn daemon_install_manifests_escape_special_characters_safely() {
         "systemd unit must align Restart=always with supervisor-aware handoff: {unit}"
     );
 
-    // XML-invalid ASCII control bytes (e.g. BEL 0x07) must be rejected cleanly.
+    // XML-invalid ASCII control bytes (e.g. BEL 0x07) and systemd line-continuation trailing `\`
+    // or leading/trailing whitespace must be rejected cleanly.
     let bad_sock = Path::new("/tmp/a\x07b.sock");
     let bad_spec = DaemonServiceSpec {
         socket: bad_sock,
@@ -1299,6 +1300,16 @@ fn daemon_install_manifests_escape_special_characters_safely() {
     };
     assert!(daemon_launchd_plist_with_spec(&bad_spec).is_err());
     assert!(daemon_systemd_unit_with_spec(&bad_spec).is_err());
+    let trailing_bs = DaemonServiceSpec {
+        working_dir: Path::new("/Users/alice\\"),
+        ..spec
+    };
+    assert!(daemon_systemd_unit_with_spec(&trailing_bs).is_err());
+    let leading_ws = DaemonServiceSpec {
+        log_file: Path::new(" /Users/alice/service.log"),
+        ..spec
+    };
+    assert!(daemon_systemd_unit_with_spec(&leading_ws).is_err());
 }
 
 #[cfg(unix)]
@@ -1313,13 +1324,15 @@ fn resolve_stable_service_binary_prefers_symlink_over_cellar_path() {
     std::fs::write(&cellar_bin, "#!/bin/sh\n").unwrap();
     std::os::unix::fs::symlink(&cellar_bin, &stable_link).unwrap();
 
-    let path_env = stable_dir.to_string_lossy().into_owned();
+    // Relative PATH entries (`.`) must be ignored so service manifests never receive a relative path.
+    let path_env = format!(".:{}", stable_dir.to_string_lossy());
     let resolved = resolve_stable_service_binary(
         &cellar_bin,
         Some(std::ffi::OsStr::new("yunta")),
         Some(&path_env),
     );
     assert_eq!(resolved, stable_link);
+    assert!(resolved.is_absolute());
 }
 
 #[tokio::test]

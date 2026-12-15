@@ -241,7 +241,7 @@ pub struct EngineRuntimeHandle {
     pub store: Arc<ControlStore>,
     pub blobs: Arc<BlobBackend>,
     pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
-    pub cached_resolved_secrets: Arc<Mutex<BTreeSet<String>>>,
+    pub cached_resolved_secrets: Arc<Mutex<std::collections::VecDeque<String>>>,
     pub extra_redaction_secrets: Arc<Mutex<Option<crate::engine::ExtraSecretsHook>>>,
     pub workspace: WorkspaceManager,
     pub clock: Clock,

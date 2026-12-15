@@ -245,6 +245,26 @@ pub fn wrap_command(
     }
 }
 
+/// Opens a regular file for reading without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix),
+/// returning `ErrorKind::InvalidInput` if the opened descriptor is not a regular file (such as a FIFO or directory).
+pub fn open_nofollow_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -391,8 +391,11 @@ impl SecretRedactor {
 }
 
 /// Sliding-window streaming secret redactor that holds back an overlap window equal to the
-/// longest configured secret (and a regex overlap window when policy regexes are active) so
-/// chunk-split secrets are never emitted before their trailing characters arrive.
+/// longest configured secret (and up to `STREAMING_REGEX_OVERLAP_BYTES` = 256 bytes when
+/// policy regexes are active) so chunk-split secrets are never emitted before their trailing
+/// characters arrive. Greedy matches extending to the tail of the buffer are held up to
+/// `MAX_STREAMING_REDACT_HOLD_BYTES` (4 KiB) measured from the start of the match; multi-kilobyte
+/// patterns (for example full PEM blocks) should use a distinctive short prefix or full-text redaction.
 #[derive(Debug, Clone)]
 pub struct StreamingRedactor {
     redactor: SecretRedactor,
@@ -443,7 +446,9 @@ impl StreamingRedactor {
             if start >= safe_split {
                 break;
             }
-            if end == self.pending.len() && self.pending.len() < MAX_STREAMING_REDACT_HOLD_BYTES {
+            if end == self.pending.len()
+                && self.pending.len().saturating_sub(start) < MAX_STREAMING_REDACT_HOLD_BYTES
+            {
                 // Match reaches the very end of the buffer and could still extend in the next chunk.
                 if let Some(prefix) = self.pending.get(cursor..start) {
                     emitted.push_str(prefix);
@@ -755,5 +760,22 @@ mod tests {
             env.get("APP_TOKEN").map(String::as_str),
             Some("legit-secret")
         );
+    }
+
+    #[test]
+    fn streaming_redactor_holds_greedy_regex_tail_after_large_prose_prefix() {
+        let redactor = SecretRedactor::with_patterns(Vec::new(), &["sk-[A-Za-z0-9]+".to_string()]);
+        let mut stream = redactor.streaming();
+        let big_prefix = "x".repeat(4_100);
+        let mut out = String::new();
+        out.push_str(&stream.push(&format!("{big_prefix} tok=sk-abc")));
+        out.push_str(&stream.push("123SECRET456 tail"));
+        out.push_str(&stream.finish());
+        assert!(!out.contains("sk-abc"), "secret prefix leaked");
+        assert!(
+            !out.contains("123SECRET456"),
+            "greedy regex secret tail leaked after >4 KiB prose prefix"
+        );
+        assert!(out.ends_with(" tok=[REDACTED] tail"));
     }
 }

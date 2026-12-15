@@ -783,6 +783,10 @@ impl DaemonService {
             *g = None;
         }
         if let Some(slot) = taken {
+            if let DaemonRuntime::Ready(disp) = self.runtime() {
+                disp.engine()
+                    .unregister_denied_loopback_port(slot.addr.port());
+            }
             slot.server.stop().await;
         }
     }
@@ -820,6 +824,9 @@ impl DaemonService {
                 )
             })?;
         let addr = server.local_addr();
+        if let DaemonRuntime::Ready(disp) = self.runtime() {
+            disp.engine().register_denied_loopback_port(addr.port());
+        }
         *slot = Some(LocalWebSlot { addr, server });
         if let Ok(mut g) = self.shared.local_web_addr.lock() {
             *g = Some(addr);
@@ -854,6 +861,10 @@ impl DaemonService {
                                 }
                                 drop(guard);
                                 if let Some(s) = taken {
+                                    if let DaemonRuntime::Ready(disp) = svc.runtime() {
+                                        disp.engine()
+                                            .unregister_denied_loopback_port(s.addr.port());
+                                    }
                                     s.server.stop().await;
                                 }
                                 break;

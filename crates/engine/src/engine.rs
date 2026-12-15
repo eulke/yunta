@@ -1,7 +1,7 @@
 //! Core event-sourced workflow engine managing runs, decisions, notes, tasks,
 //! confined execution, forge sync, workflows, and packs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -682,7 +682,7 @@ pub struct Engine {
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
     gateway_token_hook: Arc<Mutex<Option<GatewayTokenHook>>>,
-    cached_resolved_secrets: Arc<Mutex<BTreeSet<String>>>,
+    cached_resolved_secrets: Arc<Mutex<VecDeque<String>>>,
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
     worker_control_signals:
@@ -749,6 +749,7 @@ impl Engine {
             data_dir.clone(),
             yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS,
         );
+        compose_envs.set_bind_host_tcp(cfg!(not(target_os = "linux")) || external_sandbox);
         let k8s_envs =
             crate::cluster::K8sEnvManager::new(yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS);
 
@@ -807,7 +808,7 @@ impl Engine {
             run_event_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
             gateway_token_hook: Arc::new(Mutex::new(None)),
-            cached_resolved_secrets: Arc::new(Mutex::new(BTreeSet::new())),
+            cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
@@ -894,7 +895,7 @@ impl Engine {
             run_event_sink: Arc::clone(&self.run_event_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
             gateway_token_hook: Arc::clone(&self.gateway_token_hook),
-            cached_resolved_secrets: Arc::clone(&self.cached_resolved_secrets),
+            cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             run_prs: Arc::clone(&self.run_prs),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
@@ -1072,15 +1073,31 @@ impl Engine {
     }
 
     /// Remembers already-resolved secret values (including `exec:` sources) for subsequent redaction
-    /// without re-invoking external secret helpers.
+    /// without re-invoking external secret helpers, bounded to `MAX_CACHED_RESOLVED_SECRETS` per project.
     pub(crate) fn remember_redaction_secrets(&self, secrets: impl IntoIterator<Item = String>) {
+        /// 256 cached resolved secrets bound memory across long-lived sessions while retaining recent exec outputs.
+        const MAX_CACHED_RESOLVED_SECRETS: usize = 256;
         if let Ok(mut guard) = self.cached_resolved_secrets.lock() {
             for val in secrets {
-                if !val.is_empty() {
-                    guard.insert(val);
+                if val.is_empty() || guard.iter().any(|existing| existing == &val) {
+                    continue;
                 }
+                while guard.len() >= MAX_CACHED_RESOLVED_SECRETS {
+                    guard.pop_front();
+                }
+                guard.push_back(val);
             }
         }
+    }
+
+    /// Collects literal secrets from this project's active config (`secrets:`, `forge.token`,
+    /// `upstream_proxy` password) and cached resolved `exec:` values, without invoking the
+    /// daemon's [`ExtraSecretsHook`] (safe for server-side callers that already query
+    /// daemon secrets separately).
+    #[must_use]
+    pub fn collect_config_and_cached_secrets(&self) -> Vec<String> {
+        let cfg = self.load_config();
+        collect_config_and_cached_secrets_only(&cfg, &self.cached_resolved_secrets)
     }
 
     /// Collects all known literal secrets for this project's active configuration, forge token,
@@ -6711,7 +6728,14 @@ impl Engine {
             })?;
         let mut endpoint_map = BTreeMap::new();
         for ep in &provisioned.endpoints {
-            endpoint_map.insert(ep.service.clone(), format!("{}:{}", ep.host, ep.port));
+            let label = if ep.port > 0 {
+                format!("{}:{}", ep.host, ep.port)
+            } else if let Some(ref sock) = ep.unix_socket {
+                format!("unix:{sock}")
+            } else {
+                format!("{}:{}", ep.host, ep.port)
+            };
+            endpoint_map.insert(ep.service.clone(), label);
         }
         self.append_next(
             run_id,
@@ -6763,13 +6787,21 @@ impl Engine {
         &self.compose_envs
     }
 
-    /// Registers a daemon-owned loopback TCP port (such as `--listen`) that macOS Seatbelt
-    /// `loopback_ipc` sessions must deny direct outbound access to unless explicitly authorized.
+    /// Registers a daemon-owned loopback TCP port (such as `--listen` or `yunta open`) that
+    /// macOS Seatbelt `loopback_ipc` sessions must deny direct outbound access to unless authorized.
     pub fn register_denied_loopback_port(&self, port: u16) {
         if let Ok(mut guard) = self.denied_loopback_ports.lock() {
             if !guard.contains(&port) {
                 guard.push(port);
             }
+        }
+    }
+
+    /// Removes an ephemeral daemon loopback port (such as `yunta open`) once its listener stops
+    /// so reused ephemeral ports are not left permanently denied.
+    pub fn unregister_denied_loopback_port(&self, port: u16) {
+        if let Ok(mut guard) = self.denied_loopback_ports.lock() {
+            guard.retain(|&p| p != port);
         }
     }
 
@@ -10121,15 +10153,10 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
 }
 
 /// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries, `forge.token`,
-/// and any `upstream_proxy` password), cached `exec:` secrets, and daemon-level
-/// secrets (such as gateway API keys, webhook signing secrets, and active service tokens).
-///
-/// Avoids invoking `SecretSource::Exec` subprocesses on the hot redactor path; `exec:` values
-/// are remembered automatically whenever session or command secret resolution executes them.
-pub(crate) fn collect_redaction_secrets_for_config(
+/// and any `upstream_proxy` password) and cached `exec:` secrets without calling `extra_hook`.
+pub(crate) fn collect_config_and_cached_secrets_only(
     cfg: &Config,
-    cached_resolved: &Mutex<BTreeSet<String>>,
-    extra_hook: &Mutex<Option<ExtraSecretsHook>>,
+    cached_resolved: &Mutex<VecDeque<String>>,
 ) -> Vec<String> {
     let mut vals: BTreeSet<String> = BTreeSet::new();
     let mut push_source = |src: &yunta_domain::config::SecretSource| match src {
@@ -10166,6 +10193,23 @@ pub(crate) fn collect_redaction_secrets_for_config(
             }
         }
     }
+    vals.into_iter().collect()
+}
+
+/// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries, `forge.token`,
+/// and any `upstream_proxy` password), cached `exec:` secrets, and daemon-level
+/// secrets (such as gateway API keys, webhook signing secrets, and active service tokens).
+///
+/// Avoids invoking `SecretSource::Exec` subprocesses on the hot redactor path; `exec:` values
+/// are remembered automatically whenever session or command secret resolution executes them.
+pub(crate) fn collect_redaction_secrets_for_config(
+    cfg: &Config,
+    cached_resolved: &Mutex<VecDeque<String>>,
+    extra_hook: &Mutex<Option<ExtraSecretsHook>>,
+) -> Vec<String> {
+    let mut vals: BTreeSet<String> = collect_config_and_cached_secrets_only(cfg, cached_resolved)
+        .into_iter()
+        .collect();
     if let Some(hook) = extra_hook.lock().ok().and_then(|g| g.clone()) {
         for v in hook() {
             if !v.is_empty() {

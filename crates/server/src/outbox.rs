@@ -265,6 +265,7 @@ impl OutboxHub {
         } else {
             0
         };
+        let redactor = self.active_redactor();
         let mut items = Vec::new();
         let mut cursor = start_after;
         let mut scanned: usize = 0;
@@ -295,9 +296,15 @@ impl OutboxHub {
                 if !allowed {
                     continue;
                 }
-                let mut payload: serde_json::Value =
-                    serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
-                mirror_decision_id_field(&mut payload);
+                let payload = if redactor.is_fail_closed() {
+                    serde_json::Value::String("[REDACTED]".to_string())
+                } else {
+                    let mut value: serde_json::Value = serde_json::from_str(&row.body_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    mirror_decision_id_field(&mut value);
+                    redact_json_value(&mut value, &redactor);
+                    value
+                };
                 items.push(PublicEventRecord {
                     position: row.position,
                     kind: row.kind,
@@ -813,6 +820,39 @@ mod tests {
             .expect("fail-closed webhook payload must remain valid JSON");
         assert_eq!(
             closed_parsed,
+            serde_json::Value::String("[REDACTED]".into())
+        );
+
+        // `events.since` must apply the active redactor (both literals and fail-closed regexes).
+        let td = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(ControlStore::open_sqlite(td.path().join("since-redact.db")).unwrap());
+        let hub = OutboxHub::with_store(store);
+        hub.record(
+            "run_note",
+            RunId::example(),
+            serde_json::json!({ "note": "secret tok\"quote\\val exposed" }),
+        );
+        hub.set_redactor_fn(Arc::new(move || Arc::new(lit.clone())));
+        let page = hub
+            .since(&EventsSinceParams {
+                since: Some(0),
+                reader: None,
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].payload["note"], "secret [REDACTED] exposed");
+
+        hub.set_redactor_fn(Arc::new(move || Arc::new(fail_closed.clone())));
+        let closed_page = hub
+            .since(&EventsSinceParams {
+                since: Some(0),
+                reader: None,
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(
+            closed_page.events[0].payload,
             serde_json::Value::String("[REDACTED]".into())
         );
     }

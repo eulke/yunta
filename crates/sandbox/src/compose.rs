@@ -196,6 +196,9 @@ pub struct ComposeEnvManager {
     active: Arc<Mutex<BTreeMap<String, ActiveStack>>>,
     /// In-flight provisioning slots reserved before async Docker/Podman work begins.
     reserving: Arc<Mutex<BTreeMap<String, ()>>>,
+    /// Whether host loopback TCP forwarders should be bound alongside the `0600` Unix socket
+    /// (`true` on macOS/non-Linux and under Linux `sandbox: external`; `false` under Linux `bwrap`).
+    bind_host_tcp: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for ComposeEnvManager {
@@ -216,7 +219,20 @@ impl ComposeEnvManager {
             parallel_limit: Arc::new(Mutex::new(parallel_limit.max(1))),
             active: Arc::new(Mutex::new(BTreeMap::new())),
             reserving: Arc::new(Mutex::new(BTreeMap::new())),
+            bind_host_tcp: Arc::new(std::sync::atomic::AtomicBool::new(cfg!(not(
+                target_os = "linux"
+            )))),
         }
+    }
+
+    /// Configures whether host loopback TCP forwarders are bound alongside `0600` Unix sockets.
+    ///
+    /// On Linux with `bwrap` (`external_sandbox == false`), keep this `false` so only owner-only
+    /// Unix sockets are exposed on the host while `sandbox-helper` provides namespace-local TCP.
+    /// Under `sandbox: external`, enable host TCP forwarders because no `sandbox-helper` runs.
+    pub fn set_bind_host_tcp(&self, enabled: bool) {
+        self.bind_host_tcp
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Updates the container runtime backend (for example switching a daemon from `InMemory` to `Bollard`).
@@ -398,12 +414,15 @@ impl ComposeEnvManager {
                     (eps, sbx, None, BTreeMap::new(), Vec::new())
                 }
                 ComposeBackend::Bollard { ref endpoint } => {
+                    let bind_host_tcp =
+                        self.bind_host_tcp.load(std::sync::atomic::Ordering::SeqCst);
                     match provision_bollard_stack(
                         endpoint.as_deref(),
                         stack_id,
                         run_id,
                         spec,
                         &env_dir,
+                        bind_host_tcp,
                     )
                     .await
                     {
@@ -720,6 +739,7 @@ async fn provision_bollard_stack(
     run_id: &str,
     spec: &EnvironmentSpec,
     env_dir: &Path,
+    bind_host_tcp: bool,
 ) -> Result<
     (
         Vec<EnvEndpointBinding>,
@@ -835,7 +855,7 @@ async fn provision_bollard_stack(
             wait_for_tcp_readiness(svc_name, backend_addr, readiness_timeout).await?;
 
             let (local_port, sock_path, mut tasks) =
-                spawn_endpoint_forwarders(env_dir, svc_name, backend_addr).await?;
+                spawn_endpoint_forwarders(env_dir, svc_name, backend_addr, bind_host_tcp).await?;
             forwarder_tasks.append(&mut tasks);
 
             let unix_socket = if cfg!(unix) {
@@ -985,14 +1005,15 @@ async fn spawn_endpoint_forwarders(
     env_dir: &Path,
     svc_name: &str,
     backend_addr: SocketAddr,
+    bind_host_tcp: bool,
 ) -> Result<(Option<u16>, PathBuf, Vec<JoinHandle<()>>), ComposeError> {
     let mut tasks = Vec::new();
 
-    // On Linux, `bwrap` runs inside `--unshare-net` and `sandbox-helper` exposes a private
+    // Under Linux `bwrap` (`bind_host_tcp == false`), `sandbox-helper` exposes a private
     // namespace-local `127.0.0.1:<port>` backed exclusively by the owner-only `0600` Unix
-    // socket below, so we never bind an unauthenticated host loopback TCP forwarder on Linux.
-    #[cfg(not(target_os = "linux"))]
-    let local_port = {
+    // socket below, avoiding an unauthenticated host loopback TCP forwarder. Under macOS
+    // or Linux `sandbox: external`, bind a host loopback TCP forwarder as well.
+    let local_port = if bind_host_tcp {
         let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = tcp_listener.local_addr()?.port();
         tasks.push(tokio::spawn(async move {
@@ -1009,9 +1030,9 @@ async fn spawn_endpoint_forwarders(
             }
         }));
         Some(port)
+    } else {
+        None
     };
-    #[cfg(target_os = "linux")]
-    let local_port: Option<u16> = None;
 
     let sock_path = build_env_unix_socket_path(env_dir, svc_name);
     #[cfg(unix)]
@@ -1256,9 +1277,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
-        let expected_conns = if cfg!(target_os = "linux") { 1 } else { 2 };
         let server_task = tokio::spawn(async move {
-            for _ in 0..expected_conns {
+            for _ in 0..3 {
                 let (mut sock, _) = backend.accept().await.unwrap();
                 let mut buf = [0u8; 4];
                 sock.read_exact(&mut buf).await.unwrap();
@@ -1266,25 +1286,17 @@ mod tests {
             }
         });
 
+        // 1. With `bind_host_tcp = true` (macOS / external sandbox), both TCP and Unix sockets tunnel.
         let (local_port, sock_path, tasks) =
-            spawn_endpoint_forwarders(tmp.path(), "db", backend_addr)
+            spawn_endpoint_forwarders(tmp.path(), "db", backend_addr, true)
                 .await
                 .unwrap();
-
-        #[cfg(target_os = "linux")]
-        assert!(
-            local_port.is_none(),
-            "Linux forwarders must bind only the 0600 Unix socket, not an unauthenticated host TCP port"
-        );
-        #[cfg(not(target_os = "linux"))]
-        {
-            let port = local_port.expect("non-Linux host forwarder binds loopback TCP port");
-            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            tcp.write_all(b"ping").await.unwrap();
-            let mut resp = [0u8; 4];
-            tcp.read_exact(&mut resp).await.unwrap();
-            assert_eq!(&resp, b"pong");
-        }
+        let port = local_port.expect("bind_host_tcp=true binds loopback TCP port");
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tcp.write_all(b"ping").await.unwrap();
+        let mut resp = [0u8; 4];
+        tcp.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
 
         #[cfg(unix)]
         {
@@ -1294,8 +1306,30 @@ mod tests {
             unix.read_exact(&mut resp2).await.unwrap();
             assert_eq!(&resp2, b"pong");
         }
-
         for t in tasks {
+            t.abort();
+        }
+
+        // 2. With `bind_host_tcp = false` (Linux bwrap), only the 0600 Unix socket is bound.
+        let (no_tcp_port, sock_path_only, tasks2) =
+            spawn_endpoint_forwarders(tmp.path(), "db-unix", backend_addr, false)
+                .await
+                .unwrap();
+        assert!(
+            no_tcp_port.is_none(),
+            "bind_host_tcp=false must bind only the 0600 Unix socket"
+        );
+        #[cfg(unix)]
+        {
+            let mut unix = tokio::net::UnixStream::connect(&sock_path_only)
+                .await
+                .unwrap();
+            unix.write_all(b"ping").await.unwrap();
+            let mut resp3 = [0u8; 4];
+            unix.read_exact(&mut resp3).await.unwrap();
+            assert_eq!(&resp3, b"pong");
+        }
+        for t in tasks2 {
             t.abort();
         }
         server_task.await.unwrap();

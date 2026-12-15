@@ -402,16 +402,20 @@ impl Dispatcher {
         {
             let redactor_secrets = Arc::clone(&secrets);
             let redactor_policy = Arc::clone(&policy);
+            let redactor_engine = Arc::downgrade(&engine);
             outbox.set_redactor_fn(Arc::new(move || {
                 let patterns = redactor_policy
                     .active_policy()
                     .map(|p| p.redaction_patterns)
                     .unwrap_or_default();
-                if let Ok(mut cache) = redactor_secrets.lock() {
-                    cache.get_or_compile(&patterns, now_epoch_ms())
-                } else {
-                    Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
+                let mut vals = redactor_secrets
+                    .lock()
+                    .map(|mut cache| cache.snapshot_values(now_epoch_ms()))
+                    .unwrap_or_default();
+                if let Some(eng) = redactor_engine.upgrade() {
+                    vals.extend(eng.collect_config_and_cached_secrets());
                 }
+                Arc::new(SecretRedactor::with_patterns(vals, &patterns))
             }));
         }
         {
@@ -1008,7 +1012,7 @@ impl Dispatcher {
                 let _ = pg.notify(PG_CHANNEL_VOICE, &payload);
             }
         }
-        publish_voice_frame(&self.voice, &self.shared.events_tx, &redactor, msg);
+        push_and_broadcast_voice_frame(&self.voice, &self.shared.events_tx, msg);
     }
 
     /// Returns the SHA-256 hashed bearer token store.
@@ -6572,6 +6576,14 @@ fn publish_voice_frame(
     mut msg: VoiceMessage,
 ) {
     msg.text = redactor.redact(&msg.text);
+    push_and_broadcast_voice_frame(voice, events_tx, msg);
+}
+
+fn push_and_broadcast_voice_frame(
+    voice: &VoiceRing,
+    events_tx: &broadcast::Sender<RpcNotification>,
+    msg: VoiceMessage,
+) {
     let run_id = msg.run_id.clone();
     let topic = format!("run:{run_id}/voice");
     let notif = yunta_protocol::views::SubscriptionEvent::RunVoice {

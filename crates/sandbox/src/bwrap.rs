@@ -158,7 +158,20 @@ pub fn wrap_with_bin(
         }
     }
     for r in &canon_readable {
-        if r.exists() {
+        if !r.exists() {
+            continue;
+        }
+        // Skip redundant deeper read-only binds inside an enclosing writable root (unless an
+        // unreadable mount sits in between), so deeper readable paths inside a writable root
+        // stay writable rather than turning read-only.
+        let covered_writable = canon_writable.iter().any(|w| {
+            r.starts_with(w)
+                && r != w
+                && !canon_unreadable
+                    .iter()
+                    .any(|u| r.starts_with(u) && u.starts_with(w) && u != w)
+        });
+        if !covered_writable {
             ops.push(MountOp::Readable(r.clone()));
         }
     }
@@ -168,7 +181,7 @@ pub fn wrap_with_bin(
         }
     }
 
-    // Pin intermediate ancestors of protected paths inside writable roots so `rename`
+    // Collect intermediate ancestors of protected paths inside writable roots so `rename`
     // of a parent directory cannot bypass read-only protected bindings.
     let mut pinned_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
     for p in &confinement.protected {
@@ -181,39 +194,45 @@ pub fn wrap_with_bin(
             }
         }
     }
-    for anc in pinned_ancestors {
-        ops.push(MountOp::PinnedAncestor(anc));
-    }
 
     // Bind existing protected paths read-only without mutating the host. For absent protected
-    // paths inside the run's disposable `tree`, bind an ephemeral `0444` regular placeholder
-    // file (stored in `session_dir` and itself bound read-only, or in a private tempfile when
-    // `session_dir` is unset), never creating `000` files or mutating host `$HOME`.
+    // paths inside ANY writable root (both the worktree and writable `$HOME` provider state dirs
+    // such as `~/.codex/hooks.json`), bind a fresh `0444` regular placeholder file created with
+    // `create_new(true)` (never creating `000` markers and never reusing symlinked paths).
     let mut ro_placeholder: Option<PathBuf> = None;
+    let mut created_ancestor_dirs: Vec<PathBuf> = Vec::new();
     for p in &confinement.protected {
         let canon = canonicalize_best_effort(p);
         if canon.exists() {
             ops.push(MountOp::ProtectedExisting(canon));
-        } else if canon.starts_with(&canon_tree)
-            && canon != canon_tree
-            && canon_writable.iter().any(|w| canon.starts_with(w))
+        } else if let Some(enclosing_writable) = canon_writable
+            .iter()
+            .filter(|w| canon.starts_with(w) && canon != **w)
+            .max_by_key(|w| w.components().count())
         {
-            if ro_placeholder.is_none() {
-                if let Ok((placeholder, track_cleanup)) =
-                    ensure_ro_placeholder_file(canon_session_dir.as_deref())
-                {
-                    if track_cleanup {
-                        register_absent_mountpoint(&placeholder);
-                        cleanup_markers.push(placeholder.clone());
-                    }
-                    // If the placeholder lives inside a writable directory (such as `session_dir`),
-                    // bind-mount the placeholder itself read-only so the sandboxed child cannot
-                    // modify or chmod the shared inode.
-                    if canon_writable.iter().any(|w| placeholder.starts_with(w)) {
-                        ops.push(MountOp::ProtectedExisting(placeholder.clone()));
-                    }
-                    ro_placeholder = Some(placeholder);
+            // Ensure missing intermediate ancestor dirs exist and are pinned so `rename` of a
+            // newly created parent directory cannot bypass the read-only placeholder mount.
+            for anc in intermediate_ancestors(enclosing_writable, &canon) {
+                if !anc.exists() {
+                    std::fs::create_dir(&anc)?;
+                    register_absent_mountpoint(&anc);
+                    created_ancestor_dirs.push(anc.clone());
                 }
+                if anc.is_dir() {
+                    pinned_ancestors.insert(anc);
+                }
+            }
+            if ro_placeholder.is_none() {
+                let placeholder = create_ephemeral_ro_placeholder(canon_session_dir.as_deref())?;
+                register_absent_mountpoint(&placeholder);
+                cleanup_markers.push(placeholder.clone());
+                // If the placeholder lives inside a writable directory (such as `session_dir`),
+                // bind-mount the placeholder itself read-only so the sandboxed child cannot
+                // modify or chmod the shared inode.
+                if canon_writable.iter().any(|w| placeholder.starts_with(w)) {
+                    ops.push(MountOp::ProtectedExisting(placeholder.clone()));
+                }
+                ro_placeholder = Some(placeholder);
             }
             if let Some(ref placeholder) = ro_placeholder {
                 register_absent_mountpoint(&canon);
@@ -224,6 +243,14 @@ pub fn wrap_with_bin(
                 });
             }
         }
+    }
+    // Append newly created ancestor dirs deepest-first so `release_marker` removes 0-byte
+    // mountpoint files before pruning any still-empty parent directories.
+    created_ancestor_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    cleanup_markers.extend(created_ancestor_dirs);
+
+    for anc in pinned_ancestors {
+        ops.push(MountOp::PinnedAncestor(anc));
     }
 
     for u in &canon_unreadable {
@@ -407,44 +434,27 @@ fn register_absent_mountpoint(canon: &Path) {
 /// Maximum attempts to create an exclusive ephemeral read-only placeholder file in the temp directory.
 const MAX_PLACEHOLDER_CREATE_ATTEMPTS: u64 = 16;
 
-/// Creates an empty `0444` regular file to serve as the read-only bind source for absent
-/// protected worktree paths. Prefers `session_dir/.yunta-ro-placeholder` (cleaned with the
-/// session) and falls back to an exclusive `create_new` file in `temp_dir` tracked for cleanup.
-fn ensure_ro_placeholder_file(session_dir: Option<&Path>) -> std::io::Result<(PathBuf, bool)> {
+/// Creates a fresh exclusive `0444` empty regular file (`create_new(true)`) to serve as the
+/// read-only bind source for absent protected paths. Allocates a unique name inside
+/// `session_dir` (when it is a real directory) or `temp_dir`, never following symlinks or
+/// reusing an existing untrusted path.
+fn create_ephemeral_ro_placeholder(session_dir: Option<&Path>) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
-    if let Some(sd) = session_dir {
-        if sd.is_dir() {
-            let placeholder = sd.join(".yunta-ro-placeholder");
-            if std::fs::symlink_metadata(&placeholder).is_err() {
-                match std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&placeholder)
-                {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    // best-effort: mark session placeholder read-only (0444).
-                    let _ = std::fs::set_permissions(
-                        &placeholder,
-                        std::fs::Permissions::from_mode(0o444),
-                    );
-                }
-            }
-            return Ok((canonicalize_best_effort(&placeholder), false));
+    let parent_dir = match session_dir {
+        Some(sd)
+            if std::fs::symlink_metadata(sd)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir()) =>
+        {
+            canonicalize_best_effort(sd)
         }
-    }
-    let tmp_dir = std::env::temp_dir();
+        _ => canonicalize_best_effort(&std::env::temp_dir()),
+    };
     let pid = std::process::id();
     for _ in 0..MAX_PLACEHOLDER_CREATE_ATTEMPTS {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = tmp_dir.join(format!("yunta-bwrap-ro-{pid}-{seq}"));
+        let candidate = parent_dir.join(format!(".yunta-bwrap-ro-{pid}-{seq}"));
         match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -454,13 +464,13 @@ fn ensure_ro_placeholder_file(session_dir: Option<&Path>) -> std::io::Result<(Pa
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    // best-effort: mark ephemeral tempfile placeholder read-only (0444).
+                    // best-effort: mark ephemeral placeholder read-only (0444).
                     let _ = std::fs::set_permissions(
                         &candidate,
                         std::fs::Permissions::from_mode(0o444),
                     );
                 }
-                return Ok((canonicalize_best_effort(&candidate), true));
+                return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -472,8 +482,9 @@ fn ensure_ro_placeholder_file(session_dir: Option<&Path>) -> std::io::Result<(Pa
     ))
 }
 
-/// Releases one box reference to an absent protected-path mountpoint inside a worktree,
-/// removing the empty 0-byte mountpoint file only after the last referencing box exits.
+/// Releases one box reference to an absent protected-path mountpoint (or tracked temporary
+/// ancestor directory / ephemeral placeholder), removing empty 0-byte files and still-empty
+/// directories only after the last referencing box exits.
 pub fn release_marker(path: &Path) {
     let should_remove = match marker_registry().lock() {
         Ok(mut reg) => match reg.get_mut(path) {
@@ -490,12 +501,14 @@ pub fn release_marker(path: &Path) {
         Err(_) => false,
     };
     if should_remove {
-        // Only remove empty 0-byte mountpoint files created by bwrap (never real user content).
-        if std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == 0)
-        {
-            // best-effort: remove empty protected-path mountpoint after the last sandbox exits.
-            let _ = std::fs::remove_file(path);
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_file() && meta.len() == 0 {
+                // best-effort: remove empty protected-path mountpoint or ephemeral placeholder.
+                let _ = std::fs::remove_file(path);
+            } else if meta.file_type().is_dir() {
+                // best-effort: remove still-empty pinned ancestor directory created for absent protected path.
+                let _ = std::fs::remove_dir(path);
+            }
         }
     }
 }
@@ -642,6 +655,13 @@ mod tests {
         let bwrap_bin = PathBuf::from("/usr/bin/bwrap");
         let sess_dir = tmp.path().join("sess");
         std::fs::create_dir_all(&sess_dir).expect("sess");
+        // Plant a hostile symlink at the old fixed placeholder path to prove unique allocation never follows it.
+        #[cfg(unix)]
+        {
+            let secret = tmp.path().join("host-secret.txt");
+            std::fs::write(&secret, "TOP_SECRET").unwrap();
+            std::os::unix::fs::symlink(&secret, sess_dir.join(".yunta-ro-placeholder")).unwrap();
+        }
         let mut conf = conf;
         conf.session_dir = Some(sess_dir.clone());
         let w1 = wrap_with_bin(
@@ -659,22 +679,43 @@ mod tests {
         );
         assert!(
             !absent_home_hooks.exists(),
-            "must never create host marker in user $HOME/.codex/hooks.json"
+            "must never create host 000 marker in user $HOME/.codex/hooks.json before launch"
         );
+        // Nested absent protected paths pin their created intermediate ancestors against rename bypass.
+        let canon_gh = path_str(&canonicalize_best_effort(&tree.join(".github")));
+        let canon_wf = path_str(&canonicalize_best_effort(&tree.join(".github/workflows")));
+        assert!(w1
+            .args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == canon_gh && w[2] == canon_gh));
+        assert!(w1
+            .args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == canon_wf && w[2] == canon_wf));
+
         let canon_absent_tree = path_str(&canonicalize_best_effort(&absent_tree));
         let canon_absent_nested = path_str(&canonicalize_best_effort(&absent_nested));
         let canon_home_hooks = path_str(&canonicalize_best_effort(&absent_home_hooks));
         assert!(w1.args.windows(3).any(|w| {
-            w[0] == "--ro-bind" && w[2] == canon_absent_tree && w[1] != canon_absent_tree
+            w[0] == "--ro-bind"
+                && w[2] == canon_absent_tree
+                && w[1] != canon_absent_tree
+                && !w[1].contains("host-secret.txt")
         }));
         assert!(w1.args.windows(3).any(|w| {
-            w[0] == "--ro-bind" && w[2] == canon_absent_nested && w[1] != canon_absent_nested
+            w[0] == "--ro-bind"
+                && w[2] == canon_absent_nested
+                && w[1] != canon_absent_nested
+                && !w[1].contains("host-secret.txt")
         }));
-        assert!(
-            !w1.args.windows(3).any(|w| w[2] == canon_home_hooks),
-            "absent host $HOME protected file must not mount a host-mutating target"
-        );
-        assert_eq!(w1.cleanup_markers.len(), 2);
+        // Absent protected files inside writable `$HOME` provider state dirs MUST also be bound
+        // read-only to the ephemeral placeholder so agents cannot plant `~/.codex/hooks.json`.
+        assert!(w1.args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[2] == canon_home_hooks
+                && w[1] != canon_home_hooks
+                && !w[1].contains("host-secret.txt")
+        }));
         assert!(active_markers_under(&tree).contains("AGENTS.md"));
         assert!(active_markers_under(&tree).contains(".github/workflows/ci.yml"));
 
@@ -686,22 +727,67 @@ mod tests {
             bwrap_bin,
         )
         .expect("wrap 2");
-        assert_eq!(w2.cleanup_markers.len(), 2);
 
-        // Simulate empty mountpoint created by bwrap at runtime; first release keeps it while w2 lives.
+        // Simulate empty mountpoints created by bwrap at runtime; first release keeps them while w2 lives.
         std::fs::write(&absent_tree, "").unwrap();
+        std::fs::write(&absent_home_hooks, "").unwrap();
         for m in &w1.cleanup_markers {
             release_marker(m);
         }
         assert!(absent_tree.exists());
+        assert!(absent_home_hooks.exists());
         assert!(active_markers_under(&tree).contains("AGENTS.md"));
 
-        // Final release removes the 0-byte mountpoint and clears the registry.
+        // Final release removes 0-byte mountpoints, ephemeral placeholders, and empty created dirs.
         for m in &w2.cleanup_markers {
             release_marker(m);
         }
         assert!(!absent_tree.exists());
+        assert!(!absent_home_hooks.exists());
+        assert!(!tree.join(".github").exists());
         assert!(active_markers_under(&tree).is_empty());
+    }
+
+    #[test]
+    fn deeper_readable_inside_writable_root_does_not_turn_subdir_read_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let sub = tree.join("bin");
+        std::fs::create_dir_all(&sub).expect("sub");
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: vec![tree.clone(), sub.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+        };
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("wrap");
+        let canon_sub = path_str(&canonicalize_best_effort(&sub));
+        assert!(
+            !wrapped
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == canon_sub),
+            "deeper readable subdir inside writable tree must not be overlaid read-only: {:?}",
+            wrapped.args
+        );
     }
 
     #[test]

@@ -1798,7 +1798,8 @@ async fn run_daemon_install(
     }
 
     // Reconcile any idle local daemon already holding `<socket>.lock` so launchd/systemd does
-    // not enter a restart loop competing for the socket lock.
+    // not enter a restart loop competing for the socket lock, and so re-applying cleanly
+    // reloads an already-installed user service.
     let mut reconciled_running_daemon = false;
     if let Ok(client) = yunta_client::socket::UnixSocketClient::connect(
         &socket,
@@ -1818,33 +1819,96 @@ async fn run_daemon_install(
         drop(client);
         match stop_res {
             Ok(_) => {
-                if yunta_client::socket::wait_for_local_daemon_stop(&socket, previous_pid, || false)
-                    .await
-                    == yunta_client::socket::DaemonStopWait::TimedOut
+                match yunta_client::socket::wait_for_local_daemon_stop(
+                    &socket,
+                    previous_pid,
+                    || false,
+                )
+                .await
                 {
-                    return emit_err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("daemon_stop_timeout"),
-                        format!(
-                            "timed out waiting for existing local daemon on `{}` to exit before installing user service",
-                            socket.display()
-                        ),
-                    ));
+                    yunta_client::socket::DaemonStopWait::Stopped => {
+                        reconciled_running_daemon = true;
+                    }
+                    yunta_client::socket::DaemonStopWait::RespawnedBySupervisor { new_pid } => {
+                        // An existing user service is already installed and immediately respawned;
+                        // unload/stop it before re-installing so the updated manifest takes effect.
+                        #[cfg(target_os = "macos")]
+                        {
+                            // best-effort: unload existing launchd agent before writing updated plist.
+                            let _ = manager.uninstall(service_manager::ServiceUninstallCtx {
+                                label: label.clone(),
+                            });
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            // best-effort: stop existing systemd user unit before reloading updated unit.
+                            let _ = manager.stop(service_manager::ServiceStopCtx {
+                                label: label.clone(),
+                            });
+                        }
+                        if yunta_client::socket::wait_for_local_daemon_stop(
+                            &socket,
+                            Some(new_pid),
+                            || false,
+                        )
+                        .await
+                            != yunta_client::socket::DaemonStopWait::Stopped
+                        {
+                            return emit_err(ProtocolError::new(
+                                ErrorCode::Conflict,
+                                Some("daemon_stop_timeout"),
+                                format!(
+                                    "existing supervised daemon on `{}` did not release its lock before re-installing user service",
+                                    socket.display()
+                                ),
+                            ));
+                        }
+                        reconciled_running_daemon = true;
+                    }
+                    yunta_client::socket::DaemonStopWait::TimedOut => {
+                        return emit_err(ProtocolError::new(
+                            ErrorCode::Conflict,
+                            Some("daemon_stop_timeout"),
+                            format!(
+                                "timed out waiting for existing local daemon on `{}` to exit before installing user service",
+                                socket.display()
+                            ),
+                        ));
+                    }
                 }
-                reconciled_running_daemon = true;
             }
             Err(err) if err.rule.as_deref() == Some("daemon_busy") => {
                 return emit_err(ProtocolError::new(
                     ErrorCode::Conflict,
                     Some("daemon_busy"),
                     format!(
-                        "an active local daemon on `{}` has live runs; wait for runs to finish or run `yunta daemon stop` before `yunta daemon install --apply`",
+                        "an active local daemon on `{}` has live runs, other connected clients, or an open local web session; finish active work or run `yunta daemon stop` before `yunta daemon install --apply`",
                         socket.display()
                     ),
                 ));
             }
-            Err(_) => {}
+            Err(err) => {
+                return emit_err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("daemon_stop_failed"),
+                    format!(
+                        "failed to stop running local daemon on `{}` before installing user service: {err}",
+                        socket.display()
+                    ),
+                ));
+            }
         }
+    }
+
+    if yunta_client::socket::is_local_daemon_lock_held(&socket) {
+        return emit_err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("daemon_already_running"),
+            format!(
+                "another process still holds `{}` lock; stop it before running `yunta daemon install --apply`",
+                socket.display()
+            ),
+        ));
     }
 
     let ctx = service_manager::ServiceInstallCtx {
@@ -1876,14 +1940,20 @@ async fn run_daemon_install(
         ));
     }
     #[cfg(target_os = "linux")]
-    if let Err(err) = manager.start(service_manager::ServiceStartCtx { label }) {
-        return emit_err(ProtocolError::new(
-            ErrorCode::Internal,
-            Some("service_start"),
-            format!(
-                "installed user service `{DAEMON_SERVICE_LABEL}` but failed to start it: {err}"
-            ),
-        ));
+    {
+        // best-effort: stop any loaded unit so start activates the updated manifest cleanly.
+        let _ = manager.stop(service_manager::ServiceStopCtx {
+            label: label.clone(),
+        });
+        if let Err(err) = manager.start(service_manager::ServiceStartCtx { label }) {
+            return emit_err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("service_start"),
+                format!(
+                    "installed user service `{DAEMON_SERVICE_LABEL}` but failed to start it: {err}"
+                ),
+            ));
+        }
     }
     if flags.json {
         println!(
@@ -2221,7 +2291,11 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let mut sigterm = unix_signal(SignalKind::terminate()).ok();
     let mut sigint = unix_signal(SignalKind::interrupt()).ok();
 
+    let under_supervisor = std::env::var_os("INVOCATION_ID").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("XPC_SERVICE_NAME")
+            .is_some_and(|v| v == std::ffi::OsStr::new(DAEMON_SERVICE_LABEL));
     let requires_exclusive_server = remote_listen
+        || under_supervisor
         || opts
             .postgres_url
             .as_deref()
@@ -2249,7 +2323,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             }
             if requires_exclusive_server {
                 eprintln!(
-                    "yunta daemon start: refusing silent success because `--listen`, `--postgres-url`, or `--s3-bucket` was requested; pass a dedicated `--socket` or stop the running daemon first"
+                    "yunta daemon start: refusing silent success because `--listen`, `--postgres-url`, `--s3-bucket`, or a service supervisor requested an exclusive daemon; pass a dedicated `--socket` or stop the running daemon first"
                 );
                 return ExitCode::from(1);
             }

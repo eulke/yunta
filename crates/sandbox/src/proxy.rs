@@ -47,8 +47,8 @@ pub const MAX_CONCURRENT_PROXY_CONNECTIONS: usize = 128;
 /// 15 s upstream connect timeout prevents unreachable or blackholed upstreams from pinning tasks.
 const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 15;
 
-/// 120 s tunnel idle timeout reaps stalled CONNECT tunnels and upstream exchanges automatically.
-const DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS: u64 = 120;
+/// 600 s (10 min) tunnel idle timeout reaps stalled CONNECT tunnels without severing long-running LLM streams.
+const DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS: u64 = 600;
 
 /// 16 KiB tunnel copy buffer balances throughput and per-connection memory footprint.
 const TUNNEL_COPY_BUF_BYTES: usize = 16 * 1024;
@@ -406,7 +406,7 @@ async fn serve_proxy_connection<S>(
     cfg: Arc<ProxyConfig>,
     stats: Arc<Mutex<ProxyStats>>,
     conn_limit: Arc<Semaphore>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -416,13 +416,17 @@ async fn serve_proxy_connection<S>(
     }
     let io = TokioIo::new(stream);
     let req_shutdown_rx = shutdown_rx.clone();
+    let conn_permit = Arc::new(Mutex::new(Some(permit)));
     let service = service_fn(move |req: Request<Incoming>| {
         let cfg_c = Arc::clone(&cfg);
         let stats_c = Arc::clone(&stats);
         let limit_c = Arc::clone(&conn_limit);
+        let permit_c = Arc::clone(&conn_permit);
         let rx_c = req_shutdown_rx.clone();
         async move {
-            Ok::<_, Infallible>(handle_proxy_request(req, cfg_c, stats_c, limit_c, rx_c).await)
+            Ok::<_, Infallible>(
+                handle_proxy_request(req, cfg_c, stats_c, limit_c, permit_c, rx_c).await,
+            )
         }
     });
     let conn = hyper::server::conn::http1::Builder::new()
@@ -446,6 +450,7 @@ async fn handle_proxy_request(
     cfg: Arc<ProxyConfig>,
     stats: Arc<Mutex<ProxyStats>>,
     conn_limit: Arc<Semaphore>,
+    conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     if *shutdown_rx.borrow() {
@@ -542,6 +547,7 @@ async fn handle_proxy_request(
                 Arc::clone(&cfg),
                 stats,
                 conn_limit,
+                conn_permit,
                 shutdown_rx,
             )
             .await;
@@ -563,12 +569,19 @@ async fn handle_proxy_request(
     };
 
     if is_connect {
-        let Ok(tunnel_permit) = conn_limit.try_acquire_owned() else {
-            record_denied(&stats);
-            return text_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "proxy connection limit reached\n",
-            );
+        let taken_permit = conn_permit.lock().ok().and_then(|mut g| g.take());
+        let tunnel_permit = match taken_permit {
+            Some(p) => p,
+            None => match conn_limit.try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    record_denied(&stats);
+                    return text_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "proxy connection limit reached\n",
+                    );
+                }
+            },
         };
         let stats_tunnel = Arc::clone(&stats);
         let host_tunnel = normalized_host;
@@ -858,6 +871,7 @@ async fn forward_via_upstream_proxy(
     cfg: Arc<ProxyConfig>,
     stats: Arc<Mutex<ProxyStats>>,
     conn_limit: Arc<Semaphore>,
+    conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     use base64::Engine as _;
@@ -960,12 +974,19 @@ async fn forward_via_upstream_proxy(
             return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT rejected\n");
         }
 
-        let Ok(tunnel_permit) = conn_limit.try_acquire_owned() else {
-            record_denied(&stats);
-            return text_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "proxy connection limit reached\n",
-            );
+        let taken_permit = conn_permit.lock().ok().and_then(|mut g| g.take());
+        let tunnel_permit = match taken_permit {
+            Some(p) => p,
+            None => match conn_limit.try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    record_denied(&stats);
+                    return text_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "proxy connection limit reached\n",
+                    );
+                }
+            },
         };
         let stats_tunnel = Arc::clone(&stats);
         let host_tunnel = target_host.to_string();
@@ -1941,13 +1962,15 @@ mod tests {
         drop(dead_listener);
 
         let echo_task = tokio::spawn(async move {
-            if let Ok((mut s, _)) = echo_listener.accept().await {
-                let mut buf = [0u8; 64];
-                if let Ok(n) = s.read(&mut buf).await {
-                    let _ = s.write_all(&buf[..n]).await;
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = echo_listener.accept().await {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                    // Keep socket open until peer closes to test open-tunnel close accounting.
+                    let _ = s.read(&mut buf).await;
                 }
-                // Keep socket open until peer closes to test open-tunnel close accounting.
-                let _ = s.read(&mut buf).await;
             }
         });
 
@@ -1955,9 +1978,10 @@ mod tests {
             token: "tok-cap".to_string(),
             allowed_hosts: BTreeSet::from(["fallback.internal".to_string()]),
             private_hosts: BTreeSet::from(["fallback.internal".to_string()]),
-            max_concurrent_connections: Some(2),
+            // Cap = 1 proves CONNECT transfers its single accepted permit rather than double-acquiring.
+            max_concurrent_connections: Some(1),
             connect_timeout: Some(Duration::from_secs(3)),
-            idle_timeout: Some(Duration::from_millis(250)),
+            idle_timeout: Some(Duration::from_millis(300)),
             ..ProxyConfig::default()
         };
         cfg.host_override_addrs
@@ -1969,7 +1993,7 @@ mod tests {
         };
         let proxy_port = *port;
 
-        // Open a CONNECT tunnel (falls back from `dead_addr` to `echo_addr`).
+        // Open a CONNECT tunnel (falls back from `dead_addr` to `echo_addr`, holding the sole permit).
         let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         c1.write_all(
             b"CONNECT fallback.internal:443 HTTP/1.1\r\nHost: fallback.internal:443\r\nProxy-Authorization: Bearer tok-cap\r\n\r\n",
@@ -1982,7 +2006,7 @@ mod tests {
             std::str::from_utf8(&resp[..n])
                 .unwrap()
                 .starts_with("HTTP/1.1 200"),
-            "fallback CONNECT must succeed: {}",
+            "fallback CONNECT must succeed with max_concurrent_connections=1: {}",
             String::from_utf8_lossy(&resp[..n])
         );
         c1.write_all(b"hello-tunnel-bytes").await.unwrap();
@@ -1990,14 +2014,52 @@ mod tests {
         c1.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"hello-tunnel-bytes");
 
+        // While c1 holds the sole permit, a concurrent second connection c2 MUST be rejected
+        // immediately by the semaphore and increment `denied_requests`.
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let _ = c2
+            .write_all(
+                b"GET http://fallback.internal/ HTTP/1.1\r\nHost: fallback.internal\r\nProxy-Authorization: Bearer tok-cap\r\n\r\n",
+            )
+            .await;
+        let mut c2_buf = [0u8; 64];
+        let c2_read = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut c2_buf))
+            .await
+            .expect("rejected c2 must close immediately");
+        assert!(
+            matches!(c2_read, Ok(0) | Err(_)),
+            "concurrent connection exceeding cap must be refused without response: {c2_read:?}"
+        );
+        assert!(
+            proxy.stats().denied_requests >= 1,
+            "concurrency-cap rejection must increment denied_requests"
+        );
+
         // While c1 is still open and idle, verify idle timeout closes the tunnel cleanly AND
-        // transferred bytes were already recorded atomically before close.
+        // releases the permit so c3 can connect afterwards.
         let mut eof_buf = [0u8; 8];
         let eof_n = tokio::time::timeout(Duration::from_secs(3), c1.read(&mut eof_buf))
             .await
             .expect("idle timeout must close stalled CONNECT tunnel")
             .unwrap();
         assert_eq!(eof_n, 0, "expected EOF after tunnel idle timeout");
+        drop(c1);
+
+        let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c3.write_all(
+            b"CONNECT fallback.internal:443 HTTP/1.1\r\nHost: fallback.internal:443\r\nProxy-Authorization: Bearer tok-cap\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let n3 = c3.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n3])
+                .unwrap()
+                .starts_with("HTTP/1.1 200"),
+            "connection after permit release must succeed: {}",
+            String::from_utf8_lossy(&resp[..n3])
+        );
+        drop(c3);
 
         let final_stats = proxy.close().await;
         let recorded = final_stats

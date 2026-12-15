@@ -1233,7 +1233,7 @@ pub fn resolve_stable_service_binary(
     }
     if let Some(raw_path) = path_env {
         for dir in std::env::split_paths(raw_path) {
-            if !dir.as_os_str().is_empty() {
+            if dir.is_absolute() {
                 candidates.push(dir.join(&exe_name));
             }
         }
@@ -1374,6 +1374,14 @@ pub fn daemon_systemd_unit_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<Str
             "service manifest paths and environment cannot contain control characters".to_string(),
         );
     }
+    if [&wd_s, &log_s].into_iter().any(|s| {
+        s.ends_with('\\') || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace)
+    }) {
+        return Err(
+            "systemd service working directory and log path cannot end with `\\` or have leading/trailing whitespace"
+                .to_string(),
+        );
+    }
     let bin_arg = escape_systemd_exec_arg(&bin_s);
     let socket_arg = escape_systemd_exec_arg(&sock_s);
     let wd_arg = escape_systemd_unit_path(&wd_s);
@@ -1381,7 +1389,7 @@ pub fn daemon_systemd_unit_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<Str
     let path_env = escape_systemd_env_pair("PATH", path_s);
     let log_arg = escape_systemd_unit_path(&log_s);
     Ok(format!(
-        "[Unit]\nDescription=Yunta local daemon\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nWorkingDirectory={wd_arg}\nEnvironment={home_env}\nEnvironment={path_env}\nStandardOutput=append:{log_arg}\nStandardError=append:{log_arg}\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Yunta local daemon\nStartLimitIntervalSec=30\nStartLimitBurst=5\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nWorkingDirectory={wd_arg}\nEnvironment={home_env}\nEnvironment={path_env}\nStandardOutput=append:{log_arg}\nStandardError=append:{log_arg}\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"
     ))
 }
 

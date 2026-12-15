@@ -325,14 +325,18 @@ async fn read_bounded_redacted_report(
 ) -> Option<String> {
     use tokio::io::AsyncReadExt as _;
 
-    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let path_owned = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || {
+        yunta_sandbox::confinement::open_nofollow_regular_file(&path_owned)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let file = tokio::fs::File::from_std(std_file);
+    let meta = file.metadata().await.ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_JUNIT_REPORT_BYTES {
         return None;
     }
-    if meta.len() > MAX_JUNIT_REPORT_BYTES {
-        return None;
-    }
-    let file = tokio::fs::File::open(path).await.ok()?;
     let mut buf = Vec::new();
     let cap = MAX_JUNIT_REPORT_BYTES.saturating_add(1);
     file.take(cap).read_to_end(&mut buf).await.ok()?;

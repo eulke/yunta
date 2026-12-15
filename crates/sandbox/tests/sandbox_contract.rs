@@ -971,6 +971,35 @@ mod unix_contract {
             ok_allowed,
             "unblocked loopback IPC port {allowed_port} must stay reachable: {err_allowed}"
         );
+
+        // 4. Equal-depth credential deny must beat a leaf-glob allow (`~/.cargo/*` vs `~/.cargo/credentials.toml`).
+        let cargo_dir = fake_home.join(".cargo");
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        let cargo_creds = cargo_dir.join("credentials.toml");
+        std::fs::write(&cargo_creds, "CARGO_GLOB_BYPASS_SECRET").unwrap();
+        let mut glob_conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            vec![fake_home.clone(), cargo_creds.clone()],
+            vec![tree.clone(), sess.clone(), cargo_dir.join("*")],
+            Network::None,
+            Vec::new(),
+            "contract-seatbelt-glob-deny",
+            &sess,
+        );
+        glob_conf.session_dir = Some(sess.clone());
+        let (_, out_creds, _) = run_sh(
+            &glob_conf,
+            &format!("cat '{}'", cargo_creds.display()),
+            "contract-seatbelt-glob-deny",
+        )
+        .await;
+        assert!(
+            !out_creds.contains("CARGO_GLOB_BYPASS_SECRET"),
+            "leaf glob allow must never override equal-depth credential deny: out={out_creds:?}"
+        );
+
         drop(blocked_listener);
         let _ = accept_allowed.await;
     }

@@ -158,12 +158,17 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         .session_dir
         .as_deref()
         .map(canonicalize_best_effort);
-    let canon_unreadable: Vec<PathBuf> = confinement
-        .unreadable
-        .iter()
-        .filter(|p| !is_leaf_glob_pattern(p))
-        .map(|p| canonicalize_best_effort(p))
-        .collect();
+    let mut unreadable_globs: Vec<PathBuf> = Vec::new();
+    let mut canon_unreadable: Vec<PathBuf> = Vec::new();
+    for u in &confinement.unreadable {
+        if is_leaf_glob_pattern(u) {
+            if !unreadable_globs.contains(u) {
+                unreadable_globs.push(u.clone());
+            }
+        } else {
+            canon_unreadable.push(canonicalize_best_effort(u));
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum ReadRuleKind {
@@ -171,44 +176,69 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         Deny = 1,
     }
 
-    let mut read_rules: Vec<(usize, ReadRuleKind, PathBuf)> = Vec::new();
-    let mut push_rule = |kind: ReadRuleKind, path: PathBuf| {
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum ReadRuleTarget {
+        Subpath(PathBuf),
+        Regex(String),
+    }
+
+    let mut read_rules: Vec<(usize, ReadRuleKind, ReadRuleTarget)> = Vec::new();
+    let push_subpath = |rules: &mut Vec<(usize, ReadRuleKind, ReadRuleTarget)>,
+                        kind: ReadRuleKind,
+                        path: PathBuf| {
         let depth = path.components().count();
-        read_rules.push((depth, kind, path));
+        rules.push((depth, kind, ReadRuleTarget::Subpath(path)));
+    };
+    let push_glob = |rules: &mut Vec<(usize, ReadRuleKind, ReadRuleTarget)>,
+                     kind: ReadRuleKind,
+                     glob: &Path| {
+        if let (Some(parent), Some(rx)) = (glob.parent(), leaf_glob_seatbelt_regex(glob)) {
+            let depth = canonicalize_best_effort(parent)
+                .components()
+                .count()
+                .saturating_add(1);
+            rules.push((depth, kind, ReadRuleTarget::Regex(rx)));
+        }
     };
 
-    push_rule(ReadRuleKind::Allow, canon_tree.clone());
+    push_subpath(&mut read_rules, ReadRuleKind::Allow, canon_tree.clone());
     if let Some(ref sd) = canon_session_dir {
-        push_rule(ReadRuleKind::Allow, sd.clone());
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, sd.clone());
     }
     for r in &canon_readable {
-        push_rule(ReadRuleKind::Allow, r.clone());
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, r.clone());
     }
     for w in &canon_writable {
-        push_rule(ReadRuleKind::Allow, w.clone());
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, w.clone());
+    }
+    for glob in &readable_globs {
+        push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
     }
     for u in &canon_unreadable {
-        push_rule(ReadRuleKind::Deny, u.clone());
+        push_subpath(&mut read_rules, ReadRuleKind::Deny, u.clone());
     }
-    read_rules.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
+    for glob in &unreadable_globs {
+        push_glob(&mut read_rules, ReadRuleKind::Deny, glob);
+    }
+    read_rules.sort();
     read_rules.dedup();
 
-    for (_, kind, path) in &read_rules {
-        let escaped = escape_scheme(path);
-        match kind {
-            ReadRuleKind::Allow => {
-                lines.push(format!("(allow file-read-data (subpath \"{escaped}\"))"));
+    for (_, kind, target) in &read_rules {
+        let verb = match kind {
+            ReadRuleKind::Allow => "allow",
+            ReadRuleKind::Deny => "deny",
+        };
+        match target {
+            ReadRuleTarget::Subpath(path) => {
+                let escaped = escape_scheme(path);
+                lines.push(format!("({verb} file-read-data (subpath \"{escaped}\"))"));
                 lines.push(format!(
-                    "(allow file-read-metadata (subpath \"{escaped}\"))"
+                    "({verb} file-read-metadata (subpath \"{escaped}\"))"
                 ));
             }
-            ReadRuleKind::Deny => {
-                lines.push(format!("(deny file-read-data (subpath \"{escaped}\"))"));
-                lines.push(format!("(deny file-read-metadata (subpath \"{escaped}\"))"));
+            ReadRuleTarget::Regex(rx) => {
+                lines.push(format!("({verb} file-read-data (regex #\"{rx}\"))"));
+                lines.push(format!("({verb} file-read-metadata (regex #\"{rx}\"))"));
             }
         }
     }
@@ -287,12 +317,6 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         lines.push(format!(
             "(allow file-read-metadata (literal \"{escaped}\"))"
         ));
-    }
-    for glob in &readable_globs {
-        if let Some(rx) = leaf_glob_seatbelt_regex(glob) {
-            lines.push(format!("(allow file-read-data (regex #\"{rx}\"))"));
-            lines.push(format!("(allow file-read-metadata (regex #\"{rx}\"))"));
-        }
     }
 
     lines.join("\n") + "\n"
@@ -572,6 +596,62 @@ mod tests {
         assert!(profile.contains(
             "(allow file-write* (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))"
         ));
+    }
+
+    #[test]
+    fn leaf_glob_allow_never_overrides_equal_depth_or_deeper_credential_deny() {
+        let home = PathBuf::from("/Users/alice");
+        let cargo_glob = home.join(".cargo/*");
+        let cargo_creds = home.join(".cargo/credentials.toml");
+        let key_glob = home.join(".config/*.key");
+        let claude_glob = home.join(".claude.json.tmp.*");
+        let claude_deny = home.join(".claude.json.tmp.secret");
+        let conf = Confinement {
+            tree: PathBuf::from("/tmp/tree"),
+            writable: vec![PathBuf::from("/tmp/tree"), claude_glob],
+            protected: Vec::new(),
+            unreadable: vec![home.clone(), cargo_creds, key_glob, claude_deny],
+            readable: vec![cargo_glob, home.join(".config")],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let allow_cargo_glob = profile
+            .find("(allow file-read-data (regex #\"^/Users/alice/\\.cargo/[^/]*$\"))")
+            .expect("cargo glob allow");
+        let deny_cargo_creds = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.cargo/credentials.toml\"))")
+            .expect("cargo creds deny");
+        assert!(
+            deny_cargo_creds > allow_cargo_glob,
+            "equal-depth credential deny must follow leaf-glob allow:\n{profile}"
+        );
+        let allow_claude_glob = profile
+            .find(
+                "(allow file-read-data (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))",
+            )
+            .expect("claude glob allow");
+        let deny_claude_file = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.claude.json.tmp.secret\"))")
+            .expect("claude explicit deny");
+        assert!(
+            deny_claude_file > allow_claude_glob,
+            "explicit read.deny must follow equal-depth writable_glob read allow:\n{profile}"
+        );
+        assert!(
+            profile.contains(
+                "(deny file-read-data (regex #\"^/Users/alice/\\.config/[^/]*\\.key$\"))"
+            ),
+            "unreadable leaf glob must render as a Seatbelt regex deny:\n{profile}"
+        );
     }
 
     #[test]

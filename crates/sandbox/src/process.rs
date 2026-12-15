@@ -243,10 +243,12 @@ impl ProcessGroupKiller {
                 }
                 tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
             }
-            let remaining_pid = self.live_pid.load(Ordering::SeqCst);
             #[cfg(unix)]
-            if remaining_pid > 0 {
-                send_group_signal(remaining_pid, nix::sys::signal::Signal::SIGKILL);
+            {
+                let remaining_pid = self.live_pid.load(Ordering::SeqCst);
+                if remaining_pid > 0 {
+                    send_group_signal(remaining_pid, nix::sys::signal::Signal::SIGKILL);
+                }
             }
         }
 
@@ -393,19 +395,23 @@ impl ConfinedChild {
     /// Terminates the process group (`SIGTERM` -> grace -> `SIGKILL`) and sweeps any
     /// surviving descendants still carrying `YUNTA_SESSION=<session_mark>`.
     pub async fn terminate_and_sweep(&mut self) {
-        let live_pid = self.live_pid.load(Ordering::SeqCst);
         #[cfg(unix)]
-        if live_pid > 0 {
-            send_group_signal(live_pid, nix::sys::signal::Signal::SIGTERM);
+        {
+            let live_pid = self.live_pid.load(Ordering::SeqCst);
+            if live_pid > 0 {
+                send_group_signal(live_pid, nix::sys::signal::Signal::SIGTERM);
+            }
         }
 
         let grace = Duration::from_millis(KILL_GRACE_MS);
         let exited = tokio::time::timeout(grace, self.child.wait()).await;
         if exited.is_err() {
-            let still_pid = self.live_pid.load(Ordering::SeqCst);
             #[cfg(unix)]
-            if still_pid > 0 {
-                send_group_signal(still_pid, nix::sys::signal::Signal::SIGKILL);
+            {
+                let still_pid = self.live_pid.load(Ordering::SeqCst);
+                if still_pid > 0 {
+                    send_group_signal(still_pid, nix::sys::signal::Signal::SIGKILL);
+                }
             }
             // best-effort: force-kill root child if still alive.
             let _ = self.child.kill().await;

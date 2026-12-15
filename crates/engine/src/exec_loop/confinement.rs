@@ -957,6 +957,13 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
 }
 
 fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
+    if candidate
+        .to_string_lossy()
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
+        return false;
+    }
     let canon_cand = canonicalize_with_existing_ancestor(candidate);
     let canon_home = canonicalize_with_existing_ancestor(host_home);
     let canon_data = canonicalize_with_existing_ancestor(data_dir);

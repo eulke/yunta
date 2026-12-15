@@ -435,6 +435,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                             .await;
                     }
                     "turn/completed" => {
+                        started_file_items.clear();
+                        pending_file_items.clear();
                         let turn = params.get("turn").unwrap_or(&params);
                         let status = turn
                             .get("status")
@@ -929,47 +931,58 @@ fn is_escalation_field_present(params: &Value, key: &str) -> bool {
 /// `applyPatchApproval` (`fileChanges` map), and `item/completed` payloads.
 fn extract_codex_paths(params: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let mut push_unique = |raw: &str| {
+    let push_unique = |out: &mut Vec<PathBuf>, raw: &str| {
         if !raw.is_empty() {
             let pb = PathBuf::from(raw);
-            if !paths.contains(&pb) {
-                paths.push(pb);
+            if !out.contains(&pb) {
+                out.push(pb);
             }
         }
     };
     if let Some(p) = params.get("path").and_then(Value::as_str) {
-        push_unique(p);
+        push_unique(&mut paths, p);
     }
     if let Some(arr) = params.get("paths").and_then(Value::as_array) {
         for v in arr {
             if let Some(p) = v.as_str() {
-                push_unique(p);
+                push_unique(&mut paths, p);
             }
         }
     }
+    let push_change_obj_paths = |out: &mut Vec<PathBuf>, obj: &Value| {
+        const PATH_FIELDS: &[&str] = &["path", "move_path", "movePath", "new_path", "newPath"];
+        for field in PATH_FIELDS {
+            if let Some(p) = obj.get(field).and_then(Value::as_str) {
+                push_unique(out, p);
+            }
+        }
+        // Inspect nested change-kind objects (e.g. `kind: { type: "update", move_path: ... }`
+        // and externally-tagged `update: { move_path: ... }` variants) so renames never bypass scope.
+        for nested_key in ["kind", "update", "rename", "move"] {
+            if let Some(nested) = obj.get(nested_key) {
+                for field in PATH_FIELDS {
+                    if let Some(p) = nested.get(field).and_then(Value::as_str) {
+                        push_unique(out, p);
+                    }
+                }
+            }
+        }
+    };
     for key in ["changes", "fileChanges"] {
         match params.get(key) {
             Some(Value::Array(arr)) => {
                 for ch in arr {
                     if let Some(p) = ch.as_str() {
-                        push_unique(p);
+                        push_unique(&mut paths, p);
                     } else {
-                        for field in ["path", "move_path", "movePath", "new_path", "newPath"] {
-                            if let Some(p) = ch.get(field).and_then(Value::as_str) {
-                                push_unique(p);
-                            }
-                        }
+                        push_change_obj_paths(&mut paths, ch);
                     }
                 }
             }
             Some(Value::Object(map)) => {
                 for (path_key, entry) in map {
-                    push_unique(path_key);
-                    for field in ["move_path", "movePath", "new_path", "newPath"] {
-                        if let Some(p) = entry.get(field).and_then(Value::as_str) {
-                            push_unique(p);
-                        }
-                    }
+                    push_unique(&mut paths, path_key);
+                    push_change_obj_paths(&mut paths, entry);
                 }
             }
             _ => {}
@@ -979,11 +992,30 @@ fn extract_codex_paths(params: &Value) -> Vec<PathBuf> {
 }
 
 /// Parses both string commands (`item/commandExecution/requestApproval`) and argv arrays
-/// (`execCommandApproval`), unwrapping standard POSIX shell `-c`/`-lc` wrappers to their
-/// inner script and POSIX-quoting direct argv invocations.
+/// (`execCommandApproval`), unwrapping POSIX shell `-c` wrappers (including leading `env`
+/// and standard flags like `-e`, `-u`, `-o pipefail`, `-lc`, `--`, and trailing `$0`) to
+/// their inner script so command deny rules inspect the real command. Fails closed (`None`)
+/// when a recognized shell carries an unrecognized `-c`/option wrapper shape.
 fn extract_codex_command(params: &Value) -> Option<String> {
     match params.get("command")? {
-        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(tokens) = split_simple_shell_words(trimmed) {
+                let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+                match unwrap_posix_shell_argv(&refs) {
+                    ShellUnwrap::NotShell => Some(s.clone()),
+                    ShellUnwrap::Script(inner) => {
+                        (!inner.trim().is_empty()).then(|| inner.to_string())
+                    }
+                    ShellUnwrap::Refused => None,
+                }
+            } else {
+                Some(s.clone())
+            }
+        }
         Value::Array(arr) => {
             if arr.is_empty() {
                 return None;
@@ -996,31 +1028,184 @@ fn extract_codex_command(params: &Value) -> Option<String> {
                 }
                 argv.push(s);
             }
-            if let Some(unwrapped) = unwrap_posix_shell_argv(&argv) {
-                return (!unwrapped.trim().is_empty()).then(|| unwrapped.to_string());
+            match unwrap_posix_shell_argv(&argv) {
+                ShellUnwrap::Script(unwrapped) => {
+                    (!unwrapped.trim().is_empty()).then(|| unwrapped.to_string())
+                }
+                ShellUnwrap::Refused => None,
+                ShellUnwrap::NotShell => Some(
+                    argv.into_iter()
+                        .map(posix_shell_quote)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
             }
-            Some(
-                argv.into_iter()
-                    .map(posix_shell_quote)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
         }
         _ => None,
     }
 }
 
-fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> Option<&'a str> {
-    let prog = argv.first()?;
-    let bin_name = Path::new(prog).file_name().and_then(|s| s.to_str())?;
-    if !matches!(bin_name, "sh" | "bash" | "zsh" | "dash" | "ksh") {
-        return None;
+enum ShellUnwrap<'a> {
+    NotShell,
+    Script(&'a str),
+    Refused,
+}
+
+fn is_posix_shell_name(prog: &str) -> bool {
+    let Some(bin_name) = Path::new(prog).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(bin_name, "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh")
+}
+
+fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> ShellUnwrap<'a> {
+    let mut idx = 0usize;
+    // Unwrap leading `env` wrappers (e.g. `["/usr/bin/env", "bash", "-c", "..."]`).
+    if let Some(first) = argv.first() {
+        if Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "env")
+        {
+            idx = 1;
+            while let Some(&tok) = argv.get(idx) {
+                if tok == "--" {
+                    idx += 1;
+                    break;
+                }
+                if tok == "-i" || tok == "-" {
+                    idx += 1;
+                } else if tok == "-u" || tok == "-C" {
+                    idx += 2;
+                } else if tok.starts_with('-') {
+                    return ShellUnwrap::Refused;
+                } else if tok.contains('=') {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
     }
-    match argv {
-        [_, flag, script] if matches!(*flag, "-c" | "-lc" | "-cl") => Some(*script),
-        [_, "-l", "-c", script] => Some(*script),
-        _ => None,
+
+    let Some(&prog) = argv.get(idx) else {
+        return ShellUnwrap::NotShell;
+    };
+    if !is_posix_shell_name(prog) {
+        return ShellUnwrap::NotShell;
     }
+
+    idx += 1;
+    let mut saw_c = false;
+    while let Some(&tok) = argv.get(idx) {
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if matches!(tok, "--login" | "--noprofile" | "--norc") {
+            idx += 1;
+            continue;
+        }
+        if tok == "-o" || tok == "+o" {
+            // `-o pipefail` consumes the option name argument.
+            if argv.get(idx + 1).is_none() {
+                return ShellUnwrap::Refused;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(short_flags) = tok.strip_prefix('-') {
+            if short_flags.is_empty() || short_flags.starts_with('-') {
+                return ShellUnwrap::Refused;
+            }
+            let mut consumes_opt = false;
+            for ch in short_flags.chars() {
+                match ch {
+                    'c' => saw_c = true,
+                    'l' | 'e' | 'u' | 'x' | 'i' | 'f' | 'a' | 'v' | 'h' | 'm' | 'p' => {}
+                    'o' => consumes_opt = true,
+                    _ => return ShellUnwrap::Refused,
+                }
+            }
+            idx += if consumes_opt { 2 } else { 1 };
+            if saw_c {
+                // Allow optional `--` directly between `-c` and the command string.
+                if argv.get(idx) == Some(&"--") {
+                    idx += 1;
+                }
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if saw_c {
+        match argv.get(idx) {
+            Some(&script) if !script.trim().is_empty() => ShellUnwrap::Script(script),
+            _ => ShellUnwrap::Refused,
+        }
+    } else {
+        // Direct shell script invocation without `-c` (e.g. `bash ./script.sh`) still passes
+        // through normal command policy evaluation unless unknown flags were present above.
+        ShellUnwrap::NotShell
+    }
+}
+
+/// Minimal POSIX-style word splitter used strictly to detect and unwrap string-form
+/// `bash -lc '...'` / `sh -c "..."` wrappers before policy evaluation.
+fn split_simple_shell_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(inner) => cur.push(inner),
+                        None => return None,
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            let esc = chars.next()?;
+                            cur.push(esc);
+                        }
+                        Some(inner) => cur.push(inner),
+                        None => return None,
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                let esc = chars.next()?;
+                cur.push(esc);
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Some(words)
 }
 
 fn posix_shell_quote(arg: &str) -> String {
@@ -1276,5 +1461,86 @@ mod tests {
             &mut pending,
         );
         assert!(matches!(shell_argv_deny, PermissionDecision::Deny { .. }));
+
+        // 5. Nested rename destinations (`kind.move_path` and externally-tagged `update.move_path`)
+        //    must be extracted and denied when moving outside writable scope.
+        let mut started_rename = HashMap::new();
+        let rename_paths = extract_codex_paths(&json!({
+            "changes": [
+                {
+                    "path": "src/lib.rs",
+                    "kind": { "type": "update", "move_path": "README.md" }
+                }
+            ]
+        }));
+        assert!(rename_paths.contains(&PathBuf::from("src/lib.rs")));
+        assert!(rename_paths.contains(&PathBuf::from("README.md")));
+        started_rename.insert("fc-rename".to_string(), rename_paths);
+        let (_, rename_dec) = evaluate_codex_approval(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "fc-rename", "grantRoot": null }),
+            "fc-rename",
+            &policy,
+            &started_rename,
+            &mut pending,
+        );
+        assert!(
+            matches!(rename_dec, PermissionDecision::Deny { .. }),
+            "nested kind.move_path to out-of-scope README.md must be denied"
+        );
+
+        let (_, map_rename_dec) = evaluate_codex_approval(
+            "applyPatchApproval",
+            &json!({
+                "callId": "patch-rename",
+                "fileChanges": {
+                    "src/lib.rs": { "update": { "move_path": "README.md" } }
+                },
+                "grantRoot": null
+            }),
+            "patch-rename",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(
+            matches!(map_rename_dec, PermissionDecision::Deny { .. }),
+            "externally-tagged fileChanges.update.move_path to out-of-scope README.md must be denied"
+        );
+
+        // 6. Extended POSIX shell flag forms (`-e -c`, `-euo pipefail -c`, `-c --`, trailing `$0`,
+        //    `env bash -c`, string-form `bash -lc '...'`) unwrap to the inner command, and
+        //    unrecognized shell wrapper flags fail closed.
+        for (id, cmd) in [
+            ("sh-e-c", json!(["/bin/bash", "-e", "-c", "rm -rf /"])),
+            (
+                "sh-euo-c",
+                json!(["/bin/bash", "-euo", "pipefail", "-c", "rm -rf /"]),
+            ),
+            ("sh-dashdash", json!(["/bin/sh", "-c", "--", "rm -rf /"])),
+            ("sh-arg0", json!(["/bin/sh", "-c", "rm -rf /", "sh"])),
+            (
+                "env-bash-c",
+                json!(["/usr/bin/env", "bash", "-c", "rm -rf /"]),
+            ),
+            ("str-bash-lc", json!("/bin/bash -lc 'rm -rf /'")),
+            (
+                "unknown-shell-flag",
+                json!(["/bin/bash", "--rcfile", "/tmp/x", "-c", "cargo test"]),
+            ),
+        ] {
+            let (_, dec) = evaluate_codex_approval(
+                "execCommandApproval",
+                &json!({ "callId": id, "command": cmd, "networkApprovalContext": null }),
+                id,
+                &policy,
+                &started,
+                &mut pending,
+            );
+            assert!(
+                matches!(dec, PermissionDecision::Deny { .. }),
+                "command case `{id}` must be denied: {dec:?}"
+            );
+        }
     }
 }

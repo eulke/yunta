@@ -51,44 +51,53 @@ pub async fn run_sandbox_helper(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
-    let wait_term = async move {
-        if let Some(ref mut s) = sigterm {
-            s.recv().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    let wait_int = async move {
-        if let Some(ref mut s) = sigint {
-            s.recv().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    run_sandbox_helper_with_signals(
+    let (term_tx, term_rx) = tokio::sync::mpsc::channel::<()>(4);
+    let (int_tx, int_rx) = tokio::sync::mpsc::channel::<()>(4);
+    let term_fwd = sigterm.take().map(|mut s| {
+        tokio::spawn(async move {
+            while s.recv().await.is_some() {
+                if term_tx.send(()).await.is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let int_fwd = sigint.take().map(|mut s| {
+        tokio::spawn(async move {
+            while s.recv().await.is_some() {
+                if int_tx.send(()).await.is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let res = run_sandbox_helper_with_signals(
         proxy,
         env_endpoints,
         child_program,
         child_args,
-        wait_term,
-        wait_int,
+        term_rx,
+        int_rx,
     )
-    .await
+    .await;
+    if let Some(h) = term_fwd {
+        h.abort();
+    }
+    if let Some(h) = int_fwd {
+        h.abort();
+    }
+    res
 }
 
 #[cfg(unix)]
-async fn run_sandbox_helper_with_signals<FT, FI>(
+async fn run_sandbox_helper_with_signals(
     proxy: Option<(PathBuf, String)>,
     env_endpoints: Vec<HelperEnvEndpoint>,
     child_program: String,
     child_args: Vec<String>,
-    on_sigterm: FT,
-    on_sigint: FI,
-) -> Result<ExitCode, String>
-where
-    FT: std::future::Future<Output = ()>,
-    FI: std::future::Future<Output = ()>,
-{
+    mut on_sigterm: tokio::sync::mpsc::Receiver<()>,
+    mut on_sigint: tokio::sync::mpsc::Receiver<()>,
+) -> Result<ExitCode, String> {
     use tokio::net::{TcpListener, UnixStream};
     use tokio::process::Command;
 
@@ -190,35 +199,35 @@ where
         .map_err(|e| format!("sandbox-helper cannot spawn `{child_program}`: {e}"))?;
     let child_pid = child.id().and_then(|p| i32::try_from(p).ok());
 
-    let status = tokio::select! {
-        res = child.wait() => {
-            res.map_err(|e| format!("sandbox-helper failed waiting on `{child_program}`: {e}"))?
-        }
-        () = on_sigterm => {
-            if let Some(pid) = child_pid {
-                // best-effort: forward SIGTERM so the confined child can flush and exit cleanly.
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGTERM,
-                );
+    let mut term_open = true;
+    let mut int_open = true;
+    let status = loop {
+        tokio::select! {
+            res = child.wait() => {
+                break res.map_err(|e| format!("sandbox-helper failed waiting on `{child_program}`: {e}"))?;
             }
-            child
-                .wait()
-                .await
-                .map_err(|e| format!("sandbox-helper failed waiting on `{child_program}` after SIGTERM: {e}"))?
-        }
-        () = on_sigint => {
-            if let Some(pid) = child_pid {
-                // best-effort: forward SIGINT to confined child.
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGINT,
-                );
+            sig = on_sigterm.recv(), if term_open => {
+                if sig.is_none() {
+                    term_open = false;
+                } else if let Some(pid) = child_pid {
+                    // best-effort: forward SIGTERM so the confined child can flush and exit cleanly.
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGTERM,
+                    );
+                }
             }
-            child
-                .wait()
-                .await
-                .map_err(|e| format!("sandbox-helper failed waiting on `{child_program}` after SIGINT: {e}"))?
+            sig = on_sigint.recv(), if int_open => {
+                if sig.is_none() {
+                    int_open = false;
+                } else if let Some(pid) = child_pid {
+                    // best-effort: forward SIGINT to confined child while still listening for SIGTERM.
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGINT,
+                    );
+                }
+            }
         }
     };
     for forwarder in forwarders {
@@ -276,10 +285,11 @@ assert s.recv(2) == b"OK"
         let term_marker = tmp.path().join("got-term.txt");
         let ready_listener = UnixListener::bind(&ready_sock).unwrap();
 
-        let (term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let (term_tx, term_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let (_int_tx, int_rx) = tokio::sync::mpsc::channel::<()>(2);
         let trigger = tokio::spawn(async move {
             let (_stream, _) = ready_listener.accept().await.unwrap();
-            let _ = term_tx.send(());
+            let _ = term_tx.send(()).await;
         });
 
         let py_code = format!(
@@ -298,10 +308,8 @@ assert s.recv(2) == b"OK"
             Vec::new(),
             "python3".to_string(),
             vec!["-c".to_string(), py_code],
-            async move {
-                let _ = term_rx.await;
-            },
-            std::future::pending::<()>(),
+            term_rx,
+            int_rx,
         )
         .await
         .unwrap();

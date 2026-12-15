@@ -101,7 +101,14 @@ pub async fn execute_provision_env(
 
     let mut endpoint_map = BTreeMap::new();
     for ep in &provisioned.endpoints {
-        endpoint_map.insert(ep.service.clone(), format!("{}:{}", ep.host, ep.port));
+        let label = if ep.port > 0 {
+            format!("{}:{}", ep.host, ep.port)
+        } else if let Some(ref sock) = ep.unix_socket {
+            format!("unix:{sock}")
+        } else {
+            format!("{}:{}", ep.host, ep.port)
+        };
+        endpoint_map.insert(ep.service.clone(), label);
     }
     engine.append_next_event(
         run_id,

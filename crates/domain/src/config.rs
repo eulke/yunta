@@ -2410,7 +2410,11 @@ fn matches_home_subpath(norm: &str, prefix: &str) -> bool {
 }
 
 fn is_unsafe_project_read_allow(raw: &str) -> bool {
-    if has_unsafe_path_components(raw) {
+    if has_unsafe_path_components(raw)
+        || raw
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
         return true;
     }
     let trimmed = raw.trim().trim_end_matches('/');
@@ -3617,6 +3621,14 @@ runners:
             proj_only.permissions.read_allow,
             vec!["~/.cargo".to_string(), "~/.rustup".to_string()],
             "project-only read_allow must admit only the closed toolchain allowlist"
+        );
+        assert!(
+            !is_allowed_unceilinged_project_read_allow("~/.cargo/*"),
+            "glob wildcard in project read.allow must be rejected"
+        );
+        assert!(
+            is_unsafe_project_read_allow("~/.config/*"),
+            "glob wildcard must be rejected in project read.allow"
         );
     }
 }

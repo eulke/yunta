@@ -1115,8 +1115,7 @@ impl OpenTaskSession {
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
         let hosts_used: Vec<String> = if let Some(p) = self.proxy.take() {
-            let stats = p.stats();
-            p.close().await;
+            let stats = p.close().await;
             stats.bytes_by_host.into_keys().collect()
         } else {
             Vec::new()
