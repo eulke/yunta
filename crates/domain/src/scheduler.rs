@@ -515,9 +515,20 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         );
     }
     for (path, ns) in &state.nodes {
+        if ns.outputs.is_empty() {
+            continue;
+        }
+        let declared = NodeId::parse(path.as_str())
+            .ok()
+            .and_then(|id| plan.workflow.nodes.get(&id))
+            .map(|node| node.declared_outputs());
         for (out_name, val) in &ns.outputs {
             let key = format!("nodes.{}.{}", path.as_str(), out_name.as_str());
-            if let Some(ev) = json_to_expr_value(val) {
+            let kind = declared
+                .as_ref()
+                .and_then(|outputs| outputs.get(out_name))
+                .copied();
+            if let Some(ev) = output_value(kind, val) {
                 env.values.insert(key, ev);
             }
         }
@@ -706,17 +717,19 @@ fn open_failure_decision_step(
     }
 }
 
-fn json_to_expr_value(val: &serde_json::Value) -> Option<ExprValue> {
+fn output_value(kind: Option<OutputType>, val: &serde_json::Value) -> Option<ExprValue> {
     match val {
         serde_json::Value::Bool(b) => Some(ExprValue::Bool(*b)),
         serde_json::Value::Number(n) => n.as_i64().map(ExprValue::Int),
         serde_json::Value::String(s) => Some(ExprValue::Text(s.clone())),
         serde_json::Value::Array(items) => {
-            let strings: Vec<String> = items
+            let strings = items
                 .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            if strings.len() == items.len() {
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>();
+            if kind == Some(OutputType::Paths) {
+                strings.map(ExprValue::Paths)
+            } else if let Some(strings) = strings {
                 Some(ExprValue::ListText(strings))
             } else {
                 Some(ExprValue::DocumentCount(
@@ -2028,6 +2041,74 @@ nodes:
                 .any(|error| error.rule == crate::check::CheckRule::StandbyReady),
             "{errors:?}"
         );
+    }
+
+    /// Reached by: `crates/domain/src/expr.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[test]
+    fn path_outputs_drive_branch_and_menu_predicates() {
+        let wf = parse_workflow(
+            r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  scan:
+    kind: command
+    script: "true"
+    outputs: {files: paths}
+  approval:
+    kind: gate
+    when: 'matches(nodes.scan.files, "src/*.rs")'
+    options: [{id: approve, label: Approve}]
+  delivery:
+    kind: gate
+    after: [approval]
+    options:
+      - {id: publish, label: Publish, requires: 'matches(nodes.scan.files, "src/*.rs")'}
+      - {id: hold, label: Hold}
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+        for (files, matched) in [
+            (serde_json::json!(["src/a.rs"]), true),
+            (serde_json::json!(["docs/a.rs"]), false),
+            (serde_json::json!([]), false),
+        ] {
+            let mut state = replay(&[mk_ev(1, base_created())]);
+            state.nodes.insert(
+                NodePath::parse("scan").unwrap(),
+                crate::fold::NodeVisitState {
+                    visits: 1,
+                    last_started_seq: Some(2),
+                    last_finished_seq: Some(3),
+                    outputs: [(OutputName::parse("files").unwrap(), files)].into(),
+                    ..Default::default()
+                },
+            );
+            if matched {
+                assert!(
+                    matches!(next(&state, &plan).as_slice(), [Step::OpenGate {node, ..}] if node.as_str() == "approval")
+                );
+                state.gates.insert(
+                    GateId::parse("approval").unwrap(),
+                    OptionId::parse("approve").unwrap(),
+                );
+                state.nodes.insert(
+                    NodePath::parse("approval").unwrap(),
+                    crate::fold::NodeVisitState {
+                        visits: 1,
+                        last_started_seq: Some(4),
+                        last_finished_seq: Some(5),
+                        ..Default::default()
+                    },
+                );
+            }
+            let steps = next(&state, &plan);
+            assert!(
+                matches!(steps.as_slice(), [Step::OpenGate {node, menu, ..}]
+                if node.as_str() == "delivery" && menu[0].offered == matched && menu[1].offered),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]
