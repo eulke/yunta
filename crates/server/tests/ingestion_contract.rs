@@ -383,6 +383,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
     );
 }
 
+/// Reached by: `crates/domain/src/check.rs`
 #[tokio::test]
 async fn untrusted_safe_profile_rejects_every_privileged_escape_path_and_parallel_bypass() {
     let (_tmp, _dispatcher, _server, endpoint, token) = setup_server().await;
@@ -421,6 +422,21 @@ nodes:
 defaults: { on_failure: { "*": ask } }
 nodes:
   pr: { kind: pull_request, title: "Ship" }
+"#,
+        ),
+        (
+            "standby-command-before-approval",
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  inspect:
+    kind: agent
+    permissions: read
+    network: none
+    prompt: Inspect
+    outputs: {note: text}
+    on_failure: {session: {to: repair, max: 1}}
+  repair: {kind: command, standby: true, run: ok}
 "#,
         ),
         (

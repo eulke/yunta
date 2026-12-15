@@ -41,6 +41,8 @@ yunta check my-workflow --profile untrusted-safe
 
 The `untrusted-safe` checker proves that every path to a privileged node passes through a non-external `ask: always` human gate (closing parallel-branch bypasses) and rejects `command`, `tasks`, `pull_request`, `call`, `permissions: edit`, non-`none` `network`, `secrets`, `mcp`, `knowledge_rag`, `environment`, `context: [{ command }]`, and `hooks` before that gate.
 
+The check follows `on_failure` routes and gate options through chains of `standby` nodes. A gate with an automatic `on_expiry` answer cannot guarantee human approval. Put the approval gate before every sender that can trigger a privileged repair, or route to a human gate before starting the repair. An `after` dependency on the repair alone cannot enforce approval.
+
 ## Signed packs and gradual adoption levels
 
 - **Signed `packs.lock`:** Setting `policy.packs_require_signature: true` and configuring `packs_publisher_keys` verifies canonical Ed25519 signatures on every project and global locked pack during `yunta pack audit`, `run.start`, and `ingestion.submit`. The bundled `packs/bugfix-repro` pack demonstrates a test-first reproduction workflow.
