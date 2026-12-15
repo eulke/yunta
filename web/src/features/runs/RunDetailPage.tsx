@@ -83,7 +83,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
     if (tab === "logs" && autoTail && voiceMessages.length > 0) {
       logEndRef.current?.scrollIntoView({ block: "end" });
     }
-  }, [tab, autoTail, voiceMessages.length]);
+  }, [tab, autoTail, voiceMessages]);
 
   const setTab = (next: RunDetailTab) => {
     void navigate({
@@ -432,7 +432,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                       #{msg.seq}
                     </span>
                     <span className="shrink-0 text-caption text-tone-info-fg">[{msg.kind}]</span>
-                    <span className="whitespace-pre-wrap break-words text-ink-body">
+                    <span className="min-w-0 whitespace-pre-wrap break-words text-ink-body">
                       {msg.text}
                     </span>
                   </div>

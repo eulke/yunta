@@ -19,8 +19,8 @@ use crate::expr::{
 };
 use crate::id::{NodeId, OptionId, OutputName};
 use crate::workflow::{
-    FailureRoute, IfMissing, InputType, NetworkSpec, Node, NodeCriterion, NodeKind, OutputType,
-    PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
+    FailureRoute, GateOption, IfMissing, InputType, NetworkSpec, Node, NodeCriterion, NodeKind,
+    OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
 };
 use crate::yaml::SourceSpan;
 
@@ -395,7 +395,7 @@ pub fn check_workflow(
     let gate_combos = enumerate_gate_combinations(&workflow, &mut diags);
 
     // 5. Route checks: route-target-valid, route-target-builds, standby-ready, bounded-routes.
-    check_routes(&workflow, &checked_stub, &gate_combos, &mut diags);
+    let standby_routes = check_routes(&workflow, &checked_stub, &gate_combos, &mut diags);
 
     // 6. Walk-level checks across every gate combination:
     //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
@@ -405,6 +405,7 @@ pub fn check_workflow(
         config,
         ctx,
         &gate_combos,
+        &standby_routes,
         &mut diags,
     );
 
@@ -1419,13 +1420,29 @@ fn compute_walk_for_assignment(
     in_walk
 }
 
+/// Runtime inputs can enable an option. Only rule it out on a static proof.
+fn can_offer(option: &GateOption) -> bool {
+    (option.to.is_none() || option.max != Some(0))
+        && option.requires.as_ref().is_none_or(|(_, expr, _)| {
+            known_gate_condition(expr, &MapValueEnv::default()) != Some(false)
+        })
+}
+
+enum RouteSource<'a> {
+    Failure { reachable: bool },
+    Option(&'a GateOption),
+}
+
+/// Effective outgoing routes, including gate options and inherited failures.
+type StandbyRoutes = BTreeMap<NodeId, BTreeSet<NodeId>>;
+
 fn check_routes(
     workflow: &Workflow,
     checked: &CheckedWorkflow,
     gate_combos: &[GateAssignment],
     diags: &mut Vec<CheckDiagnostic>,
-) {
-    let mut standby_senders: BTreeMap<NodeId, Vec<(NodeId, SourceSpan)>> = BTreeMap::new();
+) -> StandbyRoutes {
+    let mut standby_senders = BTreeMap::new();
 
     for (id, node) in &workflow.nodes {
         let ancestors = checked.ancestors(id);
@@ -1458,13 +1475,16 @@ fn check_routes(
                             || (key.as_str() == "*" && !defaults.contains_key(kind)))
                 })
         });
-        for (_key, (span, route)) in local.iter().chain(inherited) {
+        for (key, (span, route)) in local.iter().chain(inherited) {
             if let FailureRoute::To { target, .. } = route {
+                let reachable = possible.iter().any(|kind| {
+                    key == kind.as_str() || (key == "*" && !local.contains_key(kind.as_str()))
+                });
                 validate_route_target(
                     id,
                     target,
                     *span,
-                    true,
+                    RouteSource::Failure { reachable },
                     workflow,
                     checked,
                     &ancestors,
@@ -1483,7 +1503,7 @@ fn check_routes(
                         id,
                         target,
                         *span,
-                        false,
+                        RouteSource::Option(opt),
                         workflow,
                         checked,
                         &ancestors,
@@ -1498,6 +1518,7 @@ fn check_routes(
 
     // `standby-ready`: a standby node must not wait on any sender, and its required reads
     // must be ancestors of EVERY sender that routes to it.
+    let mut routes = StandbyRoutes::new();
     for (standby_id, senders) in standby_senders {
         let Some(standby_node) = workflow.nodes.get(&standby_id) else {
             continue;
@@ -1505,7 +1526,13 @@ fn check_routes(
         let standby_ancestors = checked.ancestors(&standby_id);
         let mut standby_reqs = required_read_nodes(standby_node);
         standby_reqs.extend(predicate_producers(standby_node));
-        for (sender_id, _) in &senders {
+        for (sender_id, reachable) in &senders {
+            if *reachable {
+                routes
+                    .entry(sender_id.clone())
+                    .or_default()
+                    .insert(standby_id.clone());
+            }
             if standby_ancestors.contains(sender_id) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::StandbyReady,
@@ -1537,6 +1564,7 @@ fn check_routes(
             }
         }
     }
+    routes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1544,12 +1572,12 @@ fn validate_route_target(
     sender: &NodeId,
     target: &NodeId,
     span: SourceSpan,
-    is_failure_route: bool,
+    source: RouteSource<'_>,
     workflow: &Workflow,
     checked: &CheckedWorkflow,
     sender_ancestors: &BTreeSet<NodeId>,
     gate_combos: &[GateAssignment],
-    standby_senders: &mut BTreeMap<NodeId, Vec<(NodeId, SourceSpan)>>,
+    standby_senders: &mut BTreeMap<NodeId, Vec<(NodeId, bool)>>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let Some(target_node) = workflow.nodes.get(target) else {
@@ -1575,10 +1603,16 @@ fn validate_route_target(
     }
 
     if target_node.common.standby {
+        // Validate even disabled options structurally. Only a statically
+        // impossible choice can be omitted from the authorization walk.
+        let reachable = match source {
+            RouteSource::Failure { reachable } => reachable,
+            RouteSource::Option(opt) => can_offer(opt),
+        };
         standby_senders
             .entry(target.clone())
             .or_default()
-            .push((sender.clone(), span));
+            .push((sender.clone(), reachable));
         return;
     }
 
@@ -1631,7 +1665,7 @@ fn validate_route_target(
         }
     }
     if sender_walks > 0 {
-        if is_failure_route && target_present_walks < sender_walks {
+        if matches!(source, RouteSource::Failure { .. }) && target_present_walks < sender_walks {
             diags.push(CheckDiagnostic {
                 rule: CheckRule::RouteTargetValid,
                 span,
@@ -1641,7 +1675,7 @@ fn validate_route_target(
                 ),
                 fix: "route to a node present on every walk of the sender, or to a `standby: true` repair node".to_string(),
             });
-        } else if !is_failure_route && target_present_walks == 0 {
+        } else if matches!(source, RouteSource::Option(_)) && target_present_walks == 0 {
             diags.push(CheckDiagnostic {
                 rule: CheckRule::RouteTargetValid,
                 span,
@@ -1680,11 +1714,43 @@ fn check_walks(
     config: &Config,
     ctx: &CheckContext,
     gate_combos: &[GateAssignment],
+    standby_routes: &StandbyRoutes,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let mut reported_unsettled: BTreeSet<NodeId> = BTreeSet::new();
     let mut reported_fits: BTreeSet<(NodeId, OptionId)> = BTreeSet::new();
-    let mut reported_untrusted: BTreeSet<NodeId> = BTreeSet::new();
+    // Keep the structural walks intact. For authorization, discard impossible
+    // answers only when another walk still covers independent work at this gate.
+    let mut disabled_answers = BTreeSet::new();
+    let mut route_answers = BTreeSet::new();
+    if ctx.profile == CheckProfile::UntrustedSafe {
+        for (id, node) in &workflow.nodes {
+            if let NodeKind::Gate(gate) = &node.kind {
+                // Replay treats any matching route as a non-standing answer,
+                // even if a forward option shares its ID and the route is withheld.
+                route_answers.extend(
+                    gate.options
+                        .iter()
+                        .filter(|opt| opt.to.is_some())
+                        .map(|opt| (id, &opt.id)),
+                );
+                // Assignments identify answers by ID. One disabled option does
+                // not rule out another option with the same ID.
+                let forward = gate.options.iter().filter(|opt| opt.to.is_none());
+                let offered: BTreeSet<_> = forward
+                    .clone()
+                    .filter(|opt| can_offer(opt))
+                    .map(|opt| &opt.id)
+                    .collect();
+                if !offered.is_empty() {
+                    for opt in forward.filter(|opt| !offered.contains(&opt.id)) {
+                        disabled_answers.insert((id, &opt.id));
+                    }
+                }
+            }
+        }
+    }
+    let mut before_approval = BTreeSet::new();
     let mut max_walk_visits: u32 = 0;
 
     for combo in gate_combos {
@@ -1825,7 +1891,11 @@ fn check_walks(
         // 4. `untrusted-safe` profile check before the first `ask: always` human gate.
         // A node is strictly guarded iff every active forward path to it passes through
         // at least one non-external `ask: always` gate (preventing parallel-branch bypasses).
-        if ctx.profile == CheckProfile::UntrustedSafe {
+        if ctx.profile == CheckProfile::UntrustedSafe
+            && !combo
+                .iter()
+                .any(|answer| disabled_answers.contains(&answer))
+        {
             let mut guarded: BTreeSet<NodeId> = BTreeSet::new();
             let mut guaranteed = BTreeSet::new();
             let mut possible = BTreeSet::new();
@@ -1859,43 +1929,51 @@ fn check_walks(
                 let always_present = condition == Some(true) && required.is_subset(&guaranteed);
                 if always_present {
                     guaranteed.insert(id.clone());
-                    if let Some(answer) = combo.get(id) {
+                    if let Some(answer) = combo
+                        .get(id)
+                        .filter(|answer| !route_answers.contains(&(id, *answer)))
+                    {
                         known
                             .values
                             .insert(format!("gates.{id}"), ExprValue::Text(answer.to_string()));
                     }
                 }
-                if let NodeKind::Gate(g) = &node.kind {
-                    let effective_ask = g
-                        .ask
-                        .or(workflow.defaults.ask)
-                        .unwrap_or(config.default_ask);
-                    if (always_present
-                        && effective_ask == AskPolicy::Always
-                        && g.external.is_none())
-                        || deps_guarded
-                    {
-                        guarded.insert(id.clone());
-                    }
-                    continue;
-                }
-                if deps_guarded {
+                let approval = requires_human_approval(node, workflow, config);
+                if deps_guarded || (always_present && approval) {
                     guarded.insert(id.clone());
-                    continue;
+                } else if !approval {
+                    before_approval.insert(id.clone());
                 }
-                if let Some(reason) = untrusted_violation(node, config) {
-                    if reported_untrusted.insert(id.clone()) {
-                        diags.push(CheckDiagnostic {
-                            rule: CheckRule::UntrustedSafe,
-                            span: node.common.span,
-                            node: Some(id.clone()),
-                            message: format!(
-                                "node `{id}` runs before the first `ask: always` human gate under `--profile untrusted-safe`: {reason}"
-                            ),
-                            fix: "move this node after an `ask: always` gate or remove the privileged capability".to_string(),
-                        });
-                    }
-                }
+            }
+        }
+    }
+
+    // Routing owes the target a visit independently of its forward dependencies.
+    // Follow unapproved senders across all walks, including cyclic repair chains.
+    let mut pending: VecDeque<_> = before_approval.iter().cloned().collect();
+    while let Some(id) = pending.pop_front() {
+        let Some(node) = workflow.nodes.get(&id) else {
+            continue;
+        };
+        if requires_human_approval(node, workflow, config) {
+            continue;
+        }
+        if !matches!(node.kind, NodeKind::Gate(_)) {
+            if let Some(reason) = untrusted_violation(node, config) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::UntrustedSafe,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!(
+                        "node `{id}` runs before the first `ask: always` human gate under `--profile untrusted-safe`: {reason}"
+                    ),
+                    fix: "require a non-external `ask: always` gate before every path to this node or remove the privileged capability".to_string(),
+                });
+            }
+        }
+        for target in standby_routes.get(&id).into_iter().flatten() {
+            if before_approval.insert(target.clone()) {
+                pending.push_back(target.clone());
             }
         }
     }
@@ -1944,6 +2022,24 @@ fn check_walks(
             }
         }
     }
+}
+
+fn requires_human_approval(node: &Node, workflow: &Workflow, config: &Config) -> bool {
+    let NodeKind::Gate(gate) = &node.kind else {
+        return false;
+    };
+    let automatic_expiry = gate.on_expiry.as_ref().is_some_and(|(_, choice)| {
+        gate.options
+            .iter()
+            .any(|opt| &opt.id == choice && can_offer(opt))
+    });
+    gate.external.is_none()
+        && !automatic_expiry
+        && gate
+            .ask
+            .or(workflow.defaults.ask)
+            .unwrap_or(config.default_ask)
+            == AskPolicy::Always
 }
 
 fn untrusted_violation(node: &Node, config: &Config) -> Option<&'static str> {
@@ -2485,6 +2581,207 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Reached by: `crates/domain/src/scheduler.rs`
+    #[test]
+    fn untrusted_standby_routes_require_approval_on_every_path() {
+        let source = r#"version: 1
+defaults: {runner: inspect, on_failure: {"*": ask}}
+nodes:
+  inspect:
+    kind: agent
+    prompt: Inspect
+    permissions: read
+    network: none
+    outputs: {note: text}
+    on_failure: {session: {to: repair, max: 1}}
+  repair:
+    kind: command
+    standby: true
+    script: "true"
+"#;
+        let mut config = Config::default();
+        config.runners.insert(
+            crate::id::RunnerName::parse("inspect").unwrap(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: None,
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        let check = |yaml: &str, profile| {
+            check_workflow(
+                crate::workflow::parse_workflow(yaml).unwrap(),
+                &config,
+                &CheckContext {
+                    profile,
+                    ..CheckContext::default()
+                },
+            )
+        };
+        let reject = |yaml: &str| {
+            check(yaml, CheckProfile::default()).unwrap();
+            let errors = check(yaml, CheckProfile::UntrustedSafe).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.rule == CheckRule::UntrustedSafe
+                    && d.node.as_ref().is_some_and(|id| id.as_str() == "repair")),
+                "{errors:?}"
+            );
+        };
+        let accept = |yaml: &str| {
+            check(yaml, CheckProfile::UntrustedSafe).unwrap();
+        };
+        accept(&source.replace("session: {to:", "command: {to:"));
+        let disabled_branch = source.replace(
+            "  inspect:\n",
+            r#"  choose:
+    kind: gate
+    options: [{id: skip, label: Skip}, {id: fix, label: Fix, requires: 'false'}]
+  inspect:
+    when: 'gates.choose == "fix"'
+"#,
+        );
+        accept(&disabled_branch);
+        reject(&disabled_branch.replace("requires: 'false'", "requires: 'true'"));
+        reject(source);
+        let inherited = source
+            .replace("    on_failure: {session: {to: repair, max: 1}}", "")
+            .replace(r#""*": ask"#, r#"session: {to: repair, max: 1}, "*": ask"#);
+        reject(&inherited);
+        accept(&inherited.replace(
+            "    prompt: Inspect",
+            "    prompt: Inspect\n    on_failure: {session: ask}",
+        ));
+        let approval = "  approve:\n    kind: gate\n    ask: always\n    options: [{id: ok, label: Approve}]\n";
+        let guarded = source.replace(
+            "  inspect:\n",
+            &format!("{approval}  inspect:\n    after: [approve]\n"),
+        );
+        accept(&guarded);
+        accept(
+            &guarded
+                .replace(
+                    "    ask: always",
+                    "    ask: always\n    expires: 1h\n    on_expiry: never",
+                )
+                .replace(
+                    "label: Approve}]",
+                    "label: Approve}, {id: never, label: Never, requires: 'false'}]",
+                ),
+        );
+        reject(&guarded.replace(
+            "    ask: always",
+            "    ask: always\n    expires: 1h\n    on_expiry: ok",
+        ));
+        reject(&guarded.replace("    after: [approve]\n", "").replace(
+            "    standby: true",
+            "    standby: true\n    after: [approve]",
+        ));
+        let chained = source
+            .replace(
+                "  repair:\n",
+                r#"  review:
+    kind: agent
+    standby: true
+    prompt: Inspect
+    permissions: read
+    network: none
+    outputs: {note: text}
+    on_failure: {session: {to: repair, max: 1}}
+  repair:
+"#,
+            )
+            .replacen("to: repair", "to: review", 1);
+        reject(&chained);
+        let cycle = chained.replace(
+            "    script: \"true\"",
+            "    script: \"true\"\n    on_failure: {command: {to: review, max: 1}}",
+        );
+        reject(&cycle);
+        let routed_gate = source
+            .replace(
+                "  repair:\n",
+                r#"  confirm:
+    kind: gate
+    standby: true
+    ask: always
+    options: [{id: fix, label: Fix, to: repair, max: 1}, {id: stop, label: Stop}]
+  repair:
+"#,
+            )
+            .replacen("to: repair", "to: confirm", 1);
+        accept(&routed_gate);
+        let automatic_gate = routed_gate.replace("    ask: always\n", "");
+        reject(&automatic_gate);
+        accept(&automatic_gate.replace("label: Fix,", "label: Fix, requires: 'false',"));
+        reject(&automatic_gate.replace(
+            "label: Fix,",
+            "label: Fix, requires: 'open(\"major\") == 0',",
+        ));
+    }
+
+    #[test]
+    fn disabled_duplicate_answers_cannot_erase_an_unguarded_walk() {
+        let workflow = crate::workflow::parse_workflow(
+            r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  run: {kind: command, script: "true"}
+  later:
+    kind: gate
+    after: [run]
+    options: [{id: ok, label: OK}, {id: ok, label: Disabled, requires: 'false'}]
+"#,
+        )
+        .unwrap();
+        let ctx = CheckContext {
+            profile: CheckProfile::UntrustedSafe,
+            ..Default::default()
+        };
+        let diagnostics = check_workflow(workflow, &Config::default(), &ctx).unwrap_err();
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.rule == CheckRule::UntrustedSafe
+                && d.node.as_ref().is_some_and(|id| id.as_str() == "run")));
+    }
+
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/domain/src/scheduler.rs`
+    #[test]
+    fn a_withheld_route_cannot_lend_its_id_to_a_guaranteed_approval() {
+        let source = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  choose:
+    kind: gate
+    options:
+      - {id: ok, label: OK}
+      - {id: ok, label: Repair, to: repair, max: 1, requires: 'false'}
+      - {id: skip, label: Skip, requires: 'false'}
+  repair: {kind: command, standby: true, script: "true"}
+  approve:
+    kind: gate
+    ask: always
+    when: 'present(gates.choose?) && gates.choose == "ok"'
+    options: [{id: yes, label: Approve}]
+  run: {kind: command, after: [approve], script: "true"}
+"#;
+        let ctx = CheckContext {
+            profile: CheckProfile::UntrustedSafe,
+            ..Default::default()
+        };
+        let check = |yaml: &str| {
+            check_workflow(
+                crate::workflow::parse_workflow(yaml).unwrap(),
+                &Config::default(),
+                &ctx,
+            )
+        };
+        check(&source.replace("id: ok, label: Repair", "id: fix, label: Repair")).unwrap();
+        let errors = check(source).unwrap_err();
+        assert!(errors.iter().any(|d| d.rule == CheckRule::UntrustedSafe
+            && d.node.as_ref().is_some_and(|id| id.as_str() == "run")));
+    }
 
     #[test]
     fn untrusted_work_requires_a_guaranteed_human_gate() {

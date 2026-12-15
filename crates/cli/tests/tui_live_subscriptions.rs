@@ -233,6 +233,7 @@ nodes:
             run_id: started_id.clone(),
             session_id: SessionId::example(),
             seq: 1,
+            turn: Some(1),
             kind: "voice".into(),
             text: "Checking repository status live".into(),
         };

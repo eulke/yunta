@@ -9,8 +9,8 @@
 //! 3. Foreground `$EDITOR` roundtrip (invalid YAML diagnostics -> reopen at error
 //!    line -> comment-preserving CAS save on disk) with zero stolen keystrokes.
 //! 4. Real POSIX `Ctrl+Z` (`SIGTSTP`) suspend and `SIGCONT` resume restoring
-//!    raw mode, alternate screen, and keyboard responsiveness with clean teardown
-//!    and zero orphan processes.
+//!    raw mode, alternate screen, and keyboard responsiveness. The shell owns
+//!    teardown after `fg` so no input races the terminal mode change.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -309,15 +309,40 @@ nodes:
             );
         }
 
+        fn wait_for_exit(&mut self) -> portable_pty::ExitStatus {
+            let deadline = Instant::now() + Duration::from_secs(PTY_WAIT_SECS);
+            let mut status = None;
+            loop {
+                if status.is_none() {
+                    status = self.child.try_wait().expect("check PTY child exit");
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "PTY teardown timed out after {PTY_WAIT_SECS}s for child {:?}. Last screen:\n{}",
+                    self.child.process_id(),
+                    self.screen_text()
+                );
+                // Drain the final screen restoration under the same deadline as the child.
+                let step = remaining.min(Duration::from_millis(PTY_POLL_MS));
+                match self.rx.recv_timeout(step) {
+                    Ok(chunk) => self.parser.process(&chunk),
+                    Err(_) => {
+                        if let Some(status) = status {
+                            return status;
+                        }
+                    }
+                }
+            }
+        }
+
         fn wait_exit_ok(mut self) {
-            let status = self.child.wait().expect("wait yunta exit");
+            let status = self.wait_for_exit();
             assert!(
                 status.success(),
                 "expected clean yunta exit 0, got {status:?}\nLast screen:\n{}",
                 self.screen_text()
             );
-            // Drain trailing teardown sequences so we can assert alt-screen exit.
-            while self.pump_once(Duration::from_millis(25)) {}
             assert!(
                 !self.parser.screen().alternate_screen(),
                 "yunta must leave alternate screen on exit"
@@ -326,14 +351,13 @@ nodes:
         }
 
         fn wait_exit_code(mut self, expected: u32) {
-            let status = self.child.wait().expect("wait yunta exit");
+            let status = self.wait_for_exit();
             assert_eq!(
                 status.exit_code(),
                 expected,
                 "expected yunta exit {expected}, got {status:?}\nLast screen:\n{}",
                 self.screen_text()
             );
-            while self.pump_once(Duration::from_millis(25)) {}
             assert!(
                 !self.parser.screen().alternate_screen(),
                 "yunta must leave alternate screen on exit {expected}"
@@ -844,6 +868,7 @@ fi
             let mut cmd = CommandBuilder::new("/bin/sh");
             cmd.arg("-im");
             cmd.cwd(&proj);
+            cmd.env("LC_ALL", "C");
             cmd.env("PS1", "YUNTA_SH> ");
             cmd.env("TERM", "xterm-256color");
             cmd.env("YUNTA_GLYPHS", "unicode");
@@ -912,26 +937,24 @@ fi
                         .is_some_and(|(_, after)| after.contains("YUNTA_SH>"))
             });
 
-            // Verify parent shell owns cooked TTY cleanly while yunta is suspended.
-            pty.send(b"echo SUSPENDED_SHELL_OK\r");
-            pty.wait_for("parent shell echoed while suspended", |scr| {
-                scr.contents().contains("SUSPENDED_SHELL_OK")
+            // A shell can use its own line editor at the prompt. Only command execution
+            // produces the marker because the input separates the format and argument.
+            pty.send(b"printf 'SUSPENDED_%s\\n' SHELL_OK\r");
+            pty.wait_for("parent shell executed a command while suspended", |scr| {
+                scr.contents()
+                    .split_once("SUSPENDED_SHELL_OK")
+                    .is_some_and(|(_, after)| after.contains("YUNTA_SH>"))
             });
 
-            // Resume with real shell `fg` (SIGCONT) -> yunta re-enters alt screen and repaints!
-            let prompts_before_fg = pty.screen_text().matches("YUNTA_SH>").count();
-            pty.send(b"fg\r");
+            // The main screen can show an earlier prompt before cooked mode returns.
+            // Have the shell propagate the foreground job's status without a second write.
+            pty.send(b"fg; exit \"$?\"\r");
             pty.wait_for("re-entered alternate screen after fg/SIGCONT", |scr| {
                 scr.alternate_screen() && scr.contents().contains("gated")
             });
 
-            // Quit yunta cleanly (`q`) -> wait for a brand-new shell prompt -> exit shell cleanly (`exit 0`).
+            assert!(!is_cooked_master_termios(&*pty.master));
             pty.send(b"q");
-            pty.wait_for("yunta exited back to parent shell", |scr| {
-                !scr.alternate_screen()
-                    && scr.contents().matches("YUNTA_SH>").count() > prompts_before_fg
-            });
-            pty.send(b"exit 0\r");
             pty.wait_exit_ok();
         })
         .await
@@ -1069,12 +1092,11 @@ fi
         );
 
         pty.send(b"!");
-        let status = pty.child.wait().expect("wait panic helper exit");
+        let status = pty.wait_for_exit();
         assert!(
             !status.success(),
             "panic helper must exit non-zero after panic; got {status:?}"
         );
-        while pty.pump_once(Duration::from_millis(25)) {}
         assert!(
             !pty.parser.screen().alternate_screen(),
             "panic hook must leave alternate screen even when Drop does not run"

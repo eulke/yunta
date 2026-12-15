@@ -262,6 +262,7 @@ pub async fn execute_claimed_run(
                     run_id: run_id.clone(),
                     session_id,
                     seq: lease_epoch,
+                    turn: None,
                     kind: "worker".to_string(),
                     text: preview,
                 },
