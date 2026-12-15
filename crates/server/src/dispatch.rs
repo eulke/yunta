@@ -2157,12 +2157,14 @@ impl Dispatcher {
                             ),
                         ));
                     }
-                    let rev = self.open_or_update_workflow_draft_pr(
-                        &target_engine,
-                        &pr_project_id,
-                        &p.name,
-                        &p.source,
-                    )?;
+                    let rev = self
+                        .open_or_update_workflow_draft_pr(
+                            &target_engine,
+                            &pr_project_id,
+                            &p.name,
+                            &p.source,
+                        )
+                        .await?;
                     return to_val(WorkflowSaveResult {
                         name: p.name,
                         place: p.place,
@@ -4787,7 +4789,7 @@ impl Dispatcher {
         );
     }
 
-    fn open_or_update_workflow_draft_pr(
+    async fn open_or_update_workflow_draft_pr(
         &self,
         target_engine: &yunta_engine::engine::Engine,
         project_id: &str,
@@ -4808,30 +4810,41 @@ impl Dispatcher {
             .ok()
             .and_then(|g| g.get(&pr_key).map(|(_, n)| *n));
 
+        let forge = target_engine.forge_arc();
         let pr = if let Some(num) = existing_num {
-            target_engine
-                .forge()
-                .update_pull_request(num, Some(&title), Some(&body), Some(&head_sha))
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
-                })?
+            let title_owned = title.clone();
+            let body_owned = body.clone();
+            let head_sha_owned = head_sha.clone();
+            tokio::task::spawn_blocking(move || {
+                forge.update_pull_request(
+                    num,
+                    Some(&title_owned),
+                    Some(&body_owned),
+                    Some(&head_sha_owned),
+                )
+            })
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
         } else {
-            let base_branch = target_engine.resolve_default_base_branch(None);
-            let opened = target_engine
-                .forge()
-                .open_pull_request(
+            let base_branch = target_engine.resolve_default_base_branch_async(None).await;
+            let branch_for_pr = branch.clone();
+            let head_sha_owned = head_sha.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                forge.open_pull_request(
                     &PullRequestSpec {
-                        head_branch: branch.clone(),
+                        head_branch: branch_for_pr,
                         base_branch,
                         title,
                         body,
                         draft: true,
                     },
-                    &head_sha,
+                    &head_sha_owned,
                 )
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
-                })?;
+            })
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?;
             if let Ok(mut g) = self.draft_prs.lock() {
                 g.insert(pr_key, (branch, opened.number));
             }

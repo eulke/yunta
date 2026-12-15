@@ -226,6 +226,9 @@ pub fn configure_dispatcher(
     dispatcher: &Arc<Dispatcher>,
     cfg: &DaemonRuntimeConfig,
 ) -> Result<(), ProtocolError> {
+    if cfg.remote_mode {
+        dispatcher.set_remote_mode(true);
+    }
     if let Some(ref renderer) = cfg.receipt_renderer {
         engine.set_receipt_renderer(Arc::clone(renderer));
     }

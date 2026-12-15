@@ -1797,6 +1797,13 @@ mod tests {
                                     }
                                 },
                                 {
+                                    "Id": "cid-orphan-fail",
+                                    "Labels": {
+                                        "com.yunta.stack": "env__run-dead__pg",
+                                        "com.yunta.state_root": my_lbl
+                                    }
+                                },
+                                {
                                     "Id": "cid-live-mine",
                                     "Labels": {
                                         "com.yunta.stack": "env__run-live__pg",
@@ -1822,8 +1829,17 @@ mod tests {
                     } else if method == "DELETE" && route.contains("/containers/") {
                         if let Some(cid) = route.rsplit('/').next() {
                             removed_cids.lock().unwrap().push(cid.to_string());
+                            if cid == "cid-orphan-fail" {
+                                (
+                                    "500 Internal Server Error",
+                                    "{\"message\":\"busy\"}".to_string(),
+                                )
+                            } else {
+                                ("204 No Content", String::new())
+                            }
+                        } else {
+                            ("204 No Content", String::new())
                         }
-                        ("204 No Content", String::new())
                     } else if method == "GET" && route.ends_with("/networks") {
                         (
                             "200 OK",
@@ -1891,10 +1907,14 @@ mod tests {
 
         assert_eq!(
             reaped, 2,
-            "must reap exactly 1 orphan container + 1 orphan network"
+            "must count only succeeded removals (1 ok container + 1 ok network; failed 500 container excluded)"
         );
-        assert_eq!(*killed.lock().unwrap(), vec!["cid-orphan-mine"]);
-        assert_eq!(*removed_cids.lock().unwrap(), vec!["cid-orphan-mine"]);
+        let mut got_killed = killed.lock().unwrap().clone();
+        got_killed.sort();
+        assert_eq!(got_killed, vec!["cid-orphan-fail", "cid-orphan-mine"]);
+        let mut got_removed = removed_cids.lock().unwrap().clone();
+        got_removed.sort();
+        assert_eq!(got_removed, vec!["cid-orphan-fail", "cid-orphan-mine"]);
         assert_eq!(*removed_nets.lock().unwrap(), vec!["net-orphan-mine"]);
     }
 }

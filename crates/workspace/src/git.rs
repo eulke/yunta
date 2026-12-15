@@ -153,6 +153,17 @@ impl HermeticGit {
             .env("GIT_COMMITTER_NAME", "Yunta")
             .env("GIT_COMMITTER_EMAIL", "yunta@local");
 
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    if !val.is_empty() {
+                        cmd.env(key, val);
+                    }
+                }
+            }
+        }
+
         // Keep the ephemeral token file alive across `cmd.output()` and auto-unlink on drop.
         let mut _token_file_guard: Option<tempfile::TempPath> = None;
         let active_token = auth
@@ -796,6 +807,58 @@ impl HermeticGit {
             .map(String::from)
     }
 
+    /// Queries the current commit SHA of `refs/heads/<branch>` on `remote` using filtered
+    /// remote authentication (`git ls-remote --heads`).
+    pub fn ls_remote_branch_sha_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        auth: &RemoteGitAuth,
+    ) -> Result<Option<String>, WorkspaceError> {
+        validate_remote_name(remote)?;
+        validate_git_rev_arg(branch)?;
+        let effective = self.filter_auth_for_remote(repo, remote, false, auth);
+        let ref_spec = format!("refs/heads/{branch}");
+        let out = self.run_remote(
+            repo,
+            &["ls-remote", "--heads", "--", remote, &ref_spec],
+            &effective,
+        )?;
+        for line in out.stdout.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(sha), Some(rname)) = (parts.next(), parts.next()) {
+                if rname == ref_spec
+                    && sha.len() >= 40
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Ok(Some(sha.to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads the blob contents of `rel_path` at validated git revision `rev` without allowing
+    /// leading-`-` option injection into `git show`.
+    pub fn show_file_at_rev(
+        &self,
+        repo: &Path,
+        rev: &str,
+        rel_path: &str,
+    ) -> Result<String, WorkspaceError> {
+        validate_git_rev_arg(rev)?;
+        let norm = rel_path.trim().trim_start_matches("./");
+        if norm.is_empty() || norm.starts_with('-') || norm.contains('\0') {
+            return Err(WorkspaceError::InvalidInput(format!(
+                "invalid repository path `{rel_path}`"
+            )));
+        }
+        let spec = format!("{rev}:{norm}");
+        let out = self.run(repo, &["show", "--end-of-options", &spec])?;
+        Ok(out.stdout)
+    }
+
     fn filter_auth_for_remote(
         &self,
         repo: &Path,
@@ -1063,10 +1126,17 @@ fn build_allowed_hosts_csv(hosts: &[String]) -> Option<String> {
         if !normalized.contains(&lower) {
             normalized.push(lower.clone());
         }
-        if lower == "::1" && !normalized.iter().any(|h| h == "[::1]") {
-            normalized.push("[::1]".to_string());
-        } else if lower == "[::1]" && !normalized.iter().any(|h| h == "::1") {
-            normalized.push("::1".to_string());
+        if lower.contains(':') {
+            if let Some(bare) = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if !bare.is_empty() && !normalized.iter().any(|h| h == bare) {
+                    normalized.push(bare.to_string());
+                }
+            } else {
+                let bracketed = format!("[{lower}]");
+                if !normalized.iter().any(|h| h == &bracketed) {
+                    normalized.push(bracketed);
+                }
+            }
         }
     }
     if normalized.is_empty() {
@@ -1076,74 +1146,54 @@ fn build_allowed_hosts_csv(hosts: &[String]) -> Option<String> {
     }
 }
 
-/// Writes the fixed `GIT_ASKPASS` helper once into `scratch_dir` so concurrent network git calls
-/// never race on creating an executable script (`ETXTBSY`) and never interpolate token values
-/// into shell syntax.
+/// Writes the fixed POSIX `GIT_ASKPASS` helper once into `scratch_dir` using atomic
+/// tempfile-and-persist so concurrent network git calls never race (`ETXTBSY`) and never
+/// interpolate token values or invoke `cmd.exe`. Git for Windows executes `#!/bin/sh`
+/// askpass scripts directly via its bundled `sh.exe` with the exact same host allowlist.
 fn write_askpass_helper(scratch_dir: &Path) -> Result<PathBuf, WorkspaceError> {
     std::fs::create_dir_all(scratch_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let script_path = scratch_dir.join("git-askpass.sh");
-        let body = concat!(
-            "#!/bin/sh\n",
-            "prompt=\"$1\"\n",
-            "case \"$prompt\" in\n",
-            "  \"Username for \"*) printf '%s\\n' \"x-access-token\" ;;\n",
-            "  \"Password for \"*)\n",
-            "    host=\"${prompt#*://}\"\n",
-            "    host=\"${host%%/*}\"\n",
-            "    host=\"${host%%\\'*}\"\n",
-            "    host=\"${host%% *}\"\n",
-            "    host=\"${host##*@}\"\n",
-            "    case \"$host\" in\n",
-            "      \\[*\\]:*) host=\"${host%%]:*}]\" ;;\n",
-            "      *:*) host=\"${host%%:*}\" ;;\n",
-            "    esac\n",
-            "    host=\"${host%:}\"\n",
-            "    host=$(printf '%s' \"$host\" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')\n",
-            "    case \",$YUNTA_GIT_ASKPASS_ALLOWED_HOSTS,\" in\n",
-            "      *\",$host,\"*) cat \"$YUNTA_GIT_ASKPASS_TOKEN_FILE\" ;;\n",
-            "      *) exit 1 ;;\n",
-            "    esac\n",
-            "    ;;\n",
-            "  *) exit 1 ;;\n",
-            "esac\n",
-        );
-        let needs_write = std::fs::read_to_string(&script_path).ok().as_deref() != Some(body);
-        if needs_write {
-            let mut tmp = tempfile::Builder::new()
-                .prefix(".yunta-askpass-helper-")
-                .tempfile_in(scratch_dir)?;
-            tmp.write_all(body.as_bytes())?;
+    let script_path = scratch_dir.join("git-askpass.sh");
+    let body = concat!(
+        "#!/bin/sh\n",
+        "prompt=\"$1\"\n",
+        "case \"$prompt\" in\n",
+        "  \"Username for \"*) printf '%s\\n' \"x-access-token\" ;;\n",
+        "  \"Password for \"*)\n",
+        "    host=\"${prompt#*://}\"\n",
+        "    host=\"${host%%/*}\"\n",
+        "    host=\"${host%%\\'*}\"\n",
+        "    host=\"${host%% *}\"\n",
+        "    host=\"${host##*@}\"\n",
+        "    case \"$host\" in\n",
+        "      \\[*\\]:*) host=\"${host%%]:*}]\" ;;\n",
+        "      \\[*\\]) ;;\n",
+        "      *:*) host=\"${host%%:*}\" ;;\n",
+        "    esac\n",
+        "    host=\"${host%:}\"\n",
+        "    host=$(printf '%s' \"$host\" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')\n",
+        "    case \",$YUNTA_GIT_ASKPASS_ALLOWED_HOSTS,\" in\n",
+        "      *\",$host,\"*) cat \"$YUNTA_GIT_ASKPASS_TOKEN_FILE\" ;;\n",
+        "      *) exit 1 ;;\n",
+        "    esac\n",
+        "    ;;\n",
+        "  *) exit 1 ;;\n",
+        "esac\n",
+    );
+    let needs_write = std::fs::read_to_string(&script_path).ok().as_deref() != Some(body);
+    if needs_write {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".yunta-askpass-helper-")
+            .tempfile_in(scratch_dir)?;
+        tmp.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
             tmp.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(ASKPASS_SCRIPT_MODE))?;
-            tmp.persist(&script_path).map_err(|e| e.error)?;
         }
-        Ok(script_path)
+        tmp.persist(&script_path).map_err(|e| e.error)?;
     }
-    #[cfg(not(unix))]
-    {
-        let script_path = scratch_dir.join("git-askpass.cmd");
-        let body = concat!(
-            "@echo off\r\n",
-            "setlocal EnableDelayedExpansion\r\n",
-            "set \"P=%~1\"\r\n",
-            "if \"!P:~0,13!\"==\"Username for \" (\r\n",
-            "  echo x-access-token\r\n",
-            "  exit /b 0\r\n",
-            ")\r\n",
-            "if \"!P:~0,13!\"==\"Password for \" (\r\n",
-            "  type \"%YUNTA_GIT_ASKPASS_TOKEN_FILE%\"\r\n",
-            "  exit /b 0\r\n",
-            ")\r\n",
-            "exit /b 1\r\n",
-        );
-        if std::fs::read_to_string(&script_path).ok().as_deref() != Some(body) {
-            std::fs::write(&script_path, body)?;
-        }
-        Ok(script_path)
-    }
+    Ok(script_path)
 }
 
 /// Writes `token` into a fresh `0600` ephemeral file inside `scratch_dir` and closes the write
@@ -1516,10 +1566,13 @@ mod tests {
                 let mut w = stream;
                 if let Some(h) = auth_hdr {
                     captured_bg.lock().unwrap().push(h);
-                    let body = format!("upstream rejected token {tok_bg}");
+                    // Return a Git Smart HTTP pkt-line `ERR` frame so `git` actually prints the
+                    // echoed secret to stderr (`remote error: ...`), proving redaction works.
+                    let payload = format!("ERR upstream rejected {tok_bg}\n");
+                    let pkt = format!("{:04x}{payload}", payload.len() + 4);
                     let resp = format!(
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pkt}",
+                        pkt.len()
                     );
                     let _ = w.write_all(resp.as_bytes());
                 } else {
@@ -1551,9 +1604,57 @@ mod tests {
             .unwrap_err();
         let err_msg = err.to_string();
         assert!(
+            err_msg.contains("upstream rejected [REDACTED]"),
+            "git pkt-line ERR must reach stderr and be actively scrubbed: {err_msg}"
+        );
+        assert!(
             !err_msg.contains(secret_token),
             "stderr error must scrub active token: {err_msg}"
         );
+
+        // 1b. Direct askpass script check: bare-port IPv6, bracketed IPv6+port, and unlisted host.
+        let tok_tmp = write_ephemeral_token_file(&scratch, secret_token).unwrap();
+        let allowed_ipv6 =
+            build_allowed_hosts_csv(&["2001:db8::1".to_string(), "::1".to_string()]).unwrap();
+        let ok_bare_v6 = Command::new(&git.askpass_path)
+            .arg("Password for 'https://[::1]/repo.git': ")
+            .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
+            .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
+            .output()
+            .unwrap();
+        assert!(
+            ok_bare_v6.status.success(),
+            "bare-port IPv6 URL must match allowlist: {}",
+            String::from_utf8_lossy(&ok_bare_v6.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ok_bare_v6.stdout).trim(),
+            secret_token
+        );
+
+        let ok_port_v6 = Command::new(&git.askpass_path)
+            .arg("Password for 'https://[2001:db8::1]:8443/repo.git': ")
+            .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
+            .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
+            .output()
+            .unwrap();
+        assert!(ok_port_v6.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&ok_port_v6.stdout).trim(),
+            secret_token
+        );
+
+        let denied_host = Command::new(&git.askpass_path)
+            .arg("Password for 'https://evil.example/repo.git': ")
+            .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
+            .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
+            .output()
+            .unwrap();
+        assert!(
+            !denied_host.status.success() && denied_host.stdout.is_empty(),
+            "unlisted host must be refused by askpass helper"
+        );
+        drop(tok_tmp);
         let seen = captured_auth.lock().unwrap().clone();
         assert!(
             !seen.is_empty(),

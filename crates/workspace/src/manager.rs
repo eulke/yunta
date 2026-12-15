@@ -228,9 +228,7 @@ impl WorkspaceManager {
                 match std::fs::symlink_metadata(&src) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         let target = std::fs::read_link(&src)?;
-                        if let Some(parent) = dst.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
+                        ensure_parent_dirs_replacing_non_dirs(&tree_path, &dst)?;
                         if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
                             if dst_meta.file_type().is_dir() {
                                 // best-effort: replace tracked directory with symlink in snapshot worktree.
@@ -251,9 +249,7 @@ impl WorkspaceManager {
                         }
                     }
                     Ok(meta) if meta.file_type().is_file() => {
-                        if let Some(parent) = dst.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
+                        ensure_parent_dirs_replacing_non_dirs(&tree_path, &dst)?;
                         if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
                             if dst_meta.file_type().is_dir() {
                                 // best-effort: replace tracked directory with regular file in snapshot worktree.
@@ -265,11 +261,26 @@ impl WorkspaceManager {
                         }
                         std::fs::copy(&src, &dst)?;
                     }
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        ensure_parent_dirs_replacing_non_dirs(&tree_path, &dst)?;
+                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                            if !dst_meta.file_type().is_dir() {
+                                // best-effort: replace tracked file or symlink with directory in snapshot worktree.
+                                let _ = std::fs::remove_file(&dst);
+                            }
+                        }
+                        std::fs::create_dir_all(&dst)?;
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if std::fs::symlink_metadata(&dst).is_ok() {
-                            // Propagate deletions of both regular files and symlinks from the caller's tree.
-                            // best-effort: mirror deleted file or symlink in worktree.
-                            let _ = std::fs::remove_file(&dst);
+                        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+                            // Propagate deletions of regular files, symlinks, and directories from the caller's tree.
+                            if dst_meta.file_type().is_dir() {
+                                // best-effort: mirror deleted directory in worktree.
+                                let _ = std::fs::remove_dir_all(&dst);
+                            } else {
+                                // best-effort: mirror deleted file or symlink in worktree.
+                                let _ = std::fs::remove_file(&dst);
+                            }
                         }
                     }
                     Ok(_) | Err(_) => {}
@@ -383,7 +394,14 @@ impl WorkspaceManager {
             if let Some(count) = self.try_mount_linux_overlay(&tree_path, idx, &canon_src, &dst) {
                 linked = linked.saturating_add(count);
             } else {
-                linked = linked.saturating_add(HermeticGit::link_warm_cache(&canon_src, &dst)?);
+                match HermeticGit::link_warm_cache(&canon_src, &dst) {
+                    Ok(count) => linked = linked.saturating_add(count),
+                    Err(err) => {
+                        // best-effort: clean up partially prepared judgment tree and overlays on warm-cache error.
+                        let _ = self.remove_tree(&tree_path);
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(JudgmentTree {
@@ -889,6 +907,31 @@ impl WorkspaceManager {
 
 /// Maximum nested directory depth walked under `worktrees_root` when locating git worktree leaves.
 const MAX_WORKTREE_GC_DEPTH: usize = 4;
+
+/// Creates all parent directories of `dst` inside `tree_path`, removing any pre-existing
+/// tracked file or symlink along those ancestor components so file/symlink -> directory
+/// replacements during `--with-changes` snapshotting succeed cleanly.
+fn ensure_parent_dirs_replacing_non_dirs(tree_path: &Path, dst: &Path) -> std::io::Result<()> {
+    let Some(parent) = dst.parent() else {
+        return Ok(());
+    };
+    let Ok(rel_parent) = parent.strip_prefix(tree_path) else {
+        return std::fs::create_dir_all(parent);
+    };
+    let mut cur = tree_path.to_path_buf();
+    for comp in rel_parent.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if !meta.file_type().is_dir() {
+                std::fs::remove_file(&cur)?;
+                std::fs::create_dir(&cur)?;
+            }
+        } else {
+            std::fs::create_dir(&cur)?;
+        }
+    }
+    Ok(())
+}
 
 fn sanitize_tree_label(label: &str) -> String {
     label
@@ -1713,14 +1756,41 @@ mod tests {
             matches!(err, WorkspaceError::UnbornRepository(_)),
             "zero-commit repo must return UnbornRepository, got {err:?}"
         );
+        let err_named = wm_empty.resolve_base(Some("main")).unwrap_err();
+        assert!(
+            matches!(err_named, WorkspaceError::UnbornRepository(_)),
+            "explicit unborn default branch must return UnbornRepository, got {err_named:?}"
+        );
 
         #[cfg(unix)]
         {
             let (dir, repo) = init_temp_repo();
             let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+            // Seed tracked paths for directory <-> file/symlink replacement regression checks.
+            std::fs::create_dir_all(repo.join("dir_to_file")).unwrap();
+            std::fs::write(repo.join("dir_to_file/nested.txt"), "old\n").unwrap();
+            std::fs::create_dir_all(repo.join("dir_to_link")).unwrap();
+            std::fs::write(repo.join("dir_to_link/nested.txt"), "old\n").unwrap();
+            std::fs::write(repo.join("file_to_dir"), "plain\n").unwrap();
+            std::os::unix::fs::symlink(Path::new("README.md"), repo.join("link_to_dir")).unwrap();
+            wm.git()
+                .commit_all(&repo, "seed replacement fixtures")
+                .unwrap();
             let head = wm.resolve_base(None).unwrap();
+
+            // Dirty working tree: symlink + dir->file + dir->symlink + file->dir + symlink->dir.
             std::fs::write(repo.join("real.txt"), "hello\n").unwrap();
             std::os::unix::fs::symlink(Path::new("real.txt"), repo.join("link.txt")).unwrap();
+            std::fs::remove_dir_all(repo.join("dir_to_file")).unwrap();
+            std::fs::write(repo.join("dir_to_file"), "now-a-file\n").unwrap();
+            std::fs::remove_dir_all(repo.join("dir_to_link")).unwrap();
+            std::os::unix::fs::symlink(Path::new("real.txt"), repo.join("dir_to_link")).unwrap();
+            std::fs::remove_file(repo.join("file_to_dir")).unwrap();
+            std::fs::create_dir_all(repo.join("file_to_dir")).unwrap();
+            std::fs::write(repo.join("file_to_dir/child.txt"), "nested-new\n").unwrap();
+            std::fs::remove_file(repo.join("link_to_dir")).unwrap();
+            std::fs::create_dir_all(repo.join("link_to_dir")).unwrap();
+            std::fs::write(repo.join("link_to_dir/child.txt"), "from-link\n").unwrap();
 
             let (run_tree, snap_sha) = wm.prepare_run_tree("sym-run", &head, true).unwrap();
             assert_ne!(snap_sha, head);
@@ -1732,6 +1802,25 @@ mod tests {
             assert_eq!(
                 std::fs::read_link(run_tree.join("link.txt")).unwrap(),
                 PathBuf::from("real.txt")
+            );
+            assert_eq!(
+                std::fs::read_to_string(run_tree.join("dir_to_file")).unwrap(),
+                "now-a-file\n"
+            );
+            assert!(
+                std::fs::symlink_metadata(run_tree.join("dir_to_link"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "tracked directory replaced by symlink must become a symlink"
+            );
+            assert_eq!(
+                std::fs::read_to_string(run_tree.join("file_to_dir/child.txt")).unwrap(),
+                "nested-new\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(run_tree.join("link_to_dir/child.txt")).unwrap(),
+                "from-link\n"
             );
         }
     }

@@ -496,7 +496,10 @@ fn commit_learning_branch(
             .unwrap_or_else(|| base_sha.clone());
         // Push the branch if a configured remote exists.
         let remote = engine.load_config().forge.remote;
-        if git.run(&wt_path, &["remote", "get-url", &remote]).is_ok() {
+        if git
+            .run(&wt_path, &["remote", "get-url", "--", &remote])
+            .is_ok()
+        {
             let remote_auth = engine.remote_git_auth();
             // best-effort: fast-forward push learning proposal branch when configured remote is reachable.
             let _ = git.push_branch_with_auth(&wt_path, &remote, head_branch, None, &remote_auth);
@@ -541,13 +544,11 @@ fn read_authoritative_before(engine: &Engine, base_branch: &str, rel_path: &str)
     let project_root = engine.project_root();
     if project_root.join(".git").exists() {
         let git = engine.workspace().git();
-        let spec = format!("{base_branch}:{norm}");
-        if let Ok(out) = git.run(project_root, &["show", &spec]) {
-            return Some(out.stdout);
+        if let Ok(content) = git.show_file_at_rev(project_root, base_branch, norm) {
+            return Some(content);
         }
-        let head_spec = format!("HEAD:{norm}");
-        if let Ok(out) = git.run(project_root, &["show", &head_spec]) {
-            return Some(out.stdout);
+        if let Ok(content) = git.show_file_at_rev(project_root, "HEAD", norm) {
+            return Some(content);
         }
         return None;
     }

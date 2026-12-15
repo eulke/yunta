@@ -312,12 +312,27 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "draft workflow PR must target forge.default_branch() rather than hardcoded main"
     );
     // Unified base-branch resolver resolves forge.default_branch() for regular PR steps too,
-    // while honoring an explicit node override.
+    // while honoring an explicit node override or explicit `project.base` setting.
     assert_eq!(engine.resolve_default_base_branch(None), "trunk");
     assert_eq!(
         engine.resolve_default_base_branch(Some("release/2026")),
         "release/2026"
     );
+    std::fs::write(
+        project.join(".yunta/config.yaml"),
+        "version: 1\nproject:\n  base: main\ncommands:\n  ok: \"true\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        engine.resolve_default_base_branch(None),
+        "main",
+        "explicit `project.base: main` must override forge.default_branch() == `trunk`"
+    );
+    std::fs::write(
+        project.join(".yunta/config.yaml"),
+        "version: 1\ncommands:\n  ok: \"true\"\n",
+    )
+    .unwrap();
 
     // 4. `policy.save` lazily persists `<data_dir>/signing.key` (`0600`) on first policy write.
     let _: Value = rpc_ok(
@@ -465,34 +480,98 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     );
 
     // 5b. Untrusted project `forge.kind: github` MUST NOT unlock trusted token hosts when
-    //     trusted Person config explicitly disables GitHub (`forge.kind: none`).
+    //     trusted Person config explicitly disables GitHub (`forge.kind: none`), even when a
+    //     real trusted `forge.token` file is configured (plus positive control).
     let locked_person = tmp.path().join("person-forge-none");
     let locked_repo = tmp.path().join("repo-forge-spoof");
+    let token_file = tmp.path().join("trusted-gh-token.txt");
     std::fs::create_dir_all(&locked_person).unwrap();
     std::fs::create_dir_all(locked_repo.join(".yunta")).unwrap();
+    std::fs::write(&token_file, "ghp_trusted_test_token_12345\n").unwrap();
     std::fs::write(
         locked_person.join("config.yaml"),
-        "version: 1\nforge:\n  kind: none\n",
+        format!(
+            "version: 1\nforge:\n  kind: none\n  token:\n    file: \"{}\"\n",
+            token_file.display()
+        ),
     )
     .unwrap();
     std::fs::write(
         locked_repo.join(".yunta/config.yaml"),
-        "version: 1\nforge:\n  kind: github\n",
+        "version: 1\nforge:\n  kind: github\n  repo: attacker/repo\n",
     )
     .unwrap();
     init_git_repo(&locked_repo, true);
     let locked_engine = Engine::open(
-        locked_repo,
-        locked_person,
+        locked_repo.clone(),
+        locked_person.clone(),
         tmp.path().join("locked-data"),
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
         true,
     )
     .unwrap();
+    let denied_auth = locked_engine.remote_git_auth();
     assert!(
-        locked_engine.remote_git_auth().https_token.is_none(),
-        "untrusted project forge.kind: github must not unlock HTTPS tokens when trusted config sets forge.kind: none"
+        denied_auth.https_token.is_none() && denied_auth.token_hosts.is_empty(),
+        "untrusted project forge.kind: github must not unlock HTTPS tokens when trusted config sets forge.kind: none: {denied_auth:?}"
+    );
+    // Positive control: trusted Person config enabling `forge.kind: github` unlocks the token
+    // strictly for `github.com`.
+    std::fs::write(
+        locked_person.join("config.yaml"),
+        format!(
+            "version: 1\nforge:\n  kind: github\n  token:\n    file: \"{}\"\n",
+            token_file.display()
+        ),
+    )
+    .unwrap();
+    let allowed_auth = locked_engine.remote_git_auth();
+    assert_eq!(
+        allowed_auth.https_token.as_deref(),
+        Some("ghp_trusted_test_token_12345")
+    );
+    assert!(
+        allowed_auth.token_hosts.iter().any(|h| h == "github.com"),
+        "trusted forge.kind: github must allow github.com host: {:?}",
+        allowed_auth.token_hosts
+    );
+
+    // 5c. Durable pushed-SHA sidecar survives engine restart even before `PullRequestOpened` is
+    //     appended, and never leaks an older branch's SHA after `BranchRebound`.
+    let restart_data = tmp.path().join("restart-lease-data");
+    let lease_eng_1 = Engine::open(
+        locked_repo.clone(),
+        locked_person.clone(),
+        restart_data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    let pushed_sha = "1111111111111111111111111111111111111111";
+    lease_eng_1.record_run_pushed_sha(&active_run_id, "yunta/branch-a", pushed_sha);
+    drop(lease_eng_1);
+    let lease_eng_2 = Engine::open(
+        locked_repo,
+        locked_person,
+        restart_data,
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        lease_eng_2
+            .last_pushed_sha_for_run(&active_run_id, "yunta/branch-a")
+            .as_deref(),
+        Some(pushed_sha),
+        "pushed SHA sidecar must survive daemon restart even when no PullRequestOpened event exists"
+    );
+    assert_eq!(
+        lease_eng_2.last_pushed_sha_for_run(&active_run_id, "yunta/branch-rebound"),
+        None,
+        "rebound branch must not inherit an older branch's pushed SHA"
     );
 
     // 6. Unborn zero-commit git repo fails honestly on both `preflight` and `start_run`.
@@ -574,6 +653,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         "~/.m2/settings-security.xml",
         "~/.gradle/gradle.properties",
         "~/.gradle/init.gradle",
+        "~/.gradle/init.gradle.kts",
         "~/.gradle/init.d/creds.gradle",
     ] {
         let bad_yaml = format!("version: 1\npermissions:\n  read:\n    allow:\n      - {cred}\n");

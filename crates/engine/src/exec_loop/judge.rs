@@ -1360,26 +1360,92 @@ pub async fn execute_open_pull_request(
         // Push bound branch if the configured git remote exists in this repo, using an
         // explicit `--force-with-lease=refs/heads/<branch>:<last_pushed_sha>` on PR updates
         // so rewritten history never overwrites reviewer commits or forge branch syncs.
-        let remote = &state.config.forge.remote;
-        if engine
-            .workspace()
-            .git()
-            .run(&tree, &["remote", "get-url", remote])
-            .is_ok()
-        {
+        let remote = state.config.forge.remote.clone();
+        let git_for_push = engine.workspace().git().clone();
+        let tree_for_push = tree.clone();
+        let remote_for_check = remote.clone();
+        let has_remote = tokio::task::spawn_blocking(move || {
+            git_for_push
+                .run(
+                    &tree_for_push,
+                    &["remote", "get-url", "--", &remote_for_check],
+                )
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if has_remote {
             let expected_remote_sha = if existing_pr.is_some() {
                 engine.last_pushed_sha_for_run(run_id, &head_branch)
             } else {
                 None
             };
             let remote_auth = engine.remote_git_auth();
-            if let Err(err) = engine.workspace().git().push_branch_with_auth(
-                &tree,
-                remote,
-                &head_branch,
-                expected_remote_sha.as_deref(),
-                &remote_auth,
-            ) {
+            let git_push = engine.workspace().git().clone();
+            let tree_push = tree.clone();
+            let remote_push = remote.clone();
+            let branch_push = head_branch.clone();
+            let expected_push = expected_remote_sha.clone();
+            let auth_push = remote_auth.clone();
+            let mut push_res = tokio::task::spawn_blocking(move || {
+                git_push.push_branch_with_auth(
+                    &tree_push,
+                    &remote_push,
+                    &branch_push,
+                    expected_push.as_deref(),
+                    &auth_push,
+                )
+            })
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+
+            // Crash-recovery fallback: if an existing PR push hit a stale-lease refusal and the
+            // remote branch tip is an exact commit authored by THIS run (meaning a prior crash
+            // occurred right between git push and sidecar persistence, never a reviewer commit),
+            // retry once with that exact verified commit SHA as the lease expectation.
+            if existing_pr.is_some() && push_res.is_err() {
+                let git_ls = engine.workspace().git().clone();
+                let tree_ls = tree.clone();
+                let remote_ls = remote.clone();
+                let branch_ls = head_branch.clone();
+                let auth_ls = remote_auth.clone();
+                let remote_tip = tokio::task::spawn_blocking(move || {
+                    git_ls
+                        .ls_remote_branch_sha_with_auth(&tree_ls, &remote_ls, &branch_ls, &auth_ls)
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(tip_sha) = remote_tip {
+                    if expected_remote_sha.as_deref() != Some(tip_sha.as_str())
+                        && engine.is_commit_authored_by_run(run_id, &tip_sha)
+                    {
+                        let git_retry = engine.workspace().git().clone();
+                        let tree_retry = tree.clone();
+                        let remote_retry = remote.clone();
+                        let branch_retry = head_branch.clone();
+                        let tip_for_retry = tip_sha.clone();
+                        let auth_retry = remote_auth;
+                        push_res = tokio::task::spawn_blocking(move || {
+                            git_retry.push_branch_with_auth(
+                                &tree_retry,
+                                &remote_retry,
+                                &branch_retry,
+                                Some(&tip_for_retry),
+                                &auth_retry,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string())
+                        })?;
+                    }
+                }
+            }
+
+            if let Err(err) = push_res {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -1408,7 +1474,9 @@ pub async fn execute_open_pull_request(
             _ => None,
         });
 
-    let base_branch = engine.resolve_default_base_branch(pr_node.and_then(|p| p.base.as_deref()));
+    let base_branch = engine
+        .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
+        .await;
     let draft = pr_node.is_some_and(|p| p.draft);
     let raw_title = pr_node
         .and_then(|p| p.title.clone())

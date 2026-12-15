@@ -2088,7 +2088,7 @@ pub(crate) async fn run_confined_session(
                 .clone()
                 .or_else(|| runner.model.clone())
                 .unwrap_or_else(|| "auto".to_string());
-            engine.append_next_event(
+            if let Err(err) = engine.append_next_event(
                 &inv.run_id,
                 Actor::engine(),
                 EventBody::SessionOpened {
@@ -2101,11 +2101,23 @@ pub(crate) async fn run_confined_session(
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
                 },
-            )?;
+            ) {
+                // best-effort: close newly opened provider session before unwinding.
+                let _ = session.control.close().await;
+                if let Some(p) = proxy {
+                    p.close().await;
+                }
+                drop(tool_server);
+                if engine.is_shutting_down() || err.rule.as_deref() == Some("daemon_shutting_down")
+                {
+                    return Ok(VisitOutcome::Parked);
+                }
+                return Err(err);
+            }
             let mut degraded_caps_logged = BTreeSet::new();
             if let Some(why) = pending_degraded_why.take() {
                 degraded_caps_logged.insert("resume".to_string());
-                engine.append_next_event(
+                if let Err(err) = engine.append_next_event(
                     &inv.run_id,
                     Actor::engine(),
                     EventBody::CapabilityDegraded {
@@ -2113,7 +2125,20 @@ pub(crate) async fn run_confined_session(
                         capability: "resume".to_string(),
                         why,
                     },
-                )?;
+                ) {
+                    // best-effort: close newly opened provider session before unwinding.
+                    let _ = session.control.close().await;
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    drop(tool_server);
+                    if engine.is_shutting_down()
+                        || err.rule.as_deref() == Some("daemon_shutting_down")
+                    {
+                        return Ok(VisitOutcome::Parked);
+                    }
+                    return Err(err);
+                }
             }
 
             let initial_prompt = if attempted_native_resume {

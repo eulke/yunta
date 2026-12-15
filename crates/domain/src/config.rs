@@ -798,7 +798,25 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         let pmap = proj.as_mapping("project")?;
         reject_unknown_keys(pmap, &["base", "attributes"], "project")?;
         if let Some((_, base)) = pmap.get("base") {
-            layer.config.project_base = base.as_str("project.base")?.to_string();
+            let base_str = base.as_str("project.base")?.trim();
+            if base_str.is_empty()
+                || base_str.starts_with('-')
+                || base_str.contains("..")
+                || base_str.contains("@{")
+                || base_str.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\')
+                })
+            {
+                return Err(YamlError::at(
+                    "invalid-project-base",
+                    base.span,
+                    "`project.base` must be a safe git branch or revision name without leading `-`, whitespace, or ref-syntax metacharacters",
+                    None,
+                ));
+            }
+            layer.config.project_base = base_str.to_string();
             layer.explicit_project_base = true;
         }
     }
@@ -2365,6 +2383,7 @@ pub const KNOWN_CREDENTIAL_FILES: &[&str] = &[
     ".git-credentials",
     ".gradle/gradle.properties",
     ".gradle/init.gradle",
+    ".gradle/init.gradle.kts",
     ".m2/settings.xml",
     ".m2/settings-security.xml",
     ".netrc",
