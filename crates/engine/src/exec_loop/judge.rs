@@ -1375,11 +1375,11 @@ pub async fn execute_open_pull_request(
         .await
         .unwrap_or(false);
         if has_remote {
-            let expected_remote_sha = if existing_pr.is_some() {
-                engine.last_pushed_sha_for_run(run_id, &head_branch)
-            } else {
-                None
-            };
+            // Look up the last pushed SHA unconditionally (never gating on `existing_pr`):
+            // on a never-pushed branch this returns `None` (strict fast-forward push), while
+            // after a prior push followed by a forge failure or daemon restart before
+            // `PullRequestOpened` it recovers the exact persisted lease from `pushed-refs.json`.
+            let expected_remote_sha = engine.last_pushed_sha_for_run(run_id, &head_branch);
             let remote_auth = engine.remote_git_auth();
             let git_push = engine.workspace().git().clone();
             let tree_push = tree.clone();
@@ -1387,23 +1387,31 @@ pub async fn execute_open_pull_request(
             let branch_push = head_branch.clone();
             let expected_push = expected_remote_sha.clone();
             let auth_push = remote_auth.clone();
-            let mut push_res = tokio::task::spawn_blocking(move || {
-                git_push.push_branch_with_auth(
+            let (mut push_res, actual_head_sha) = tokio::task::spawn_blocking(move || {
+                let res = git_push.push_branch_with_auth(
                     &tree_push,
                     &remote_push,
                     &branch_push,
                     expected_push.as_deref(),
                     &auth_push,
-                )
+                );
+                let pushed_head = if res.is_ok() {
+                    git_push.rev_parse(&tree_push, "HEAD").ok()
+                } else {
+                    None
+                };
+                (res, pushed_head)
             })
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
 
-            // Crash-recovery fallback: if an existing PR push hit a stale-lease refusal and the
-            // remote branch tip is an exact commit authored by THIS run (meaning a prior crash
-            // occurred right between git push and sidecar persistence, never a reviewer commit),
-            // retry once with that exact verified commit SHA as the lease expectation.
-            if existing_pr.is_some() && push_res.is_err() {
+            let mut pushed_sha = actual_head_sha;
+
+            // Crash-recovery fallback: if a push hit a stale-lease or non-fast-forward refusal
+            // and the remote branch tip is an exact commit authored by THIS run (meaning a prior
+            // crash occurred right between git push and sidecar persistence, never a reviewer
+            // commit or base SHA), retry once with that exact verified commit SHA as the lease.
+            if push_res.is_err() {
                 let git_ls = engine.workspace().git().clone();
                 let tree_ls = tree.clone();
                 let remote_ls = remote.clone();
@@ -1428,19 +1436,27 @@ pub async fn execute_open_pull_request(
                         let branch_retry = head_branch.clone();
                         let tip_for_retry = tip_sha.clone();
                         let auth_retry = remote_auth;
-                        push_res = tokio::task::spawn_blocking(move || {
-                            git_retry.push_branch_with_auth(
+                        let (retry_res, retry_head) = tokio::task::spawn_blocking(move || {
+                            let res = git_retry.push_branch_with_auth(
                                 &tree_retry,
                                 &remote_retry,
                                 &branch_retry,
                                 Some(&tip_for_retry),
                                 &auth_retry,
-                            )
+                            );
+                            let head = if res.is_ok() {
+                                git_retry.rev_parse(&tree_retry, "HEAD").ok()
+                            } else {
+                                None
+                            };
+                            (res, head)
                         })
                         .await
                         .map_err(|e| {
                             ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string())
                         })?;
+                        push_res = retry_res;
+                        pushed_sha = retry_head;
                     }
                 }
             }
@@ -1462,7 +1478,8 @@ pub async fn execute_open_pull_request(
                 )?;
                 return Ok(());
             }
-            engine.record_run_pushed_sha(run_id, &head_branch, &head_commit);
+            let recorded_sha = pushed_sha.as_deref().unwrap_or(head_commit.as_str());
+            engine.record_run_pushed_sha(run_id, &head_branch, recorded_sha);
         }
     }
 

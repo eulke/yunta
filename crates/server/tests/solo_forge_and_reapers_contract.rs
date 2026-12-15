@@ -21,16 +21,20 @@ use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::environment::{
     EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
 };
-use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
-use yunta_domain::id::Timestamp;
+use yunta_domain::event::{Actor, Event, EventBody, RunStatus, Surface};
+use yunta_domain::id::{
+    Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
+};
 use yunta_domain::merge_queue::MergeQueueConfig;
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
-use yunta_forge::port::{ForgePort, InMemoryForge};
+use yunta_forge::port::{
+    CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
+};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    Capability, InitializeParams, InitializeResult, PolicySaveParams, Role, RunRequest,
-    WorkflowSaveParams, WorkflowSaveResult, PROTOCOL_VERSION,
+    Capability, DecisionResolveParams, InitializeParams, InitializeResult, PolicySaveParams, Role,
+    RunRequest, WorkflowSaveParams, WorkflowSaveResult, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
@@ -46,6 +50,7 @@ use yunta_sandbox::confinement::SandboxBackend;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::policy::PolicyManager;
+use yunta_store::traits::{BlobStore, EventStore};
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_750_000_000_000))
@@ -538,7 +543,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     );
 
     // 5c. Durable pushed-SHA sidecar survives engine restart even before `PullRequestOpened` is
-    //     appended, and never leaks an older branch's SHA after `BranchRebound`.
+    //     appended; event-log fallback respects `BranchRebound`; and `is_commit_authored_by_run`
+    //     accepts run-recorded commits while rejecting `base_sha` and foreign commits.
     let restart_data = tmp.path().join("restart-lease-data");
     let lease_eng_1 = Engine::open(
         locked_repo.clone(),
@@ -549,10 +555,151 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         true,
     )
     .unwrap();
-    let pushed_sha = "1111111111111111111111111111111111111111";
-    lease_eng_1.record_run_pushed_sha(&active_run_id, "yunta/branch-a", pushed_sha);
+    let base_sha = "0000000000000000000000000000000000000000";
+    let authored_sha = "1111111111111111111111111111111111111111";
+    let foreign_sha = "2222222222222222222222222222222222222222";
+    let lease_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB1").unwrap();
+    let wf_digest = lease_eng_1
+        .blobs()
+        .put(minimal_workflow_yaml().as_bytes(), 64 * 1024)
+        .unwrap();
+    let store = lease_eng_1.store_arc();
+    store
+        .append(&Event {
+            run: lease_run_id.clone(),
+            seq: Seq::FIRST,
+            at: Timestamp::from_millis(1_750_000_000_000),
+            actor: Actor::person("dev", Surface::Cli),
+            body: EventBody::RunCreated {
+                project: ProjectId::from_origin("default"),
+                workflow: WorkflowName::parse("check").unwrap(),
+                workflow_digest: wf_digest,
+                config: Box::new(lease_eng_1.load_config()),
+                base_sha: base_sha.into(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: None,
+            },
+        })
+        .unwrap();
+    let node_path = NodePath::parse("work").unwrap();
+    store
+        .append(&Event {
+            run: lease_run_id.clone(),
+            seq: Seq::new(2).unwrap(),
+            at: Timestamp::from_millis(1_750_000_000_001),
+            actor: Actor::engine(),
+            body: EventBody::BranchBound {
+                branch_name: "yunta/branch-a".into(),
+                remote: "origin".into(),
+            },
+        })
+        .unwrap();
+    store
+        .append(&Event {
+            run: lease_run_id.clone(),
+            seq: Seq::new(3).unwrap(),
+            at: Timestamp::from_millis(1_750_000_000_002),
+            actor: Actor::engine(),
+            body: EventBody::CommitRecorded {
+                sha: authored_sha.into(),
+                node: node_path.clone(),
+                task: None,
+                step: StepId::derive(&node_path, 1, None, StepKind::Commit, 1),
+            },
+        })
+        .unwrap();
+    // Sidecar persists across engine restart BEFORE any `PullRequestOpened` event exists.
+    lease_eng_1.record_run_pushed_sha(&lease_run_id, "yunta/branch-a", authored_sha);
     drop(lease_eng_1);
+
     let lease_eng_2 = Engine::open(
+        locked_repo.clone(),
+        locked_person.clone(),
+        restart_data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        lease_eng_2
+            .last_pushed_sha_for_run(&lease_run_id, "yunta/branch-a")
+            .as_deref(),
+        Some(authored_sha),
+        "pushed SHA sidecar must survive daemon restart even when no PullRequestOpened event exists"
+    );
+    assert!(
+        lease_eng_2.is_commit_authored_by_run(&lease_run_id, authored_sha),
+        "run-recorded CommitRecorded SHA must be recognized as authored by this run"
+    );
+    assert!(
+        !lease_eng_2.is_commit_authored_by_run(&lease_run_id, base_sha),
+        "RunCreated.base_sha must NOT count as a commit authored by this run"
+    );
+    assert!(
+        !lease_eng_2.is_commit_authored_by_run(&lease_run_id, foreign_sha),
+        "foreign reviewer commit SHA must NEVER satisfy run-authored crash recovery"
+    );
+
+    // Event-log fallback without sidecar: resolves on matching bound branch before `BranchRebound`,
+    // and returns `None` once `BranchRebound` switches the run to a new branch.
+    let sidecar_file = restart_data
+        .join("runs")
+        .join(lease_run_id.as_str())
+        .join("pushed-refs.json");
+    std::fs::remove_file(&sidecar_file).unwrap();
+    let store2 = lease_eng_2.store_arc();
+    store2
+        .append(&Event {
+            run: lease_run_id.clone(),
+            seq: Seq::new(4).unwrap(),
+            at: Timestamp::from_millis(1_750_000_000_003),
+            actor: Actor::engine(),
+            body: EventBody::PullRequestOpened {
+                number: 1,
+                url: "https://example.invalid/pr/1".into(),
+                receipt: Digest::of_bytes(b"receipt"),
+            },
+        })
+        .unwrap();
+    drop(lease_eng_2);
+
+    let lease_eng_3 = Engine::open(
+        locked_repo.clone(),
+        locked_person.clone(),
+        restart_data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        lease_eng_3
+            .last_pushed_sha_for_run(&lease_run_id, "yunta/branch-a")
+            .as_deref(),
+        Some(authored_sha),
+        "event-log fallback without sidecar must recover last pushed SHA on the matching bound branch"
+    );
+    // Rebind branch after `PullRequestOpened` and drop sidecar: old branch SHA must NOT bleed over.
+    let _ = std::fs::remove_file(&sidecar_file);
+    lease_eng_3
+        .store_arc()
+        .append(&Event {
+            run: lease_run_id.clone(),
+            seq: Seq::new(5).unwrap(),
+            at: Timestamp::from_millis(1_750_000_000_004),
+            actor: Actor::engine(),
+            body: EventBody::BranchRebound {
+                old_branch: "yunta/branch-a".into(),
+                new_branch: "yunta/branch-rebound".into(),
+            },
+        })
+        .unwrap();
+    drop(lease_eng_3);
+    let lease_eng_4 = Engine::open(
         locked_repo,
         locked_person,
         restart_data,
@@ -562,16 +709,14 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     )
     .unwrap();
     assert_eq!(
-        lease_eng_2
-            .last_pushed_sha_for_run(&active_run_id, "yunta/branch-a")
-            .as_deref(),
-        Some(pushed_sha),
-        "pushed SHA sidecar must survive daemon restart even when no PullRequestOpened event exists"
+        lease_eng_4.last_pushed_sha_for_run(&lease_run_id, "yunta/branch-rebound"),
+        None,
+        "event-log fallback must return None after BranchRebound instead of returning old branch SHA"
     );
     assert_eq!(
-        lease_eng_2.last_pushed_sha_for_run(&active_run_id, "yunta/branch-rebound"),
+        lease_eng_4.last_pushed_sha_for_run(&lease_run_id, "yunta/branch-a"),
         None,
-        "rebound branch must not inherit an older branch's pushed SHA"
+        "old branch name after BranchRebound must no longer match event-log fallback"
     );
 
     // 6. Unborn zero-commit git repo fails honestly on both `preflight` and `start_run`.
@@ -664,4 +809,432 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
             "project read.allow must strip credential file `{cred}` during layer resolution"
         );
     }
+}
+
+struct ToggleFailForge {
+    inner: InMemoryForge,
+    fail_open: AtomicBool,
+}
+
+impl ToggleFailForge {
+    fn new(fail_open: bool) -> Self {
+        Self {
+            inner: InMemoryForge::new(),
+            fail_open: AtomicBool::new(fail_open),
+        }
+    }
+
+    fn set_fail_open(&self, fail: bool) {
+        self.fail_open.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl ForgePort for ToggleFailForge {
+    fn open_pull_request(
+        &self,
+        spec: &PullRequestSpec,
+        head_sha: &str,
+    ) -> Result<PullRequestRecord, ForgeError> {
+        if self.fail_open.load(Ordering::SeqCst) {
+            return Err(ForgeError::Transport(
+                "simulated forge outage before PR open".into(),
+            ));
+        }
+        self.inner.open_pull_request(spec, head_sha)
+    }
+
+    fn update_pull_request(
+        &self,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        head_sha: Option<&str>,
+    ) -> Result<PullRequestRecord, ForgeError> {
+        self.inner
+            .update_pull_request(number, title, body, head_sha)
+    }
+
+    fn get_pull_request(&self, number: u64) -> Result<PullRequestRecord, ForgeError> {
+        self.inner.get_pull_request(number)
+    }
+
+    fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError> {
+        self.inner.post_comment(number, body)
+    }
+
+    fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError> {
+        self.inner.publish_commit_check(number, spec)
+    }
+}
+
+struct CommitOnceControl {
+    tree: std::path::PathBuf,
+    policy: Arc<dyn yunta_providers::port::PolicyBroker>,
+    tx: std::sync::Mutex<Option<mpsc::Sender<SessionEvent>>>,
+}
+
+impl SessionControl for CommitOnceControl {
+    fn send(&self, _turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+        let target = self.tree.join("change.txt");
+        let _ = std::fs::write(&target, "authored by run\n");
+        self.policy.on_file_written(&target);
+        if let Some(tx) = self.tx.lock().ok().and_then(|g| g.clone()) {
+            let _ = tx.try_send(SessionEvent::TurnEnded {
+                turn_id: "turn-1".into(),
+                stop_reason: ProviderStopReason::EndTurn,
+                usage: None,
+                response_text: "done".into(),
+            });
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        if let Ok(mut g) = self.tx.lock() {
+            let _ = g.take();
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume_handle(&self) -> Option<String> {
+        None
+    }
+}
+
+struct CommitOnceProvider;
+
+impl ProviderRuntime for CommitOnceProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Claude
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        Box::pin(async move {
+            let (tx, rx) = mpsc::channel(4);
+            let control = Arc::new(CommitOnceControl {
+                tree: spec.tree,
+                policy: spec.policy,
+                tx: std::sync::Mutex::new(Some(tx)),
+            });
+            Ok(Session {
+                control,
+                events: rx,
+                backend: SandboxBackend::External,
+                capabilities: CapabilitySet::default(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let bare_remote = tmp.path().join("remote.git");
+    let project = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&bare_remote).unwrap();
+    std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-scratch")).unwrap();
+    git.run(&bare_remote, &["init", "--bare"]).unwrap();
+    git.run(&project, &["init", "-b", "main"]).unwrap();
+    std::fs::write(project.join("README.md"), "base\n").unwrap();
+    std::fs::write(
+        project.join(".yunta/config.yaml"),
+        "version: 1\nrunners:\n  worker:\n    provider: claude\n    model: sonnet\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".yunta/workflows/ship.yaml"),
+        concat!(
+            "version: 1\n",
+            "description: Edit and open PR\n",
+            "defaults:\n",
+            "  on_failure: { \"*\": ask }\n",
+            "nodes:\n",
+            "  edit:\n",
+            "    kind: agent\n",
+            "    runner: worker\n",
+            "    permissions: edit\n",
+            "    scope: tree\n",
+            "    prompt: Make a change\n",
+            "  pr:\n",
+            "    kind: pull_request\n",
+            "    after: [edit]\n",
+            "    title: Ship change\n",
+        ),
+    )
+    .unwrap();
+    git.commit_all(&project, "initial commit").unwrap();
+    git.run(
+        &project,
+        &["remote", "add", "origin", bare_remote.to_str().unwrap()],
+    )
+    .unwrap();
+    git.run(&project, &["push", "-u", "origin", "main"])
+        .unwrap();
+
+    let forge = Arc::new(ToggleFailForge::new(true));
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person,
+            data.clone(),
+            Arc::clone(&forge) as Arc<dyn ForgePort>,
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    engine.set_provider_factory(Arc::new(|_| Box::new(CommitOnceProvider)));
+
+    let run_tree_and_branch = |eng: &Engine, rid: &RunId| -> (std::path::PathBuf, String) {
+        let events = eng.events_for_run(rid).unwrap();
+        let branch = events
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.body {
+                EventBody::BranchRebound { new_branch, .. } => Some(new_branch.clone()),
+                EventBody::BranchBound { branch_name, .. } => Some(branch_name.clone()),
+                _ => None,
+            })
+            .expect("bound branch");
+        let tree = events
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.body {
+                EventBody::TreeLeased { tree, .. } => Some(std::path::PathBuf::from(tree)),
+                _ => None,
+            })
+            .expect("leased tree path");
+        (tree, branch)
+    };
+
+    // Case 1: Push succeeds -> forge fails BEFORE `PullRequestOpened` -> worktree commit amended
+    //         (non-fast-forward) -> retry succeeds via persisted `pushed-refs.json` lease.
+    let run1 = engine
+        .start_run(
+            &RunRequest {
+                workflow: "ship".into(),
+                ..Default::default()
+            },
+            Actor::person("dev", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run1.status, RunStatus::Waiting);
+    let (tree1, branch1) = run_tree_and_branch(&engine, &run1.id);
+    let pushed_c1 = git
+        .rev_parse(&bare_remote, &format!("refs/heads/{branch1}"))
+        .unwrap();
+    assert_eq!(
+        engine
+            .last_pushed_sha_for_run(&run1.id, &branch1)
+            .as_deref(),
+        Some(pushed_c1.as_str()),
+        "pushed SHA must be recorded before PullRequestOpened"
+    );
+    // Rewrite commit in worktree so retry requires `--force-with-lease=<branch>:<pushed_c1>`.
+    std::fs::write(tree1.join("change.txt"), "amended commit before PR open\n").unwrap();
+    git.run(&tree1, &["add", "change.txt"]).unwrap();
+    git.run(&tree1, &["commit", "--amend", "-m", "amended c1"])
+        .unwrap();
+    let amended_c1 = git.rev_parse(&tree1, "HEAD").unwrap();
+    assert_ne!(amended_c1, pushed_c1);
+
+    forge.set_fail_open(false);
+    let open_dec1 = engine
+        .fold_run_state(&run1.id)
+        .unwrap()
+        .open_decisions
+        .keys()
+        .next()
+        .cloned()
+        .expect("failure decision after forge outage");
+    let retried1 = engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run1.id.clone(),
+                decision_id: open_dec1,
+                option: OptionId::parse("retry").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            Actor::person("dev", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retried1.status,
+        RunStatus::Finished,
+        "retry before PullRequestOpened must recover lease from pushed-refs.json and finish"
+    );
+    assert_eq!(
+        git.rev_parse(&bare_remote, &format!("refs/heads/{branch1}"))
+            .unwrap(),
+        amended_c1,
+        "remote branch must hold the amended commit after pinned force-with-lease push"
+    );
+
+    // Case 2: Simulated crash right between git push and sidecar persistence (`pushed-refs.json`
+    //         deleted) -> `ls-remote` sees run-authored commit -> crash-recovery retries cleanly.
+    forge.set_fail_open(true);
+    let run2 = engine
+        .start_run(
+            &RunRequest {
+                workflow: "ship".into(),
+                ..Default::default()
+            },
+            Actor::person("dev", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run2.status, RunStatus::Waiting);
+    let (tree2, branch2) = run_tree_and_branch(&engine, &run2.id);
+    let sidecar2 = data
+        .join("runs")
+        .join(run2.id.as_str())
+        .join("pushed-refs.json");
+    std::fs::remove_file(&sidecar2).unwrap();
+    // Restart an engine instance over the same data_dir so in-memory cache is empty too.
+    let engine_restarted = Arc::new(
+        Engine::open(
+            project.clone(),
+            tmp.path().join("person"),
+            data.clone(),
+            Arc::clone(&forge) as Arc<dyn ForgePort>,
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    engine_restarted.set_provider_factory(Arc::new(|_| Box::new(CommitOnceProvider)));
+    std::fs::write(
+        tree2.join("change.txt"),
+        "amended after simulated sidecar crash\n",
+    )
+    .unwrap();
+    git.run(&tree2, &["add", "change.txt"]).unwrap();
+    git.run(&tree2, &["commit", "--amend", "-m", "amended c2"])
+        .unwrap();
+    let amended_c2 = git.rev_parse(&tree2, "HEAD").unwrap();
+    forge.set_fail_open(false);
+    let open_dec2 = engine_restarted
+        .fold_run_state(&run2.id)
+        .unwrap()
+        .open_decisions
+        .keys()
+        .next()
+        .cloned()
+        .expect("failure decision on run2");
+    let retried2 = engine_restarted
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run2.id.clone(),
+                decision_id: open_dec2,
+                option: OptionId::parse("retry").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            Actor::person("dev", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retried2.status,
+        RunStatus::Finished,
+        "crash-recovery retry must succeed when remote tip is an exact commit authored by this run"
+    );
+    assert_eq!(
+        git.rev_parse(&bare_remote, &format!("refs/heads/{branch2}"))
+            .unwrap(),
+        amended_c2
+    );
+
+    // Case 3: Foreign reviewer commit pushed to remote branch -> retry MUST FAIL CLOSED and
+    //         never overwrite the reviewer's commit.
+    forge.set_fail_open(true);
+    let run3 = engine_restarted
+        .start_run(
+            &RunRequest {
+                workflow: "ship".into(),
+                ..Default::default()
+            },
+            Actor::person("dev", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run3.status, RunStatus::Waiting);
+    let (tree3, branch3) = run_tree_and_branch(&engine_restarted, &run3.id);
+
+    // Reviewer clones remote branch and pushes a foreign commit on top.
+    let reviewer_clone = tmp.path().join("reviewer-clone");
+    git.run(
+        tmp.path(),
+        &[
+            "clone",
+            bare_remote.to_str().unwrap(),
+            reviewer_clone.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    git.run(&reviewer_clone, &["checkout", &branch3]).unwrap();
+    std::fs::write(reviewer_clone.join("reviewer.txt"), "do not overwrite me\n").unwrap();
+    let foreign_sha = git
+        .commit_all(&reviewer_clone, "reviewer commit")
+        .unwrap()
+        .unwrap();
+    git.run(&reviewer_clone, &["push", "origin", &branch3])
+        .unwrap();
+
+    // Amend run3's worktree commit and retry: BOTH pinned lease AND ls-remote check must refuse.
+    std::fs::write(tree3.join("change.txt"), "rewritten local commit\n").unwrap();
+    git.run(&tree3, &["add", "change.txt"]).unwrap();
+    git.run(&tree3, &["commit", "--amend", "-m", "amended c3"])
+        .unwrap();
+    forge.set_fail_open(false);
+    let open_dec3 = engine_restarted
+        .fold_run_state(&run3.id)
+        .unwrap()
+        .open_decisions
+        .keys()
+        .next()
+        .cloned()
+        .expect("failure decision on run3");
+    let retried3 = engine_restarted
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run3.id.clone(),
+                decision_id: open_dec3,
+                option: OptionId::parse("retry").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            Actor::person("dev", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retried3.status,
+        RunStatus::Waiting,
+        "push against foreign reviewer commit must fail closed into a decision, not overwrite"
+    );
+    assert_eq!(
+        git.rev_parse(&bare_remote, &format!("refs/heads/{branch3}"))
+            .unwrap(),
+        foreign_sha,
+        "foreign reviewer commit on remote branch must remain untouched"
+    );
 }

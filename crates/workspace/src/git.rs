@@ -817,7 +817,7 @@ impl HermeticGit {
         auth: &RemoteGitAuth,
     ) -> Result<Option<String>, WorkspaceError> {
         validate_remote_name(remote)?;
-        validate_git_rev_arg(branch)?;
+        validate_branch_name(branch)?;
         let effective = self.filter_auth_for_remote(repo, remote, false, auth);
         let ref_spec = format!("refs/heads/{branch}");
         let out = self.run_remote(
@@ -1079,18 +1079,28 @@ fn filter_auth_for_url(raw_url: &str, auth: &RemoteGitAuth) -> RemoteGitAuth {
     let Ok(parsed) = gix_url::parse(raw_url.trim().as_bytes()) else {
         return RemoteGitAuth::default();
     };
+    let normalize_host_for_match = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .map_or(lower.clone(), ToString::to_string)
+    };
     let host_lower = parsed.host().map(str::to_ascii_lowercase);
+    let host_norm = host_lower.as_deref().map(normalize_host_for_match);
     let is_loopback_host = matches!(
-        host_lower.as_deref(),
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        host_norm.as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1")
     );
     match parsed.scheme {
         gix_url::Scheme::Https | gix_url::Scheme::Http => {
             let allow_scheme = parsed.scheme == gix_url::Scheme::Https || is_loopback_host;
             let allow_host = auth.token_hosts.is_empty()
-                || host_lower
-                    .as_deref()
-                    .is_some_and(|h| auth.token_hosts.iter().any(|allowed| allowed == h));
+                || host_norm.as_deref().is_some_and(|h| {
+                    auth.token_hosts
+                        .iter()
+                        .any(|allowed| normalize_host_for_match(allowed) == h)
+                });
             let (https_token, token_hosts) = match (allow_scheme && allow_host, host_lower) {
                 (true, Some(host)) if auth.https_token.is_some() => {
                     (auth.https_token.clone(), vec![host])
@@ -1613,48 +1623,51 @@ mod tests {
         );
 
         // 1b. Direct askpass script check: bare-port IPv6, bracketed IPv6+port, and unlisted host.
-        let tok_tmp = write_ephemeral_token_file(&scratch, secret_token).unwrap();
-        let allowed_ipv6 =
-            build_allowed_hosts_csv(&["2001:db8::1".to_string(), "::1".to_string()]).unwrap();
-        let ok_bare_v6 = Command::new(&git.askpass_path)
-            .arg("Password for 'https://[::1]/repo.git': ")
-            .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
-            .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
-            .output()
-            .unwrap();
-        assert!(
-            ok_bare_v6.status.success(),
-            "bare-port IPv6 URL must match allowlist: {}",
-            String::from_utf8_lossy(&ok_bare_v6.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&ok_bare_v6.stdout).trim(),
-            secret_token
-        );
+        #[cfg(unix)]
+        {
+            let tok_tmp = write_ephemeral_token_file(&scratch, secret_token).unwrap();
+            let allowed_ipv6 =
+                build_allowed_hosts_csv(&["2001:db8::1".to_string(), "::1".to_string()]).unwrap();
+            let ok_bare_v6 = Command::new(&git.askpass_path)
+                .arg("Password for 'https://[::1]/repo.git': ")
+                .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
+                .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
+                .output()
+                .unwrap();
+            assert!(
+                ok_bare_v6.status.success(),
+                "bare-port IPv6 URL must match allowlist: {}",
+                String::from_utf8_lossy(&ok_bare_v6.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&ok_bare_v6.stdout).trim(),
+                secret_token
+            );
 
-        let ok_port_v6 = Command::new(&git.askpass_path)
-            .arg("Password for 'https://[2001:db8::1]:8443/repo.git': ")
-            .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
-            .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
-            .output()
-            .unwrap();
-        assert!(ok_port_v6.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&ok_port_v6.stdout).trim(),
-            secret_token
-        );
+            let ok_port_v6 = Command::new(&git.askpass_path)
+                .arg("Password for 'https://[2001:db8::1]:8443/repo.git': ")
+                .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
+                .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
+                .output()
+                .unwrap();
+            assert!(ok_port_v6.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&ok_port_v6.stdout).trim(),
+                secret_token
+            );
 
-        let denied_host = Command::new(&git.askpass_path)
-            .arg("Password for 'https://evil.example/repo.git': ")
-            .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
-            .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
-            .output()
-            .unwrap();
-        assert!(
-            !denied_host.status.success() && denied_host.stdout.is_empty(),
-            "unlisted host must be refused by askpass helper"
-        );
-        drop(tok_tmp);
+            let denied_host = Command::new(&git.askpass_path)
+                .arg("Password for 'https://evil.example/repo.git': ")
+                .env("YUNTA_GIT_ASKPASS_ALLOWED_HOSTS", &allowed_ipv6)
+                .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &tok_tmp)
+                .output()
+                .unwrap();
+            assert!(
+                !denied_host.status.success() && denied_host.stdout.is_empty(),
+                "unlisted host must be refused by askpass helper"
+            );
+            drop(tok_tmp);
+        }
         let seen = captured_auth.lock().unwrap().clone();
         assert!(
             !seen.is_empty(),

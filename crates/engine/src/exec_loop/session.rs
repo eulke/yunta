@@ -2206,11 +2206,18 @@ pub(crate) async fn run_confined_session(
                 .await
             {
                 Ok(res) => res,
-                Err(_err) if engine.is_shutting_down() => {
+                Err(err) => {
+                    // Always unregister the live session and close provider/proxy/tool resources
+                    // before unwinding so neither shutdown nor store/judgment errors leak child
+                    // processes or stale `live_sessions` entries.
                     open.teardown_without_event(engine).await;
-                    return Ok(VisitOutcome::Parked);
+                    if engine.is_shutting_down()
+                        || err.rule.as_deref() == Some("daemon_shutting_down")
+                    {
+                        return Ok(VisitOutcome::Parked);
+                    }
+                    return Err(err);
                 }
-                Err(err) => return Err(err),
             };
 
             // If graceful daemon shutdown began while this session was live, release local

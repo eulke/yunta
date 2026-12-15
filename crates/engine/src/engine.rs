@@ -1323,8 +1323,7 @@ impl Engine {
         }
     }
 
-    /// Returns a cloned handle to the configured forge port for `spawn_blocking` calls.
-    /// Clones the underlying [`ForgePort`] handle for blocking forge calls.
+    /// Returns a cloned handle to the configured [`ForgePort`] for `spawn_blocking` calls.
     pub fn forge_arc(&self) -> Arc<dyn ForgePort> {
         Arc::clone(&self.forge)
     }
@@ -1544,10 +1543,12 @@ impl Engine {
         }
     }
 
-    /// Returns `true` if `sha` is an exact commit recorded by this run (`CommitRecorded` or
-    /// `DeliveryJudged`), used to recover safely from a crash right between git push and
-    /// sidecar persistence without ever overwriting reviewer or forge-synced commits.
-    pub(crate) fn is_commit_authored_by_run(&self, run_id: &RunId, sha: &str) -> bool {
+    /// Returns `true` if `sha` is an exact commit authored by this run (`CommitRecorded` or
+    /// `DeliveryJudged`, strictly excluding `RunCreated.base_sha`), used to recover safely
+    /// from a crash right between git push and sidecar persistence without ever overwriting
+    /// reviewer or forge-synced commits.
+    #[must_use]
+    pub fn is_commit_authored_by_run(&self, run_id: &RunId, sha: &str) -> bool {
         let trimmed = sha.trim();
         if trimmed.is_empty() {
             return false;
@@ -1555,6 +1556,13 @@ impl Engine {
         let Ok(events) = self.events_for_run(run_id) else {
             return false;
         };
+        let base_sha = events.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { base_sha, .. } => Some(base_sha.trim()),
+            _ => None,
+        });
+        if base_sha == Some(trimmed) {
+            return false;
+        }
         events.iter().any(|ev| match &ev.body {
             EventBody::CommitRecorded { sha: s, .. } => s.trim() == trimmed,
             EventBody::DeliveryJudged { commit, .. } => commit.trim() == trimmed,
