@@ -86,6 +86,13 @@ use crate::projection::{
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::workflows::{sha256_hex, WorkflowStore};
 
+/// A complete check set and the validated configuration used to resolve it.
+struct QueueChecks {
+    cfg: Arc<Config>,
+    specs: Vec<yunta_exec::judge::CheckSpec>,
+    gone_checks: Vec<(String, String, String)>,
+}
+
 /// Injected clock closure so tests run deterministically with zero wall-clock sleeps.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
@@ -7741,15 +7748,40 @@ impl Engine {
         Ok(Some(updated))
     }
 
-    async fn evaluate_merge_queue_rejudgment(
+    /// An absent document adds no checks. A recorded document must be readable
+    /// at its exact digest, even when an earlier submission is still available.
+    fn queue_document<T: serde::de::DeserializeOwned>(
+        &self,
+        events: &[Event],
+        kind: yunta_domain::document::DocumentKind,
+    ) -> Result<Option<T>, String> {
+        let latest = events.iter().rev().find_map(|event| match &event.body {
+            EventBody::DocumentAccepted {
+                doc_kind, digest, ..
+            } if *doc_kind == kind => Some(digest),
+            _ => None,
+        });
+        latest
+            .map(|digest| {
+                self.blobs
+                    .get(digest)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .ok_or_else(|| format!("Cannot read the parent {kind:?} document"))
+            })
+            .transpose()
+    }
+
+    fn queue_checks(
         &self,
         item: &yunta_domain::merge_queue::MergeQueueItem,
-        synced_sha: &str,
-    ) -> QueueJudgment {
+    ) -> Result<QueueChecks, String> {
+        use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion, TasksDocument};
+
         // Never turn a discarded configuration layer into an empty set of checks.
         let report = self.load_config_report();
         if !report.invalid_layers().is_empty() {
-            return QueueJudgment::Unavailable(
+            return Err(
                 "Invalid configuration. Run `yunta doctor` before resuming the queue item".into(),
             );
         }
@@ -7771,105 +7803,131 @@ impl Engine {
                     environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                 });
             } else {
-                return QueueJudgment::Unavailable(format!(
-                    "Missing command for guard {guard_name}"
-                ));
+                return Err(format!("Missing command for guard {guard_name}"));
             }
         }
 
         // Union with parent run's workflow invariants, submitted task criteria, and `gone` checks.
-        if let Ok(parent_id) = RunId::parse(&item.run_id) {
-            if let Some(checked) = self.checked_workflow_for_run(&parent_id) {
-                for inv_id in &checked.invariants {
-                    if let Some(node) = checked.workflow.nodes.get(inv_id) {
-                        if let NodeKind::Command(c) = &node.kind {
-                            let (cmd, cmd_spec) = if let Some((_, s)) = &c.script {
-                                (Some(s.clone()), None)
-                            } else if let Some((_, name)) = &c.run {
-                                let Some(def) = cfg.commands.get(name) else {
-                                    return QueueJudgment::Unavailable(format!(
-                                        "Missing command {name} for invariant {inv_id}"
-                                    ));
-                                };
-                                (Some(def.cmd.clone()), Some(def))
-                            } else {
-                                (None, None)
+        let Ok(parent_id) = RunId::parse(&item.run_id) else {
+            return Err("Invalid parent run ID".into());
+        };
+        let Ok(events) = self.events_for_run(&parent_id) else {
+            return Err("Cannot read the parent run".into());
+        };
+        // Items without a local run use the same placeholder as enqueue.
+        // A recorded parent must not lose its invariants on a cold restart.
+        if !events.is_empty() || item.parent_receipt != Digest::of_bytes(item.run_id.as_bytes()) {
+            let Some(checked) = self.checked_workflow_for_run(&parent_id) else {
+                return Err("Cannot validate the parent workflow".into());
+            };
+            for inv_id in &checked.invariants {
+                if let Some(node) = checked.workflow.nodes.get(inv_id) {
+                    if let NodeKind::Command(c) = &node.kind {
+                        let (cmd, cmd_spec) = if let Some((_, s)) = &c.script {
+                            (Some(s.clone()), None)
+                        } else if let Some((_, name)) = &c.run {
+                            let Some(def) = cfg.commands.get(name) else {
+                                return Err(format!(
+                                    "Missing command {name} for invariant {inv_id}"
+                                ));
                             };
-                            if let Some(command) = cmd {
-                                specs.push(yunta_exec::judge::CheckSpec {
-                                    id: format!("invariant:{inv_id}"),
-                                    proves: format!("workflow invariant `{inv_id}` holds"),
-                                    command,
-                                    is_guard: true,
-                                    is_compile_fast_fail: false,
-                                    has_proof_files: false,
-                                    report_junit: cmd_spec.is_some_and(|d| {
-                                        d.report == yunta_domain::config::CommandReportFormat::JunitXml
-                                    }),
-                                    flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
-                                    repeatable: cmd_spec.is_some_and(|d| d.repeatable),
-                                    environment: c
-                                        .environment
-                                        .as_ref()
-                                        .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
-                                        .map(|e| e.as_str().to_string()),
-                                });
-                            }
+                            (Some(def.cmd.clone()), Some(def))
+                        } else {
+                            (None, None)
+                        };
+                        if let Some(command) = cmd {
+                            specs.push(yunta_exec::judge::CheckSpec {
+                                id: format!("invariant:{inv_id}"),
+                                proves: format!("workflow invariant `{inv_id}` holds"),
+                                command,
+                                is_guard: true,
+                                is_compile_fast_fail: false,
+                                has_proof_files: false,
+                                report_junit: cmd_spec.is_some_and(|d| {
+                                    d.report == yunta_domain::config::CommandReportFormat::JunitXml
+                                }),
+                                flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
+                                repeatable: cmd_spec.is_some_and(|d| d.repeatable),
+                                environment: c
+                                    .environment
+                                    .as_ref()
+                                    .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
+                                    .map(|e| e.as_str().to_string()),
+                            });
                         }
                     }
                 }
             }
-            if let Ok(events) = self.events_for_run(&parent_id) {
-                let accepted_contested =
-                    crate::exec_loop::collect_accepted_contested_criteria(&events);
-                let (plan, spec) = crate::exec_loop::prompt::latest_plan_and_spec(self, &events);
-                if let Some(tasks_doc) = plan {
-                    let required = |id: &str, guard: bool| {
-                        crate::exec_loop::is_non_contestable_criterion(id, guard)
-                            || !accepted_contested.contains(id)
-                    };
-                    for task in &tasks_doc.tasks {
-                        // The target configuration can drop a command that the
-                        // parent run used. Its check is still required here.
-                        for (idx, criterion) in task.criteria.iter().enumerate() {
-                            let yunta_domain::document::TaskCriterion::Run { run, guard, .. } =
-                                criterion
-                            else {
-                                continue;
-                            };
-                            if !cfg.commands.contains_key(run) {
-                                let id = format!("task:{}:c{}", task.id, idx + 1);
-                                if required(&id, *guard) {
-                                    return QueueJudgment::Unavailable(format!(
-                                        "Missing command {run} for {id}"
-                                    ));
-                                }
+            let accepted_contested = crate::exec_loop::collect_accepted_contested_criteria(&events);
+            if let Some(tasks_doc) =
+                self.queue_document::<TasksDocument>(&events, DocumentKind::Tasks)?
+            {
+                let spec = self.queue_document::<SpecDocument>(&events, DocumentKind::Spec)?;
+                let required = |id: &str, guard: bool| {
+                    crate::exec_loop::is_non_contestable_criterion(id, guard)
+                        || !accepted_contested.contains(id)
+                };
+                for task in &tasks_doc.tasks {
+                    // The target configuration can drop a command that the
+                    // parent run used. Its check is still required here.
+                    for (idx, criterion) in task.criteria.iter().enumerate() {
+                        let TaskCriterion::Run { run, guard, .. } = criterion else {
+                            continue;
+                        };
+                        if !cfg.commands.contains_key(run) {
+                            let id = format!("task:{}:c{}", task.id, idx + 1);
+                            if required(&id, *guard) {
+                                return Err(format!("Missing command {run} for {id}"));
                             }
                         }
-                        specs.extend(
-                            crate::exec_loop::closing::task_check_specs(task, &cfg, spec.as_ref())
-                                .into_iter()
-                                .filter(|check| required(&check.id, check.is_guard)),
-                        );
-                        for (id, needle, in_glob, _) in
-                            crate::exec_loop::closing::task_gone_specs(task)
-                        {
-                            if accepted_contested.contains(&id) {
-                                continue;
-                            }
-                            gone_checks.push((id, needle, in_glob));
+                    }
+                    specs.extend(
+                        crate::exec_loop::closing::task_check_specs(task, &cfg, spec.as_ref())
+                            .into_iter()
+                            .filter(|check| required(&check.id, check.is_guard)),
+                    );
+                    for (id, needle, in_glob, _) in crate::exec_loop::closing::task_gone_specs(task)
+                    {
+                        if accepted_contested.contains(&id) {
+                            continue;
                         }
+                        gone_checks.push((id, needle, in_glob));
                     }
                 }
             }
         }
 
+        Ok(QueueChecks {
+            cfg,
+            specs,
+            gone_checks,
+        })
+    }
+
+    async fn evaluate_merge_queue_rejudgment(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        synced_sha: &str,
+    ) -> QueueJudgment {
+        let QueueChecks {
+            cfg,
+            specs,
+            gone_checks,
+        } = match self.queue_checks(item) {
+            Ok(checks) => checks,
+            Err(reason) => return QueueJudgment::Unavailable(reason),
+        };
         if !self.project_root.join(".git").exists() {
             return QueueJudgment::Unavailable(
                 "merge queue rejudgment requires a Git repository at project root".to_string(),
             );
         }
 
+        // Stored branch names are data, never fetch instructions or destinations.
+        if yunta_workspace::git::validate_branch_name(&item.branch_name).is_err() {
+            return QueueJudgment::Unavailable("Invalid pull request branch".into());
+        }
+        let source_ref = format!("refs/heads/{}", item.branch_name);
         let git = self.workspace.git();
         // A full hash alone satisfies rev-parse even if the object is absent.
         // Verify its type on each lookup, including after fetching the branch.
@@ -7877,10 +7935,11 @@ impl Engine {
             |rev: &str| git.rev_parse(&self.project_root, &format!("{rev}^{{commit}}"));
         let checkout_ref = match resolve_commit(synced_sha) {
             Ok(sha) => Ok(sha),
-            Err(err) if synced_sha.starts_with("sync-pr") => resolve_commit(&item.branch_name)
-                .map_err(|branch_err| {
+            Err(err) if synced_sha.starts_with("sync-pr") => {
+                resolve_commit(&source_ref).map_err(|branch_err| {
                     format!("{err}; branch `{}`: {branch_err}", item.branch_name)
-                }),
+                })
+            }
             Err(err) => {
                 // Attempt to fetch the synced PR commit from the configured forge remote if present.
                 let remote = &cfg.forge.remote;
@@ -7890,12 +7949,8 @@ impl Engine {
                 {
                     let remote_auth = self.remote_git_auth();
                     // best-effort: fetch updated PR branch commit from remote before re-resolving SHA.
-                    let _ = git.fetch_with_auth(
-                        &self.project_root,
-                        remote,
-                        &item.branch_name,
-                        &remote_auth,
-                    );
+                    let _ =
+                        git.fetch_with_auth(&self.project_root, remote, &source_ref, &remote_auth);
                     resolve_commit(synced_sha).map_err(|e| e.to_string())
                 } else {
                     Err(err.to_string())
@@ -11063,6 +11118,51 @@ nodes:
 
         let verified = engine.verify_run(&run.id).unwrap();
         assert!(verified.ok, "receipt must verify cleanly");
+
+        // An unreadable workflow after a restart cannot stand in for an empty one.
+        let sha = git.rev_parse(&proj, "HEAD").unwrap();
+        let item = engine
+            .merge_queue_enqueue(&yunta_protocol::methods::MergeQueueEnqueueParams {
+                project_id: None,
+                pr_number: 1,
+                run_id: run.id.clone(),
+                branch_name: "main".into(),
+                target_branch: "main".into(),
+                pr_head_sha: sha.clone(),
+            })
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let tasks = events
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::DocumentAccepted {
+                    doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                    digest,
+                    ..
+                } => Some(digest),
+                _ => None,
+            })
+            .unwrap();
+        engine.blobs.delete(tasks).unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
+            QueueJudgment::Unavailable(reason) if reason.contains("document")
+        ));
+        let workflow = events
+            .into_iter()
+            .find_map(|event| match event.body {
+                EventBody::RunCreated {
+                    workflow_digest, ..
+                } => Some(workflow_digest),
+                _ => None,
+            })
+            .unwrap();
+        engine.run_workflows.lock().unwrap().clear();
+        engine.blobs.delete(&workflow).unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
+            QueueJudgment::Unavailable(reason) if reason.contains("parent workflow")
+        ));
     }
 
     fn open_test_engine() -> (TempDir, Engine, Arc<InMemoryForge>) {
@@ -11118,6 +11218,15 @@ nodes:
 
         git.run(repo, &["remote", "add", "origin", remote.to_str().unwrap()])
             .unwrap();
+        let mut invalid = item.clone();
+        invalid.branch_name = "main:refs/heads/unrelated".into();
+        assert!(matches!(
+            engine
+                .evaluate_merge_queue_rejudgment(&invalid, &synced)
+                .await,
+            QueueJudgment::Unavailable(_)
+        ));
+        assert!(git.rev_parse(repo, "refs/heads/unrelated").is_err());
         assert!(matches!(
             engine.evaluate_merge_queue_rejudgment(&item, &synced).await,
             QueueJudgment::Passed
