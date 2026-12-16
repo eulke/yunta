@@ -43,8 +43,12 @@ use crate::{
 /// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
 const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
 
-/// Maximum pages scanned when recovering run correlation from `run.list` (`20` pages = `2000` runs).
+/// Maximum pages scanned during terminal fallback `run.list(all: true)` recovery (`20` pages = `2000` runs).
 const MAX_GITHUB_RECOVERY_PAGES: usize = 20;
+
+/// Single-request snapshot size for non-terminal `run.list(all: false)` recovery (`2000` runs)
+/// so active/stopped routing never suffers multi-page cursor drift under mutable `updated_at_ms`.
+const MAX_GITHUB_NONTERMINAL_SNAPSHOT: usize = 2_000;
 
 /// Bounded FIFO replay cache of processed `X-GitHub-Delivery` identifiers, optionally
 /// persisted to disk so duplicate deliveries stay rejected across bridge restarts.
@@ -796,6 +800,15 @@ fn run_matches_mode(
         .is_some_and(|(rk, n)| n == number && rk.eq_ignore_ascii_case(expected_repo_key))
 }
 
+fn record_run_observation(obs: &mut BTreeMap<RunId, RunView>, run: RunView) {
+    match obs.get(&run.id) {
+        Some(prev) if prev.revision > run.revision => {}
+        _ => {
+            obs.insert(run.id.clone(), run);
+        }
+    }
+}
+
 async fn resolve_run_for_issue_or_pr(
     state: &BridgeState,
     owner: &str,
@@ -805,8 +818,8 @@ async fn resolve_run_for_issue_or_pr(
     mode: LookupMatchMode,
 ) -> Result<Option<RunId>, ProtocolError> {
     let rk = repo_key(owner, repo);
-    let mut best_match: Option<RunView> = None;
-    let mut observed_priorities: BTreeMap<RunId, RunPriority> = BTreeMap::new();
+    let mut obs: BTreeMap<RunId, RunView> = BTreeMap::new();
+    let mut explicit_cache_id: Option<RunId> = None;
     let cached = state
         .issue_to_run
         .lock()
@@ -814,23 +827,21 @@ async fn resolve_run_for_issue_or_pr(
         .get(&(rk.clone(), number))
         .cloned();
     if let Some(id) = cached {
-        // Revalidate cached mappings as candidates rather than short-circuiting so a newer active
-        // run created on the same PR/issue (e.g. after a lost ingestion response) still wins the
-        // `(priority, RunId)` tie-break, and PR sync never targets a run without that PR.
         match state
             .client
             .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
             .await
         {
             Ok(run) => {
-                let prio = run_priority(run.status);
-                observed_priorities.insert(run.id.clone(), prio);
                 let cache_matches = match mode {
-                    LookupMatchMode::IssueOrPr => true,
+                    LookupMatchMode::IssueOrPr => {
+                        explicit_cache_id = Some(run.id.clone());
+                        true
+                    }
                     LookupMatchMode::RecordedPrOnly => run_matches_mode(&run, &rk, number, mode),
                 };
                 if cache_matches {
-                    best_match = Some(run);
+                    record_run_observation(&mut obs, run);
                 }
             }
             Err(err) if err.code == ErrorCode::NotFound => {
@@ -844,69 +855,148 @@ async fn resolve_run_for_issue_or_pr(
     }
     if let Some(hint) = body_hint {
         if let Some(id) = extract_run_marker(hint) {
-            // Verify ownership on the daemon before trusting an untrusted HTML marker, then treat
-            // it as a candidate so a newer active run in `run.list` still wins.
             let verified = state
                 .client
                 .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
                 .await
                 .ok();
             if let Some(run) = verified.filter(|run| run_matches_mode(run, &rk, number, mode)) {
-                let prio = run_priority(run.status);
-                observed_priorities.insert(run.id.clone(), prio);
-                let better = match best_match.as_ref() {
-                    None => true,
-                    Some(cur) => (prio, &run.id) > (run_priority(cur.status), &cur.id),
-                };
-                if better {
-                    best_match = Some(run);
-                }
+                record_run_observation(&mut obs, run);
             }
         }
     }
-    let mut cursor: Option<String> = None;
-    let mut exhausted = false;
-    for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
-        let page: Page<RunView> = state
-            .client
-            .call(
-                "run.list",
-                &RunListParams {
-                    cursor: cursor.clone(),
-                    limit: Some(100),
-                    all: true,
-                    project: None,
-                },
-            )
-            .await?;
-        for run in page.items {
-            let prio = run_priority(run.status);
-            observed_priorities.insert(run.id.clone(), prio);
-            if run_matches_mode(&run, &rk, number, mode) {
-                let better = match best_match.as_ref() {
-                    None => true,
-                    Some(cur) => (prio, &run.id) > (run_priority(cur.status), &cur.id),
-                };
-                if better {
-                    best_match = Some(run);
-                }
-            }
-        }
-        if page.next_cursor.is_none() {
-            exhausted = true;
-            break;
-        }
-        cursor = page.next_cursor;
-    }
-    if !exhausted {
+
+    // Fetch all non-terminal runs (`Running`, `Waiting`, `Stopped`) in one atomic snapshot so
+    // mutable `updated_at_ms` ordering cannot drop a run across pagination cursors and large
+    // terminal history never blocks active routing.
+    let nonterminal_page: Page<RunView> = state
+        .client
+        .call(
+            "run.list",
+            &RunListParams {
+                cursor: None,
+                limit: Some(MAX_GITHUB_NONTERMINAL_SNAPSHOT),
+                all: false,
+                project: None,
+            },
+        )
+        .await?;
+    if nonterminal_page.next_cursor.is_some() {
         return Err(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("github_recovery_truncated"),
             format!(
-                "GitHub run recovery exceeded {MAX_GITHUB_RECOVERY_PAGES} pages before scanning all runs"
+                "GitHub non-terminal run snapshot exceeded {MAX_GITHUB_NONTERMINAL_SNAPSHOT} live runs"
             ),
         ));
     }
+    let mut nonterminal_ids = BTreeSet::new();
+    for run in nonterminal_page.items {
+        nonterminal_ids.insert(run.id.clone());
+        record_run_observation(&mut obs, run);
+    }
+
+    // If an initially non-terminal run from `run.get` disappeared from the complete non-terminal
+    // snapshot, it transitioned to a terminal state between calls; re-fetch so stale active
+    // status never outranks a genuinely active run.
+    let stale_nonterminal_ids: Vec<RunId> = obs
+        .values()
+        .filter(|run| {
+            run_priority(run.status) != RunPriority::Terminal && !nonterminal_ids.contains(&run.id)
+        })
+        .map(|run| run.id.clone())
+        .collect();
+    for rid in stale_nonterminal_ids {
+        match state
+            .client
+            .call::<_, RunView>(
+                "run.get",
+                &RunIdParams {
+                    run_id: rid.clone(),
+                },
+            )
+            .await
+        {
+            Ok(fresh) => record_run_observation(&mut obs, fresh),
+            Err(err) if err.code == ErrorCode::NotFound => {
+                obs.remove(&rid);
+                let mut i2r = state.issue_to_run.lock().await;
+                if i2r.get(&(rk.clone(), number)) == Some(&rid) {
+                    i2r.remove(&(rk.clone(), number));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let select_best = |obs: &BTreeMap<RunId, RunView>| -> Option<RunView> {
+        let mut best: Option<&RunView> = None;
+        for run in obs.values() {
+            let matches = run_matches_mode(run, &rk, number, mode)
+                || (mode == LookupMatchMode::IssueOrPr
+                    && explicit_cache_id.as_ref() == Some(&run.id));
+            if !matches {
+                continue;
+            }
+            let prio = run_priority(run.status);
+            let better = match best {
+                None => true,
+                Some(cur) => (prio, &run.id) > (run_priority(cur.status), &cur.id),
+            };
+            if better {
+                best = Some(run);
+            }
+        }
+        best.cloned()
+    };
+
+    let mut best_match = select_best(&obs);
+
+    // Consult terminal history only when no active or stopped run matched in the non-terminal snapshot.
+    if best_match
+        .as_ref()
+        .is_none_or(|run| run_priority(run.status) == RunPriority::Terminal)
+    {
+        let mut cursor: Option<String> = None;
+        let mut exhausted = false;
+        for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
+            let page: Page<RunView> = state
+                .client
+                .call(
+                    "run.list",
+                    &RunListParams {
+                        cursor: cursor.clone(),
+                        limit: Some(100),
+                        all: true,
+                        project: None,
+                    },
+                )
+                .await?;
+            for run in page.items {
+                record_run_observation(&mut obs, run);
+            }
+            if page.next_cursor.is_none() {
+                exhausted = true;
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        if !exhausted {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("github_recovery_truncated"),
+                format!(
+                    "GitHub run recovery exceeded {MAX_GITHUB_RECOVERY_PAGES} pages before scanning all runs"
+                ),
+            ));
+        }
+        best_match = select_best(&obs);
+    }
+
+    let observed_priorities: BTreeMap<RunId, RunPriority> = obs
+        .iter()
+        .map(|(rid, run)| (rid.clone(), run_priority(run.status)))
+        .collect();
     if let Some(run) = best_match {
         if mode == LookupMatchMode::RecordedPrOnly {
             return Ok(Some(run.id));
@@ -1331,10 +1421,14 @@ mod tests {
 
         let list_entered = Arc::new(tokio::sync::Notify::new());
         let list_release = Arc::new(tokio::sync::Notify::new());
+        let pause_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let truncate_all_true = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let list_items = Arc::new(Mutex::new(vec![run_a_json.clone()]));
         let run_a_view = Arc::new(Mutex::new(run_a_json));
         let list_entered_srv = Arc::clone(&list_entered);
         let list_release_srv = Arc::clone(&list_release);
+        let pause_list_srv = Arc::clone(&pause_list);
+        let truncate_all_true_srv = Arc::clone(&truncate_all_true);
         let list_items_srv = Arc::clone(&list_items);
         let run_a_view_srv = Arc::clone(&run_a_view);
 
@@ -1348,6 +1442,8 @@ mod tests {
                 let a_str = a_str.clone();
                 let list_entered_srv = Arc::clone(&list_entered_srv);
                 let list_release_srv = Arc::clone(&list_release_srv);
+                let pause_list_srv = Arc::clone(&pause_list_srv);
+                let truncate_all_true_srv = Arc::clone(&truncate_all_true_srv);
                 let list_items_srv = Arc::clone(&list_items_srv);
                 async move {
                     let id = body.get("id").cloned().unwrap_or(json!(1));
@@ -1385,15 +1481,38 @@ mod tests {
                                 .into_response()
                         }
                         "run.list" => {
-                            list_entered_srv.notify_one();
-                            list_release_srv.notified().await;
-                            let items = list_items_srv.lock().await.clone();
+                            let include_all = body
+                                .pointer("/params/all")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if pause_list_srv.load(std::sync::atomic::Ordering::SeqCst)
+                                && include_all
+                            {
+                                list_entered_srv.notify_one();
+                                list_release_srv.notified().await;
+                            }
+                            let mut items = list_items_srv.lock().await.clone();
+                            if !include_all {
+                                items.retain(|v| {
+                                    !matches!(
+                                        v.get("status").and_then(Value::as_str),
+                                        Some("finished" | "closed" | "failed" | "cancelled")
+                                    )
+                                });
+                            }
+                            let next_cursor = if include_all
+                                && truncate_all_true_srv.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                Some("page-overflow")
+                            } else {
+                                None
+                            };
                             (
                                 StatusCode::OK,
                                 Json(json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
-                                    "result": { "items": items, "next_cursor": null }
+                                    "result": { "items": items, "next_cursor": next_cursor }
                                 })),
                             )
                                 .into_response()
@@ -1451,6 +1570,7 @@ mod tests {
             .await;
         list_release.notify_one();
         let resolved = rec_task.await.unwrap().unwrap();
+        pause_list.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             resolved,
             Some(newer_active_b.clone()),
@@ -1610,7 +1730,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             newest_active_target,
-            Some(newer_active_b),
+            Some(newer_active_b.clone()),
             "IssueOrPr must select newer active run B over cached/marked active run A"
         );
         list_release.notify_one();
@@ -1626,8 +1746,58 @@ mod tests {
         .unwrap();
         assert_eq!(
             pr_sync_still_a,
-            Some(old_finished_a),
+            Some(old_finished_a.clone()),
             "RecordedPrOnly must still target PR-owning run A after IssueOrPr upgraded cache to B"
+        );
+
+        // 6. Stale `run.get` active snapshot consolidated against fresher `run.list` status:
+        // cached run B (`rev 1`, Running) transitions to `rev 2` Stopped in `run.list`, so older
+        // genuinely active run A (`rev 1`, Running) wins over stale B.
+        let mut stale_b_stopped = make_github_run_view(&newer_active_b, RunStatus::Stopped, 42);
+        stale_b_stopped.revision = 2;
+        let active_a = make_github_run_view(&old_finished_a, RunStatus::Running, 42);
+        *list_items.lock().await = vec![
+            serde_json::to_value(&stale_b_stopped).unwrap(),
+            serde_json::to_value(&active_a).unwrap(),
+        ];
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), newer_active_b.clone());
+        let consolidated = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            consolidated,
+            Some(old_finished_a.clone()),
+            "fresher Stopped revision in run.list must replace stale Active status from run.get"
+        );
+
+        // 7. Huge terminal history (`all: true` truncated) must NOT break active routing because
+        // the single non-terminal snapshot (`all: false`) resolves active runs without scanning history.
+        truncate_all_true.store(true, std::sync::atomic::Ordering::SeqCst);
+        let active_under_large_history = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            active_under_large_history,
+            Some(old_finished_a),
+            "active routing must succeed from non-terminal snapshot even when terminal history exceeds 2000 runs"
         );
         server.abort();
     }
