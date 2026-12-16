@@ -66,6 +66,41 @@ pub struct OpenDecision {
     pub allowed_approvers: Option<Vec<String>>,
 }
 
+/// Active `kind: call` sub-workflow frame tracked in folded state until the call finishes or fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallFrame {
+    pub workflow: WorkflowName,
+    pub workflow_digest: Digest,
+    pub visit: u32,
+    pub call_depth: u32,
+    pub entered_seq: u64,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub given_gates: BTreeMap<GateId, OptionId>,
+    /// Standing gate answers resolved inside this sub-workflow invocation.
+    #[serde(default)]
+    pub gates: BTreeMap<GateId, OptionId>,
+    /// Commits judged green specifically within this sub-workflow invocation.
+    #[serde(default)]
+    pub delivered_judged_commits: BTreeSet<String>,
+    /// Commits judged green with all enclosing workflows' invariants (required before PR publication).
+    #[serde(default)]
+    pub delivered_pr_judged_commits: BTreeSet<String>,
+    /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
+    #[serde(default)]
+    pub workflow_pack: Option<String>,
+    /// Content digest of the originating pack directory captured at call entry.
+    #[serde(default)]
+    pub workflow_pack_digest: Option<Digest>,
+    /// Verified accepted documents forwarded into this invocation's document-typed inputs.
+    #[serde(default)]
+    pub input_documents: BTreeMap<String, crate::event::CallInputDocument>,
+    /// Immutable `prompt_file` digests captured when entering this sub-workflow invocation.
+    #[serde(default)]
+    pub prompt_files: BTreeMap<String, Digest>,
+}
+
 /// Complete deterministic run state derived purely by folding recorded events.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +132,8 @@ pub struct RunState {
     pub grants: BTreeMap<String, u64>,
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
     pub delivered_judged_commits: BTreeSet<String>,
+    /// Commits judged green including all enclosing invariants (equals `delivered_judged_commits` at root).
+    pub delivered_pr_judged_commits: BTreeSet<String>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -128,6 +165,9 @@ pub struct RunState {
     /// Explicit Control-Plane worker interruption bindings keyed by opened decision ID.
     #[serde(default)]
     pub worker_interruptions: BTreeMap<DecisionId, WorkerInterruptionBinding>,
+    /// Active `kind: call` sub-workflow frames keyed by the call node's [`NodePath`].
+    #[serde(default)]
+    pub active_calls: BTreeMap<NodePath, ActiveCallFrame>,
 }
 
 impl Default for RunState {
@@ -159,6 +199,7 @@ impl Default for RunState {
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
             delivered_judged_commits: BTreeSet::new(),
+            delivered_pr_judged_commits: BTreeSet::new(),
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
@@ -173,6 +214,7 @@ impl Default for RunState {
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
+            active_calls: BTreeMap::new(),
         }
     }
 }
@@ -264,8 +306,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         }
         EventBody::RunResumed { .. } => {
             state.stop_reason = None;
-            for ns in state.nodes.values_mut() {
-                ns.in_flight = false;
+            for (path, ns) in &mut state.nodes {
+                ns.in_flight = state.active_calls.contains_key(path);
             }
             state.status = if state.open_decisions.is_empty() {
                 RunStatus::Running
@@ -285,6 +327,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_sessions.clear();
             state.parked_sessions.clear();
             state.active_environments.clear();
+            state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::RunClosed => {
@@ -298,6 +341,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_sessions.clear();
             state.parked_sessions.clear();
             state.active_environments.clear();
+            state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::GrantRecorded { cap, amount } => {
@@ -338,6 +382,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
         }
         EventBody::NodeFailed {
             node,
@@ -357,6 +404,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
         }
         EventBody::NodeRouted {
             from, to, round, ..
@@ -369,6 +419,59 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             sender.owed_by_route = true;
             sender.last_failed = None;
             sender.consecutive_failures = 0;
+        }
+        EventBody::CallEntered {
+            node,
+            visit,
+            workflow,
+            workflow_digest,
+            inputs,
+            given_gates,
+            call_depth,
+            workflow_pack,
+            workflow_pack_digest,
+            input_documents,
+            prompt_files,
+        } => {
+            // Reset per-invocation state of every descendant node under `node` while preserving
+            // its monotonic `visits` counter so `StepId` and scratch/session identities remain
+            // unique across repeated call invocations.
+            for (p, ns) in &mut state.nodes {
+                if p.strip_prefix(node).is_some() {
+                    let prev_visits = ns.visits;
+                    *ns = NodeVisitState {
+                        visits: prev_visits,
+                        ..NodeVisitState::default()
+                    };
+                }
+            }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.visits = (*visit).max(entry.visits);
+            entry.in_flight = true;
+            entry.outputs.clear();
+            entry.documents.clear();
+            state.active_calls.insert(
+                node.clone(),
+                ActiveCallFrame {
+                    workflow: workflow.clone(),
+                    workflow_digest: workflow_digest.clone(),
+                    visit: *visit,
+                    call_depth: *call_depth,
+                    entered_seq: event.seq.get(),
+                    inputs: inputs.clone(),
+                    given_gates: given_gates.clone(),
+                    gates: BTreeMap::new(),
+                    delivered_judged_commits: BTreeSet::new(),
+                    delivered_pr_judged_commits: BTreeSet::new(),
+                    workflow_pack: workflow_pack.clone(),
+                    workflow_pack_digest: workflow_pack_digest.clone(),
+                    input_documents: input_documents.clone(),
+                    prompt_files: prompt_files.clone(),
+                },
+            );
         }
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
@@ -400,7 +503,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::JudgmentStarted { .. } => {}
         EventBody::CriteriaJudged { .. } => {}
         EventBody::DeliveryJudged {
-            commit, results, ..
+            commit,
+            delivery_point,
+            results,
+            includes_enclosing_invariants,
+            ..
         } => {
             if results.iter().all(|r| {
                 matches!(
@@ -408,7 +515,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
                 )
             }) {
-                state.delivered_judged_commits.insert(commit.clone());
+                if let Some((call_prefix, _)) = delivery_point.rsplit_once('/') {
+                    if let Ok(call_path) = NodePath::parse(call_prefix) {
+                        if let Some(frame) = state.active_calls.get_mut(&call_path) {
+                            frame.delivered_judged_commits.insert(commit.clone());
+                            if *includes_enclosing_invariants {
+                                frame.delivered_pr_judged_commits.insert(commit.clone());
+                            }
+                        }
+                    }
+                } else {
+                    state.delivered_judged_commits.insert(commit.clone());
+                    state.delivered_pr_judged_commits.insert(commit.clone());
+                }
             }
         }
         EventBody::TaskClosed { commit, .. } => {
@@ -518,12 +637,18 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 }
                 match closed.kind {
                     DecisionKind::Gate => {
-                        if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                            let chosen_is_route = closed
-                                .menu
-                                .iter()
-                                .any(|m| m.id == *option && m.to.is_some());
-                            if !chosen_is_route {
+                        let chosen_is_route = closed
+                            .menu
+                            .iter()
+                            .any(|m| m.id == *option && m.to.is_some());
+                        if !chosen_is_route {
+                            if let Some(call_path) = closed.node.parent() {
+                                if let Ok(gid) = GateId::parse(closed.node.leaf().as_str()) {
+                                    if let Some(frame) = state.active_calls.get_mut(&call_path) {
+                                        frame.gates.insert(gid, option.clone());
+                                    }
+                                }
+                            } else if let Ok(gid) = GateId::parse(closed.node.as_str()) {
                                 state.gates.insert(gid, option.clone());
                             }
                         }
@@ -534,12 +659,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     }
                     DecisionKind::Reopen => {
                         if option.as_str() != "keep" {
-                            if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                                let chosen_is_route = closed
-                                    .menu
-                                    .iter()
-                                    .any(|m| m.id == *option && m.to.is_some());
-                                if !chosen_is_route {
+                            let chosen_is_route = closed
+                                .menu
+                                .iter()
+                                .any(|m| m.id == *option && m.to.is_some());
+                            if !chosen_is_route {
+                                if let Some(call_path) = closed.node.parent() {
+                                    if let Ok(gid) = GateId::parse(closed.node.leaf().as_str()) {
+                                        if let Some(frame) = state.active_calls.get_mut(&call_path)
+                                        {
+                                            frame.gates.insert(gid, option.clone());
+                                        }
+                                    }
+                                } else if let Ok(gid) = GateId::parse(closed.node.as_str()) {
                                     state.gates.insert(gid, option.clone());
                                 }
                             }
@@ -551,18 +683,22 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         // If a live session parked to request gate reopening, release its
                         // in-flight marker so the scheduler can re-enter or recompute the walk.
                         if had_parked {
-                            for ns in state.nodes.values_mut() {
-                                ns.in_flight = false;
+                            for (path, ns) in &mut state.nodes {
+                                ns.in_flight = state.active_calls.contains_key(path);
                             }
                             state.writer_lease_held_by = None;
                         }
                     }
                     DecisionKind::Failure => {
+                        let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                        node_state.in_flight = false;
+                        node_state.in_flight = is_active_call;
                         node_state.last_failed = None;
                         node_state.consecutive_failures = 0;
-                        if option.as_str() == "retry" && node_state.last_visit_was_routed {
+                        if !is_active_call
+                            && option.as_str() == "retry"
+                            && node_state.last_visit_was_routed
+                        {
                             node_state.owed_by_route = true;
                         }
                         if state.writer_lease_held_by.as_ref() == Some(&closed.node) {
@@ -588,8 +724,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                             state.writer_lease_held_by = None;
                         }
                         if had_parked {
-                            for ns in state.nodes.values_mut() {
-                                ns.in_flight = false;
+                            for (path, ns) in &mut state.nodes {
+                                ns.in_flight = state.active_calls.contains_key(path);
                             }
                             state.writer_lease_held_by = None;
                         }
@@ -605,8 +741,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         } => {
             state.active_leases.insert(lease_id.clone());
             if *writable {
-                // Track active writer node if one is in flight.
-                if let Some((path, _)) = state.nodes.iter().find(|(_, ns)| ns.in_flight) {
+                // Track active leaf writer node if one is in flight (never an enclosing call frame).
+                if let Some((path, _)) = state
+                    .nodes
+                    .iter()
+                    .find(|(p, ns)| ns.in_flight && !state.active_calls.contains_key(*p))
+                {
                     state.writer_lease_held_by = Some(path.clone());
                 }
             }
@@ -798,5 +938,170 @@ mod tests {
         assert_eq!(closed.status, RunStatus::Closed);
         assert!(!closed.nodes[&node].in_flight);
         assert!(closed.parked_sessions.is_empty());
+    }
+
+    #[test]
+    fn reentering_call_preserves_monotonic_descendant_visits_while_clearing_state() {
+        let run = RunId::example();
+        let call_node = NodePath::parse("sub").unwrap();
+        let child_node = NodePath::parse("sub/work").unwrap();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        let mut s = RunState::default();
+        s = fold(
+            s,
+            &ev(
+                1,
+                EventBody::CallEntered {
+                    node: call_node.clone(),
+                    visit: 1,
+                    workflow: WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+        );
+        s = fold(
+            s,
+            &ev(
+                2,
+                EventBody::NodeStarted {
+                    node: child_node.clone(),
+                    visit: 1,
+                    base_commit: "abc1234".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+        );
+        let mut outs = BTreeMap::new();
+        outs.insert(OutputName::parse("result").unwrap(), serde_json::json!("a"));
+        s = fold(
+            s,
+            &ev(
+                3,
+                EventBody::NodeFinished {
+                    node: child_node.clone(),
+                    visit: 1,
+                    outputs: outs,
+                },
+            ),
+        );
+        assert_eq!(s.nodes[&child_node].visits, 1);
+        assert_eq!(s.nodes[&child_node].last_finished_visit, Some(1));
+        assert!(!s.nodes[&child_node].outputs.is_empty());
+
+        // Re-entering `sub` resets per-invocation state (`outputs`, `last_finished_seq`) while
+        // keeping `visits == 1` so visit 2 schedules `sub/work@2:...` without colliding StepIds.
+        s = fold(
+            s,
+            &ev(
+                4,
+                EventBody::CallEntered {
+                    node: call_node,
+                    visit: 2,
+                    workflow: WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+        );
+        let reset = &s.nodes[&child_node];
+        assert_eq!(reset.visits, 1);
+        assert!(!reset.in_flight);
+        assert_eq!(reset.last_finished_seq, None);
+        assert_eq!(reset.last_finished_visit, None);
+        assert!(reset.outputs.is_empty());
+        assert!(reset.documents.is_empty());
+    }
+
+    #[test]
+    fn prior_snapshot_missing_delivered_pr_judged_commits_fails_deserialization_for_replay_equivalence(
+    ) {
+        let run = RunId::example();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        // A root log where delivery passed on commit `abc1234` populates both
+        // `delivered_judged_commits` and `delivered_pr_judged_commits` on full replay.
+        let mut replayed = RunState::default();
+        replayed = fold(
+            replayed,
+            &ev(
+                1,
+                EventBody::DeliveryJudged {
+                    step: StepId::example(),
+                    commit: "abc1234".into(),
+                    delivery_point: "publish".into(),
+                    results: Vec::new(),
+                    includes_enclosing_invariants: false,
+                },
+            ),
+        );
+        assert!(replayed.delivered_judged_commits.contains("abc1234"));
+        assert!(replayed.delivered_pr_judged_commits.contains("abc1234"));
+
+        // Removing `delivered_pr_judged_commits` simulates a snapshot saved before the field
+        // existed. Deserialization must fail so snapshot loaders fall back to full replay rather
+        // than hydrating an empty PR-judgment set that diverges from scheduler decisions.
+        let mut json_val = serde_json::to_value(&replayed).unwrap();
+        let removed = json_val
+            .as_object_mut()
+            .unwrap()
+            .remove("delivered_pr_judged_commits");
+        assert!(removed.is_some());
+        let err = serde_json::from_value::<RunState>(json_val)
+            .expect_err("snapshot omitting delivered_pr_judged_commits must fail deserialization");
+        assert!(
+            err.to_string().contains("delivered_pr_judged_commits"),
+            "unexpected deserialization error: {err}"
+        );
+
+        // Fresh snapshots round-trip with exact state equivalence to full replay, including
+        // scheduler decisions for a workflow with a PR delivery point.
+        let round_tripped: RunState =
+            serde_json::from_str(&serde_json::to_string(&replayed).unwrap()).unwrap();
+        assert_eq!(round_tripped, replayed);
+        let wf = crate::workflow::parse_workflow(
+            "version: 1\ndescription: pr\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  publish:\n    kind: pull_request\n    title: t\n",
+        )
+        .unwrap();
+        let checked = crate::check::check_workflow(
+            wf,
+            &Config::default(),
+            &crate::check::CheckContext::default(),
+        )
+        .unwrap();
+        let mut st_replayed = replayed;
+        st_replayed.head_commit = "abc1234".into();
+        let mut st_round_tripped = round_tripped;
+        st_round_tripped.head_commit = "abc1234".into();
+        assert_eq!(
+            crate::scheduler::next(&st_replayed, &checked),
+            crate::scheduler::next(&st_round_tripped, &checked),
+            "replayed state and fresh snapshot must schedule identical steps"
+        );
     }
 }

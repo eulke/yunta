@@ -55,8 +55,9 @@ pub struct CommandEvalOutcome {
     pub output_digest: Option<Digest>,
 }
 
-/// Callback supplied by the engine to append an event to the run log from inside a tool call.
-pub type AppendEventFn = Arc<dyn Fn(EventBody) -> Result<(), String> + Send + Sync>;
+/// Callback supplied by the engine to append an event to the run log from inside a tool call,
+/// returning the assigned event sequence number.
+pub type AppendEventFn = Arc<dyn Fn(EventBody) -> Result<u64, String> + Send + Sync>;
 
 /// Callback supplied by the engine to run live closing judgment when the agent calls `check`.
 pub type LiveCheckFn = Arc<dyn Fn(Option<&str>) -> Result<Value, ToolRefusal> + Send + Sync>;
@@ -94,8 +95,16 @@ pub struct SessionToolState {
     pub accepted_outputs: BTreeMap<OutputName, Value>,
     /// Accepted `TasksDocument` (when planner or `plan: self` submits `tasks`).
     pub accepted_tasks: Option<TasksDocument>,
+    /// Content digest of `accepted_tasks` when submitted during this session.
+    pub accepted_tasks_digest: Option<Digest>,
+    /// Sequence number of the `DocumentAccepted` event for `accepted_tasks`.
+    pub accepted_tasks_origin: Option<u64>,
     /// Accepted `SpecDocument` (when spec writer submits `spec`).
     pub accepted_spec: Option<SpecDocument>,
+    /// Content digest of `accepted_spec` when submitted during this session.
+    pub accepted_spec_digest: Option<Digest>,
+    /// Sequence number of the `DocumentAccepted` event for `accepted_spec`.
+    pub accepted_spec_origin: Option<u64>,
     /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
     pub last_submission: Option<(String, Value)>,
     /// Decision id currently parking this session (`ask`, `request_scope`, `contest`, `request_reopen`).
@@ -128,7 +137,13 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub plan_self: bool,
     pub current_task: Option<TaskItem>,
     pub accepted_plan: Option<TasksDocument>,
+    pub accepted_plan_digest: Option<Digest>,
+    pub accepted_plan_origin: Option<u64>,
+    pub accepted_plan_session: Option<SessionId>,
     pub accepted_spec: Option<SpecDocument>,
+    pub accepted_spec_digest: Option<Digest>,
+    pub accepted_spec_origin: Option<u64>,
+    pub accepted_spec_session: Option<SessionId>,
     pub recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub carried_notes: Vec<CarriedNoteInfo>,
     pub spec_protected_files: Vec<String>,
@@ -173,7 +188,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         KnowledgeRunToolHandler::new(registry, project_id, actor_groups)
     }
 
-    fn emit(&self, body: EventBody) -> Result<(), ToolRefusal> {
+    fn emit(&self, body: EventBody) -> Result<u64, ToolRefusal> {
         (self.rt.append_event)(body).map_err(|e| ToolRefusal {
             rule: RuleId::Shape,
             why: format!("engine could not record event: {e}"),
@@ -422,13 +437,14 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 }
 
                 let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
+                let accepted_seq = self.emit(EventBody::DocumentAccepted {
                     node: self.rt.node.clone(),
                     visit: self.rt.visit,
                     output: out_name.clone(),
                     doc_kind: DocumentKind::Tasks,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
 
                 let task_ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
@@ -438,6 +454,8 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 });
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_tasks = Some(doc);
+                    st.accepted_tasks_digest = Some(digest.clone());
+                    st.accepted_tasks_origin = (accepted_seq > 0).then_some(accepted_seq);
                     st.accepted_outputs.insert(out_name, output_summary);
                 }
                 Ok(json!({
@@ -457,19 +475,29 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     ));
                 };
                 validate_spec_against_plan(&doc, plan)?;
+                if let Some(level) = self.rt.effective_level {
+                    crate::tools::validate::validate_adoption_level_0_spec(
+                        level,
+                        &doc,
+                        &self.rt.config,
+                    )?;
+                }
                 self.validate_spec_red_at_base(&doc)?;
 
                 let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
+                let accepted_seq = self.emit(EventBody::DocumentAccepted {
                     node: self.rt.node.clone(),
                     visit: self.rt.visit,
                     output: out_name.clone(),
                     doc_kind: DocumentKind::Spec,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_spec = Some(doc);
+                    st.accepted_spec_digest = Some(digest.clone());
+                    st.accepted_spec_origin = (accepted_seq > 0).then_some(accepted_seq);
                     st.accepted_outputs.insert(out_name, json!(digest.as_str()));
                 }
                 Ok(json!({
@@ -494,6 +522,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Recommendation,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     let gates_map: BTreeMap<String, String> = doc
@@ -532,6 +561,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Findings,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 for item in &doc.findings {
                     self.emit(EventBody::FindingPosted {
@@ -572,6 +602,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Questions,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_outputs.insert(out_name, json!(digest.as_str()));
@@ -597,6 +628,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Text,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_outputs.insert(out_name, json!(text));
@@ -816,6 +848,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             doc_kind: DocumentKind::Questions,
             digest,
             session: Some(self.rt.session_id.clone()),
+            origin_seq: None,
         })?;
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
@@ -889,6 +922,22 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     protected_hits.join(", ")
                 )),
             ));
+        }
+        if self.rt.effective_level == Some(yunta_domain::ingestion::AdoptionLevel::ReproOnly) {
+            for p in &paths {
+                let norm = p.trim().trim_start_matches("./");
+                if !crate::tools::validate::scope_pattern_contained_in(
+                    norm,
+                    &self.rt.config.workspace.test_paths,
+                ) {
+                    return Err(refusal(
+                        RuleId::ScopeAllowed,
+                        Some(&format!(
+                            "requested scope `{norm}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)"
+                        )),
+                    ));
+                }
+            }
         }
         let record = |decision: Option<DecisionId>| {
             self.emit(EventBody::ScopeRequested {
@@ -1058,12 +1107,69 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             st.contest_rounds = st.contest_rounds.saturating_add(1);
         }
         let dec_id = (self.rt.next_decision_id)();
+        let (
+            bound_plan_digest,
+            bound_plan_origin,
+            bound_plan_session,
+            bound_spec_digest,
+            bound_spec_origin,
+            bound_spec_session,
+        ) = self
+            .rt
+            .state
+            .lock()
+            .ok()
+            .map(|st| {
+                let (pd, po, ps) = if let Some(d) = st.accepted_tasks_digest.clone() {
+                    (
+                        Some(d),
+                        st.accepted_tasks_origin,
+                        Some(self.rt.session_id.clone()),
+                    )
+                } else {
+                    (
+                        self.rt.accepted_plan_digest.clone(),
+                        self.rt.accepted_plan_origin,
+                        self.rt.accepted_plan_session.clone(),
+                    )
+                };
+                let (sd, so, ss) = if let Some(d) = st.accepted_spec_digest.clone() {
+                    (
+                        Some(d),
+                        st.accepted_spec_origin,
+                        Some(self.rt.session_id.clone()),
+                    )
+                } else {
+                    (
+                        self.rt.accepted_spec_digest.clone(),
+                        self.rt.accepted_spec_origin,
+                        self.rt.accepted_spec_session.clone(),
+                    )
+                };
+                (pd, po, ps, sd, so, ss)
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.rt.accepted_plan_digest.clone(),
+                    self.rt.accepted_plan_origin,
+                    self.rt.accepted_plan_session.clone(),
+                    self.rt.accepted_spec_digest.clone(),
+                    self.rt.accepted_spec_origin,
+                    self.rt.accepted_spec_session.clone(),
+                )
+            });
         self.emit(EventBody::CriterionContested {
             decision: Some(dec_id.clone()),
             node: self.rt.node.clone(),
             task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
             criterion,
             reason,
+            plan_digest: bound_plan_digest,
+            plan_origin: bound_plan_origin,
+            plan_session: bound_plan_session,
+            spec_digest: bound_spec_digest,
+            spec_origin: bound_spec_origin,
+            spec_session: bound_spec_session,
         })?;
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
@@ -1113,8 +1219,19 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         let target_opt = OptionId::parse(&to)
             .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `to` option id: {e}"))))?;
         let dec_id = (self.rt.next_decision_id)();
-        let gate_node = NodePath::parse(&gate).unwrap_or_else(|_| self.rt.node.clone());
-        let allowed_approvers = self.rt.gate_approvers.get(&gate).cloned();
+        let gid = yunta_domain::id::NodeId::parse(&gate).map_err(|e| {
+            refusal(
+                RuleId::Shape,
+                Some(&format!(
+                    "`request_reopen` requires a local gate node id in the current workflow: {e}"
+                )),
+            )
+        })?;
+        let gate_node = match self.rt.node.parent() {
+            Some(call_path) => call_path.join(&gid),
+            None => NodePath::from_node(&gid),
+        };
+        let allowed_approvers = self.rt.gate_approvers.get(gid.as_str()).cloned();
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
             decision_kind: DecisionKind::Reopen,
@@ -1166,22 +1283,26 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         })?;
         if let FindingLocation::Document { part, passage, .. } = &item.location {
             let mut proof_files = BTreeMap::new();
+            let mut task_proof_files: BTreeMap<(yunta_domain::id::TaskId, String), String> =
+                BTreeMap::new();
             let mut task_proof_paths: BTreeSet<(String, String)> = BTreeSet::new();
             if let Some(spec) = &self.rt.accepted_spec {
                 for (tid, ts) in &spec.tasks {
                     for f in &ts.files {
                         proof_files.insert(f.path.clone(), f.content.clone());
+                        task_proof_files.insert((tid.clone(), f.path.clone()), f.content.clone());
                         task_proof_paths.insert((tid.as_str().to_string(), f.path.clone()));
                     }
                 }
             }
             let diff_files = BTreeMap::new();
             if passage.is_some() {
-                crate::notes::extract_passage(
+                crate::notes::extract_passage_with_task_proofs(
                     part,
                     *passage,
                     self.rt.accepted_plan.as_ref(),
                     &proof_files,
+                    Some(&task_proof_files),
                     &diff_files,
                 )
                 .map_err(|e| refusal(RuleId::Shape, Some(&e.fix)))?;
@@ -1530,7 +1651,13 @@ mod tests {
             plan_self: false,
             current_task: None,
             accepted_plan: None,
+            accepted_plan_digest: None,
+            accepted_plan_origin: None,
+            accepted_plan_session: None,
             accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_origin: None,
+            accepted_spec_session: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),
             spec_protected_files: Vec::new(),
@@ -1545,7 +1672,7 @@ mod tests {
             blobs,
             knowledge: None,
             rag_search: None,
-            append_event: Arc::new(|_| Ok(())),
+            append_event: Arc::new(|_| Ok(1)),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
             eval_command: Arc::new(|_, _, _| {
@@ -1634,7 +1761,13 @@ mod tests {
             plan_self: false,
             current_task: None,
             accepted_plan: None,
+            accepted_plan_digest: None,
+            accepted_plan_origin: None,
+            accepted_plan_session: None,
             accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_origin: None,
+            accepted_spec_session: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),
             spec_protected_files: Vec::new(),
@@ -1651,7 +1784,7 @@ mod tests {
             rag_search: None,
             append_event: Arc::new(move |body| {
                 emitted_cb.lock().unwrap().push(body);
-                Ok(())
+                Ok(1)
             }),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
@@ -1697,6 +1830,254 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EventBody::ScopeDecided { granted: true, .. })),
             "must never auto-grant ScopeDecided under defaults.ask=always"
+        );
+    }
+
+    #[test]
+    fn level0_request_scope_and_effective_scope_clamp_to_test_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(LocalBlobStore::open(tmp.path()).unwrap());
+        let mut cfg = Config::default();
+        cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+        cfg.workspace.test_paths = vec!["tests/**".to_string()];
+        let rt = SessionToolRuntime {
+            session_id: SessionId::example(),
+            node: NodePath::parse("worker").unwrap(),
+            visit: 1,
+            tree: tmp.path().to_path_buf(),
+            config: cfg,
+            max_object_bytes: 1024 * 1024,
+            declared_outputs: BTreeMap::new(),
+            plan_self: false,
+            current_task: None,
+            accepted_plan: None,
+            accepted_plan_digest: None,
+            accepted_plan_origin: None,
+            accepted_plan_session: None,
+            accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_origin: None,
+            accepted_spec_session: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: Some(yunta_domain::ingestion::AdoptionLevel::ReproOnly),
+            has_tasks_exec_node: true,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(|_| Ok(1)),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|_, _, _| {
+                Ok(CommandEvalOutcome {
+                    passed: true,
+                    exit_code: Some(0),
+                    distilled: String::new(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| Ok(())),
+            state: Arc::new(Mutex::new(SessionToolState::default())),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+        let err = handler
+            .handle(
+                RunTool::RequestScope,
+                json!({ "paths": ["src/main.rs"], "reason": "touch prod file" }),
+            )
+            .expect_err("Level 0 must refuse request_scope outside workspace.test_paths");
+        assert_eq!(err.rule, RuleId::ScopeAllowed);
+
+        let ok = handler
+            .handle(
+                RunTool::RequestScope,
+                json!({ "paths": ["tests/repro.rs"], "reason": "add repro test" }),
+            )
+            .expect("Level 0 must allow request_scope contained in workspace.test_paths");
+        assert!(ok.get("granted").is_some() || ok.get("waiting").is_some());
+
+        let clamped = crate::exec_loop::closing::effective_session_scope(
+            false,
+            &["tests/a.rs".to_string(), "src/lib.rs".to_string()],
+            &["src/main.rs".to_string(), "tests/extra.rs".to_string()],
+            None,
+            &["src/other.rs".to_string(), "tests/more.rs".to_string()],
+            Some(&["tests/**".to_string()]),
+        );
+        assert_eq!(
+            clamped,
+            vec![
+                "tests/a.rs".to_string(),
+                "tests/extra.rs".to_string(),
+                "tests/more.rs".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn submit_tasks_and_spec_capture_assigned_origin_seq_for_contest_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("lib.rs"), "pub fn f() {}\n").unwrap();
+        let blobs =
+            Arc::new(yunta_store::blobs::LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
+        let emitted: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
+        let seq_counter = Arc::new(std::sync::atomic::AtomicU64::new(40));
+
+        let mut declared_outputs = BTreeMap::new();
+        declared_outputs.insert(
+            OutputName::parse("tasks").unwrap(),
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks),
+        );
+        declared_outputs.insert(
+            OutputName::parse("spec").unwrap(),
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Spec),
+        );
+
+        let state = Arc::new(Mutex::new(SessionToolState::default()));
+        let emitted_c = Arc::clone(&emitted);
+        let seq_c = Arc::clone(&seq_counter);
+        let tasks_payload = json!({
+            "summary": "Plan summary",
+            "tasks": [{
+                "id": "edit",
+                "title": "Edit lib",
+                "scope": ["lib.rs", "tests/**"],
+                "criteria": [{ "cmd": "false", "proves": "needs impl", "proof": [], "guard": false }],
+                "changes": [{ "at": "lib.rs", "what": "update" }]
+            }]
+        });
+        let base_plan: TasksDocument = serde_json::from_value(tasks_payload.clone()).unwrap();
+        let rt = SessionToolRuntime {
+            node: NodePath::parse("plan-self").unwrap(),
+            visit: 1,
+            session_id: SessionId::example(),
+            tree: tmp.path().to_path_buf(),
+            max_object_bytes: 1_000_000,
+            config: Config::default(),
+            declared_outputs,
+            plan_self: true,
+            current_task: None,
+            accepted_plan: Some(base_plan),
+            accepted_plan_digest: None,
+            accepted_plan_origin: None,
+            accepted_plan_session: None,
+            accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_origin: None,
+            accepted_spec_session: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: None,
+            has_tasks_exec_node: false,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(move |body| {
+                let assigned = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                emitted_c.lock().unwrap().push(body);
+                Ok(assigned)
+            }),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|cmd, _, _| {
+                let passed = cmd == "true";
+                Ok(CommandEvalOutcome {
+                    passed,
+                    exit_code: Some(if passed { 0 } else { 1 }),
+                    distilled: if passed { "ok" } else { "red on base" }.to_string(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| Ok(())),
+            state: Arc::clone(&state),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+
+        handler
+            .handle(
+                RunTool::Submit,
+                json!({
+                    "output": "tasks",
+                    "value": tasks_payload
+                }),
+            )
+            .expect("submit tasks");
+
+        handler
+            .handle(
+                RunTool::Submit,
+                json!({
+                    "output": "spec",
+                    "value": {
+                        "tasks": {
+                            "edit": {
+                                "files": [{ "path": "tests/t.rs", "content": "// test" }],
+                                "tests": [{ "cmd": "false", "proves": "red on base" }]
+                            }
+                        }
+                    }
+                }),
+            )
+            .expect("submit spec");
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.accepted_tasks_origin,
+                Some(41),
+                "tasks submit must capture the exact assigned DocumentAccepted seq"
+            );
+            assert_eq!(
+                st.accepted_spec_origin,
+                Some(42),
+                "spec submit must capture the exact assigned DocumentAccepted seq"
+            );
+        }
+
+        handler
+            .handle(
+                RunTool::Contest,
+                json!({
+                    "criterion": "task:edit:c1",
+                    "reason": "criterion needs waiver"
+                }),
+            )
+            .expect("contest criterion");
+
+        let events = emitted.lock().unwrap();
+        let contested = events
+            .iter()
+            .find_map(|body| match body {
+                EventBody::CriterionContested {
+                    plan_origin,
+                    spec_origin,
+                    ..
+                } => Some((*plan_origin, *spec_origin)),
+                _ => None,
+            })
+            .expect("CriterionContested emitted");
+        assert_eq!(
+            contested,
+            (Some(41), Some(42)),
+            "in-session contest must carry exact submitted plan_origin and spec_origin"
         );
     }
 }

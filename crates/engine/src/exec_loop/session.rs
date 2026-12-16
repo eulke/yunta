@@ -19,7 +19,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
+    Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::workflow::{NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
@@ -49,9 +49,9 @@ use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
     build_compiled_visit_prompt, build_handover_digest, build_parked_resume_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, find_parked_resume_candidate, latest_plan_and_spec,
-    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
-    resolve_scope_patterns, ParkedResumeCandidate, ResolvedRunner,
+    collect_resolved_parked_context, find_parked_resume_candidate, load_and_render_prompt,
+    load_node_skills, resolve_context_reads, resolve_runner_chain, resolve_scope_patterns,
+    ParkedResumeCandidate, ResolvedRunner,
 };
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
@@ -123,9 +123,10 @@ pub async fn execute_run_agent(
     node: NodePath,
     visit: u32,
 ) -> Result<bool, ProtocolError> {
-    let wf_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let wf_node = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .ok_or_else(|| ProtocolError::not_found("node", node.as_str()))?;
     let NodeKind::Agent(agent_node) = &wf_node.kind else {
         return Err(ProtocolError::invalid(
@@ -133,6 +134,24 @@ pub async fn execute_run_agent(
             format!("node `{node}` is not an agent node"),
         ));
     };
+
+    let writes_tree = agent_node.permissions == PermissionsMode::Edit;
+    if writes_tree
+        && state.effective_level == Some(0)
+        && state.config.workspace.test_paths.is_empty()
+    {
+        return Err(ProtocolError::refused(
+            "adoption_level_0_test_paths_required",
+            "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+        ));
+    }
+    let closed_task_guards = collect_closed_task_guards(engine, events).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("evidence_error"),
+            format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+        )
+    })?;
 
     let base_commit = state.head_commit.clone();
     engine.append_next_event(
@@ -148,7 +167,6 @@ pub async fn execute_run_agent(
         },
     )?;
 
-    let writes_tree = agent_node.permissions == PermissionsMode::Edit;
     ensure_run_tree_leased(engine, run_id, state, &node, writes_tree)?;
     let tree = engine.resolve_tree_for_run(run_id);
 
@@ -198,12 +216,6 @@ pub async fn execute_run_agent(
     let allows_protected_proposal = agent_node.allows_protected_proposal.clone();
     let run_changed = compute_run_changed_paths(engine, &tree, &state.base_sha);
     let scope_patterns = if writes_tree && state.effective_level == Some(0) {
-        if state.config.workspace.test_paths.is_empty() {
-            return Err(ProtocolError::refused(
-                "adoption_level_0_test_paths_required",
-                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-            ));
-        }
         state.config.workspace.test_paths.clone()
     } else {
         resolve_scope_patterns(
@@ -215,9 +227,46 @@ pub async fn execute_run_agent(
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, events, &node, None);
     let parked_resume = find_parked_resume_candidate(events, &node, None);
-    let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
-    let carried_notes = collect_carried_notes(engine, events, &node, None);
-    let (accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
+    let recommended_gate_menus =
+        collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
+    let resolved_docs = crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
+        engine,
+        events,
+        node.parent().as_ref(),
+        Some(&active_nodes),
+        None,
+        None,
+    );
+    let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match resolved_docs.plan {
+        Some((d, sess, p)) => (Some(d), sess, Some(p)),
+        None => (None, None, None),
+    };
+    let (accepted_spec_digest, accepted_spec_session, accepted_spec) = match resolved_docs.spec {
+        Some((d, sess, s)) => (Some(d), sess, Some(s)),
+        None => (None, None, None),
+    };
+    let accepted_plan_origin = resolved_docs.plan_origin;
+    let accepted_spec_origin = resolved_docs.spec_origin;
+    let accepted_plan_source = resolved_docs.plan_source;
+    let accepted_spec_source = resolved_docs.spec_source;
+    let carried_notes = collect_carried_notes(
+        engine,
+        run_id,
+        events,
+        state,
+        checked,
+        &node,
+        None,
+        accepted_plan_digest
+            .as_ref()
+            .zip(accepted_plan.as_ref())
+            .map(|(d, p)| (d, accepted_plan_origin, accepted_plan_source.as_ref(), p)),
+        accepted_spec_digest
+            .as_ref()
+            .zip(accepted_spec.as_ref())
+            .map(|(d, s)| (d, accepted_spec_origin, accepted_spec_source.as_ref(), s)),
+    );
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -248,7 +297,6 @@ pub async fn execute_run_agent(
             secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let closed_task_guards = collect_closed_tasks_from_events(events, accepted_plan.as_ref());
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);
@@ -264,7 +312,7 @@ pub async fn execute_run_agent(
             .iter()
             .map(|runner_name| {
                 let chain = resolve_runner_chain(state, events, Some(runner_name));
-                run_confined_session(
+                Box::pin(run_confined_session(
                     engine,
                     SessionInvocation {
                         run_id: run_id.clone(),
@@ -286,7 +334,13 @@ pub async fn execute_run_agent(
                         plan_self: false,
                         current_task: None,
                         accepted_plan: accepted_plan.clone(),
+                        accepted_plan_digest: accepted_plan_digest.clone(),
+                        accepted_plan_origin,
+                        accepted_plan_session: accepted_plan_session.clone(),
                         accepted_spec: accepted_spec.clone(),
+                        accepted_spec_digest: accepted_spec_digest.clone(),
+                        accepted_spec_origin,
+                        accepted_spec_session: accepted_spec_session.clone(),
                         recommended_gate_menus: recommended_gate_menus.clone(),
                         node_criteria: agent_node.criteria.clone(),
                         carried_notes: carried_notes.clone(),
@@ -311,7 +365,7 @@ pub async fn execute_run_agent(
                         node_attributes: node_attributes.clone(),
                         allows_protected_proposal: allows_protected_proposal.clone(),
                     },
-                )
+                ))
             })
             .collect();
         let outcomes = futures_util::future::join_all(futs).await;
@@ -363,7 +417,7 @@ pub async fn execute_run_agent(
             .or(checked.workflow.defaults.runner.as_ref()),
     );
 
-    let outcome = run_confined_session(
+    let outcome = Box::pin(run_confined_session(
         engine,
         SessionInvocation {
             run_id: run_id.clone(),
@@ -385,7 +439,13 @@ pub async fn execute_run_agent(
             plan_self: false,
             current_task: None,
             accepted_plan,
+            accepted_plan_digest,
+            accepted_plan_origin,
+            accepted_plan_session,
             accepted_spec,
+            accepted_spec_digest,
+            accepted_spec_origin,
+            accepted_spec_session,
             recommended_gate_menus,
             node_criteria: agent_node.criteria.clone(),
             carried_notes,
@@ -410,7 +470,7 @@ pub async fn execute_run_agent(
             node_attributes,
             allows_protected_proposal,
         },
-    )
+    ))
     .await?;
 
     match outcome {
@@ -466,6 +526,19 @@ pub async fn execute_run_agent(
     }
 }
 
+/// Closed task guard paired with the exact plan, spec, and workflow scope it was closed under
+/// so downstream writer closing/live checks preserve per-closure spec tests and contest isolation.
+#[derive(Clone)]
+pub(crate) struct ClosedTaskGuard {
+    pub(crate) task: TaskItem,
+    pub(crate) plan_digest: Option<Digest>,
+    pub(crate) plan_lineage: super::DocLineage,
+    pub(crate) spec_digest: Option<Digest>,
+    pub(crate) spec_lineage: super::DocLineage,
+    pub(crate) spec: Option<SpecDocument>,
+    pub(crate) scope: Option<NodePath>,
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionInvocation {
     pub(crate) run_id: RunId,
@@ -488,7 +561,13 @@ pub(crate) struct SessionInvocation {
     pub(crate) plan_self: bool,
     pub(crate) current_task: Option<TaskItem>,
     pub(crate) accepted_plan: Option<TasksDocument>,
+    pub(crate) accepted_plan_digest: Option<Digest>,
+    pub(crate) accepted_plan_origin: Option<u64>,
+    pub(crate) accepted_plan_session: Option<SessionId>,
     pub(crate) accepted_spec: Option<SpecDocument>,
+    pub(crate) accepted_spec_digest: Option<Digest>,
+    pub(crate) accepted_spec_origin: Option<u64>,
+    pub(crate) accepted_spec_session: Option<SessionId>,
     pub(crate) recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub(crate) node_criteria: Vec<NodeCriterion>,
     pub(crate) carried_notes: Vec<CarriedNoteInfo>,
@@ -500,7 +579,7 @@ pub(crate) struct SessionInvocation {
     pub(crate) load_person_config: bool,
     pub(crate) max_weighted_tokens: Option<u64>,
     pub(crate) spec_protected_files: Vec<PathBuf>,
-    pub(crate) closed_task_guards: Vec<TaskItem>,
+    pub(crate) closed_task_guards: Vec<ClosedTaskGuard>,
     /// Exact judge paths permitted for writes during this session (empty for non-task agent nodes).
     pub(crate) approved_judge_paths: BTreeSet<String>,
     /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
@@ -524,41 +603,57 @@ pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::A
         .map_or(yunta_domain::event::ActorKind::Engine, |ev| ev.actor.kind)
 }
 
-fn collect_closed_tasks_from_events(
+pub(crate) fn collect_closed_task_guards(
+    engine: &Engine,
     events: &[Event],
-    plan: Option<&TasksDocument>,
-) -> Vec<TaskItem> {
-    let Some(plan) = plan else {
-        return Vec::new();
-    };
-    let mut closed_ids: BTreeSet<String> = BTreeSet::new();
-    for ev in events {
-        match &ev.body {
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Tasks,
-                ..
-            } => {
-                closed_ids.clear();
+) -> Result<Vec<ClosedTaskGuard>, String> {
+    let active = crate::exec_loop::judge::collect_active_plans_and_closed_tasks(engine, events);
+    if !active.evidence_errors.is_empty() {
+        return Err(active.evidence_errors.join("; "));
+    }
+    let mut guards = Vec::new();
+    for entry in active.plans {
+        for task in &entry.plan.tasks {
+            let Some(closures) = entry.closed_task_bindings.get(task.id.as_str()) else {
+                continue;
+            };
+            for binding in closures {
+                let (spec, spec_digest, spec_lineage) = match binding {
+                    crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(sd) => (
+                        sd.as_ref()
+                            .and_then(|(d, _)| active.spec_docs.get(d).cloned()),
+                        sd.as_ref().map(|(d, _)| d.clone()),
+                        sd.as_ref()
+                            .map_or(super::DocLineage::UniqueHistorical, |(_, lin)| *lin),
+                    ),
+                    crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
+                        entry.default_spec.clone(),
+                        entry.default_spec_digest.clone(),
+                        entry
+                            .default_spec_lineage
+                            .unwrap_or(super::DocLineage::UniqueHistorical),
+                    ),
+                };
+                guards.push(ClosedTaskGuard {
+                    task: task.clone(),
+                    plan_digest: Some(entry.plan_digest.clone()),
+                    plan_lineage: entry.plan_lineage,
+                    spec_digest,
+                    spec_lineage,
+                    spec,
+                    scope: entry.scope.clone(),
+                });
             }
-            EventBody::TaskClosed {
-                task, passed: true, ..
-            } => {
-                closed_ids.insert(task.to_string());
-            }
-            _ => {}
         }
     }
-    plan.tasks
-        .iter()
-        .filter(|t| closed_ids.contains(t.id.as_str()))
-        .cloned()
-        .collect()
+    Ok(guards)
 }
 
 /// Live confined task session kept open across cherry-pick and integration judgment so
 /// merge conflicts or integration regressions can be repaired in-session with warm context.
 pub(crate) struct OpenTaskSession {
     pub(crate) inv: SessionInvocation,
+    live_check_ctx: Arc<Mutex<(String, Vec<ClosedTaskGuard>)>>,
     session_id: SessionId,
     runner_name: String,
     provider_id: yunta_domain::id::ProviderId,
@@ -598,6 +693,21 @@ fn live_run_weighted_tokens(engine: &Engine, run_id: &RunId, fallback: u64) -> u
 }
 
 impl OpenTaskSession {
+    /// Synchronizes the session invocation and live `check` tool context when a warm
+    /// integration repair rebases the task onto a newer run head with updated guards.
+    pub(crate) fn update_for_repair(
+        &mut self,
+        base_commit: String,
+        closed_task_guards: Vec<ClosedTaskGuard>,
+    ) {
+        self.inv.base_commit = base_commit.clone();
+        self.inv.repairing_integration = true;
+        self.inv.closed_task_guards = closed_task_guards.clone();
+        if let Ok(mut ctx) = self.live_check_ctx.lock() {
+            *ctx = (base_commit, closed_task_guards);
+        }
+    }
+
     fn check_token_caps(
         &self,
         engine: &Engine,
@@ -1112,7 +1222,7 @@ impl OpenTaskSession {
 
             self.attempt = self.attempt.saturating_add(1);
             local_attempts = local_attempts.saturating_add(1);
-            let closing = evaluate_closing_judgment(
+            let closing = Box::pin(evaluate_closing_judgment(
                 engine,
                 &self.inv,
                 &self.session_id,
@@ -1120,7 +1230,7 @@ impl OpenTaskSession {
                 &self.tool_state,
                 &mut self.last_green_criteria,
                 &mut self.last_red_criteria,
-            )
+            ))
             .await?;
 
             match closing {
@@ -1501,7 +1611,24 @@ pub(crate) async fn run_confined_session(
                 inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
             let broker_patterns = if writes_tree {
                 let mut pats = inv.scope_patterns.clone();
-                pats.extend(inv.granted_scope.iter().cloned());
+                if inv.state.effective_level == Some(0) {
+                    for g in &inv.granted_scope {
+                        if crate::tools::validate::scope_pattern_contained_in(
+                            g,
+                            &inv.state.config.workspace.test_paths,
+                        ) {
+                            pats.push(g.clone());
+                        }
+                    }
+                    pats.retain(|p| {
+                        crate::tools::validate::scope_pattern_contained_in(
+                            p,
+                            &inv.state.config.workspace.test_paths,
+                        )
+                    });
+                } else {
+                    pats.extend(inv.granted_scope.iter().cloned());
+                }
                 pats
             } else {
                 Vec::new()
@@ -1543,6 +1670,7 @@ pub(crate) async fn run_confined_session(
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
             let session_plan = inv.checked.clone();
+            let expected_reopen_parent = inv.node.parent();
             let append_event = Arc::new(move |body: EventBody| {
                 if let EventBody::DecisionOpened {
                     decision_kind: yunta_domain::event::DecisionKind::Reopen,
@@ -1551,18 +1679,37 @@ pub(crate) async fn run_confined_session(
                     ..
                 } = &body
                 {
+                    if node.parent() != expected_reopen_parent {
+                        return Err("reopen target must belong to the requesting workflow frame"
+                            .to_string());
+                    }
                     let events = engine_ref
                         .events_for_run(&run_id_ev)
                         .map_err(|e| e.to_string())?;
                     let state = events
                         .iter()
                         .fold(RunState::default(), yunta_domain::fold::fold);
+                    let (scoped_state, local_gate_node) = match node.parent() {
+                        Some(call_path) => {
+                            let Some(frame) = state.active_calls.get(&call_path) else {
+                                return Err("the enclosing sub-workflow call is no longer active"
+                                    .to_string());
+                            };
+                            (
+                                yunta_domain::scheduler::project_call_state(
+                                    &state, &call_path, frame,
+                                ),
+                                NodePath::from_node(&node.leaf()),
+                            )
+                        }
+                        None => (state, node.clone()),
+                    };
                     // A reopen request places the proposed answer before the keep choice.
                     if !menu.first().is_some_and(|target| {
                         yunta_domain::scheduler::may_request_reopen(
-                            &state,
+                            &scoped_state,
                             &session_plan,
-                            node,
+                            &local_gate_node,
                             &target.id,
                         )
                     }) {
@@ -1636,18 +1783,27 @@ pub(crate) async fn run_confined_session(
             let checked_chk = inv.checked.clone();
             let node_chk = inv.node.clone();
             let tree_chk = inv.tree.clone();
-            let base_commit_chk = inv.base_commit.clone();
+            let live_check_ctx = Arc::new(Mutex::new((
+                inv.base_commit.clone(),
+                inv.closed_task_guards.clone(),
+            )));
+            let live_check_ctx_chk = Arc::clone(&live_check_ctx);
             let cfg_chk = inv.state.config.clone();
             let scope_chk = inv.scope_patterns.clone();
             let granted_scope_chk = inv.granted_scope.clone();
             let writes_chk = writes_tree;
             let task_chk = inv.current_task.clone();
+            let plan_digest_chk = inv.accepted_plan_digest.clone();
+            let plan_origin_chk = inv.accepted_plan_origin;
             let spec_chk = inv.accepted_spec.clone();
-            let closed_guards_chk = inv.closed_task_guards.clone();
+            let spec_digest_chk = inv.accepted_spec_digest.clone();
+            let spec_origin_chk = inv.accepted_spec_origin;
             let spec_prot_chk = inv.spec_protected_files.clone();
             let node_criteria_chk = inv.node_criteria.clone();
             let plan_self_chk = inv.plan_self;
             let approved_judges_chk = inv.approved_judge_paths.clone();
+            let level0_test_paths_chk = (inv.state.effective_level == Some(0))
+                .then(|| inv.state.config.workspace.test_paths.clone());
             let state_chk = Arc::clone(&tool_state);
             let live_check = Arc::new(move |filter: Option<&str>| {
                 let filter_owned = filter.map(String::from);
@@ -1656,29 +1812,100 @@ pub(crate) async fn run_confined_session(
                 let checked_c = checked_chk.clone();
                 let node_c = node_chk.clone();
                 let tree_c = tree_chk.clone();
-                let base_c = base_commit_chk.clone();
+                let (base_c, closed_guards_c) = live_check_ctx_chk
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let cfg_c = cfg_chk.clone();
                 let scope_c = scope_chk.clone();
                 let granted_c = granted_scope_chk.clone();
                 let task_c = task_chk.clone();
+                let plan_digest_c = plan_digest_chk.clone();
                 let spec_c = spec_chk.clone();
-                let closed_guards_c = closed_guards_chk.clone();
+                let spec_digest_c = spec_digest_chk.clone();
                 let spec_prot_c = spec_prot_chk.clone();
                 let ncrit_c = node_criteria_chk.clone();
                 let approved_j_c = approved_judges_chk.clone();
+                let level0_c = level0_test_paths_chk.clone();
                 let st_c = Arc::clone(&state_chk);
                 rt_chk.block_on(async move {
-                    let extra_scope = st_c
+                    let (
+                        extra_scope,
+                        plan_self_tasks,
+                        submitted_plan_digest,
+                        submitted_plan_origin,
+                        submitted_spec,
+                        submitted_spec_digest,
+                        submitted_spec_origin,
+                    ) = st_c
                         .lock()
-                        .map(|g| g.granted_extra_scope.clone())
+                        .map(|g| {
+                            (
+                                g.granted_extra_scope.clone(),
+                                g.accepted_tasks.clone(),
+                                g.accepted_tasks_digest.clone(),
+                                g.accepted_tasks_origin,
+                                g.accepted_spec.clone(),
+                                g.accepted_spec_digest.clone(),
+                                g.accepted_spec_origin,
+                            )
+                        })
                         .unwrap_or_default();
-                    let plan_self_tasks = st_c.lock().ok().and_then(|g| g.accepted_tasks.clone());
+                    let resolve_submitted_origin = |dk: yunta_domain::document::DocumentKind,
+                                                    d: &yunta_domain::id::Digest|
+                     -> Option<u64> {
+                        engine_c
+                            .events_for_run(&run_id_c)
+                            .ok()?
+                            .iter()
+                            .rev()
+                            .find_map(|ev| match &ev.body {
+                                EventBody::DocumentAccepted {
+                                    node,
+                                    doc_kind,
+                                    digest,
+                                    origin_seq,
+                                    ..
+                                } if node == &node_c && *doc_kind == dk && digest == d => {
+                                    Some(origin_seq.unwrap_or(ev.seq.get()))
+                                }
+                                _ => None,
+                            })
+                    };
+                    let (effective_plan_digest, effective_plan_origin) = match submitted_plan_digest
+                    {
+                        Some(d) => {
+                            let orig = submitted_plan_origin.or_else(|| {
+                                resolve_submitted_origin(
+                                    yunta_domain::document::DocumentKind::Tasks,
+                                    &d,
+                                )
+                            });
+                            (Some(d), orig)
+                        }
+                        None => (plan_digest_c, plan_origin_chk),
+                    };
+                    let effective_spec = submitted_spec.or(spec_c);
+                    let (effective_spec_digest, effective_spec_origin) = match submitted_spec_digest
+                    {
+                        Some(d) => {
+                            let orig = submitted_spec_origin.or_else(|| {
+                                resolve_submitted_origin(
+                                    yunta_domain::document::DocumentKind::Spec,
+                                    &d,
+                                )
+                            });
+                            (Some(d), orig)
+                        }
+                        None => (spec_digest_c, spec_origin_chk),
+                    };
                     let full_scope = effective_session_scope(
                         plan_self_chk,
                         &scope_c,
                         &granted_c,
                         plan_self_tasks.as_ref(),
                         &extra_scope,
+                        level0_c.as_deref(),
                     );
                     let res = run_live_check(
                         &engine_c,
@@ -1689,10 +1916,15 @@ pub(crate) async fn run_confined_session(
                         &tree_c,
                         &base_c,
                         &full_scope,
+                        level0_c.as_deref(),
                         writes_chk,
                         task_c.as_ref(),
                         plan_self_tasks.as_ref(),
-                        spec_c.as_ref(),
+                        effective_plan_digest.as_ref(),
+                        effective_plan_origin,
+                        effective_spec.as_ref(),
+                        effective_spec_digest.as_ref(),
+                        effective_spec_origin,
                         &closed_guards_c,
                         &spec_prot_c,
                         &ncrit_c,
@@ -1897,7 +2129,13 @@ pub(crate) async fn run_confined_session(
                 plan_self: inv.plan_self,
                 current_task: inv.current_task.clone(),
                 accepted_plan: inv.accepted_plan.clone(),
+                accepted_plan_digest: inv.accepted_plan_digest.clone(),
+                accepted_plan_origin: inv.accepted_plan_origin,
+                accepted_plan_session: inv.accepted_plan_session.clone(),
                 accepted_spec: inv.accepted_spec.clone(),
+                accepted_spec_digest: inv.accepted_spec_digest.clone(),
+                accepted_spec_origin: inv.accepted_spec_origin,
+                accepted_spec_session: inv.accepted_spec_session.clone(),
                 recommended_gate_menus: inv.recommended_gate_menus.clone(),
                 carried_notes: inv.carried_notes.clone(),
                 spec_protected_files: spec_rel_paths,
@@ -2358,6 +2596,7 @@ pub(crate) async fn run_confined_session(
             };
             let mut open = OpenTaskSession {
                 inv: inv.clone(),
+                live_check_ctx,
                 session_id,
                 runner_name: runner.name.clone(),
                 provider_id: runner.provider_id.clone(),

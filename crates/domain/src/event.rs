@@ -569,6 +569,19 @@ pub struct TaskRepair {
     pub task_commit: String,
 }
 
+/// Reference to a previously accepted document passed into a `kind: call` sub-workflow input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CallInputDocument {
+    pub doc_kind: DocumentKind,
+    pub digest: Digest,
+    /// Originating session that submitted this accepted document, preserved across forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session: Option<SessionId>,
+    /// Sequence number of the original `DocumentAccepted` event, preserved across forwarding and re-exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_seq: Option<u64>,
+}
+
 /// Closed set of run event bodies stored in the append-only log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -653,6 +666,33 @@ pub enum EventBody {
         round: u32,
         rule: String,
     },
+    /// Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,
+    /// pack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.
+    CallEntered {
+        node: NodePath,
+        visit: u32,
+        workflow: WorkflowName,
+        workflow_digest: Digest,
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        given_gates: BTreeMap<GateId, OptionId>,
+        #[serde(default)]
+        call_depth: u32,
+        /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack: Option<String>,
+        /// Content digest of the originating pack directory captured at call entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack_digest: Option<Digest>,
+        /// Verified accepted documents forwarded into the sub-workflow's document-typed inputs.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        input_documents: BTreeMap<String, CallInputDocument>,
+        /// Content digests of `prompt_file` templates referenced by the called workflow at entry,
+        /// enabling immutable prompt rendering and dependency rehydration across restarts.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        prompt_files: BTreeMap<String, Digest>,
+    },
     SessionOpened {
         session: SessionId,
         /// Task identity is explicit because concurrent sessions share the same node and visit.
@@ -722,6 +762,10 @@ pub enum EventBody {
         digest: Digest,
         #[serde(default)]
         session: Option<SessionId>,
+        /// Sequence number of the original `DocumentAccepted` event when this event re-exports
+        /// a child or forwarded document; `None` means this event itself is the origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_seq: Option<u64>,
     },
     TaskStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,6 +773,9 @@ pub enum EventBody {
         /// Set only for a task that edits its own worktree instead of the run branch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolated: bool,
+        /// Sequence number binding this task's isolated worktree label to its `(plan, spec)` pair.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_seq: Option<u64>,
         node: NodePath,
         task: TaskId,
         attempt: u32,
@@ -753,6 +800,10 @@ pub enum EventBody {
         commit: String,
         delivery_point: String,
         results: Vec<CriterionJudgment>,
+        /// True when all enclosing workflows' invariants were also verified (required before
+        /// external publication such as `pull_request` inside a sub-workflow).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        includes_enclosing_invariants: bool,
     },
     TaskClosed {
         node: NodePath,
@@ -760,6 +811,18 @@ pub enum EventBody {
         passed: bool,
         #[serde(default)]
         commit: Option<String>,
+        /// Content digest of the accepted `TasksDocument` bound to this task closure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `plan_digest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_origin: Option<u64>,
+        /// Content digest of the accepted `SpecDocument` bound to this task closure, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `spec_digest`, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_origin: Option<u64>,
     },
     CriterionContested {
         /// Binds the request to its reply even when concurrent tasks interleave events.
@@ -769,6 +832,24 @@ pub enum EventBody {
         task: Option<TaskId>,
         criterion: String,
         reason: String,
+        /// Content digest of the bound `TasksDocument` when contesting a task/spec criterion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `plan_digest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_origin: Option<u64>,
+        /// Originating session that produced `plan_digest` (for unambiguous deliverer attribution).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_session: Option<SessionId>,
+        /// Content digest of the bound `SpecDocument` when contesting a spec criterion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `spec_digest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_origin: Option<u64>,
+        /// Originating session that produced `spec_digest` (for unambiguous deliverer attribution).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_session: Option<SessionId>,
     },
     ContestResolved {
         decision: DecisionId,
@@ -1007,6 +1088,7 @@ impl EventBody {
             Self::NodeFinished { .. } => "node_finished",
             Self::NodeFailed { .. } => "node_failed",
             Self::NodeRouted { .. } => "node_routed",
+            Self::CallEntered { .. } => "call_entered",
             Self::SessionOpened { .. } => "session_opened",
             Self::SessionModelResolved { .. } => "session_model_resolved",
             Self::TurnStarted { .. } => "turn_started",

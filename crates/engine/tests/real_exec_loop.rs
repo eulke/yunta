@@ -214,7 +214,13 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         plan_self: false,
         current_task: None,
         accepted_plan: None,
+        accepted_plan_digest: None,
+        accepted_plan_origin: None,
+        accepted_plan_session: None,
         accepted_spec: None,
+        accepted_spec_digest: None,
+        accepted_spec_origin: None,
+        accepted_spec_session: None,
         recommended_gate_menus: BTreeMap::new(),
         carried_notes: vec![CarriedNoteInfo {
             index: 1,
@@ -240,8 +246,9 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         )),
         rag_search: None,
         append_event: Arc::new(move |body| {
-            events_sink.lock().unwrap().push(body);
-            Ok(())
+            let mut guard = events_sink.lock().unwrap();
+            guard.push(body);
+            Ok(guard.len() as u64)
         }),
         next_decision_id: Arc::new(DecisionId::example),
         next_finding_id: {
@@ -1779,6 +1786,7 @@ nodes:
                 doc_kind: DocumentKind::Spec,
                 digest: spec_digest,
                 session: None,
+                origin_seq: None,
             },
         },
         yunta_domain::event::Event {

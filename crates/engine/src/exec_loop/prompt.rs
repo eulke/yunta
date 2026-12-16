@@ -14,8 +14,8 @@ use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    DecisionId, GateId, NodeId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName,
-    SessionId, TaskId,
+    DecisionId, GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName, SessionId,
+    TaskId,
 };
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
@@ -38,7 +38,6 @@ use crate::exec_loop::{
     effective_inline_limit, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
-use crate::notes::extract_passage;
 use crate::projection::decision_diff_files;
 use crate::tools::session_handler::CarriedNoteInfo;
 use crate::tools::validate::is_safe_tree_relative_path;
@@ -180,7 +179,7 @@ fn value_env_for_task(
     node: Option<&NodePath>,
     current_task: Option<&TaskItem>,
 ) -> MapValueEnv {
-    let node_id = node.and_then(|p| NodeId::parse(p.as_str()).ok());
+    let node_id = node.map(NodePath::leaf);
     let mut env = value_env_for_node(state, checked, node_id.as_ref());
     if let Some(task) = current_task {
         env.values
@@ -204,14 +203,27 @@ pub(crate) fn load_and_render_prompt(
 ) -> Result<String, String> {
     let raw = match prompt {
         Some((_, PromptSource::Inline(s))) => s.clone(),
-        Some((_, PromptSource::File(rel))) => load_prompt_file(engine, run_id, rel)
+        Some((_, PromptSource::File(rel))) => load_prompt_file(engine, run_id, node, rel)
             .unwrap_or_else(|| format!("Complete node instructions from `{rel}`.")),
         None => "Complete the requested work according to the session contract.".to_string(),
     };
     render_prompt_templates_strict(&raw, state, checked, node, current_task)
 }
 
-fn load_prompt_file(engine: &Engine, run_id: &RunId, rel: &str) -> Option<String> {
+fn load_prompt_file(
+    engine: &Engine,
+    run_id: &RunId,
+    node: Option<&NodePath>,
+    rel: &str,
+) -> Option<String> {
+    if let Some(call_path) = node.and_then(NodePath::parent) {
+        if let Some(recorded) = engine.call_prompt_file_blob(run_id, &call_path, rel) {
+            return Some(recorded);
+        }
+        // Never fall back to the root workflow's prompt directory for a sub-workflow node.
+        let wf_path = engine.call_workflow_path(run_id, &call_path);
+        return load_prompt_file_for_workflow(engine, wf_path.as_deref(), rel);
+    }
     let wf_path = engine.run_workflow_path(run_id);
     load_prompt_file_for_workflow(engine, wf_path.as_deref(), rel)
 }
@@ -374,12 +386,32 @@ pub(crate) fn build_parked_resume_turn_prompt(inv: &SessionInvocation) -> String
 }
 
 /// Recovers the parked session metadata (provider, model, and durable `resume_handle`)
+/// Restricts `events` to the current invocation of `node`'s enclosing `kind: call` frame
+/// (if any) so repeatable or re-routed calls never inherit prior invocation session state.
+fn events_for_active_invocation<'a>(events: &'a [Event], node: &NodePath) -> &'a [Event] {
+    let Some(call_path) = node.parent() else {
+        return events;
+    };
+    let start_idx = events
+        .iter()
+        .rposition(|ev| {
+            matches!(
+                &ev.body,
+                EventBody::CallEntered { node: entered, .. } if entered == &call_path
+            )
+        })
+        .unwrap_or(0);
+    events.get(start_idx..).unwrap_or(&[])
+}
+
+/// Finds the latest parked session candidate matching `(node, task_id)` whose
 /// for a node visit resuming after a resolved parked decision.
 pub(crate) fn find_parked_resume_candidate(
     events: &[Event],
     node: &NodePath,
     task_id: Option<&TaskId>,
 ) -> Option<ParkedResumeCandidate> {
+    let events = events_for_active_invocation(events, node);
     struct SessionMeta {
         node: NodePath,
         task: Option<TaskId>,
@@ -591,6 +623,7 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
                 output,
                 doc_kind,
                 digest,
+                origin_seq,
                 ..
             } if ev_node == node => match doc_kind {
                 DocumentKind::Tasks => {
@@ -603,6 +636,8 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
                                 "tasks": task_ids,
                             });
                             state.accepted_tasks = Some(doc);
+                            state.accepted_tasks_digest = Some(digest.clone());
+                            state.accepted_tasks_origin = Some(origin_seq.unwrap_or(ev.seq.get()));
                             if declared_outputs.contains_key(output) || plan_self {
                                 state.accepted_outputs.insert(output.clone(), summary);
                             }
@@ -613,6 +648,8 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
                     if let Ok(bytes) = blobs.get(digest) {
                         if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
                             state.accepted_spec = Some(doc);
+                            state.accepted_spec_digest = Some(digest.clone());
+                            state.accepted_spec_origin = Some(origin_seq.unwrap_or(ev.seq.get()));
                         }
                     }
                     if declared_outputs.contains_key(output) {
@@ -903,78 +940,374 @@ pub(crate) fn collect_recommended_gate_menus(
     out
 }
 
-pub(crate) fn latest_plan_and_spec(
-    engine: &Engine,
-    events: &[Event],
-) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    latest_plan_and_spec_for_refs(engine, events, None, None)
+/// Canonical producer identity for a resolved `TasksDocument` (either a node's output
+/// or a forwarded sub-workflow input) so byte-identical sibling plans remain distinguishable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanSource {
+    NodeOutput(NodePath, yunta_domain::id::OutputName),
+    CallInput(String),
 }
 
-/// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
-/// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] (matching `spec_ref`
-/// when supplied) from `events`.
-pub(crate) fn latest_plan_and_spec_for_refs(
+impl PlanSource {
+    /// Derives the exact [`PlanSource`] from a `tasks.plan` reference string within `call_prefix`.
+    pub(crate) fn from_plan_ref(call_prefix: Option<&NodePath>, plan_ref: &str) -> Option<Self> {
+        let trimmed = plan_ref.trim().trim_end_matches('?');
+        if let Some(in_name) = trimmed.strip_prefix("inputs.") {
+            return Some(Self::CallInput(in_name.to_string()));
+        }
+        let (ref_node, ref_out) = trimmed.strip_prefix("nodes.")?.split_once('.')?;
+        let nid = yunta_domain::id::NodeId::parse(ref_node).ok()?;
+        let out = yunta_domain::id::OutputName::parse(ref_out).ok()?;
+        let full_src = match call_prefix {
+            Some(cp) => cp.join(&nid),
+            None => NodePath::from_node(&nid),
+        };
+        Some(Self::NodeOutput(full_src, out))
+    }
+}
+
+/// Resolved `TasksDocument` and `SpecDocument` (with digests, originating sessions, and exact
+/// binding sequence boundary including any spec-producer invalidations).
+#[allow(clippy::type_complexity)]
+pub(crate) struct ResolvedPlanAndSpec {
+    pub(crate) plan: Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        TasksDocument,
+    )>,
+    pub(crate) plan_origin: Option<u64>,
+    pub(crate) plan_source: Option<PlanSource>,
+    pub(crate) spec: Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        SpecDocument,
+    )>,
+    pub(crate) spec_origin: Option<u64>,
+    pub(crate) spec_source: Option<PlanSource>,
+    /// Set when the selected current plan binding failed to load or deserialize from the blob store.
+    pub(crate) plan_error: Option<String>,
+    /// Set when the selected current spec binding failed to load or deserialize from the blob store.
+    pub(crate) spec_error: Option<String>,
+    pub(crate) binding_seq: u64,
+}
+
+/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests,
+/// originating sessions, and binding sequence) strictly within the requesting workflow frame
+/// (`call_prefix`), current walk (`active_nodes`), and verified accepted-document provenance.
+pub(crate) fn latest_plan_and_spec_with_digests(
     engine: &Engine,
     events: &[Event],
+    call_prefix: Option<&NodePath>,
+    active_nodes: Option<&BTreeSet<yunta_domain::id::NodeId>>,
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
-) -> (Option<TasksDocument>, Option<SpecDocument>) {
+) -> ResolvedPlanAndSpec {
+    let qualify = |ref_node: &str| -> String {
+        match call_prefix {
+            Some(prefix) => format!("{}/{ref_node}", prefix.as_str()),
+            None => ref_node.to_string(),
+        }
+    };
+    let (scoped_events, frame_input_docs): (
+        &[Event],
+        Option<&BTreeMap<String, yunta_domain::event::CallInputDocument>>,
+    ) = if let Some(prefix) = call_prefix {
+        match events.iter().enumerate().rev().find_map(|(idx, ev)| {
+            if let EventBody::CallEntered {
+                node,
+                input_documents,
+                ..
+            } = &ev.body
+            {
+                (node == prefix).then_some((idx, input_documents))
+            } else {
+                None
+            }
+        }) {
+            Some((idx, docs)) => (events.get(idx..).unwrap_or(&[]), Some(docs)),
+            None => (&[], None),
+        }
+    } else {
+        (events, None)
+    };
+
+    let plan_input_name = plan_ref
+        .and_then(|r| r.trim().trim_end_matches('?').strip_prefix("inputs."))
+        .map(str::to_string);
     let target_node_out = plan_ref.and_then(|r| {
         let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
-        rest.split_once('.')
+        let (n, o) = rest.split_once('.')?;
+        Some((qualify(n), o.to_string()))
     });
-    let target_spec_out = match spec_ref {
-        Some(ReadKind::NodeOutput { node, output, .. }) => Some((node.as_str(), output.as_str())),
+    let explicit_plan = plan_ref.is_some();
+
+    let spec_input_name = match spec_ref {
+        Some(ReadKind::Input { name, .. }) => Some(name.as_str().to_string()),
         _ => None,
     };
-    let mut matched_plan = None;
-    let mut fallback_plan = None;
-    let mut matched_spec = None;
-    let mut fallback_spec = None;
-    for ev in events {
-        if let EventBody::DocumentAccepted {
-            node,
-            output,
-            doc_kind,
-            digest,
-            ..
-        } = &ev.body
+    let target_spec_out = match spec_ref {
+        Some(ReadKind::NodeOutput { node, output, .. }) => {
+            Some((qualify(node.as_str()), output.as_str().to_string()))
+        }
+        _ => None,
+    };
+    let explicit_spec = spec_ref.is_some();
+
+    type DocBindingMeta = (
+        u64,
+        yunta_domain::id::Digest,
+        Option<u64>,
+        Option<yunta_domain::id::SessionId>,
+    );
+    let frame_entry_seq = scoped_events.first().map_or(0, |e| e.seq.get());
+    let mut matched_plan_meta: Option<DocBindingMeta> = None;
+    let mut matched_spec_meta: Option<DocBindingMeta> = None;
+
+    // Only previously accepted documents (`CallEntered.input_documents`) can satisfy
+    // `inputs.*` plan/spec references; raw unaccepted run inputs never bypass document acceptance.
+    let mut matched_plan_source: Option<PlanSource> = None;
+    let mut fallback_plan_source: Option<PlanSource> = None;
+    let mut matched_spec_source: Option<PlanSource> = None;
+    let mut fallback_spec_source: Option<PlanSource> = None;
+    if let Some(ref in_name) = plan_input_name {
+        if let Some(doc_ref) = frame_input_docs
+            .and_then(|docs| docs.get(in_name))
+            .filter(|d| d.doc_kind == DocumentKind::Tasks)
         {
-            match doc_kind {
-                DocumentKind::Tasks => {
-                    if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                            if let Some((ref_node, ref_out)) = target_node_out {
-                                if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_plan = Some(p.clone());
-                                }
-                            }
-                            fallback_plan = Some(p);
-                        }
-                    }
-                }
-                DocumentKind::Spec => {
-                    if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                            if let Some((ref_node, ref_out)) = target_spec_out {
-                                if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_spec = Some(s.clone());
-                                }
-                            }
-                            fallback_spec = Some(s);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            matched_plan_meta = Some((
+                frame_entry_seq,
+                doc_ref.digest.clone(),
+                doc_ref.origin_seq,
+                doc_ref.source_session.clone(),
+            ));
+            matched_plan_source = Some(PlanSource::CallInput(in_name.clone()));
         }
     }
-    let resolved_spec = if target_spec_out.is_some() {
-        matched_spec
+
+    if let Some(ref in_name) = spec_input_name {
+        if let Some(doc_ref) = frame_input_docs
+            .and_then(|docs| docs.get(in_name))
+            .filter(|d| d.doc_kind == DocumentKind::Spec)
+        {
+            matched_spec_meta = Some((
+                frame_entry_seq,
+                doc_ref.digest.clone(),
+                doc_ref.origin_seq,
+                doc_ref.source_session.clone(),
+            ));
+            matched_spec_source = Some(PlanSource::CallInput(in_name.clone()));
+        }
+    }
+
+    // Select the authoritative current producer binding `(node, output) -> (seq, digest, session)`
+    // BEFORE touching the blob store so a missing/corrupt replacement blob can never resurrect
+    // an obsolete earlier document, and evict bindings on `CallEntered`.
+    let mut plans_by_producer: Vec<((NodePath, yunta_domain::id::OutputName), DocBindingMeta)> =
+        Vec::new();
+    let mut specs_by_producer: Vec<((NodePath, yunta_domain::id::OutputName), DocBindingMeta)> =
+        Vec::new();
+    let mut explicit_spec_invalidation_seq = 0u64;
+    let mut implicit_spec_invalidation_seq = 0u64;
+    for ev in scoped_events {
+        let ev_seq = ev.seq.get();
+        match &ev.body {
+            EventBody::CallEntered {
+                node: call_node, ..
+            } => {
+                plans_by_producer
+                    .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
+                let before_specs = specs_by_producer.len();
+                specs_by_producer
+                    .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
+                if specs_by_producer.len() < before_specs {
+                    implicit_spec_invalidation_seq = implicit_spec_invalidation_seq.max(ev_seq);
+                }
+                if target_spec_out
+                    .as_ref()
+                    .is_some_and(|(rn, _)| call_node.as_str() == rn)
+                {
+                    explicit_spec_invalidation_seq = explicit_spec_invalidation_seq.max(ev_seq);
+                }
+            }
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind,
+                digest,
+                session,
+                origin_seq,
+                ..
+            } => {
+                // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
+                // and ignore producers excluded from the current walk after a gate branch change.
+                if node.parent().as_ref() != call_prefix {
+                    continue;
+                }
+                if active_nodes.is_some_and(|active| !active.contains(&node.leaf())) {
+                    continue;
+                }
+                let doc_origin = Some(origin_seq.unwrap_or(ev_seq));
+                match doc_kind {
+                    DocumentKind::Tasks => {
+                        let key = (node.clone(), output.clone());
+                        plans_by_producer.retain(|(k, _)| k != &key);
+                        plans_by_producer
+                            .push((key, (ev_seq, digest.clone(), doc_origin, session.clone())));
+                    }
+                    DocumentKind::Spec => {
+                        let key = (node.clone(), output.clone());
+                        specs_by_producer.retain(|(k, _)| k != &key);
+                        specs_by_producer
+                            .push((key, (ev_seq, digest.clone(), doc_origin, session.clone())));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((ref ref_node, ref ref_out)) = target_node_out {
+        if let Some(((n, o), v)) = plans_by_producer
+            .iter()
+            .rev()
+            .find(|((n, o), _)| n.as_str() == ref_node && o.as_str() == ref_out)
+        {
+            matched_plan_meta = Some(v.clone());
+            matched_plan_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
+        }
+    }
+    let mut fallback_plan_meta = plans_by_producer.last().map(|((n, o), v)| {
+        fallback_plan_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
+        v.clone()
+    });
+
+    if let Some((ref ref_node, ref ref_out)) = target_spec_out {
+        if let Some(((n, o), v)) = specs_by_producer
+            .iter()
+            .rev()
+            .find(|((n, o), _)| n.as_str() == ref_node && o.as_str() == ref_out)
+        {
+            matched_spec_meta = Some(v.clone());
+            matched_spec_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
+        }
+    }
+    let mut fallback_spec_meta = specs_by_producer.last().map(|((n, o), v)| {
+        fallback_spec_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
+        v.clone()
+    });
+
+    // For implicit lookups inside a sub-workflow (e.g., spec-writer validation), fall back to
+    // a verified document input passed into this call frame if no local document was produced.
+    if !explicit_plan && fallback_plan_meta.is_none() {
+        if let Some((in_name, doc_ref)) = frame_input_docs
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .find(|(_, d)| d.doc_kind == DocumentKind::Tasks)
+        {
+            fallback_plan_meta = Some((
+                frame_entry_seq,
+                doc_ref.digest.clone(),
+                doc_ref.origin_seq,
+                doc_ref.source_session.clone(),
+            ));
+            fallback_plan_source = Some(PlanSource::CallInput(in_name.clone()));
+        }
+    }
+    if !explicit_spec && fallback_spec_meta.is_none() {
+        if let Some((in_name, doc_ref)) = frame_input_docs
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .find(|(_, d)| d.doc_kind == DocumentKind::Spec)
+        {
+            fallback_spec_meta = Some((
+                frame_entry_seq,
+                doc_ref.digest.clone(),
+                doc_ref.origin_seq,
+                doc_ref.source_session.clone(),
+            ));
+            fallback_spec_source = Some(PlanSource::CallInput(in_name.clone()));
+        }
+    }
+
+    let (selected_plan, selected_plan_source) = if explicit_plan {
+        (matched_plan_meta, matched_plan_source)
     } else {
-        fallback_spec
+        (fallback_plan_meta, fallback_plan_source)
     };
-    (matched_plan.or(fallback_plan), resolved_spec)
+    let (selected_spec, selected_spec_source) = if explicit_spec {
+        (matched_spec_meta, matched_spec_source)
+    } else {
+        (fallback_spec_meta, fallback_spec_source)
+    };
+    let plan_seq = selected_plan.as_ref().map_or(0, |(seq, _, _, _)| *seq);
+    let spec_seq = selected_spec.as_ref().map_or(0, |(seq, _, _, _)| *seq);
+    let spec_invalidation_seq = if explicit_spec {
+        explicit_spec_invalidation_seq
+    } else {
+        implicit_spec_invalidation_seq
+    };
+    let binding_seq = plan_seq.max(spec_seq).max(spec_invalidation_seq);
+
+    let (plan, plan_origin, plan_error) = match selected_plan {
+        Some((_, d, orig, s)) => match engine.blobs().get(&d) {
+            Ok(bytes) => match serde_json::from_slice::<TasksDocument>(&bytes) {
+                Ok(doc) => (Some((d, s, doc)), orig, None),
+                Err(err) => (
+                    None,
+                    orig,
+                    Some(format!(
+                        "accepted `tasks` document blob `{}` is corrupt: {err}",
+                        d.as_str()
+                    )),
+                ),
+            },
+            Err(err) => (
+                None,
+                orig,
+                Some(format!(
+                    "accepted `tasks` document blob `{}` is missing: {err}",
+                    d.as_str()
+                )),
+            ),
+        },
+        None => (None, None, None),
+    };
+    let (spec, spec_origin, spec_error) = match selected_spec {
+        Some((_, d, orig, s)) => match engine.blobs().get(&d) {
+            Ok(bytes) => match serde_json::from_slice::<SpecDocument>(&bytes) {
+                Ok(doc) => (Some((d, s, doc)), orig, None),
+                Err(err) => (
+                    None,
+                    orig,
+                    Some(format!(
+                        "accepted `spec` document blob `{}` is corrupt: {err}",
+                        d.as_str()
+                    )),
+                ),
+            },
+            Err(err) => (
+                None,
+                orig,
+                Some(format!(
+                    "accepted `spec` document blob `{}` is missing: {err}",
+                    d.as_str()
+                )),
+            ),
+        },
+        None => (None, None, None),
+    };
+    ResolvedPlanAndSpec {
+        plan,
+        plan_origin,
+        plan_source: selected_plan_source,
+        spec,
+        spec_origin,
+        spec_source: selected_spec_source,
+        plan_error,
+        spec_error,
+        binding_seq,
+    }
 }
 
 /// Resolves declared `context:` reads on a node into formatted markdown sections, spilling
@@ -994,6 +1327,7 @@ pub(crate) async fn resolve_context_reads(
         return String::new();
     }
     let env = value_env_for_task(state, checked, None, current_task);
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
     let inline_budget =
         usize::try_from(state.config.limits.inline_context.0).unwrap_or(DEFAULT_INLINE_LIMIT_BYTES);
     let mut out = String::new();
@@ -1063,6 +1397,9 @@ pub(crate) async fn resolve_context_reads(
                 (format!("Files matching `{glob}`"), combined)
             }
             ReadKind::NodeOutput { node, output, .. } => {
+                if !active_nodes.contains(node) {
+                    continue;
+                }
                 let path = NodePath::from_node(node);
                 let Some(ns) = state.nodes.get(&path) else {
                     continue;
@@ -1653,6 +1990,7 @@ pub(crate) fn collect_resolved_parked_context(
     let mut granted_scope = Vec::new();
     let mut resolutions = Vec::new();
 
+    let events = events_for_active_invocation(events, node);
     for ev in events {
         match &ev.body {
             EventBody::NodeStarted { node: n, .. } if n == node => active.clear(),
@@ -1795,18 +2133,95 @@ pub(crate) fn collect_resolved_parked_context(
     (granted_scope, resolutions)
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn collect_carried_notes(
     engine: &Engine,
+    run_id: &RunId,
     events: &[Event],
+    state: &RunState,
+    checked: &CheckedWorkflow,
     node: &NodePath,
     task_id: Option<&TaskId>,
+    bound_plan: Option<(
+        &yunta_domain::id::Digest,
+        Option<u64>,
+        Option<&PlanSource>,
+        &TasksDocument,
+    )>,
+    bound_spec: Option<(
+        &yunta_domain::id::Digest,
+        Option<u64>,
+        Option<&PlanSource>,
+        &SpecDocument,
+    )>,
 ) -> Vec<CarriedNoteInfo> {
-    let (plan, spec) = latest_plan_and_spec(engine, events);
+    #[derive(Clone)]
+    enum NoteRouteOrigin {
+        SameScopeExplicit {
+            to_node: NodePath,
+        },
+        SameScopeContinuing,
+        AncestorExplicit {
+            call_path: NodePath,
+            to_node: NodePath,
+        },
+        AncestorContinuing {
+            anc_idx: usize,
+        },
+    }
+    type DocSlotBinding = (PlanSource, super::DocIdentity);
+    let full_events = events;
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
+    let events = events_for_active_invocation(full_events, node);
+    let (current_plan_id, current_plan_source, plan, current_spec_id, current_spec_source, spec) =
+        if let Some((pd, po, ps, p)) = bound_plan {
+            (
+                Some((pd.clone(), po)),
+                ps.cloned(),
+                Some(p.clone()),
+                bound_spec.map(|(sd, so, _, _)| (sd.clone(), so)),
+                bound_spec.and_then(|(_, _, ss, _)| ss.cloned()),
+                bound_spec.map(|(_, _, _, s)| s.clone()),
+            )
+        } else {
+            let resolved_docs = latest_plan_and_spec_with_digests(
+                engine,
+                events,
+                node.parent().as_ref(),
+                Some(&active_nodes),
+                None,
+                None,
+            );
+            let (csi, css, sp) = match bound_spec {
+                Some((sd, so, ss, s)) => (Some((sd.clone(), so)), ss.cloned(), Some(s.clone())),
+                None => match resolved_docs.spec {
+                    Some((sd, _, s)) => (
+                        Some((sd, resolved_docs.spec_origin)),
+                        resolved_docs.spec_source,
+                        Some(s),
+                    ),
+                    None => (None, None, None),
+                },
+            };
+            (
+                resolved_docs
+                    .plan
+                    .as_ref()
+                    .map(|(d, _, _)| (d.clone(), resolved_docs.plan_origin)),
+                resolved_docs.plan_source,
+                resolved_docs.plan.map(|(_, _, p)| p),
+                csi,
+                css,
+                sp,
+            )
+        };
     let mut proof_files = BTreeMap::new();
+    let mut task_proof_files: BTreeMap<(TaskId, String), String> = BTreeMap::new();
     if let Some(s) = &spec {
-        for ts in s.tasks.values() {
+        for (tid, ts) in &s.tasks {
             for f in &ts.files {
                 proof_files.insert(f.path.clone(), f.content.clone());
+                task_proof_files.insert((tid.clone(), f.path.clone()), f.content.clone());
             }
         }
     }
@@ -1816,16 +2231,438 @@ pub(crate) fn collect_carried_notes(
         BTreeMap<NoteKey, yunta_domain::id::Digest>,
     > = BTreeMap::new();
     let mut answered: BTreeSet<NoteKey> = BTreeSet::new();
-    let mut routed_decisions: Vec<yunta_domain::id::DecisionId> = Vec::new();
+    let mut routed_decisions: Vec<(yunta_domain::id::DecisionId, NoteRouteOrigin)> = Vec::new();
     let mut dec_menus: BTreeMap<
         yunta_domain::id::DecisionId,
         Vec<yunta_domain::event::DecisionOption>,
     > = BTreeMap::new();
+    let mut dec_nodes: BTreeMap<yunta_domain::id::DecisionId, NodePath> = BTreeMap::new();
 
-    for ev in events {
+    // Determine the active-invocation start sequence for this node and for every ancestor call
+    // so parent review notes routed `to: <call>` or continuing over forwarded plan/spec lineage
+    // carry cleanly into the child session without crossing distinct plans or specs.
+    let invocation_start_seq = events.first().map_or(0, |e| e.seq.get());
+    struct AncestorWindow {
+        call_path: NodePath,
+        parent_start_seq: u64,
+        entered_seq: u64,
+        input_plan_ids: BTreeSet<super::DocIdentity>,
+        input_spec_ids: BTreeSet<super::DocIdentity>,
+        /// Maps child input name -> parent `PlanSource` parsed from the enclosing `CallNode.inputs`.
+        input_sources: BTreeMap<String, PlanSource>,
+    }
+    let mut ancestor_windows: Vec<AncestorWindow> = Vec::new();
+    let mut cur_anc = node.parent();
+    while let Some(anc) = cur_anc {
+        let entered_idx = full_events.iter().enumerate().rev().find_map(|(i, ev)| {
+            matches!(&ev.body, EventBody::CallEntered { node: cn, .. } if cn == &anc).then_some(i)
+        });
+        if let Some(eidx) = entered_idx {
+            let Some(entered_ev) = full_events.get(eidx) else {
+                cur_anc = anc.parent();
+                continue;
+            };
+            let entered_seq = entered_ev.seq.get();
+            let (input_plan_ids, input_spec_ids) = match &entered_ev.body {
+                EventBody::CallEntered {
+                    input_documents, ..
+                } => (
+                    input_documents
+                        .values()
+                        .filter(|d| d.doc_kind == DocumentKind::Tasks)
+                        .map(|d| (d.digest.clone(), d.origin_seq))
+                        .collect(),
+                    input_documents
+                        .values()
+                        .filter(|d| d.doc_kind == DocumentKind::Spec)
+                        .map(|d| (d.digest.clone(), d.origin_seq))
+                        .collect(),
+                ),
+                _ => (BTreeSet::new(), BTreeSet::new()),
+            };
+            let mut input_sources = BTreeMap::new();
+            if let Some(yunta_domain::workflow::NodeKind::Call(call_node)) = engine
+                .workflow_for_node_path(
+                    run_id,
+                    full_events.get(..=eidx).unwrap_or(full_events),
+                    &anc,
+                )
+                .and_then(|wf| wf.nodes.get(&anc.leaf()).cloned())
+                .map(|n| n.kind)
+            {
+                let anc_parent = anc.parent();
+                for (in_name, raw_val) in &call_node.inputs {
+                    if let Some(inner) = raw_val
+                        .trim()
+                        .strip_prefix("${")
+                        .and_then(|s| s.strip_suffix('}'))
+                    {
+                        if let Some(ps) = PlanSource::from_plan_ref(anc_parent.as_ref(), inner) {
+                            input_sources.insert(in_name.as_str().to_string(), ps);
+                        }
+                    }
+                }
+            }
+            let parent_start_seq = match anc.parent() {
+                Some(gp) => full_events
+                    .get(..eidx)
+                    .unwrap_or(&[])
+                    .iter()
+                    .rev()
+                    .find_map(|ev| {
+                        matches!(&ev.body, EventBody::CallEntered { node: cn, .. } if cn == &gp)
+                            .then_some(ev.seq.get())
+                    })
+                    .unwrap_or(0),
+                None => 0,
+            };
+            ancestor_windows.push(AncestorWindow {
+                call_path: anc.clone(),
+                parent_start_seq,
+                entered_seq,
+                input_plan_ids,
+                input_spec_ids,
+                input_sources,
+            });
+        }
+        cur_anc = anc.parent();
+    }
+
+    let mut plans_by_producer: BTreeMap<
+        (NodePath, yunta_domain::id::OutputName),
+        (u64, super::DocIdentity),
+    > = BTreeMap::new();
+    let mut specs_by_producer: BTreeMap<
+        (NodePath, yunta_domain::id::OutputName),
+        (u64, super::DocIdentity),
+    > = BTreeMap::new();
+    let mut call_input_plans_by_node: BTreeMap<NodePath, BTreeMap<String, super::DocIdentity>> =
+        BTreeMap::new();
+    let mut call_input_specs_by_node: BTreeMap<NodePath, BTreeMap<String, super::DocIdentity>> =
+        BTreeMap::new();
+    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, DocSlotBinding> = BTreeMap::new();
+    let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, DocSlotBinding> = BTreeMap::new();
+    let mut dec_plan_binding: BTreeMap<yunta_domain::id::DecisionId, Option<DocSlotBinding>> =
+        BTreeMap::new();
+    let mut dec_spec_binding: BTreeMap<yunta_domain::id::DecisionId, Option<DocSlotBinding>> =
+        BTreeMap::new();
+    let mut dec_shown_plans: BTreeMap<yunta_domain::id::DecisionId, Vec<Option<DocSlotBinding>>> =
+        BTreeMap::new();
+    let mut dec_shown_specs: BTreeMap<yunta_domain::id::DecisionId, Vec<Option<DocSlotBinding>>> =
+        BTreeMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut dec_shown_outputs: BTreeMap<
+        yunta_domain::id::DecisionId,
+        Vec<Option<(NodePath, yunta_domain::id::OutputName)>>,
+    > = BTreeMap::new();
+    let mut dec_opened_seqs: BTreeMap<yunta_domain::id::DecisionId, u64> = BTreeMap::new();
+
+    for (ev_idx, ev) in full_events.iter().enumerate() {
+        let ev_seq = ev.seq.get();
         match &ev.body {
-            EventBody::DecisionOpened { decision, menu, .. } => {
+            EventBody::CallEntered {
+                node: call_node,
+                input_documents,
+                ..
+            } => {
+                plans_by_producer
+                    .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
+                specs_by_producer
+                    .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
+                call_input_plans_by_node
+                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
+                call_input_specs_by_node
+                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
+                let input_plans: BTreeMap<String, super::DocIdentity> = input_documents
+                    .iter()
+                    .filter(|(_, doc)| doc.doc_kind == DocumentKind::Tasks)
+                    .map(|(name, doc)| (name.clone(), (doc.digest.clone(), doc.origin_seq)))
+                    .collect();
+                let input_specs: BTreeMap<String, super::DocIdentity> = input_documents
+                    .iter()
+                    .filter(|(_, doc)| doc.doc_kind == DocumentKind::Spec)
+                    .map(|(name, doc)| (name.clone(), (doc.digest.clone(), doc.origin_seq)))
+                    .collect();
+                if !input_plans.is_empty() {
+                    call_input_plans_by_node.insert(call_node.clone(), input_plans.clone());
+                }
+                if !input_specs.is_empty() {
+                    call_input_specs_by_node.insert(call_node.clone(), input_specs.clone());
+                }
+                latest_plan_by_scope.retain(|scope, (src, (d, orig))| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
+                        && match src {
+                            PlanSource::NodeOutput(p, out) => plans_by_producer
+                                .get(&(p.clone(), out.clone()))
+                                .is_some_and(|(_, pid)| super::doc_identity_matches(d, *orig, pid)),
+                            PlanSource::CallInput(name) => scope
+                                .as_ref()
+                                .and_then(|cp| call_input_plans_by_node.get(cp))
+                                .and_then(|m| m.get(name))
+                                .is_some_and(|pid| super::doc_identity_matches(d, *orig, pid)),
+                        }
+                });
+                latest_spec_by_scope.retain(|scope, (src, (d, orig))| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
+                        && match src {
+                            PlanSource::NodeOutput(p, out) => specs_by_producer
+                                .get(&(p.clone(), out.clone()))
+                                .is_some_and(|(_, sid)| super::doc_identity_matches(d, *orig, sid)),
+                            PlanSource::CallInput(name) => scope
+                                .as_ref()
+                                .and_then(|cp| call_input_specs_by_node.get(cp))
+                                .and_then(|m| m.get(name))
+                                .is_some_and(|sid| super::doc_identity_matches(d, *orig, sid)),
+                        }
+                });
+                if let Some((in_name, id)) = input_plans.iter().next() {
+                    latest_plan_by_scope.insert(
+                        Some(call_node.clone()),
+                        (PlanSource::CallInput(in_name.clone()), id.clone()),
+                    );
+                }
+                if let Some((in_name, id)) = input_specs.iter().next() {
+                    latest_spec_by_scope.insert(
+                        Some(call_node.clone()),
+                        (PlanSource::CallInput(in_name.clone()), id.clone()),
+                    );
+                }
+            }
+            EventBody::DocumentAccepted {
+                node: doc_node,
+                output,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                origin_seq,
+                ..
+            } => {
+                let doc_id = (digest.clone(), Some(origin_seq.unwrap_or(ev_seq)));
+                plans_by_producer
+                    .insert((doc_node.clone(), output.clone()), (ev_seq, doc_id.clone()));
+                latest_plan_by_scope.insert(
+                    doc_node.parent(),
+                    (
+                        PlanSource::NodeOutput(doc_node.clone(), output.clone()),
+                        doc_id,
+                    ),
+                );
+            }
+            EventBody::DocumentAccepted {
+                node: doc_node,
+                output,
+                doc_kind: DocumentKind::Spec,
+                digest,
+                origin_seq,
+                ..
+            } => {
+                let doc_id = (digest.clone(), Some(origin_seq.unwrap_or(ev_seq)));
+                specs_by_producer
+                    .insert((doc_node.clone(), output.clone()), (ev_seq, doc_id.clone()));
+                latest_spec_by_scope.insert(
+                    doc_node.parent(),
+                    (
+                        PlanSource::NodeOutput(doc_node.clone(), output.clone()),
+                        doc_id,
+                    ),
+                );
+            }
+            EventBody::DecisionOpened {
+                decision,
+                node: dec_node,
+                menu,
+                ..
+            } => {
                 dec_menus.insert(decision.clone(), menu.clone());
+                dec_nodes.insert(decision.clone(), dec_node.clone());
+                dec_opened_seqs.insert(decision.clone(), ev_seq);
+                // Match projection's exact `shows` resolution (producer + DocIdentity) for BOTH
+                // plan and spec so byte-identical sibling plans and specs remain strictly isolated.
+                let dec_parent = dec_node.parent();
+                let mut explicit_plan: Option<(u64, PlanSource, super::DocIdentity)> = None;
+                let mut explicit_spec: Option<(u64, PlanSource, super::DocIdentity)> = None;
+                let mut shown_input_names: Vec<String> = Vec::new();
+                let mut shown_plans_vec: Vec<Option<DocSlotBinding>> = Vec::new();
+                let mut shown_specs_vec: Vec<Option<DocSlotBinding>> = Vec::new();
+                let mut shown_outputs_vec: Vec<Option<(NodePath, yunta_domain::id::OutputName)>> =
+                    Vec::new();
+                if let Some(node_def) = engine
+                    .workflow_for_node_path(
+                        run_id,
+                        full_events.get(..=ev_idx).unwrap_or(full_events),
+                        dec_node,
+                    )
+                    .and_then(|wf| wf.nodes.get(&dec_node.leaf()).cloned())
+                {
+                    match node_def.kind {
+                        yunta_domain::workflow::NodeKind::Gate(g) => {
+                            for r in &g.shows {
+                                match &r.kind {
+                                    yunta_domain::workflow::ReadKind::NodeOutput {
+                                        node: src_nid,
+                                        output: src_out,
+                                        ..
+                                    } => {
+                                        let full_src = match &dec_parent {
+                                            Some(cp) => cp.join(src_nid),
+                                            None => NodePath::from_node(src_nid),
+                                        };
+                                        let key = (full_src.clone(), src_out.clone());
+                                        let mut slot_plan = None;
+                                        let mut slot_spec = None;
+                                        if let Some((s, id)) = plans_by_producer.get(&key) {
+                                            let src = PlanSource::NodeOutput(
+                                                full_src.clone(),
+                                                src_out.clone(),
+                                            );
+                                            slot_plan = Some((src.clone(), id.clone()));
+                                            if explicit_plan
+                                                .as_ref()
+                                                .is_none_or(|(prev_s, _, _)| *s >= *prev_s)
+                                            {
+                                                explicit_plan = Some((*s, src, id.clone()));
+                                            }
+                                        }
+                                        if let Some((s, id)) = specs_by_producer.get(&key) {
+                                            let src = PlanSource::NodeOutput(
+                                                full_src.clone(),
+                                                src_out.clone(),
+                                            );
+                                            slot_spec = Some((src.clone(), id.clone()));
+                                            if explicit_spec
+                                                .as_ref()
+                                                .is_none_or(|(prev_s, _, _)| *s >= *prev_s)
+                                            {
+                                                explicit_spec = Some((*s, src, id.clone()));
+                                            }
+                                        }
+                                        shown_plans_vec.push(slot_plan);
+                                        shown_specs_vec.push(slot_spec);
+                                        shown_outputs_vec.push(Some((full_src, src_out.clone())));
+                                    }
+                                    yunta_domain::workflow::ReadKind::Input { name, .. } => {
+                                        let name_s = name.as_str().to_string();
+                                        let slot_plan = dec_parent.as_ref().and_then(|cp| {
+                                            call_input_plans_by_node.get(cp)?.get(&name_s).map(
+                                                |id| {
+                                                    (
+                                                        PlanSource::CallInput(name_s.clone()),
+                                                        id.clone(),
+                                                    )
+                                                },
+                                            )
+                                        });
+                                        let slot_spec = dec_parent.as_ref().and_then(|cp| {
+                                            call_input_specs_by_node.get(cp)?.get(&name_s).map(
+                                                |id| {
+                                                    (
+                                                        PlanSource::CallInput(name_s.clone()),
+                                                        id.clone(),
+                                                    )
+                                                },
+                                            )
+                                        });
+                                        shown_plans_vec.push(slot_plan);
+                                        shown_specs_vec.push(slot_spec);
+                                        shown_outputs_vec.push(None);
+                                        shown_input_names.push(name_s);
+                                    }
+                                    _ => {
+                                        shown_plans_vec.push(None);
+                                        shown_specs_vec.push(None);
+                                        shown_outputs_vec.push(None);
+                                    }
+                                }
+                            }
+                        }
+                        yunta_domain::workflow::NodeKind::Tasks(t) => {
+                            if let yunta_domain::workflow::TaskPlanSource::Ref(plan_ref) = &t.plan {
+                                if let Some(src) =
+                                    PlanSource::from_plan_ref(dec_parent.as_ref(), plan_ref)
+                                {
+                                    match &src {
+                                        PlanSource::NodeOutput(p, out) => {
+                                            if let Some((s, id)) =
+                                                plans_by_producer.get(&(p.clone(), out.clone()))
+                                            {
+                                                explicit_plan = Some((*s, src, id.clone()));
+                                            }
+                                        }
+                                        PlanSource::CallInput(name) => {
+                                            shown_input_names.push(name.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((_, spec_read)) = &t.spec {
+                                match spec_read {
+                                    yunta_domain::workflow::ReadKind::NodeOutput {
+                                        node: src_nid,
+                                        output: src_out,
+                                        ..
+                                    } => {
+                                        let full_src = match &dec_parent {
+                                            Some(cp) => cp.join(src_nid),
+                                            None => NodePath::from_node(src_nid),
+                                        };
+                                        if let Some((s, id)) = specs_by_producer
+                                            .get(&(full_src.clone(), src_out.clone()))
+                                        {
+                                            let src =
+                                                PlanSource::NodeOutput(full_src, src_out.clone());
+                                            explicit_spec = Some((*s, src, id.clone()));
+                                        }
+                                    }
+                                    yunta_domain::workflow::ReadKind::Input { name, .. } => {
+                                        shown_input_names.push(name.as_str().to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let resolved_dec_plan = explicit_plan
+                    .map(|(_, src, id)| (src, id))
+                    .or_else(|| {
+                        dec_parent.as_ref().and_then(|cp| {
+                            let inputs = call_input_plans_by_node.get(cp)?;
+                            shown_input_names.iter().find_map(|name| {
+                                inputs
+                                    .get(name)
+                                    .map(|id| (PlanSource::CallInput(name.clone()), id.clone()))
+                            })
+                        })
+                    })
+                    .or_else(|| latest_plan_by_scope.get(&dec_parent).cloned());
+                let resolved_dec_spec = explicit_spec
+                    .map(|(_, src, id)| (src, id))
+                    .or_else(|| {
+                        dec_parent.as_ref().and_then(|cp| {
+                            let inputs = call_input_specs_by_node.get(cp)?;
+                            shown_input_names.iter().find_map(|name| {
+                                inputs
+                                    .get(name)
+                                    .map(|id| (PlanSource::CallInput(name.clone()), id.clone()))
+                            })
+                        })
+                    })
+                    .or_else(|| latest_spec_by_scope.get(&dec_parent).cloned());
+                dec_plan_binding.insert(decision.clone(), resolved_dec_plan);
+                dec_spec_binding.insert(decision.clone(), resolved_dec_spec);
+                if !shown_plans_vec.is_empty() {
+                    dec_shown_plans.insert(decision.clone(), shown_plans_vec);
+                }
+                if !shown_specs_vec.is_empty() {
+                    dec_shown_specs.insert(decision.clone(), shown_specs_vec);
+                }
+                if !shown_outputs_vec.is_empty() {
+                    dec_shown_outputs.insert(decision.clone(), shown_outputs_vec);
+                }
             }
             EventBody::DecisionNoted {
                 decision,
@@ -1853,8 +2690,184 @@ pub(crate) fn collect_carried_notes(
                     .get(decision)
                     .and_then(|m| m.iter().find(|o| &o.id == option))
                     .and_then(|o| o.to.as_ref());
-                if to_node == Some(node) || (to_node.is_none() && task_id.is_some()) {
-                    routed_decisions.push(decision.clone());
+                let dec_parent = dec_nodes.get(decision).and_then(NodePath::parent);
+                let dec_plan = dec_plan_binding.get(decision).and_then(|opt| opt.as_ref());
+                let dec_spec = dec_spec_binding.get(decision).and_then(|opt| opt.as_ref());
+                let shown_plans = dec_shown_plans.get(decision);
+                let shown_specs = dec_shown_specs.get(decision);
+                let plan_matches_same_scope = |binding: &DocSlotBinding| -> bool {
+                    match current_plan_id.as_ref() {
+                        Some((cpd, cpo)) => {
+                            super::doc_identity_matches(cpd, *cpo, &binding.1)
+                                && current_plan_source
+                                    .as_ref()
+                                    .is_none_or(|csrc| csrc == &binding.0)
+                        }
+                        None => true,
+                    }
+                };
+                let spec_matches_same_scope = |binding: &DocSlotBinding| -> bool {
+                    match current_spec_id.as_ref() {
+                        Some((csd, cso)) => {
+                            super::doc_identity_matches(csd, *cso, &binding.1)
+                                && current_spec_source
+                                    .as_ref()
+                                    .is_none_or(|csrc| csrc == &binding.0)
+                        }
+                        None => false,
+                    }
+                };
+                let same_scope_plan_ok = match dec_plan {
+                    Some(b) if plan_matches_same_scope(b) => true,
+                    _ if shown_plans.is_some_and(|slots| {
+                        slots.iter().flatten().any(plan_matches_same_scope)
+                    }) =>
+                    {
+                        true
+                    }
+                    None => true,
+                    Some(_) => false,
+                };
+                let same_scope_spec_ok = match dec_spec {
+                    Some(b) if spec_matches_same_scope(b) => true,
+                    _ if shown_specs.is_some_and(|slots| {
+                        slots.iter().flatten().any(spec_matches_same_scope)
+                    }) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                // Collect every spec writer node recorded on this decision so explicit revision
+                // routes (`to: X`) can route `ProofFile` notes directly to their spec writer,
+                // matching `notes::route_note_for_option`.
+                let spec_writers: Vec<&NodePath> = dec_spec
+                    .into_iter()
+                    .chain(shown_specs.into_iter().flat_map(|s| s.iter().flatten()))
+                    .filter_map(|(src, _)| match src {
+                        PlanSource::NodeOutput(p, _) => Some(p),
+                        PlanSource::CallInput(_) => None,
+                    })
+                    .collect();
+                if ev_seq >= invocation_start_seq && dec_parent == node.parent() {
+                    if let Some(target) = to_node {
+                        if target == node || spec_writers.contains(&node) {
+                            routed_decisions.push((
+                                decision.clone(),
+                                NoteRouteOrigin::SameScopeExplicit {
+                                    to_node: target.clone(),
+                                },
+                            ));
+                        }
+                    } else if task_id.is_some() && (same_scope_plan_ok || same_scope_spec_ok) {
+                        routed_decisions
+                            .push((decision.clone(), NoteRouteOrigin::SameScopeContinuing));
+                    }
+                } else if let Some(target) = to_node {
+                    if let Some(win) = ancestor_windows.iter().find(|w| {
+                        ev_seq >= w.parent_start_seq
+                            && ev_seq < w.entered_seq
+                            && dec_parent == w.call_path.parent()
+                            && (target == &w.call_path || spec_writers.contains(&&w.call_path))
+                    }) {
+                        routed_decisions.push((
+                            decision.clone(),
+                            NoteRouteOrigin::AncestorExplicit {
+                                call_path: win.call_path.clone(),
+                                to_node: target.clone(),
+                            },
+                        ));
+                    }
+                } else if task_id.is_some() {
+                    // Continuing-option approval notes on a parent plan or spec carry into a child
+                    // task session when that exact accepted plan or spec lineage was forwarded
+                    // along every call boundary from the decision's scope down to here.
+                    let plan_candidates: Vec<&DocSlotBinding> = dec_plan
+                        .into_iter()
+                        .chain(shown_plans.into_iter().flat_map(|s| s.iter().flatten()))
+                        .collect();
+                    let spec_candidates: Vec<&DocSlotBinding> = dec_spec
+                        .into_iter()
+                        .chain(shown_specs.into_iter().flat_map(|s| s.iter().flatten()))
+                        .collect();
+                    let plan_anc_idx = current_plan_id.as_ref().and_then(|(cpd, cpo)| {
+                        ancestor_windows.iter().enumerate().find_map(|(idx, w)| {
+                            let anc_slice = ancestor_windows.get(..=idx)?;
+                            if !(ev_seq >= w.parent_start_seq
+                                && ev_seq < w.entered_seq
+                                && dec_parent == w.call_path.parent()
+                                && anc_slice.iter().all(|aw| {
+                                    aw.input_plan_ids
+                                        .iter()
+                                        .any(|id| super::doc_identity_matches(cpd, *cpo, id))
+                                }))
+                            {
+                                return None;
+                            }
+                            let any_match = plan_candidates.iter().any(|(dsrc, dpid)| {
+                                if !super::doc_identity_matches(cpd, *cpo, dpid) {
+                                    return false;
+                                }
+                                if let Some(mut traced) = current_plan_source.clone() {
+                                    for aw in anc_slice {
+                                        let PlanSource::CallInput(in_name) = traced else {
+                                            return false;
+                                        };
+                                        let Some(next) = aw.input_sources.get(&in_name) else {
+                                            return false;
+                                        };
+                                        traced = next.clone();
+                                    }
+                                    &traced == dsrc
+                                } else {
+                                    true
+                                }
+                            });
+                            any_match.then_some(idx)
+                        })
+                    });
+                    let spec_anc_idx = current_spec_id.as_ref().and_then(|(csd, cso)| {
+                        ancestor_windows.iter().enumerate().find_map(|(idx, w)| {
+                            let anc_slice = ancestor_windows.get(..=idx)?;
+                            if !(ev_seq >= w.parent_start_seq
+                                && ev_seq < w.entered_seq
+                                && dec_parent == w.call_path.parent()
+                                && anc_slice.iter().all(|aw| {
+                                    aw.input_spec_ids
+                                        .iter()
+                                        .any(|id| super::doc_identity_matches(csd, *cso, id))
+                                }))
+                            {
+                                return None;
+                            }
+                            let any_match = spec_candidates.iter().any(|(dsrc, dsid)| {
+                                if !super::doc_identity_matches(csd, *cso, dsid) {
+                                    return false;
+                                }
+                                if let Some(mut traced) = current_spec_source.clone() {
+                                    for aw in anc_slice {
+                                        let PlanSource::CallInput(in_name) = traced else {
+                                            return false;
+                                        };
+                                        let Some(next) = aw.input_sources.get(&in_name) else {
+                                            return false;
+                                        };
+                                        traced = next.clone();
+                                    }
+                                    &traced == dsrc
+                                } else {
+                                    true
+                                }
+                            });
+                            any_match.then_some(idx)
+                        })
+                    });
+                    if let Some(anc_idx) = plan_anc_idx.or(spec_anc_idx) {
+                        routed_decisions.push((
+                            decision.clone(),
+                            NoteRouteOrigin::AncestorContinuing { anc_idx },
+                        ));
+                    }
                 }
             }
             EventBody::NoteAnswered { note, .. } => {
@@ -1864,18 +2877,348 @@ pub(crate) fn collect_carried_notes(
         }
     }
 
+    let node_outputs = checked.declared_outputs_for(&node.leaf());
+    let node_produces_tasks = node_outputs.values().any(|t| {
+        matches!(
+            t,
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks)
+        )
+    });
+    let node_produces_spec = node_outputs.values().any(|t| {
+        matches!(
+            t,
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Spec)
+        )
+    });
+    let wf_has_tasks_producer = checked.workflow.nodes.keys().any(|nid| {
+        active_nodes.contains(nid)
+            && checked.declared_outputs_for(nid).values().any(|t| {
+                matches!(
+                    t,
+                    yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks)
+                )
+            })
+    });
+    let wf_has_spec_producer = checked.workflow.nodes.keys().any(|nid| {
+        active_nodes.contains(nid)
+            && checked.declared_outputs_for(nid).values().any(|t| {
+                matches!(
+                    t,
+                    yunta_domain::workflow::OutputType::Document(DocumentKind::Spec)
+                )
+            })
+    });
+
+    let wf_has_non_ref_session = checked.workflow.nodes.iter().any(|(nid, n)| {
+        active_nodes.contains(nid)
+            && match &n.kind {
+                yunta_domain::workflow::NodeKind::Agent(_) => true,
+                yunta_domain::workflow::NodeKind::Tasks(t) => {
+                    matches!(t.plan, yunta_domain::workflow::TaskPlanSource::SelfPlan)
+                }
+                _ => false,
+            }
+    });
+
     let mut out = Vec::new();
     let mut idx = 0usize;
-    for dec_id in routed_decisions {
-        let diff_files = decision_diff_files(&dec_id, events, engine.blobs().as_ref());
+    for (dec_id, route_origin) in routed_decisions {
+        let via_ancestor_call = matches!(route_origin, NoteRouteOrigin::AncestorExplicit { .. });
+        let diff_files = decision_diff_files(&dec_id, full_events, engine.blobs().as_ref());
+        let decision_plan_binding = dec_plan_binding.get(&dec_id).and_then(|opt| opt.as_ref());
+        let decision_spec_binding = dec_spec_binding.get(&dec_id).and_then(|opt| opt.as_ref());
+        let decision_shown_plans = dec_shown_plans.get(&dec_id);
+        let decision_shown_specs = dec_shown_specs.get(&dec_id);
+        let decision_shown_outputs = dec_shown_outputs.get(&dec_id);
+        let dec_opened_seq = dec_opened_seqs.get(&dec_id).copied().unwrap_or(u64::MAX);
         if let Some(notes) = notes_by_dec.get(&dec_id) {
             for (key, digest) in notes {
                 if answered.contains(key) {
                     continue;
                 }
+                let qualified_idx = match &key.part {
+                    yunta_domain::document::Part::QualifiedShown { index, .. } => Some(*index),
+                    _ => None,
+                };
+                let shown_slot_idx = match &key.part {
+                    yunta_domain::document::Part::QualifiedShown { index, .. }
+                    | yunta_domain::document::Part::Shown { index } => Some(*index),
+                    _ => None,
+                };
+                let mut unwrapped = &key.part;
+                while let yunta_domain::document::Part::QualifiedShown { inner, .. } = unwrapped {
+                    unwrapped = inner;
+                }
+                let is_spec_proof_part =
+                    matches!(unwrapped, yunta_domain::document::Part::ProofFile { .. });
+                let is_plan_part = crate::notes::is_plan_part(&key.part);
+                // Resolve per-note plan/spec bindings so `shown:N#...` notes on multi-document
+                // gates bind strictly to slot N's producer and DocIdentity.
+                let note_plan_binding = if let Some(qidx) = qualified_idx {
+                    decision_shown_plans
+                        .and_then(|slots| {
+                            usize::try_from(qidx)
+                                .ok()
+                                .and_then(|n| n.checked_sub(1))
+                                .and_then(|i| slots.get(i))
+                        })
+                        .and_then(Option::as_ref)
+                } else {
+                    decision_plan_binding
+                };
+                let note_spec_binding = if let Some(qidx) = qualified_idx {
+                    decision_shown_specs
+                        .and_then(|slots| {
+                            usize::try_from(qidx)
+                                .ok()
+                                .and_then(|n| n.checked_sub(1))
+                                .and_then(|i| slots.get(i))
+                        })
+                        .and_then(Option::as_ref)
+                } else {
+                    decision_spec_binding
+                };
+                // Enforce per-note explicit revision routing via the shared `notes` destination
+                // resolver (`explicit_revision_target`), matching `projection.rs`. When routing
+                // into a `call` exporting multiple plans/specs from distinct child writers,
+                // trace the exported output recursively through recorded `outputs` to the exact
+                // child producer so sibling writers never receive each other's notes.
+                let note_spec_writer = note_spec_binding.and_then(|(src, _)| match src {
+                    PlanSource::NodeOutput(writer_path, _) => Some(writer_path),
+                    PlanSource::CallInput(_) => None,
+                });
+                match &route_origin {
+                    NoteRouteOrigin::SameScopeExplicit { to_node } => {
+                        let effective_dest = crate::notes::explicit_revision_target(
+                            &key.part,
+                            to_node,
+                            note_spec_writer,
+                        );
+                        if effective_dest != node {
+                            continue;
+                        }
+                    }
+                    NoteRouteOrigin::AncestorExplicit { call_path, to_node } => {
+                        let effective_dest = crate::notes::explicit_revision_target(
+                            &key.part,
+                            to_node,
+                            note_spec_writer,
+                        );
+                        if effective_dest != call_path {
+                            continue;
+                        }
+                        let exported_trace = if let Some(sidx) = shown_slot_idx {
+                            decision_shown_outputs
+                                .and_then(|slots| {
+                                    usize::try_from(sidx)
+                                        .ok()
+                                        .and_then(|n| n.checked_sub(1))
+                                        .and_then(|i| slots.get(i))
+                                })
+                                .and_then(Option::as_ref)
+                                .filter(|(src_node, _)| src_node == call_path)
+                                .map(|(_, src_out)| {
+                                    crate::notes::trace_exported_output_producer(
+                                        engine.blobs().as_ref(),
+                                        full_events,
+                                        dec_opened_seq,
+                                        call_path,
+                                        src_out,
+                                    )
+                                })
+                        } else if is_spec_proof_part {
+                            match note_spec_binding {
+                                Some((PlanSource::NodeOutput(src_node, src_out), _))
+                                    if src_node == call_path =>
+                                {
+                                    Some(crate::notes::trace_exported_output_producer(
+                                        engine.blobs().as_ref(),
+                                        full_events,
+                                        dec_opened_seq,
+                                        call_path,
+                                        src_out,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        } else if is_plan_part {
+                            match note_plan_binding {
+                                Some((PlanSource::NodeOutput(src_node, src_out), _))
+                                    if src_node == call_path =>
+                                {
+                                    Some(crate::notes::trace_exported_output_producer(
+                                        engine.blobs().as_ref(),
+                                        full_events,
+                                        dec_opened_seq,
+                                        call_path,
+                                        src_out,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match exported_trace {
+                            Some(crate::notes::ExportProducerTrace::InsideLeaf(exact_producer)) => {
+                                // `InsideLeaf` is always a concrete leaf session node; require
+                                // exact path equality so replacing that leaf with a nested `Call`
+                                // before revision never leaks notes to unrelated child sessions.
+                                if node != &exact_producer {
+                                    continue;
+                                }
+                            }
+                            // A document export originating outside `call_path` (for example a
+                            // re-exported `inputs.<name>` from an ancestor) or whose leaf writer
+                            // cannot be resolved must NOT be broadcast to unrelated child writers
+                            // inside `call_path`.
+                            Some(crate::notes::ExportProducerTrace::ExternalOrUnresolved) => {
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
+                    NoteRouteOrigin::SameScopeContinuing
+                    | NoteRouteOrigin::AncestorContinuing { .. } => {}
+                }
+                // Enforce exact per-note plan lineage on continuing routes so multi-plan gates
+                // never deliver `shown:1#task:edit` to `shown:2`'s producer (or vice versa).
+                if is_plan_part || (qualified_idx.is_some() && !is_spec_proof_part) {
+                    match route_origin {
+                        NoteRouteOrigin::SameScopeContinuing => {
+                            let plan_matches = match (current_plan_id.as_ref(), note_plan_binding) {
+                                (Some((cpd, cpo)), Some((dsrc, dpid))) => {
+                                    super::doc_identity_matches(cpd, *cpo, dpid)
+                                        && current_plan_source
+                                            .as_ref()
+                                            .is_none_or(|csrc| csrc == dsrc)
+                                }
+                                (Some(_), None) if qualified_idx.is_some() => false,
+                                _ => true,
+                            };
+                            if !plan_matches {
+                                continue;
+                            }
+                        }
+                        NoteRouteOrigin::AncestorContinuing { anc_idx } => {
+                            let plan_lineage_ok =
+                                current_plan_id.as_ref().is_some_and(|(cpd, cpo)| {
+                                    let Some((dsrc, dpid)) = note_plan_binding else {
+                                        return false;
+                                    };
+                                    if !super::doc_identity_matches(cpd, *cpo, dpid) {
+                                        return false;
+                                    }
+                                    let Some(anc_slice) = ancestor_windows.get(..=anc_idx) else {
+                                        return false;
+                                    };
+                                    if !anc_slice.iter().all(|aw| {
+                                        aw.input_plan_ids
+                                            .iter()
+                                            .any(|id| super::doc_identity_matches(cpd, *cpo, id))
+                                    }) {
+                                        return false;
+                                    }
+                                    if let Some(mut traced) = current_plan_source.clone() {
+                                        for aw in anc_slice {
+                                            let PlanSource::CallInput(in_name) = traced else {
+                                                return false;
+                                            };
+                                            let Some(next) = aw.input_sources.get(&in_name) else {
+                                                return false;
+                                            };
+                                            traced = next.clone();
+                                        }
+                                        &traced == dsrc
+                                    } else {
+                                        true
+                                    }
+                                });
+                            if !plan_lineage_ok {
+                                continue;
+                            }
+                        }
+                        NoteRouteOrigin::SameScopeExplicit { .. }
+                        | NoteRouteOrigin::AncestorExplicit { .. } => {}
+                    }
+                }
+                // Only `Part::ProofFile` belongs to a `SpecDocument`; `Part::Proof` addresses
+                // criteria in the plan itself and is already bound by exact plan lineage above.
+                if is_spec_proof_part {
+                    match route_origin {
+                        NoteRouteOrigin::SameScopeContinuing => {
+                            let spec_matches = match (current_spec_id.as_ref(), note_spec_binding) {
+                                (Some((csd, cso)), Some((dsrc, dsid))) => {
+                                    super::doc_identity_matches(csd, *cso, dsid)
+                                        && current_spec_source
+                                            .as_ref()
+                                            .is_none_or(|csrc| csrc == dsrc)
+                                }
+                                (None, Some(_)) => false,
+                                (Some(_), None) if qualified_idx.is_some() => false,
+                                _ => true,
+                            };
+                            if !spec_matches {
+                                continue;
+                            }
+                        }
+                        NoteRouteOrigin::AncestorContinuing { anc_idx } => {
+                            let spec_lineage_ok =
+                                current_spec_id.as_ref().is_some_and(|(csd, cso)| {
+                                    let Some((dsrc, dsid)) = note_spec_binding else {
+                                        return false;
+                                    };
+                                    if !super::doc_identity_matches(csd, *cso, dsid) {
+                                        return false;
+                                    }
+                                    let Some(anc_slice) = ancestor_windows.get(..=anc_idx) else {
+                                        return false;
+                                    };
+                                    if !anc_slice.iter().all(|aw| {
+                                        aw.input_spec_ids
+                                            .iter()
+                                            .any(|id| super::doc_identity_matches(csd, *cso, id))
+                                    }) {
+                                        return false;
+                                    }
+                                    if let Some(mut traced) = current_spec_source.clone() {
+                                        for aw in anc_slice {
+                                            let PlanSource::CallInput(in_name) = traced else {
+                                                return false;
+                                            };
+                                            let Some(next) = aw.input_sources.get(&in_name) else {
+                                                return false;
+                                            };
+                                            traced = next.clone();
+                                        }
+                                        &traced == dsrc
+                                    } else {
+                                        true
+                                    }
+                                });
+                            if !spec_lineage_ok {
+                                continue;
+                            }
+                        }
+                        NoteRouteOrigin::SameScopeExplicit { .. }
+                        | NoteRouteOrigin::AncestorExplicit { .. } => {}
+                    }
+                }
                 if let Some(tid) = task_id {
                     let part_task = crate::notes::task_of_part(&key.part, plan.as_ref());
-                    if part_task.as_ref() != Some(tid) {
+                    // In task-only sub-workflows (no agent or `plan: self` session), deliver
+                    // call-wide ancestor-routed notes (without a specific task ID) to the active
+                    // task session so parent review notes never disappear.
+                    let call_wide_fallback =
+                        via_ancestor_call && part_task.is_none() && !wf_has_non_ref_session;
+                    if !call_wide_fallback && part_task.as_ref() != Some(tid) {
+                        continue;
+                    }
+                } else if via_ancestor_call {
+                    if is_spec_proof_part && wf_has_spec_producer && !node_produces_spec {
+                        continue;
+                    }
+                    if is_plan_part && wf_has_tasks_producer && !node_produces_tasks {
                         continue;
                     }
                 }
@@ -1885,22 +3228,64 @@ pub(crate) fn collect_carried_notes(
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
                     .unwrap_or_default();
-                let excerpt = extract_passage(
+                // Always load decision-time plan/spec bindings for BOTH qualified and unqualified
+                // notes so re-entering a call for revision quotes the exact reviewed passage
+                // rather than an absent or replaced current-invocation document.
+                let decision_plan_override: Option<TasksDocument> =
+                    note_plan_binding.and_then(|(_, (d, _))| {
+                        engine
+                            .blobs()
+                            .get(d)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice(&b).ok())
+                    });
+                #[allow(clippy::type_complexity)]
+                let decision_proof_override: Option<(
+                    BTreeMap<String, String>,
+                    BTreeMap<(TaskId, String), String>,
+                )> = note_spec_binding.and_then(|(_, (d, _))| {
+                    engine
+                        .blobs()
+                        .get(d)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok())
+                        .map(|s| {
+                            let mut flat = BTreeMap::new();
+                            let mut owned = BTreeMap::new();
+                            for (tid, ts) in s.tasks {
+                                for f in ts.files {
+                                    flat.insert(f.path.clone(), f.content.clone());
+                                    owned.insert((tid.clone(), f.path), f.content);
+                                }
+                            }
+                            (flat, owned)
+                        })
+                });
+                let (effective_proofs, effective_task_proofs) = match &decision_proof_override {
+                    Some((flat, owned)) => (flat, owned),
+                    None => (&proof_files, &task_proof_files),
+                };
+                let excerpt = match crate::notes::extract_passage_with_task_proofs(
                     &key.part,
                     key.passage,
-                    plan.as_ref(),
-                    &proof_files,
+                    decision_plan_override.as_ref().or(plan.as_ref()),
+                    effective_proofs,
+                    Some(effective_task_proofs),
                     &diff_files,
-                )
-                .ok()
-                .filter(|lines| !lines.is_empty())
-                .map(|lines| {
-                    lines
-                        .into_iter()
-                        .map(|(n, l)| format!("{n:>4} | {l}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
+                ) {
+                    Ok(lines) if !lines.is_empty() => Some(
+                        lines
+                            .into_iter()
+                            .map(|(n, l)| format!("{n:>4} | {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    Ok(_) => None,
+                    Err(err) if key.passage.is_some() => {
+                        Some(format!("[passage unavailable: {}]", err.fix))
+                    }
+                    Err(_) => None,
+                };
                 idx += 1;
                 out.push(CarriedNoteInfo {
                     index: idx,
@@ -2076,6 +3461,7 @@ nodes:
                 base_commit: "base".into(),
                 repair: None,
                 isolated: false,
+                binding_seq: None,
             },
             EventBody::SessionOpened {
                 session: session.clone(),
@@ -2286,6 +3672,7 @@ nodes:
                 EventBody::TaskStarted {
                     repair: None,
                     isolated: false,
+                    binding_seq: None,
                     node: node.clone(),
                     task: t1.clone(),
                     attempt: 1,
@@ -2319,6 +3706,7 @@ nodes:
                 EventBody::TaskStarted {
                     repair: None,
                     isolated: false,
+                    binding_seq: None,
                     node: node.clone(),
                     task: t2.clone(),
                     attempt: 2,
@@ -2468,6 +3856,7 @@ nodes:
                     doc_kind: DocumentKind::Recommendation,
                     digest: rec_digest.clone(),
                     session: Some(SessionId::example()),
+                    origin_seq: None,
                 },
             ),
             mk(
@@ -2479,6 +3868,7 @@ nodes:
                     doc_kind: DocumentKind::Findings,
                     digest: findings_digest.clone(),
                     session: Some(SessionId::example()),
+                    origin_seq: None,
                 },
             ),
             mk(
@@ -2500,6 +3890,7 @@ nodes:
                     doc_kind: DocumentKind::Text,
                     digest: text_digest,
                     session: Some(SessionId::example()),
+                    origin_seq: None,
                 },
             ),
         ];
@@ -2757,7 +4148,13 @@ nodes:
 
         // Absolute prompt path must fail (return None, never read outside secret).
         assert!(
-            load_prompt_file(&engine, &run_id, &outside_secret.display().to_string()).is_none(),
+            load_prompt_file(
+                &engine,
+                &run_id,
+                None,
+                &outside_secret.display().to_string()
+            )
+            .is_none(),
             "absolute prompt file path must be rejected"
         );
 
@@ -2835,7 +4232,7 @@ nodes:
 
         // Symlinked prompt file must fail.
         assert!(
-            load_prompt_file(&engine, &run_id, ".yunta/prompts/evil.md").is_none(),
+            load_prompt_file(&engine, &run_id, None, ".yunta/prompts/evil.md").is_none(),
             "symlinked prompt file must be rejected"
         );
 

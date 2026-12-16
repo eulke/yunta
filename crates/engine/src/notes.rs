@@ -19,6 +19,19 @@ pub fn part_lines(
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
+    part_lines_with_task_proofs(part, plan, proof_files, None, diff_files)
+}
+
+/// Resolves the numbered lines or items of `part`, enforcing exact `(TaskId, path)` ownership for
+/// `Part::ProofFile` whenever `task_proof_files` is provided so cross-task path collisions and
+/// mismatched `(task, path)` pairs are never conflated.
+pub(crate) fn part_lines_with_task_proofs(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<Vec<(usize, String)>, ProtocolError> {
     match part {
         Part::Change { task, path } => {
             let p = plan.ok_or_else(|| {
@@ -73,10 +86,15 @@ pub fn part_lines(
                 .map(|(i, c)| (i + 1, serde_json::to_string(c).unwrap_or_default()))
                 .collect())
         }
-        Part::ProofFile { path, .. } => {
-            let content = proof_files
-                .get(path)
-                .ok_or_else(|| ProtocolError::not_found("proof_file", path))?;
+        Part::ProofFile { task, path } => {
+            let content = match task_proof_files {
+                Some(owned) => owned.get(&(task.clone(), path.clone())).ok_or_else(|| {
+                    ProtocolError::not_found("proof_file", &format!("{task}:{path}"))
+                })?,
+                None => proof_files
+                    .get(path)
+                    .ok_or_else(|| ProtocolError::not_found("proof_file", path))?,
+            };
             Ok(split_lines(content)
                 .into_iter()
                 .enumerate()
@@ -107,7 +125,9 @@ pub fn part_lines(
             .get(path)
             .cloned()
             .ok_or_else(|| ProtocolError::not_found("changed_file", path)),
-        Part::QualifiedShown { inner, .. } => part_lines(inner, plan, proof_files, diff_files),
+        Part::QualifiedShown { inner, .. } => {
+            part_lines_with_task_proofs(inner, plan, proof_files, task_proof_files, diff_files)
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -130,6 +150,27 @@ pub fn validate_part_exists_in_decision(
     part: &Part,
     plan: Option<&TasksDocument>,
     proof_files: &BTreeMap<String, String>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+    finding_ids: Option<&[&str]>,
+    shown_count: Option<usize>,
+) -> Result<(), ProtocolError> {
+    validate_part_exists_with_task_proofs(
+        part,
+        plan,
+        proof_files,
+        None,
+        diff_files,
+        finding_ids,
+        shown_count,
+    )
+}
+
+/// Validates `part` existence while enforcing exact `(TaskId, path)` proof-file ownership.
+pub(crate) fn validate_part_exists_with_task_proofs(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
     finding_ids: Option<&[&str]>,
     shown_count: Option<usize>,
@@ -177,7 +218,10 @@ pub fn validate_part_exists_in_decision(
         | Part::Shape { .. }
         | Part::Proof { .. }
         | Part::ProofFile { .. }
-        | Part::ChangedFile { .. } => part_lines(part, plan, proof_files, diff_files).map(|_| ()),
+        | Part::ChangedFile { .. } => {
+            part_lines_with_task_proofs(part, plan, proof_files, task_proof_files, diff_files)
+                .map(|_| ())
+        }
         Part::QualifiedShown { index, inner } => {
             if let Some(count) = shown_count {
                 let idx = usize::try_from(*index).unwrap_or(usize::MAX);
@@ -185,16 +229,45 @@ pub fn validate_part_exists_in_decision(
                     return Err(ProtocolError::not_found("shown", &index.to_string()));
                 }
             }
-            validate_part_exists_in_decision(
+            if is_plan_part(inner) && plan.is_none() {
+                return Err(ProtocolError::not_found("plan", "plan"));
+            }
+            validate_part_exists_with_task_proofs(
                 inner,
                 plan,
                 proof_files,
+                task_proof_files,
                 diff_files,
                 finding_ids,
                 shown_count,
             )
         }
     }
+}
+
+/// Returns `true` when `part` (after unwrapping any `QualifiedShown`) targets a `TasksDocument`
+/// plan or any of its sections/items (`Plan`, `Task`, `Change`, `Shape`, `Proof`, `Choices`,
+/// `Choice`, `OutOfScope`, `Risks`).
+pub(crate) fn is_plan_part(part: &Part) -> bool {
+    matches!(
+        unwrap_qualified_shown(part),
+        Part::Plan
+            | Part::Task { .. }
+            | Part::Change { .. }
+            | Part::Shape { .. }
+            | Part::Proof { .. }
+            | Part::Choices
+            | Part::Choice { .. }
+            | Part::OutOfScope
+            | Part::Risks
+    )
+}
+
+fn unwrap_qualified_shown(mut part: &Part) -> &Part {
+    while let Part::QualifiedShown { inner, .. } = part {
+        part = inner;
+    }
+    part
 }
 
 /// Extracts the exact lines addressed by `passage` within `part`, refusing unknown
@@ -207,7 +280,28 @@ pub fn extract_passage(
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
-    validate_part_exists(part, plan, proof_files, diff_files)?;
+    extract_passage_with_task_proofs(part, passage, plan, proof_files, None, diff_files)
+}
+
+/// Extracts exact lines addressed by `passage` while enforcing `(TaskId, path)` ownership for
+/// `Part::ProofFile`.
+pub(crate) fn extract_passage_with_task_proofs(
+    part: &Part,
+    passage: Option<Passage>,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<Vec<(usize, String)>, ProtocolError> {
+    validate_part_exists_with_task_proofs(
+        part,
+        plan,
+        proof_files,
+        task_proof_files,
+        diff_files,
+        None,
+        None,
+    )?;
     let Some(pass) = passage else {
         return Ok(Vec::new());
     };
@@ -218,11 +312,11 @@ pub fn extract_passage(
         ));
     }
 
-    let lines = part_lines(part, plan, proof_files, diff_files)?;
+    let lines = part_lines_with_task_proofs(part, plan, proof_files, task_proof_files, diff_files)?;
     let start = usize::try_from(pass.start).unwrap_or(1);
     let end = usize::try_from(pass.end).unwrap_or(start);
 
-    if matches!(part, Part::ChangedFile { .. }) {
+    if matches!(unwrap_qualified_shown(part), Part::ChangedFile { .. }) {
         // Diff hunks carry non-contiguous original line numbers; every line in [start..=end] must exist.
         let mut selected = Vec::new();
         for target_no in start..=end {
@@ -298,6 +392,190 @@ pub fn task_of_part(part: &Part, plan: Option<&TasksDocument>) -> Option<TaskId>
     }
 }
 
+/// Resolves the canonical explicit-revision destination node for a note under a `to: X` option:
+/// `ProofFile` notes route to their owning `spec_writer_node` when present (never an unrelated
+/// sibling), and fall back to `option_to` when no local spec writer owns the slot (for example,
+/// a forwarded `inputs.*` spec or a non-`ProofFile` note).
+pub(crate) fn explicit_revision_target<'a>(
+    part: &Part,
+    option_to: &'a NodePath,
+    spec_writer_node: Option<&'a NodePath>,
+) -> &'a NodePath {
+    if matches!(unwrap_qualified_shown(part), Part::ProofFile { .. }) {
+        if let Some(writer) = spec_writer_node {
+            return writer;
+        }
+    }
+    option_to
+}
+
+/// Result of tracing an exported call document output (`call_path.output_name`) through
+/// decision-time recorded `CallEntered` workflow `outputs` and enclosing `CallNode.inputs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportProducerTrace {
+    /// Resolved to a concrete session-bearing leaf producer (`Agent` or `Tasks`) inside `call_path`.
+    InsideLeaf(NodePath),
+    /// Export originates outside `call_path` (such as a forwarded ancestor `inputs.<name>`),
+    /// resolves to a non-session leaf (`Command` / `Gate` / `PullRequest`), or cannot be traced.
+    ExternalOrUnresolved,
+}
+
+/// Traces an exported call output (`call_path.output_name`) recursively through recorded
+/// `CallEntered` workflow `outputs` (`nodes.<child>.<out>` and forwarded `inputs.<name>`)
+/// and enclosing `CallNode.inputs` bindings using ONLY events up to `cutoff_seq` (the
+/// decision-time prefix) down to the exact session-bearing leaf producer inside `call_path`.
+/// Shared by `projection.rs` (note destination preview + derived note state) and `prompt.rs`
+/// (actual carried-note delivery) so advertised routing and runtime delivery never diverge.
+pub(crate) fn trace_exported_output_producer(
+    blobs: &dyn yunta_store::traits::BlobStore,
+    full_events: &[yunta_domain::event::Event],
+    cutoff_seq: u64,
+    call_path: &NodePath,
+    output_name: &yunta_domain::id::OutputName,
+) -> ExportProducerTrace {
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum TraceTarget {
+        Output(NodePath, yunta_domain::id::OutputName),
+        Input(NodePath, yunta_domain::id::InputName),
+    }
+    enum RefTarget {
+        NodeOut(yunta_domain::id::NodeId, yunta_domain::id::OutputName),
+        Input(yunta_domain::id::InputName),
+    }
+    let parse_plain_ref = |raw: &str| -> Option<RefTarget> {
+        let s = raw.trim().trim_end_matches('?').trim();
+        if let Some(rest) = s.strip_prefix("nodes.") {
+            let (nid_s, out_s) = rest.split_once('.')?;
+            let nid = yunta_domain::id::NodeId::parse(nid_s).ok()?;
+            let out = yunta_domain::id::OutputName::parse(out_s).ok()?;
+            return Some(RefTarget::NodeOut(nid, out));
+        }
+        if let Some(in_s) = s.strip_prefix("inputs.") {
+            let in_name = yunta_domain::id::InputName::parse(in_s).ok()?;
+            return Some(RefTarget::Input(in_name));
+        }
+        None
+    };
+    let parse_output_ref = |raw: &str| -> Option<RefTarget> {
+        let s = raw.trim();
+        let inner = s
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))
+            .unwrap_or(s);
+        parse_plain_ref(inner)
+    };
+    // Call inputs only interpolate `${...}` template expressions; unbraced text such as
+    // `nodes.writer.summary` is a literal string value and must not be treated as a reference.
+    let parse_call_input_ref = |raw: &str| -> Option<RefTarget> {
+        let inner = raw
+            .trim()
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))?;
+        parse_plain_ref(inner)
+    };
+    let load_call_wf = |cp: &NodePath| -> Option<Workflow> {
+        let wf_digest = full_events.iter().rev().find_map(|ev| {
+            if ev.seq.get() > cutoff_seq {
+                return None;
+            }
+            match &ev.body {
+                yunta_domain::event::EventBody::CallEntered {
+                    node,
+                    workflow_digest,
+                    ..
+                } if node == cp => Some(workflow_digest),
+                _ => None,
+            }
+        })?;
+        let bytes = blobs.get(wf_digest).ok()?;
+        let src = String::from_utf8(bytes).ok()?;
+        yunta_domain::workflow::parse_workflow(&src).ok()
+    };
+
+    let mut target = TraceTarget::Output(call_path.clone(), output_name.clone());
+    let mut visited: BTreeSet<TraceTarget> = BTreeSet::new();
+
+    while visited.insert(target.clone()) {
+        match target {
+            TraceTarget::Output(cp, out) => {
+                let Some(wf) = load_call_wf(&cp) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some((_, raw_ref)) = wf.outputs.get(&out) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(parsed) = parse_output_ref(raw_ref) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                match parsed {
+                    RefTarget::NodeOut(nid, child_out) => {
+                        let child_path = cp.join(&nid);
+                        match wf.nodes.get(&nid).map(|n| &n.kind) {
+                            Some(NodeKind::Call(_)) => {
+                                target = TraceTarget::Output(child_path, child_out);
+                            }
+                            Some(NodeKind::Agent(_) | NodeKind::Tasks(_)) => {
+                                return if child_path.strip_prefix(call_path).is_some() {
+                                    ExportProducerTrace::InsideLeaf(child_path)
+                                } else {
+                                    ExportProducerTrace::ExternalOrUnresolved
+                                };
+                            }
+                            _ => return ExportProducerTrace::ExternalOrUnresolved,
+                        }
+                    }
+                    RefTarget::Input(in_name) => {
+                        target = TraceTarget::Input(cp, in_name);
+                    }
+                }
+            }
+            TraceTarget::Input(cp, in_name) => {
+                let Some(parent_cp) = cp.parent() else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                if &parent_cp != call_path && parent_cp.strip_prefix(call_path).is_none() {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                }
+                let Some(parent_wf) = load_call_wf(&parent_cp) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(NodeKind::Call(cnode)) = parent_wf.nodes.get(&cp.leaf()).map(|n| &n.kind)
+                else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(raw_ref) = cnode.inputs.get(&in_name) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(parsed) = parse_call_input_ref(raw_ref) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                match parsed {
+                    RefTarget::NodeOut(sib_nid, sib_out) => {
+                        let sib_path = parent_cp.join(&sib_nid);
+                        match parent_wf.nodes.get(&sib_nid).map(|n| &n.kind) {
+                            Some(NodeKind::Call(_)) => {
+                                target = TraceTarget::Output(sib_path, sib_out);
+                            }
+                            Some(NodeKind::Agent(_) | NodeKind::Tasks(_)) => {
+                                return if sib_path.strip_prefix(call_path).is_some() {
+                                    ExportProducerTrace::InsideLeaf(sib_path)
+                                } else {
+                                    ExportProducerTrace::ExternalOrUnresolved
+                                };
+                            }
+                            _ => return ExportProducerTrace::ExternalOrUnresolved,
+                        }
+                    }
+                    RefTarget::Input(parent_in) => {
+                        target = TraceTarget::Input(parent_cp, parent_in);
+                    }
+                }
+            }
+        }
+    }
+    ExportProducerTrace::ExternalOrUnresolved
+}
+
 /// Computes where one note goes under a decision option (`option_to` = `Some(X)` for `to: X`,
 /// `None` for a continuing option without `to`), matching the four-row routing table.
 pub fn route_note_for_option(
@@ -309,38 +587,14 @@ pub fn route_note_for_option(
     spec_writer_node: Option<&NodePath>,
     unstarted_tasks: &BTreeSet<TaskId>,
 ) -> NoteDestination {
-    let is_proof_file = matches!(part, Part::ProofFile { .. });
+    let is_proof_file = matches!(unwrap_qualified_shown(part), Part::ProofFile { .. });
 
     if let Some(target_path) = option_to {
-        // Row 1: ProofFile routes to the node that re-writes the spec when that node runs again.
-        if is_proof_file {
-            if let Some(spec_node) = spec_writer_node {
-                let is_cmd = yunta_domain::id::NodeId::parse(spec_node.as_str())
-                    .ok()
-                    .and_then(|nid| workflow.nodes.get(&nid))
-                    .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
-                return NoteDestination {
-                    part: part.clone(),
-                    passage,
-                    target_kind: if is_cmd {
-                        "no_session".to_string()
-                    } else {
-                        "node".to_string()
-                    },
-                    target_name: if is_cmd {
-                        None
-                    } else {
-                        Some(spec_node.to_string())
-                    },
-                    builder_cannot_edit_proof: false,
-                };
-            }
-        }
-
-        // Row 2: Anything else routes to X (unless X is a `command` node, which opens no session).
-        let is_cmd = yunta_domain::id::NodeId::parse(target_path.as_str())
-            .ok()
-            .and_then(|nid| workflow.nodes.get(&nid))
+        // Rows 1 & 2: Explicit revision route shared with `collect_carried_notes`.
+        let effective_target = explicit_revision_target(part, target_path, spec_writer_node);
+        let is_cmd = workflow
+            .nodes
+            .get(&effective_target.leaf())
             .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
         return NoteDestination {
             part: part.clone(),
@@ -353,7 +607,7 @@ pub fn route_note_for_option(
             target_name: if is_cmd {
                 None
             } else {
-                Some(target_path.to_string())
+                Some(effective_target.to_string())
             },
             builder_cannot_edit_proof: false,
         };
@@ -572,6 +826,108 @@ mod tests {
         assert_eq!(
             parsed.get("src/café.rs"),
             Some(&vec![(1, "pub fn ok() {}".to_string())])
+        );
+    }
+
+    #[test]
+    fn export_tracer_ignores_unbraced_literal_call_inputs() {
+        use yunta_domain::event::{Actor, Event, EventBody};
+        use yunta_domain::id::{OutputName, RunId, Seq, Timestamp, WorkflowName};
+        use yunta_store::blobs::LocalBlobStore;
+        use yunta_store::traits::BlobStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = LocalBlobStore::open(tmp.path().join("objects")).unwrap();
+
+        let fwd_src = r#"version: 1
+description: Text passthrough call
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  msg:
+    type: text
+outputs:
+  out: inputs.msg
+nodes:
+  noop:
+    kind: command
+    run: ok
+"#;
+        let outer_literal_src = r#"version: 1
+description: Outer call passing an unbraced literal string that resembles a node ref
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  literal-out: nodes.fwd-lit.out
+  ref-out: nodes.fwd-ref.out
+nodes:
+  writer:
+    kind: agent
+    prompt: "write"
+    outputs:
+      summary: text
+  fwd-lit:
+    kind: call
+    after: [writer]
+    workflow: fwd-wf
+    inputs:
+      msg: "nodes.writer.summary"
+  fwd-ref:
+    kind: call
+    after: [writer]
+    workflow: fwd-wf
+    inputs:
+      msg: "${nodes.writer.summary}"
+"#;
+        let fwd_digest = blobs.put(fwd_src.as_bytes(), 65_536).unwrap();
+        let outer_digest = blobs.put(outer_literal_src.as_bytes(), 65_536).unwrap();
+        let run_id = RunId::from_parts(300, 1);
+        let mk_enter = |seq: u64, node: &str, wf: &str, digest: yunta_domain::id::Digest| Event {
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::example(),
+            run: run_id.clone(),
+            actor: Actor::engine(),
+            body: EventBody::CallEntered {
+                node: NodePath::parse(node).unwrap(),
+                visit: 1,
+                workflow: WorkflowName::parse(wf).unwrap(),
+                workflow_digest: digest,
+                call_depth: 1,
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                input_documents: BTreeMap::new(),
+                prompt_files: BTreeMap::new(),
+            },
+        };
+        let events = vec![
+            mk_enter(1, "outer", "outer-wf", outer_digest),
+            mk_enter(2, "outer/fwd-lit", "fwd-wf", fwd_digest.clone()),
+            mk_enter(3, "outer/fwd-ref", "fwd-wf", fwd_digest),
+        ];
+        let outer_path = NodePath::parse("outer").unwrap();
+        assert_eq!(
+            trace_exported_output_producer(
+                &blobs,
+                &events,
+                3,
+                &outer_path,
+                &OutputName::parse("literal-out").unwrap(),
+            ),
+            ExportProducerTrace::ExternalOrUnresolved,
+            "unbraced literal call input must not invent a producer"
+        );
+        assert_eq!(
+            trace_exported_output_producer(
+                &blobs,
+                &events,
+                3,
+                &outer_path,
+                &OutputName::parse("ref-out").unwrap(),
+            ),
+            ExportProducerTrace::InsideLeaf(NodePath::parse("outer/writer").unwrap()),
+            "interpolated call input must trace to exact leaf writer"
         );
     }
 }

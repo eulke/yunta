@@ -265,7 +265,7 @@ pub(crate) fn validate_tasks_static(
     Ok(TasksStaticValidation { touched_judges })
 }
 
-/// Validates that every task scope stays strictly inside `workspace.test_paths`
+/// Validates that every task scope is directionally contained within `workspace.test_paths`
 /// under Adoption Level 0 (`repro_only`).
 pub(crate) fn validate_adoption_level_0_tasks(
     adoption_level: yunta_domain::ingestion::AdoptionLevel,
@@ -293,7 +293,7 @@ pub(crate) fn validate_adoption_level_0_tasks(
         }
         for pat in &task.scope {
             let norm = pat.trim().trim_start_matches("./");
-            if !path_matches_pattern_list(norm, &config.workspace.test_paths) {
+            if !scope_pattern_contained_in(norm, &config.workspace.test_paths) {
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
@@ -305,6 +305,107 @@ pub(crate) fn validate_adoption_level_0_tasks(
         }
     }
     Ok(())
+}
+
+/// Validates that every concrete proof file in a [`SpecDocument`] stays strictly inside
+/// `workspace.test_paths` under Adoption Level 0 (`repro_only`) before proof materialization.
+pub(crate) fn validate_adoption_level_0_spec(
+    adoption_level: yunta_domain::ingestion::AdoptionLevel,
+    spec: &SpecDocument,
+    config: &Config,
+) -> Result<(), ToolRefusal> {
+    if adoption_level != yunta_domain::ingestion::AdoptionLevel::ReproOnly {
+        return Ok(());
+    }
+    if config.workspace.test_paths.is_empty() {
+        return Err(refusal(
+            RuleId::ScopeAllowed,
+            Some("Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`"),
+        ));
+    }
+    for (tid, tspec) in &spec.tasks {
+        for file in &tspec.files {
+            if !is_safe_tree_relative_path(&file.path)
+                || !scope_pattern_contained_in(&file.path, &config.workspace.test_paths)
+            {
+                return Err(refusal(
+                    RuleId::ScopeAllowed,
+                    Some(&format!(
+                        "spec proof file `{}` for task `{tid}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)",
+                        file.path
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Directionally checks whether every path matched by `scope_pat` is contained inside at least
+/// one pattern in `allowed_patterns` (never accepting a broader parent pattern such as `src/**`
+/// when only `src/tests/**` is allowed).
+pub(crate) fn scope_pattern_contained_in(scope_pat: &str, allowed_patterns: &[String]) -> bool {
+    if allowed_patterns.is_empty() {
+        return false;
+    }
+    let clean = scope_pat
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.contains('\\')
+        || clean.split('/').any(|seg| seg == ".." || seg == ".")
+    {
+        return false;
+    }
+    let has_wildcards =
+        |s: &str| s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{');
+    let clean_is_broad = clean == "*" || clean == "**" || clean == "tree";
+    let clean_has_wildcards = has_wildcards(clean);
+    for pat in allowed_patterns {
+        let p = pat.trim().trim_start_matches("./").trim_end_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        if p == "**" || p == "tree" {
+            return true;
+        }
+        if clean_is_broad {
+            continue;
+        }
+        if clean == p {
+            return true;
+        }
+        if let Some(dir) = p.strip_suffix("/**") {
+            if !has_wildcards(dir) && (clean == dir || clean.starts_with(&format!("{dir}/"))) {
+                return true;
+            }
+            // Support recursive glob allow-patterns such as `**/tests/**` when `clean` names a
+            // concrete directory subtree `crates/foo/tests/**` (or concrete file inside it).
+            if let Some(clean_dir) = clean.strip_suffix("/**") {
+                if !has_wildcards(clean_dir) {
+                    if let Ok(g) = GlobBuilder::new(p).literal_separator(true).build() {
+                        if g.compile_matcher()
+                            .is_match(format!("{clean_dir}/__probe__"))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else if !has_wildcards(p) && clean.starts_with(&format!("{p}/")) {
+            return true;
+        }
+        if !clean_has_wildcards {
+            if let Ok(g) = GlobBuilder::new(p).literal_separator(true).build() {
+                if g.compile_matcher().is_match(clean) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Validates a submitted [`SpecDocument`] against an accepted [`TasksDocument`] (`spec-covers-plan`).
@@ -777,5 +878,69 @@ mod tests {
         let hits = detect_added_silencers(diff, &[r"#\[allow\(".to_string()]);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("clippy::all"));
+    }
+
+    #[test]
+    fn adoption_level_0_enforces_directional_scope_containment_and_spec_proof_paths() {
+        let allowed = vec!["src/tests/**".to_string()];
+        // Broader parent scope must NEVER match a narrower test_paths allowlist.
+        assert!(!scope_pattern_contained_in("src/**", &allowed));
+        assert!(!scope_pattern_contained_in("src/main.rs", &allowed));
+        assert!(!scope_pattern_contained_in("**", &allowed));
+        assert!(!scope_pattern_contained_in(
+            "src/tests/../main.rs",
+            &allowed
+        ));
+        assert!(!scope_pattern_contained_in("src\\tests\\a.rs", &allowed));
+        // Exact and narrower patterns inside `src/tests/**` are allowed.
+        assert!(scope_pattern_contained_in("src/tests/**", &allowed));
+        assert!(scope_pattern_contained_in("src/tests/unit/**", &allowed));
+        assert!(scope_pattern_contained_in("src/tests/a.rs", &allowed));
+
+        let recursive_allowed = vec!["**/tests/**".to_string()];
+        assert!(scope_pattern_contained_in(
+            "crates/foo/tests/**",
+            &recursive_allowed
+        ));
+        assert!(!scope_pattern_contained_in(
+            "crates/foo/**",
+            &recursive_allowed
+        ));
+
+        let mut cfg = Config::default();
+        cfg.workspace.test_paths = allowed;
+        let mut bad_plan = TasksDocument::example();
+        bad_plan.tasks[0].scope = vec!["src/**".to_string()];
+        let err = validate_adoption_level_0_tasks(
+            yunta_domain::ingestion::AdoptionLevel::ReproOnly,
+            &bad_plan,
+            &cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err.rule, RuleId::ScopeAllowed);
+
+        let mut bad_spec = SpecDocument {
+            tasks: BTreeMap::new(),
+        };
+        bad_spec.tasks.insert(
+            bad_plan.tasks[0].id.clone(),
+            yunta_domain::document::TaskSpec {
+                files: vec![yunta_domain::document::SpecFile {
+                    path: "src/main.rs".to_string(),
+                    content: "fn main() {}".to_string(),
+                }],
+                tests: vec![yunta_domain::document::SpecTest {
+                    cmd: "true".to_string(),
+                    proves: "proof".to_string(),
+                }],
+            },
+        );
+        let spec_err = validate_adoption_level_0_spec(
+            yunta_domain::ingestion::AdoptionLevel::ReproOnly,
+            &bad_spec,
+            &cfg,
+        )
+        .unwrap_err();
+        assert_eq!(spec_err.rule, RuleId::ScopeAllowed);
     }
 }

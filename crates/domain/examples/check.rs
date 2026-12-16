@@ -87,6 +87,7 @@ fn main() -> ExitCode {
         known_prompt_files,
         prompt_file_contents: BTreeMap::new(),
         call_depth: 0,
+        ..CheckContext::default()
     };
 
     match check_workflow(workflow, &config, &ctx) {

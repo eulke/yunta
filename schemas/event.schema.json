@@ -53,6 +53,42 @@
       "minimum": 0,
       "type": "integer"
     },
+    "CallInputDocument": {
+      "description": "Reference to a previously accepted document passed into a `kind: call` sub-workflow input.",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "doc_kind": {
+          "$ref": "#/$defs/DocumentKind"
+        },
+        "origin_seq": {
+          "description": "Sequence number of the original `DocumentAccepted` event, preserved across forwarding and re-exports.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source_session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Originating session that submitted this accepted document, preserved across forwarding."
+        }
+      },
+      "required": [
+        "doc_kind",
+        "digest"
+      ],
+      "type": "object"
+    },
     "CapKind": {
       "description": "Resource cap discriminant.",
       "enum": [
@@ -1016,6 +1052,89 @@
           "type": "object"
         },
         {
+          "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\npack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.",
+          "properties": {
+            "call_depth": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "given_gates": {
+              "additionalProperties": {
+                "$ref": "#/$defs/OptionId"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "input_documents": {
+              "additionalProperties": {
+                "$ref": "#/$defs/CallInputDocument"
+              },
+              "description": "Verified accepted documents forwarded into the sub-workflow's document-typed inputs.",
+              "type": "object"
+            },
+            "inputs": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "kind": {
+              "const": "call_entered",
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodePath"
+            },
+            "prompt_files": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Digest"
+              },
+              "description": "Content digests of `prompt_file` templates referenced by the called workflow at entry,\nenabling immutable prompt rendering and dependency rehydration across restarts.",
+              "type": "object"
+            },
+            "visit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workflow": {
+              "$ref": "#/$defs/WorkflowName"
+            },
+            "workflow_digest": {
+              "$ref": "#/$defs/Digest"
+            },
+            "workflow_pack": {
+              "description": "Originating pack scope and slug recorded when the called workflow resolved from a pack.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workflow_pack_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the originating pack directory captured at call entry."
+            }
+          },
+          "required": [
+            "kind",
+            "node",
+            "visit",
+            "workflow",
+            "workflow_digest"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "kind": {
               "const": "session_opened",
@@ -1297,6 +1416,15 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
+            "origin_seq": {
+              "description": "Sequence number of the original `DocumentAccepted` event when this event re-exports\na child or forwarded document; `None` means this event itself is the origin.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "output": {
               "$ref": "#/$defs/OutputName"
             },
@@ -1336,6 +1464,15 @@
             },
             "base_commit": {
               "type": "string"
+            },
+            "binding_seq": {
+              "description": "Sequence number binding this task's isolated worktree label to its `(plan, spec)` pair.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "isolated": {
               "description": "Set only for a task that edits its own worktree instead of the run branch.",
@@ -1452,6 +1589,10 @@
             "delivery_point": {
               "type": "string"
             },
+            "includes_enclosing_invariants": {
+              "description": "True when all enclosing workflows' invariants were also verified (required before\nexternal publication such as `pull_request` inside a sub-workflow).",
+              "type": "boolean"
+            },
             "kind": {
               "const": "delivery_judged",
               "type": "string"
@@ -1494,6 +1635,46 @@
             "passed": {
               "type": "boolean"
             },
+            "plan_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the accepted `TasksDocument` bound to this task closure."
+            },
+            "plan_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `plan_digest`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "spec_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the accepted `SpecDocument` bound to this task closure, when any."
+            },
+            "spec_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `spec_digest`, when any.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "task": {
               "$ref": "#/$defs/TaskId"
             }
@@ -1529,8 +1710,70 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
+            "plan_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the bound `TasksDocument` when contesting a task/spec criterion."
+            },
+            "plan_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `plan_digest`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "plan_session": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Originating session that produced `plan_digest` (for unambiguous deliverer attribution)."
+            },
             "reason": {
               "type": "string"
+            },
+            "spec_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the bound `SpecDocument` when contesting a spec criterion."
+            },
+            "spec_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `spec_digest`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "spec_session": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Originating session that produced `spec_digest` (for unambiguous deliverer attribution)."
             },
             "task": {
               "anyOf": [
