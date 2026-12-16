@@ -385,9 +385,37 @@ impl ConfinedChild {
         }
     }
 
+    /// Observes command completion without freeing the process group ID.
+    /// A background job can close its pipes and clear its session marker.
+    /// Finish that group before the kernel can reuse the root PID.
+    pub async fn wait_command_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        {
+            use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+            let pid = i32::try_from(self.pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .ok_or_else(|| std::io::Error::other("command has no live process ID"))?;
+            // A cancelled observer never signals or reaps. The owning future
+            // retains both responsibilities, including on a deadline.
+            tokio::task::spawn_blocking(move || {
+                rustix::io::retry_on_intr(|| {
+                    waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                    )
+                })
+                .map(|_| ())
+            })
+            .await??;
+            send_group_signal(self.pid, nix::sys::signal::Signal::SIGKILL);
+        }
+        self.wait_status().await
+    }
+
     /// Waits for the root child process to exit, atomically clearing its live PID once reaped
     /// so neither [`ProcessGroupKiller`] nor [`Drop`] can signal a recycled PID.
-    pub async fn wait_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+    async fn wait_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait().await;
         self.live_pid.store(0, Ordering::SeqCst);
         self.pid = 0;
@@ -579,7 +607,7 @@ mod tests {
         let killer = child.killer();
         let mut output = child.child.stdout.take().unwrap();
         assert_ne!(killer.live_pid.load(Ordering::SeqCst), 0);
-        assert_eq!(child.wait_status().await.unwrap().code(), Some(17));
+        assert_eq!(child.wait_command_status().await.unwrap().code(), Some(17));
         assert_eq!(killer.live_pid.load(Ordering::SeqCst), 0);
         assert_eq!(child.pid, 0);
         let mut captured = String::new();

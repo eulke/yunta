@@ -69,7 +69,7 @@ pub async fn run_confined_command(
     drop(child.child.stdin.take());
     let capture = async {
         let (stdout, stderr) = tokio::try_join!(drain(stdout_pipe), drain(stderr_pipe))?;
-        let status = child.wait_status().await?;
+        let status = child.wait_command_status().await?;
         Ok::<_, std::io::Error>((status, stdout, stderr))
     };
     let (status, stdout, stderr) = match tokio::time::timeout(timeout, capture).await {

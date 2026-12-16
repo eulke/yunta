@@ -460,30 +460,56 @@ mod tests {
         assert!(verdict.report_xml.is_none());
         assert_eq!(verdict.cause.as_deref(), Some(timeout_message(1).as_str()));
         assert_eq!(report.total_command_ms, 1000);
-        // Seatbelt shares the host PID namespace. Check the actual pipe
-        // holder independently of the session marker scan.
         #[cfg(target_os = "macos")]
-        {
-            let holder = std::fs::read_to_string(conf.tree.join("holder.pid"))
+        assert_holder_exited(&conf).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn successful_check_reaps_unmarked_background_group_members() {
+        let mark = "judge-detached-stdio";
+        let (_dir, conf) = test_confinement(mark);
+        let outcome = run_confined_command(
+            &conf,
+            r#"mkfifo pipe || exit 1
+               /usr/bin/env -i /bin/sh -c 'echo ready > ready; exec /bin/cat pipe' </dev/null >/dev/null 2>&1 &
+               echo $! > holder.pid
+               while [ ! -s ready ]; do :; done
+               exit 0"#,
+            mark,
+            Duration::from_secs(5),
+            4096,
+            &SecretRedactor::default(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.passed);
+        assert_holder_exited(&conf).await;
+    }
+
+    // Seatbelt shares the host PID namespace. Check the actual pipe
+    // holder independently of the session marker scan.
+    #[cfg(target_os = "macos")]
+    async fn assert_holder_exited(conf: &Confinement) {
+        let holder = std::fs::read_to_string(conf.tree.join("holder.pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while tokio::process::Command::new("/bin/kill")
+                .args(["-0", &holder.to_string()])
+                .output()
+                .await
                 .unwrap()
-                .trim()
-                .parse::<u32>()
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while tokio::process::Command::new("/bin/kill")
-                    .args(["-0", &holder.to_string()])
-                    .output()
-                    .await
-                    .unwrap()
-                    .status
-                    .success()
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the descendant must exit even when it ignores TERM");
-        }
+                .status
+                .success()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the descendant must exit with the command group");
     }
 
     #[cfg(unix)]
