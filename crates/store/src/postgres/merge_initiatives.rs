@@ -440,6 +440,52 @@ impl PostgresStore {
         })
     }
 
+    /// Looks up the latest merge queue item for `(project_id, run_id)` (optionally filtered by
+    /// `pr_number`), propagating deserialization errors instead of silently omitting malformed rows.
+    pub fn find_merge_queue_item_for_run_strict(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        pr_number: Option<u64>,
+    ) -> Result<Option<MergeQueueItem>, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let rid = run_id.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let rows = if let Some(pr_num) = pr_number {
+                let pr_i = i64::try_from(pr_num).unwrap_or(i64::MAX);
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT body_json FROM merge_queue_items
+                         WHERE project_id = $1 AND pr_number = $2
+                         ORDER BY updated_at_ms DESC, item_id DESC",
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                client.query(&stmt, &[&pid, &pr_i]).await.map_err(pg_err)?
+            } else {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT body_json FROM merge_queue_items
+                         WHERE project_id = $1
+                         ORDER BY updated_at_ms DESC, item_id DESC",
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                client.query(&stmt, &[&pid]).await.map_err(pg_err)?
+            };
+            for r in rows {
+                let raw: String = r.get(0);
+                let item: MergeQueueItem = serde_json::from_str(&raw)?;
+                if item.run_id == rid && pr_number.is_none_or(|num| item.pr_number == num) {
+                    return Ok(Some(item));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Appends one audit event row into `merge_queue_events`.
     pub fn append_merge_queue_event(
         &self,

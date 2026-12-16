@@ -137,12 +137,15 @@ impl BlobStore for LocalBlobStore {
 
     fn get(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         let target = self.path_for(digest);
-        if !target.is_file() {
-            return Err(StoreError::ObjectNotFound {
-                digest: digest.clone(),
-            });
-        }
-        let bytes = fs::read(&target)?;
+        let bytes = match fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::ObjectNotFound {
+                    digest: digest.clone(),
+                });
+            }
+            Err(err) => return Err(StoreError::Io(err)),
+        };
         let actual = Digest::of_bytes(&bytes);
         if &actual != digest {
             return Err(StoreError::DigestMismatch {
@@ -163,9 +166,6 @@ impl BlobStore for LocalBlobStore {
             .lock()
             .map_err(|_| StoreError::Io(std::io::Error::other("blob store write lock poisoned")))?;
         let target = self.path_for(digest);
-        if !target.is_file() {
-            return Ok(false);
-        }
         match fs::remove_file(&target) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -263,5 +263,25 @@ mod tests {
             "aged blob must be deleted when older than grace window"
         );
         assert!(!store.exists(&digest));
+    }
+
+    #[test]
+    fn local_blob_store_get_propagates_non_not_found_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalBlobStore::open(dir.path().join("objects")).unwrap();
+
+        let missing = Digest::of_bytes(b"definitely-missing");
+        assert!(
+            matches!(store.get(&missing), Err(StoreError::ObjectNotFound { .. })),
+            "absent blob file must map to ObjectNotFound"
+        );
+
+        let unreadable_digest = Digest::of_bytes(b"blocked-by-directory");
+        let target_path = store.path_for(&unreadable_digest);
+        fs::create_dir_all(&target_path).unwrap();
+        assert!(
+            matches!(store.get(&unreadable_digest), Err(StoreError::Io(_))),
+            "non-NotFound filesystem read failure must return StoreError::Io rather than ObjectNotFound"
+        );
     }
 }

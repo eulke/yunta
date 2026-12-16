@@ -2189,6 +2189,66 @@
           "type": "object"
         },
         {
+          "description": "Explicitly binds a Control-Plane worker interruption failure decision to the\ninterrupted `lease_epoch` and optional `checkpoint_digest`.",
+          "properties": {
+            "checkpoint_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            },
+            "kind": {
+              "const": "worker_interruption_recorded",
+              "type": "string"
+            },
+            "lease_epoch": {
+              "$ref": "#/$defs/LeaseEpoch"
+            }
+          },
+          "required": [
+            "kind",
+            "decision",
+            "lease_epoch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Atomically consumes a human-authorized worker retry decision before re-executing\nan interrupted non-repeatable step on `lease_epoch`.",
+          "properties": {
+            "checkpoint_digest": {
+              "$ref": "#/$defs/Digest"
+            },
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            },
+            "kind": {
+              "const": "worker_retry_consumed",
+              "type": "string"
+            },
+            "lease_epoch": {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            "worker_id": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "kind",
+            "worker_id",
+            "lease_epoch",
+            "decision",
+            "checkpoint_digest"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "digest": {
               "$ref": "#/$defs/Digest"

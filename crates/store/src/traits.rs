@@ -32,6 +32,8 @@ pub enum StoreError {
     },
     #[error("cannot append event to finalized run `{run}`")]
     RunFinalized { run: RunId },
+    #[error("worker retry authorization missing or already consumed: {0}")]
+    RetryAuthorizationConsumed(String),
     #[error("sequence mismatch for run `{run}`: expected {expected}, got {got}")]
     SequenceMismatch { run: RunId, expected: u64, got: u64 },
     #[error("object exceeds size limit ({size} bytes > {limit} bytes)")]

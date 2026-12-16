@@ -1177,24 +1177,42 @@ impl Dispatcher {
     /// Reloads persisted `policy_state` from the control store and propagates it to every
     /// cached project engine under one serialized `PolicyManager` sync lock so concurrent
     /// peer notifications can never overwrite a newer local save.
-    pub(crate) async fn reload_policy_from_store_async(&self) {
+    ///
+    /// Returns `true` when reload succeeded and `false` if a store or revision-conflict error
+    /// occurred (logging a warning so callers or periodic reconciliation can retry).
+    pub async fn reload_policy_from_store_async(&self) -> bool {
         let policy = Arc::clone(&self.policy);
         let engine = Arc::clone(&self.engine);
         let project_engines = Arc::clone(&self.project_engines);
         let local_root_engines = Arc::clone(&self.local_root_engines);
-        // best-effort: reload persisted policy and propagate to all engine caches atomically.
-        let _ = tokio::task::spawn_blocking(move || {
-            // best-effort: ignore transient store reload failure until next sync notification.
-            let _ = policy.reload_from_store_and_apply(|active_pol| {
+        match tokio::task::spawn_blocking(move || {
+            policy.reload_from_store_and_apply(|active_pol| {
                 propagate_policy_to_engine_maps(
                     &engine,
                     &project_engines,
                     &local_root_engines,
                     active_pol,
                 );
-            });
+            })
         })
-        .await;
+        .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed reloading persisted organization policy from control store; periodic sync will retry"
+                );
+                false
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    error = %join_err,
+                    "policy reload blocking task aborted; periodic sync will retry"
+                );
+                false
+            }
+        }
     }
 
     /// Invalidates cached adoption-level entries on the default and every cached peer engine.
@@ -4807,11 +4825,20 @@ impl Dispatcher {
             "policy.status" => to_val(self.policy.status(self.gateway.is_enabled())?),
             "policy.save" => {
                 let p: PolicySaveParams = parse_params(params)?;
-                let view = self.policy.save_policy_and_apply(
+                let notify_payload = serde_json::to_string(&ControlSyncNotify {
+                    origin_id: self.instance_id.clone(),
+                    kind: ControlSyncKind::PolicyUpdated,
+                })
+                .ok();
+                let notify_pair = notify_payload
+                    .as_deref()
+                    .map(|pl| (PG_CHANNEL_CONTROL_SYNC, pl));
+                let view = self.policy.save_policy_and_apply_with_notify(
                     p.policy,
                     now_epoch_ms(),
                     p.ttl_ms,
                     self.gateway.is_enabled(),
+                    notify_pair,
                     |active_pol| {
                         propagate_policy_to_engine_maps(
                             &self.engine,
@@ -4821,7 +4848,6 @@ impl Dispatcher {
                         );
                     },
                 )?;
-                self.notify_control_sync(ControlSyncKind::PolicyUpdated);
                 to_val(view)
             }
             "audit.export" => {
@@ -7516,35 +7542,37 @@ impl Dispatcher {
                     Some(run_state.head_commit.clone())
                 };
                 let recorded_pr_num = pr_opened.as_ref().map(|(num, _)| *num);
-                let Ok(queue_items) = self
+                let Ok(matching_queue_item) = self
                     .engine
                     .store_arc()
-                    .list_merge_queue_items(Some(&stage_rt.project_id))
+                    .find_merge_queue_item_for_run_strict(
+                        &stage_rt.project_id,
+                        run_id_raw,
+                        recorded_pr_num,
+                    )
                 else {
                     continue;
                 };
-                let matching_queue_item = queue_items.into_iter().find(|i| {
-                    i.run_id == *run_id_raw && recorded_pr_num.is_none_or(|num| i.pr_number == num)
-                });
                 let tracked_merge = if let Some(mq_item) = matching_queue_item {
                     // Queue-managed stages complete strictly on terminal `Merged` queue state.
                     (mq_item.state == yunta_domain::merge_queue::MergeQueueItemState::Merged)
                         .then_some(mq_item.merge_sha)
                         .flatten()
                 } else {
-                    self.engine
+                    let Ok(prs) = self
+                        .engine
                         .store_arc()
                         .list_tracked_prs(Some(&stage_rt.project_id))
-                        .ok()
-                        .and_then(|prs| {
-                            prs.into_iter()
-                                .find(|p| {
-                                    p.run_id == *run_id_raw
-                                        && p.merge_sha.is_some()
-                                        && recorded_pr_num.is_none_or(|num| p.pr_number == num)
-                                })
-                                .and_then(|p| p.merge_sha)
+                    else {
+                        continue;
+                    };
+                    prs.into_iter()
+                        .find(|p| {
+                            p.run_id == *run_id_raw
+                                && p.merge_sha.is_some()
+                                && recorded_pr_num.is_none_or(|num| p.pr_number == num)
                         })
+                        .and_then(|p| p.merge_sha)
                 };
 
                 let ready_to_complete = match stage_spec.wait_for {

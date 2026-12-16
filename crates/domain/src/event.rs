@@ -902,6 +902,22 @@ pub enum EventBody {
         lease_epoch: LeaseEpoch,
         cause: String,
     },
+    /// Explicitly binds a Control-Plane worker interruption failure decision to the
+    /// interrupted `lease_epoch` and optional `checkpoint_digest`.
+    WorkerInterruptionRecorded {
+        decision: DecisionId,
+        lease_epoch: LeaseEpoch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_digest: Option<Digest>,
+    },
+    /// Atomically consumes a human-authorized worker retry decision before re-executing
+    /// an interrupted non-repeatable step on `lease_epoch`.
+    WorkerRetryConsumed {
+        worker_id: WorkerId,
+        lease_epoch: LeaseEpoch,
+        decision: DecisionId,
+        checkpoint_digest: Digest,
+    },
     CheckpointSaved {
         digest: Digest,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1024,6 +1040,8 @@ impl EventBody {
             Self::WorkerLeased { .. } => "worker_leased",
             Self::WorkerReleased { .. } => "worker_released",
             Self::WorkerLost { .. } => "worker_lost",
+            Self::WorkerInterruptionRecorded { .. } => "worker_interruption_recorded",
+            Self::WorkerRetryConsumed { .. } => "worker_retry_consumed",
             Self::CheckpointSaved { .. } => "checkpoint_saved",
             Self::EnvironmentProvisioned { .. } => "environment_provisioned",
             Self::EnvironmentReleased { .. } => "environment_released",

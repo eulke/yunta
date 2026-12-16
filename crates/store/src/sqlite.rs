@@ -833,6 +833,73 @@ impl SqliteStore {
         if status_s == "finished" || status_s == "closed" {
             return Err(StoreError::RunFinalized { run: run.clone() });
         }
+        let has_retry_consume = bodies
+            .iter()
+            .any(|b| matches!(b, EventBody::WorkerRetryConsumed { .. }));
+        if has_retry_consume {
+            if status_s != "running" && status_s != "waiting" {
+                return Err(StoreError::RetryAuthorizationConsumed(format!(
+                    "cannot consume worker retry authorization for `{status_s}` run `{run}`"
+                )));
+            }
+            let mut existing_events = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT seq, at_ms, actor_json, body_json
+                     FROM events WHERE run_id = ?1 ORDER BY seq ASC",
+                )?;
+                let rows = stmt.query_map([run.as_str()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (seq_i, at_ms, actor_json, body_json) = row?;
+                    out.push(Event {
+                        run: run.clone(),
+                        seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+                        at: Timestamp::from_millis(at_ms),
+                        actor: serde_json::from_str(&actor_json)?,
+                        body: deserialize_event_body(&body_json)?,
+                    });
+                }
+                out
+            };
+            let mut sim_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+            for body in bodies {
+                if let EventBody::WorkerRetryConsumed {
+                    worker_id: ev_wid,
+                    lease_epoch: ev_ep,
+                    decision,
+                    checkpoint_digest,
+                } = body
+                {
+                    if ev_wid.as_str() != worker_id || ev_ep.0 != expected_epoch {
+                        return Err(StoreError::RetryAuthorizationConsumed(format!(
+                            "retry consumption worker/epoch mismatch for run `{run}`"
+                        )));
+                    }
+                    yunta_domain::cluster::validate_worker_retry_consumption(
+                        &existing_events,
+                        expected_epoch,
+                        decision,
+                        checkpoint_digest,
+                    )
+                    .map_err(StoreError::RetryAuthorizationConsumed)?;
+                }
+                existing_events.push(Event {
+                    run: run.clone(),
+                    seq: Seq::new(sim_seq)?,
+                    at,
+                    actor: actor.clone(),
+                    body: body.clone(),
+                });
+                sim_seq = sim_seq.saturating_add(1);
+            }
+        }
         let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(bodies.len());
@@ -1880,6 +1947,42 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Looks up the latest merge queue item for `(project_id, run_id)` (optionally filtered by
+    /// `pr_number`), propagating deserialization errors instead of silently omitting malformed rows.
+    pub fn find_merge_queue_item_for_run_strict(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        pr_number: Option<u64>,
+    ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, StoreError> {
+        let conn = self.lock()?;
+        let raws: Vec<String> = if let Some(pr_num) = pr_number {
+            let pr_i = i64::try_from(pr_num).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare_cached(
+                "SELECT body_json FROM merge_queue_items
+                 WHERE project_id = ?1 AND pr_number = ?2
+                 ORDER BY updated_at_ms DESC, item_id DESC",
+            )?;
+            let rows = stmt.query_map(params![project_id, pr_i], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT body_json FROM merge_queue_items
+                 WHERE project_id = ?1
+                 ORDER BY updated_at_ms DESC, item_id DESC",
+            )?;
+            let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for raw in raws {
+            let item: yunta_domain::merge_queue::MergeQueueItem = serde_json::from_str(&raw)?;
+            if item.run_id == run_id && pr_number.is_none_or(|num| item.pr_number == num) {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
     /// Appends one audit event row into `merge_queue_events`.
     pub fn append_merge_queue_event(
         &self,
@@ -2432,7 +2535,7 @@ impl SqliteStore {
         let Some(status) = run_status else {
             return Ok(crate::traits::ExplicitClaimOutcome::RunNotFound);
         };
-        if status == "finished" || status == "closed" {
+        if status != "running" && status != "waiting" {
             return Ok(crate::traits::ExplicitClaimOutcome::RunTerminal(status));
         }
         let existing: Option<ExistingLeaseRow> = tx
@@ -2658,7 +2761,7 @@ impl SqliteStore {
                  JOIN runs r ON r.run_id = wq.run_id
                  LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
                  WHERE wq.pool = ?1
-                   AND r.status NOT IN ('finished', 'closed')
+                   AND r.status IN ('running', 'waiting')
                    AND COALESCE(wl.active, 0) = 0
                    AND NOT EXISTS (
                        SELECT 1 FROM decisions d
@@ -2742,8 +2845,12 @@ impl SqliteStore {
             return Ok(None);
         };
 
-        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+        let deleted = tx
+            .prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
             .execute([chosen.run_id.as_str()])?;
+        if deleted == 0 {
+            return Ok(None);
+        }
         let q_bundle_digest = match chosen.q_bundle.as_deref() {
             Some(s) => Some(Digest::parse(s)?),
             None => None,
@@ -2871,7 +2978,7 @@ impl SqliteStore {
             .prepare_cached(
                 "UPDATE worker_leases SET active = 0
                  WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1
-                   AND MAX(last_heartbeat_ms, leased_at_ms) <= ?3",
+                   AND MAX(last_heartbeat_ms, leased_at_ms) < ?3",
             )?
             .execute(params![
                 run.as_str(),
@@ -2887,7 +2994,7 @@ impl SqliteStore {
             .optional()?;
         let mut status_changed = false;
         if let Some((status_s, last_seq_i)) = existing {
-            if status_s != "finished" && status_s != "closed" {
+            if status_s == "running" || status_s == "waiting" {
                 let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
                 for (actor, body) in events {
                     if event_may_change_run_status(&body) {
@@ -2932,6 +3039,122 @@ impl SqliteStore {
                         wq_row.work_spec_json.as_deref(),
                     ])?;
                 }
+            } else {
+                tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+                    .execute([run.as_str()])?;
+            }
+        }
+        let counts = if status_changed {
+            Some(count_live_and_waiting_on_conn(&tx)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some((running, waiting)) = counts {
+            self.run_counts.store(running, waiting);
+        }
+        Ok(true)
+    }
+
+    /// Atomically releases an active worker lease, appends `always_events` (for non-final runs),
+    /// and when the run is still `running` or `waiting`, appends `active_only_events` and
+    /// optionally re-enqueues `requeue_row` inside a single immediate SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        at: Timestamp,
+        always_events: Vec<(Actor, EventBody)>,
+        active_only_events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let released = tx
+            .prepare_cached(
+                "UPDATE worker_leases SET active = 0
+                 WHERE run_id = ?1 AND worker_id = ?2 AND lease_epoch = ?3 AND active = 1",
+            )?
+            .execute(params![
+                run.as_str(),
+                worker_id,
+                i64::try_from(lease_epoch).unwrap_or(i64::MAX),
+            ])?;
+        if released == 0 {
+            return Ok(false);
+        }
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let mut status_changed = false;
+        if let Some((status_s, last_seq_i)) = existing {
+            let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+            if status_s != "finished" && status_s != "closed" {
+                for (actor, body) in always_events {
+                    if event_may_change_run_status(&body) {
+                        status_changed = true;
+                    }
+                    let ev = Event {
+                        run: run.clone(),
+                        seq: Seq::new(next_seq)?,
+                        at,
+                        actor,
+                        body,
+                    };
+                    append_event_unchecked_in_tx(&tx, &ev)?;
+                    next_seq = next_seq.saturating_add(1);
+                }
+            }
+            if status_s == "running" || status_s == "waiting" {
+                for (actor, body) in active_only_events {
+                    if event_may_change_run_status(&body) {
+                        status_changed = true;
+                    }
+                    let ev = Event {
+                        run: run.clone(),
+                        seq: Seq::new(next_seq)?,
+                        at,
+                        actor,
+                        body,
+                    };
+                    append_event_unchecked_in_tx(&tx, &ev)?;
+                    next_seq = next_seq.saturating_add(1);
+                }
+                if let Some(ref wq_row) = requeue_row {
+                    let prio_s = serde_json::to_string(&wq_row.priority)?;
+                    tx.prepare_cached(
+                        "INSERT INTO worker_queue
+                         (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                          source_bundle_digest, base_sha, work_spec_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                         ON CONFLICT(run_id) DO UPDATE SET
+                           project_id = excluded.project_id,
+                           pool = excluded.pool,
+                           priority = excluded.priority,
+                           enqueued_at_ms = excluded.enqueued_at_ms,
+                           is_merge_repair = excluded.is_merge_repair,
+                           source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
+                           base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
+                           work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+                    )?
+                    .execute(params![
+                        wq_row.run_id.as_str(),
+                        wq_row.project_id.as_str(),
+                        wq_row.pool.as_str(),
+                        prio_s,
+                        wq_row.enqueued_at_ms,
+                        i64::from(wq_row.is_merge_repair),
+                        wq_row.source_bundle_digest.as_ref().map(Digest::as_str),
+                        wq_row.base_sha.as_deref(),
+                        wq_row.work_spec_json.as_deref(),
+                    ])?;
+                }
+            } else {
+                tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+                    .execute([run.as_str()])?;
             }
         }
         let counts = if status_changed {
@@ -4563,6 +4786,8 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::WorkerLeased { .. }
         | EventBody::WorkerReleased { .. }
         | EventBody::WorkerLost { .. }
+        | EventBody::WorkerInterruptionRecorded { .. }
+        | EventBody::WorkerRetryConsumed { .. }
         | EventBody::EnvironmentProvisioned { .. }
         | EventBody::EnvironmentReleased { .. }
         | EventBody::FlakeDiagnosed { .. }

@@ -152,18 +152,36 @@ pub async fn execute_claimed_run_with_steering(
             )
         })?;
         if artifact.interrupted_non_repeatable {
-            let authorized = claim.retry_authorization.as_ref().is_some_and(|auth| {
+            let Some(auth) = claim.retry_authorization.as_ref().filter(|auth| {
                 auth.checkpoint_digest == *cp_digest
                     && auth.lease_epoch == lease_epoch
                     && !auth.decision_id.trim().is_empty()
-            });
-            if !authorized {
+            }) else {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("interrupted_non_repeatable"),
                     "prior checkpoint recorded an interrupted non-repeatable step; refusing silent re-execution without human resolution",
                 ));
-            }
+            };
+            let decision_id = yunta_domain::id::DecisionId::parse(&auth.decision_id)
+                .map_err(|e| ProtocolError::invalid("decision_id", e.to_string()))?;
+            let worker_id = yunta_domain::id::WorkerId::parse(runner.worker_id())
+                .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+            // Atomically consume the one-use human retry authorization on the Control Plane
+            // BEFORE executing any non-repeatable command so repeated execution within the same
+            // lease epoch (for example via a cloned claim) is rejected fail-closed.
+            runner
+                .append_fenced_events(
+                    &run_id,
+                    lease_epoch,
+                    vec![EventBody::WorkerRetryConsumed {
+                        worker_id,
+                        lease_epoch: yunta_domain::id::LeaseEpoch(lease_epoch),
+                        decision: decision_id,
+                        checkpoint_digest: cp_digest.clone(),
+                    }],
+                )
+                .await?;
         }
         let bundle_bytes = runner
             .download_blob_presigned(

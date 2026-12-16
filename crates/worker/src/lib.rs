@@ -112,11 +112,12 @@ impl WorkerRunner {
         &self.config.worker_token
     }
 
-    /// Claims an explicit `run_id` lease and receives the newly incremented `lease_epoch` fencing token.
-    pub async fn claim_run(
+    /// Claims an explicit `run_id` lease and receives the full [`WorkerClaimResult`]
+    /// (including any one-use `retry_authorization`) alongside dispatch elapsed milliseconds.
+    pub async fn claim_run_full(
         &mut self,
         run_id: &RunId,
-    ) -> Result<(WorkerLeaseRecord, u64), ProtocolError> {
+    ) -> Result<(WorkerClaimResult, u64), ProtocolError> {
         let t0 = Instant::now();
         let res: WorkerClaimResult = self
             .client
@@ -130,6 +131,15 @@ impl WorkerRunner {
             )
             .await?;
         let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok((res, elapsed_ms))
+    }
+
+    /// Claims an explicit `run_id` lease and receives the newly incremented `lease_epoch` fencing token.
+    pub async fn claim_run(
+        &mut self,
+        run_id: &RunId,
+    ) -> Result<(WorkerLeaseRecord, u64), ProtocolError> {
+        let (res, elapsed_ms) = self.claim_run_full(run_id).await?;
         Ok((res.lease, elapsed_ms))
     }
 

@@ -409,8 +409,8 @@ impl PolicyManager {
                         false
                     }
                 }
-                (None, Some(_)) => false,
-                _ => true,
+                (Some(_), None) => true,
+                (None, None) | (None, Some(_)) => false,
             };
             if should_install {
                 guard.bundle = loaded.map(|mut b| {
@@ -420,10 +420,14 @@ impl PolicyManager {
                     b
                 });
                 guard.rate_limiter = None;
+                Some(guard.bundle.as_ref().map(|b| b.policy.clone()))
+            } else {
+                None
             }
-            guard.bundle.as_ref().map(|b| b.policy.clone())
         };
-        apply(active_pol);
+        if let Some(active_pol) = active_pol {
+            apply(active_pol);
+        }
         Ok(())
     }
 
@@ -447,6 +451,24 @@ impl PolicyManager {
         now_ms: i64,
         ttl_ms: Option<i64>,
         gateway_enabled: bool,
+        apply: F,
+    ) -> Result<PolicyStatusView, ProtocolError>
+    where
+        F: FnOnce(Option<OrgPolicy>),
+    {
+        self.save_policy_and_apply_with_notify(policy, now_ms, ttl_ms, gateway_enabled, None, apply)
+    }
+
+    /// Signs, durably persists monotonically with an optional transactional PostgreSQL
+    /// `pg_notify(channel, payload)`, installs, and propagates a new policy bundle atomically
+    /// under [`Self::sync_lock`].
+    pub fn save_policy_and_apply_with_notify<F>(
+        &self,
+        policy: OrgPolicy,
+        now_ms: i64,
+        ttl_ms: Option<i64>,
+        gateway_enabled: bool,
+        notify: Option<(&str, &str)>,
         apply: F,
     ) -> Result<PolicyStatusView, ProtocolError>
     where
@@ -496,7 +518,11 @@ impl PolicyManager {
             }
             if let Some(ref db) = guard.store {
                 let persisted = db
-                    .save_policy_bundle_monotonic(&bundle_json, effective_issued_ms)
+                    .save_policy_bundle_monotonic_with_notify(
+                        &bundle_json,
+                        effective_issued_ms,
+                        notify,
+                    )
                     .map_err(store_err)?;
                 if !persisted {
                     drop(guard);

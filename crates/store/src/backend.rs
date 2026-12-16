@@ -310,6 +310,31 @@ impl ControlStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        at: Timestamp,
+        always_events: Vec<(Actor, EventBody)>,
+        active_only_events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            release_worker_lease_atomic(
+                run,
+                worker_id,
+                lease_epoch,
+                at,
+                always_events,
+                active_only_events,
+                requeue_row
+            )
+        )
+    }
+
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
     /// and appends `bodies` in the same database transaction.
     ///
@@ -549,6 +574,18 @@ impl ControlStore {
         project_id: Option<&str>,
     ) -> Result<Vec<MergeQueueItem>, StoreError> {
         dispatch_store!(self, list_merge_queue_items(project_id))
+    }
+
+    pub fn find_merge_queue_item_for_run_strict(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        pr_number: Option<u64>,
+    ) -> Result<Option<MergeQueueItem>, StoreError> {
+        dispatch_store!(
+            self,
+            find_merge_queue_item_for_run_strict(project_id, run_id, pr_number)
+        )
     }
 
     pub fn append_merge_queue_event(
@@ -1268,6 +1305,18 @@ impl ControlStore {
         dispatch_store!(
             self,
             save_policy_bundle_monotonic(bundle_json, updated_at_ms)
+        )
+    }
+
+    pub fn save_policy_bundle_monotonic_with_notify(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+        notify: Option<(&str, &str)>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            save_policy_bundle_monotonic_with_notify(bundle_json, updated_at_ms, notify)
         )
     }
 

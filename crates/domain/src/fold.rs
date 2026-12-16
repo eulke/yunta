@@ -117,6 +117,9 @@ pub struct RunState {
     /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
     #[serde(default)]
     pub merge_repair_item_id: Option<String>,
+    /// Explicit Control-Plane worker interruption bindings keyed by opened decision ID.
+    #[serde(default)]
+    pub worker_interruptions: BTreeMap<DecisionId, crate::cluster::WorkerInterruptionBinding>,
 }
 
 impl Default for RunState {
@@ -161,6 +164,7 @@ impl Default for RunState {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
+            worker_interruptions: BTreeMap::new(),
         }
     }
 }
@@ -615,6 +619,20 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::WorkerLeased { .. } => {}
         EventBody::WorkerReleased { .. } => {}
         EventBody::WorkerLost { .. } => {}
+        EventBody::WorkerInterruptionRecorded {
+            decision,
+            lease_epoch,
+            checkpoint_digest,
+        } => {
+            state.worker_interruptions.insert(
+                decision.clone(),
+                crate::cluster::WorkerInterruptionBinding {
+                    lease_epoch: *lease_epoch,
+                    checkpoint_digest: checkpoint_digest.clone(),
+                },
+            );
+        }
+        EventBody::WorkerRetryConsumed { .. } => {}
         EventBody::CheckpointSaved { .. } => {}
         EventBody::EnvironmentProvisioned {
             env_name,

@@ -406,7 +406,7 @@ impl PostgresStore {
                 return Ok(crate::traits::ExplicitClaimOutcome::RunNotFound);
             };
             let run_status: String = rr.get(0);
-            if run_status == "finished" || run_status == "closed" {
+            if run_status != "running" && run_status != "waiting" {
                 return Ok(crate::traits::ExplicitClaimOutcome::RunTerminal(run_status));
             }
             let existing = tx
@@ -610,13 +610,12 @@ impl PostgresStore {
             let rows = tx
                 .query(
                     "SELECT wq.run_id, wq.project_id, wq.pool, wq.priority, wq.enqueued_at_ms,
-                            wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
-                            wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
+                            wq.is_merge_repair
                      FROM worker_queue wq
                      JOIN runs r ON r.run_id = wq.run_id
                      LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
                      WHERE wq.pool = $1
-                       AND r.status NOT IN ('finished', 'closed')
+                       AND r.status IN ('running', 'waiting')
                        AND COALESCE(wl.active, FALSE) = FALSE
                        AND NOT EXISTS (
                            SELECT 1 FROM decisions d
@@ -629,18 +628,11 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             struct PgCandidateQueueRow {
                 norm_proj: String,
-                raw_proj: String,
                 priority: yunta_domain::cluster::QueuePriority,
                 run_id: String,
                 pool_col: String,
                 enqueued_at_ms: i64,
                 is_merge_repair: bool,
-                q_bundle: Option<String>,
-                q_base: Option<String>,
-                q_spec: Option<String>,
-                e_bundle: Option<String>,
-                e_base: Option<String>,
-                e_spec: Option<String>,
             }
             let mut candidates: Vec<PgCandidateQueueRow> = Vec::new();
             for r in rows {
@@ -655,18 +647,11 @@ impl PostgresStore {
                 let priority: yunta_domain::cluster::QueuePriority = serde_json::from_str(&prio_s)?;
                 candidates.push(PgCandidateQueueRow {
                     norm_proj,
-                    raw_proj,
                     priority,
                     run_id: r.get(0),
                     pool_col: r.get(2),
                     enqueued_at_ms: r.get(4),
                     is_merge_repair: r.get(5),
-                    q_bundle: r.get(6),
-                    q_base: r.get(7),
-                    q_spec: r.get(8),
-                    e_bundle: r.get(9),
-                    e_base: r.get(10),
-                    e_spec: r.get(11),
                 });
             }
             if candidates.is_empty() {
@@ -690,95 +675,153 @@ impl PostgresStore {
                 let cnt: i64 = ar.get(1);
                 active_per_project.insert(proj, u32::try_from(cnt).unwrap_or(u32::MAX));
             }
-            let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
-                .iter()
-                .map(|c| yunta_domain::cluster::PoolQueueEntry {
-                    run_id: c.run_id.clone(),
-                    project_id: c.norm_proj.clone(),
-                    pool: c.pool_col.clone(),
-                    priority: c.priority,
-                    enqueued_at_ms: c.enqueued_at_ms,
-                    is_merge_repair: c.is_merge_repair,
-                })
-                .collect();
-            let Some(best_idx) = yunta_domain::cluster::select_next_wfq_with_limits(
-                &entries,
-                &active_per_project,
-                &limits,
-                fallback_max_concurrent,
-            ) else {
-                return Ok(None);
-            };
-            let Some(chosen) = candidates.into_iter().nth(best_idx) else {
-                return Ok(None);
-            };
-            let chosen_proj = chosen.norm_proj;
-            let rid = chosen.run_id;
-            let q_bundle_digest = match chosen.q_bundle.as_deref() {
-                Some(s) => Some(Digest::parse(s)?),
-                None => None,
-            };
-            let dequeued_row = Some(crate::traits::WorkerQueueRow {
-                run_id: rid.clone(),
-                project_id: chosen.raw_proj,
-                pool: chosen.pool_col,
-                priority: chosen.priority,
-                enqueued_at_ms: chosen.enqueued_at_ms,
-                is_merge_repair: chosen.is_merge_repair,
-                source_bundle_digest: q_bundle_digest,
-                base_sha: chosen.q_base.clone(),
-                work_spec_json: chosen.q_spec.clone(),
-            });
-            let bundle_s = chosen.q_bundle.or(chosen.e_bundle);
-            let base_sha = chosen.q_base.or(chosen.e_base);
-            let work_spec_json = chosen.q_spec.or(chosen.e_spec);
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
-                &[&rid],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.execute("DELETE FROM worker_queue WHERE run_id = $1", &[&rid])
-                .await
-                .map_err(pg_err)?;
-            let source_bundle_digest = match bundle_s.as_deref() {
-                Some(s) => Some(Digest::parse(s)?),
-                None => None,
-            };
-            let row = tx
-                .query_one(
-                    "INSERT INTO worker_leases
-                     (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
-                     VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6, $6)
-                     ON CONFLICT (run_id) DO UPDATE SET
-                       worker_id = EXCLUDED.worker_id,
-                       lease_epoch = worker_leases.lease_epoch + 1,
-                       active = TRUE,
-                       source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
-                       base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
-                       work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
-                       leased_at_ms = EXCLUDED.leased_at_ms,
-                       last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
-                     RETURNING lease_epoch",
-                    &[&rid, &wid, &bundle_s, &base_sha, &work_spec_json, &leased_at_ms],
+            while !candidates.is_empty() {
+                let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
+                    .iter()
+                    .map(|c| yunta_domain::cluster::PoolQueueEntry {
+                        run_id: c.run_id.clone(),
+                        project_id: c.norm_proj.clone(),
+                        pool: c.pool_col.clone(),
+                        priority: c.priority,
+                        enqueued_at_ms: c.enqueued_at_ms,
+                        is_merge_repair: c.is_merge_repair,
+                    })
+                    .collect();
+                let Some(best_idx) = yunta_domain::cluster::select_next_wfq_with_limits(
+                    &entries,
+                    &active_per_project,
+                    &limits,
+                    fallback_max_concurrent,
+                ) else {
+                    return Ok(None);
+                };
+                let chosen = candidates.remove(best_idx);
+                let chosen_proj = chosen.norm_proj;
+                let rid = chosen.run_id;
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                    &[&rid],
                 )
                 .await
                 .map_err(pg_err)?;
-            tx.commit().await.map_err(pg_err)?;
-            let epoch_i: i64 = row.get(0);
-            Ok(Some(crate::traits::ClaimedQueuedRun {
-                run_id: rid.clone(),
-                project_id: chosen_proj,
-                lease: WorkerLeaseRecord {
-                    run_id: rid,
-                    worker_id: wid,
-                    lease_epoch: u64::try_from(epoch_i).unwrap_or(1),
-                },
-                source_bundle_digest,
-                base_sha,
-                work_spec_json,
-                dequeued_row,
-            }))
+                // Revalidate run status, lease inactivity, absence of open failure decisions,
+                // and actual queue row existence under the per-run advisory lock so concurrent
+                // `run.stop` or dequeue cannot cause a stale lease creation.
+                let live_run = tx
+                    .query_opt("SELECT status FROM runs WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                let eligible_status = live_run.is_some_and(|r| {
+                    let s: String = r.get(0);
+                    s == "running" || s == "waiting"
+                });
+                if !eligible_status {
+                    continue;
+                }
+                let live_lease = tx
+                    .query_opt(
+                        "SELECT active, source_bundle_digest, base_sha, work_spec_json
+                         FROM worker_leases WHERE run_id = $1 FOR UPDATE",
+                        &[&rid],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if live_lease.as_ref().is_some_and(|r| r.get::<_, bool>(0)) {
+                    continue;
+                }
+                let open_failure = tx
+                    .query_opt(
+                        "SELECT 1 FROM decisions WHERE run_id = $1 AND kind = 'failure' LIMIT 1",
+                        &[&rid],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if open_failure.is_some() {
+                    continue;
+                }
+                let deleted = tx
+                    .query_opt(
+                        "DELETE FROM worker_queue WHERE run_id = $1
+                         RETURNING project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                                   source_bundle_digest, base_sha, work_spec_json",
+                        &[&rid],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                let Some(del_row) = deleted else {
+                    continue;
+                };
+                let del_raw_proj: String = del_row.get(0);
+                let del_pool: String = del_row.get(1);
+                let del_prio_s: String = del_row.get(2);
+                let del_prio: yunta_domain::cluster::QueuePriority =
+                    serde_json::from_str(&del_prio_s)?;
+                let del_enqueued_ms: i64 = del_row.get(3);
+                let del_is_repair: bool = del_row.get(4);
+                let del_q_bundle: Option<String> = del_row.get(5);
+                let del_q_base: Option<String> = del_row.get(6);
+                let del_q_spec: Option<String> = del_row.get(7);
+                let q_bundle_digest = match del_q_bundle.as_deref() {
+                    Some(s) => Some(Digest::parse(s)?),
+                    None => None,
+                };
+                let dequeued_row = Some(crate::traits::WorkerQueueRow {
+                    run_id: rid.clone(),
+                    project_id: del_raw_proj,
+                    pool: del_pool,
+                    priority: del_prio,
+                    enqueued_at_ms: del_enqueued_ms,
+                    is_merge_repair: del_is_repair,
+                    source_bundle_digest: q_bundle_digest,
+                    base_sha: del_q_base.clone(),
+                    work_spec_json: del_q_spec.clone(),
+                });
+                let e_bundle: Option<String> = live_lease.as_ref().and_then(|r| r.get(1));
+                let e_base: Option<String> = live_lease.as_ref().and_then(|r| r.get(2));
+                let e_spec: Option<String> = live_lease.as_ref().and_then(|r| r.get(3));
+                let bundle_s = del_q_bundle.or(e_bundle);
+                let base_sha = del_q_base.or(e_base);
+                let work_spec_json = del_q_spec.or(e_spec);
+                let source_bundle_digest = match bundle_s.as_deref() {
+                    Some(s) => Some(Digest::parse(s)?),
+                    None => None,
+                };
+                let row = tx
+                    .query_one(
+                        "INSERT INTO worker_leases
+                         (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+                         VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6, $6)
+                         ON CONFLICT (run_id) DO UPDATE SET
+                           worker_id = EXCLUDED.worker_id,
+                           lease_epoch = worker_leases.lease_epoch + 1,
+                           active = TRUE,
+                           source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
+                           base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
+                           work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
+                           leased_at_ms = EXCLUDED.leased_at_ms,
+                           last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
+                         RETURNING lease_epoch",
+                        &[&rid, &wid, &bundle_s, &base_sha, &work_spec_json, &leased_at_ms],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                tx.commit().await.map_err(pg_err)?;
+                let epoch_i: i64 = row.get(0);
+                return Ok(Some(crate::traits::ClaimedQueuedRun {
+                    run_id: rid.clone(),
+                    project_id: chosen_proj,
+                    lease: WorkerLeaseRecord {
+                        run_id: rid,
+                        worker_id: wid,
+                        lease_epoch: u64::try_from(epoch_i).unwrap_or(1),
+                    },
+                    source_bundle_digest,
+                    base_sha,
+                    work_spec_json,
+                    dequeued_row,
+                }));
+            }
+            Ok(None)
         })
     }
 

@@ -809,6 +809,17 @@ export type EventBody = {
   lease_epoch: LeaseEpoch;
   worker_id: WorkerId;
 } | {
+  checkpoint_digest?: Digest | null | undefined;
+  decision: DecisionId;
+  kind: "worker_interruption_recorded";
+  lease_epoch: LeaseEpoch;
+} | {
+  checkpoint_digest: Digest;
+  decision: DecisionId;
+  kind: "worker_retry_consumed";
+  lease_epoch: LeaseEpoch;
+  worker_id: WorkerId;
+} | {
   digest: Digest;
   kind: "checkpoint_saved";
   refs?: Array<Digest> | undefined;

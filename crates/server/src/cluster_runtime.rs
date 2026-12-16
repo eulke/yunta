@@ -602,6 +602,10 @@ impl ClusterRuntimeHandle {
                         () = loop_cancel.cancelled() => break,
                         _ = ticker.tick() => {
                             let now_ms = current_epoch_ms();
+                            // Periodically reconcile persisted organization policy on every pod
+                            // (Active and Standby) so a missed NOTIFY or transient reload failure
+                            // always converges without waiting for another write or reconnect.
+                            loop_disp.reload_policy_from_store_async().await;
                             match loop_elector
                                 .try_acquire_async(
                                     &loop_cfg.leader_id,
@@ -817,7 +821,11 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                 }
                 match note.kind {
                     ControlSyncKind::PolicyUpdated => {
-                        disp.reload_policy_from_store_async().await;
+                        if !disp.reload_policy_from_store_async().await {
+                            // Retry once immediately on transient reload failure; periodic
+                            // election-loop reconciliation guarantees eventual convergence.
+                            disp.reload_policy_from_store_async().await;
+                        }
                     }
                     ControlSyncKind::AdoptionChanged { .. } => {
                         disp.invalidate_all_adoption_caches();

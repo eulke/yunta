@@ -9146,6 +9146,15 @@ nodes:
     scope: tree
     script: "echo repaired >> repaired.txt"
 "#;
+    let worker_named_wf = r#"version: 1
+description: Ordinary workflow with a node literally named worker
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  worker:
+    kind: command
+    script: "exit 1"
+"#;
 
     init_git_repo(
         &project,
@@ -9154,6 +9163,7 @@ nodes:
             ("wf-ok", simple_wf),
             ("wf-gate", gated_wf),
             ("merge-repair", repair_wf),
+            ("wf-worker-node", worker_named_wf),
         ],
     );
     let midbatch_pack = project.join("packs/midbatch");
@@ -9535,16 +9545,61 @@ nodes:
             .expect("capacity-deferred schedule firing must start with its exact reserved run_id");
         assert!(!cap_events.is_empty());
 
-        // 3c. Terminal `'started'` must never regress when a stale `'queued'` update arrives.
+        // 3c. Terminal `'started'` must never regress when stale `'queued'` or `'starting'`
+        //     updates arrive (verified through both `record_schedule_firing_run` and
+        //     `complete_schedule_firing_atomic` against falsifiable store reservations).
         engine
             .store_arc()
-            .record_schedule_firing_run(
+            .record_schedule_firing_run("sched-cap", TEST_SCHEDULE_SLOT_MS, None, "queued")
+            .unwrap();
+        engine
+            .store_arc()
+            .complete_schedule_firing_atomic(
                 "sched-cap",
                 TEST_SCHEDULE_SLOT_MS,
-                Some(&cap_candidate),
-                "queued",
+                None,
+                "starting",
+                None,
             )
             .unwrap();
+        let cap_gen: i64 = 1;
+        assert!(engine
+            .store_arc()
+            .enqueue_schedule_slot(
+                "sched-cap",
+                "default",
+                cap_gen,
+                TEST_SCHEDULE_SLOT_MS,
+                TEST_SCHEDULE_SLOT_MS,
+            )
+            .unwrap());
+        let queued_check = engine
+            .store_arc()
+            .list_queued_schedule_slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.schedule_name == "sched-cap" && s.fire_at_ms == TEST_SCHEDULE_SLOT_MS)
+            .expect("re-enqueued synthetic slot for non-regression test");
+        let deferred_res = engine
+            .store_arc()
+            .reserve_deferred_schedule_firing(
+                queued_check.id,
+                "sched-cap",
+                "default",
+                cap_gen,
+                TEST_SCHEDULE_SLOT_MS,
+                "other-candidate",
+            )
+            .unwrap();
+        assert_eq!(
+            deferred_res,
+            yunta_store::server_state::DeferredScheduleReservation::AlreadyStarted(
+                cap_candidate.clone()
+            ),
+            "terminal started firing must never regress to queued or starting (must return AlreadyStarted)"
+        );
+        // Even with the synthetic queue row present, next-minute admission must NOT be blocked
+        // as an in-flight `'starting'` overlap.
         let next_cap_admit = disp
             .schedules()
             .admit_slot_fenced(
@@ -9558,8 +9613,12 @@ nodes:
             .unwrap();
         assert!(
             matches!(next_cap_admit, AdmittedScheduleSlot::Reserved { .. }),
-            "non-regressing started firing for finished run must not block next slot: {next_cap_admit:?}"
+            "non-regressing started firing for finished run must not block next slot as starting: {next_cap_admit:?}"
         );
+        engine
+            .store_arc()
+            .delete_queued_schedule_slot(queued_check.id)
+            .unwrap();
 
         // Clean up `sched-cap` before orphan checks.
         let _: Value = rpc_ok(
@@ -10029,6 +10088,196 @@ nodes:
             EnqueueMergeQueueOutcome::ParentPrMismatch(pr_rev.number),
             "direct store enqueue must reject conflicting pr_number for an already-bound parent run"
         );
+
+        // 4e. Unbound `Repairing` recovery (`repair_run_id: None`, `repair_count == max_repairs`)
+        //     verifies live forge PR head BEFORE evicting on exhausted `max_repairs`, so an
+        //     external push refreshes `pr_head_sha` and requeues cleanly instead of evicting.
+        let run_unbound = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-ok".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let pr_unbound = forge
+            .open_pull_request(
+                &PullRequestSpec {
+                    head_branch: "feat/mq-stale-check".into(),
+                    base_branch: "main".into(),
+                    title: "Unbound repairing recovery PR".into(),
+                    body: "test".into(),
+                    draft: false,
+                },
+                &sha_1,
+            )
+            .unwrap();
+        let unbound_item = engine
+            .merge_queue_enqueue(&MergeQueueEnqueueParams {
+                project_id: Some("default".into()),
+                run_id: run_unbound.id.clone(),
+                pr_number: pr_unbound.number,
+                branch_name: "feat/mq-stale-check".into(),
+                target_branch: "main".into(),
+                pr_head_sha: sha_1.clone(),
+            })
+            .unwrap();
+        let mut stuck_repairing = engine
+            .store_arc()
+            .get_merge_queue_item(&unbound_item.item_id)
+            .unwrap()
+            .unwrap();
+        stuck_repairing.state = MergeQueueItemState::Repairing;
+        stuck_repairing.repair_run_id = None;
+        stuck_repairing.repair_count = 2; // equals configured max_repairs
+        stuck_repairing.updated_at_ms += 1;
+        engine
+            .store_arc()
+            .upsert_merge_queue_item(&stuck_repairing)
+            .unwrap();
+        // Move live forge PR head externally to `sha_2` before the watcher recovers it.
+        forge
+            .update_pull_request(pr_unbound.number, None, None, Some(&sha_2))
+            .unwrap();
+        // Make sync fail transiently so we can inspect the refreshed Queued state cleanly.
+        forge.set_sync_override(
+            pr_unbound.number,
+            Err(ForgeError::Transport(
+                "temporary pause after refresh".into(),
+            )),
+        );
+        let _ = engine.merge_queue_reconcile_next(Some("default")).await;
+        let recovered_unbound = engine
+            .store_arc()
+            .get_merge_queue_item(&unbound_item.item_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered_unbound.state,
+            MergeQueueItemState::Queued,
+            "unbound Repairing recovery must requeue when external PR head advanced instead of evicting on max_repairs"
+        );
+        assert_eq!(
+            recovered_unbound.pr_head_sha, sha_2,
+            "unbound Repairing recovery must refresh pr_head_sha to live forge head"
+        );
+        let _ = engine
+            .merge_queue_evict(&MergeQueueEvictParams {
+                item_id: unbound_item.item_id.clone(),
+                reason: "cleanup after unbound repairing check".into(),
+            })
+            .unwrap();
+
+        // 4f. Initiative coordinator defers on corrupt `merge_queue_items` row instead of
+        //     silently skipping it and falling back to `tracked_prs`.
+        {
+            use yunta_domain::initiative::{
+                InitiativeSpec, InitiativeStageSpec, InitiativeStageStatus, StageWaitFor,
+                UpstreamNoChangesPolicy,
+            };
+            use yunta_domain::merge_queue::TrackedPrRecord;
+            use yunta_protocol::methods::{InitiativeDefineParams, InitiativeIdParams};
+
+            let _: Value = rpc_ok(
+                &disp,
+                &admin,
+                "initiative.define",
+                json!(InitiativeDefineParams {
+                    spec: InitiativeSpec {
+                        id: "init-corrupt-mq".into(),
+                        description: "Corrupt queue row fail-closed check".into(),
+                        stages: vec![InitiativeStageSpec {
+                            id: "s1".into(),
+                            project_id: "default".into(),
+                            workflow: "wf-gate".into(),
+                            after: Vec::new(),
+                            inputs: BTreeMap::new(),
+                            wait_for: StageWaitFor::Merged,
+                            on_upstream_no_changes: UpstreamNoChangesPolicy::Skip,
+                        }],
+                    },
+                }),
+            )
+            .await;
+            let started_init: yunta_domain::initiative::InitiativeView = rpc_ok(
+                &disp,
+                &admin,
+                "initiative.start",
+                json!(InitiativeIdParams {
+                    id: "init-corrupt-mq".into(),
+                }),
+            )
+            .await;
+            let stage_run_id = started_init.stages[0]
+                .run_id
+                .clone()
+                .expect("initiative stage run_id");
+            // Seed a `tracked_prs` row with a `merge_sha` AND a malformed `merge_queue_items` row.
+            engine
+                .store_arc()
+                .upsert_tracked_pr(&TrackedPrRecord {
+                    project_id: "default".into(),
+                    pr_number: 777,
+                    run_id: stage_run_id.clone(),
+                    branch_name: "feat/init-corrupt".into(),
+                    head_sha: sha_2.clone(),
+                    merge_sha: Some("bypass-tracked-merge-sha".into()),
+                    merged_at_ms: Some(FIXED_NOW_MS),
+                })
+                .unwrap();
+            {
+                let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+                conn.execute(
+                    "INSERT INTO merge_queue_items
+                     (item_id, project_id, pr_number, state, body_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        "mq-corrupt-777",
+                        "default",
+                        777_i64,
+                        "rejudging",
+                        "{corrupt-json",
+                        FIXED_NOW_MS,
+                    ],
+                )
+                .unwrap();
+            }
+            assert!(
+                matches!(
+                    engine.store_arc().find_merge_queue_item_for_run_strict(
+                        "default",
+                        &stage_run_id,
+                        None
+                    ),
+                    Err(yunta_store::traits::StoreError::Serde(_))
+                ),
+                "strict queue lookup must return StoreError::Serde on corrupt merge_queue_items row"
+            );
+            let advanced = disp.tick_initiatives().await;
+            assert_eq!(
+                advanced, 0,
+                "initiative coordinator must defer when merge_queue_items row is unreadable instead of falling back to tracked_prs"
+            );
+            let (_, init_after) = engine
+                .store_arc()
+                .get_initiative("init-corrupt-mq")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                init_after.stages[0].status,
+                InitiativeStageStatus::Running,
+                "stage must remain Running when queue evidence is corrupt"
+            );
+            // Clean up the corrupt test row so database stays consistent for remaining assertions.
+            let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+            conn.execute(
+                "DELETE FROM merge_queue_items WHERE item_id = 'mq-corrupt-777'",
+                [],
+            )
+            .unwrap();
+        }
     }
 
     // 5. Worker hardening:
@@ -10302,6 +10551,33 @@ nodes:
         assert_eq!(outcome.exit_code, Some(0));
         assert!(outcome.distilled_output.contains("authorized-retry-ok"));
 
+        // Second execution with the EXACT SAME authorized claim inside epoch 2 (before release!)
+        // MUST fail closed because `WorkerRetryConsumed` atomically spent the one-use grant!
+        let second_exec_err = execute_claimed_run(
+            &mut runner,
+            &claim_2,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("re-executing the same authorized claim within epoch 2 must be refused");
+        assert_eq!(second_exec_err.code, ErrorCode::Refused);
+        assert_eq!(
+            second_exec_err.rule.as_deref(),
+            Some("retry_authorization_consumed")
+        );
+        let consumed_count = engine
+            .events_for_run(&nonrep_run.id)
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev.body, EventBody::WorkerRetryConsumed { .. }))
+            .count();
+        assert_eq!(
+            consumed_count, 1,
+            "exactly one WorkerRetryConsumed event must be recorded for the one-use authorization"
+        );
+
         // Release epoch 2 cleanly.
         let _: Value = rpc_ok(
             &disp,
@@ -10395,5 +10671,331 @@ nodes:
             rb_row.source_bundle_digest
         );
         assert_eq!(reclaimed_rb.work_spec_json, rb_row.work_spec_json);
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: rb_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 2,
+                reason: "done".into(),
+            }),
+        )
+        .await;
+
+        // 5c. Ordinary workflow node literally named `"worker"` failing with a `retry` option
+        //     CANNOT impersonate a Control-Plane worker interruption (must neither enqueue
+        //     `worker_queue` nor grant `WorkerRetryAuthorization`).
+        let spoof_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-worker-node".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoof_run.status, RunStatus::Waiting);
+        // Seed an inactive worker lease row on `spoof_run` (simulating prior lease metadata).
+        engine
+            .store_arc()
+            .claim_worker_lease_with_meta(
+                spoof_run.id.as_str(),
+                &wid,
+                FIXED_NOW_MS,
+                None,
+                None,
+                Some(&serde_json::to_string(&work_spec).unwrap()),
+            )
+            .unwrap();
+        engine
+            .store_arc()
+            .release_worker_lease(spoof_run.id.as_str(), &wid, 1)
+            .unwrap();
+        let spoof_decs: Page<DecisionSummaryView> = rpc_ok(
+            &disp,
+            &admin,
+            "decision.list",
+            json!(DecisionListParams {
+                run_id: Some(spoof_run.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let spoof_worker_dec = spoof_decs
+            .items
+            .iter()
+            .find(|d| d.node.as_str() == "worker")
+            .expect("ordinary workflow node named `worker` must open a failure decision");
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: spoof_run.id.clone(),
+                decision_id: spoof_worker_dec.id.clone(),
+                option: OptionId::parse("retry").unwrap(),
+                text: Some("retry ordinary workflow node".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+        assert!(
+            !engine
+                .store_arc()
+                .list_worker_queue(None)
+                .unwrap()
+                .iter()
+                .any(|q| q.run_id == spoof_run.id.as_str()),
+            "resolving an ordinary workflow node named `worker` must NOT enqueue worker_queue"
+        );
+        let spoof_events = engine.events_for_run(&spoof_run.id).unwrap();
+        assert!(
+            yunta_domain::cluster::derive_worker_retry_authorization(
+                &spoof_events,
+                2,
+                Some(&built_cp.artifact_digest),
+            )
+            .is_none(),
+            "ordinary workflow node named `worker` must NEVER yield WorkerRetryAuthorization"
+        );
+
+        // 5d. Stopped runs are refused by explicit/implicit worker claims AND stale-lease reaping
+        //     releases stopped leases without re-enqueueing or opening failure decisions.
+        let stopped_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let repeatable_spec = WorkerWorkSpec {
+            command: "echo repeatable".into(),
+            has_network_or_secrets: false,
+            repeatable: true,
+            warm_paths: Vec::new(),
+            timeout_secs: Some(30),
+            max_checkpoint_bytes: None,
+        };
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: stopped_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&repeatable_spec).unwrap()),
+            })
+            .unwrap();
+        let (stopped_claim, _) = runner.claim_run_full(&stopped_run.id).await.unwrap();
+        assert_eq!(stopped_claim.lease.lease_epoch, 1);
+        // Stop the run, then seed a residual active stale lease (simulating a crash/race) ->
+        // stale-lease reaper must deactivate the lease WITHOUT re-enqueueing or appending
+        // WorkerLost/Failure decisions!
+        engine
+            .stop_run(&stopped_run.id, Actor::engine())
+            .await
+            .unwrap();
+        engine
+            .store_arc()
+            .claim_worker_lease_with_meta(
+                stopped_run.id.as_str(),
+                &wid,
+                FIXED_NOW_MS,
+                None,
+                None,
+                Some(&serde_json::to_string(&repeatable_spec).unwrap()),
+            )
+            .unwrap();
+        let ev_count_before_reap = engine.events_for_run(&stopped_run.id).unwrap().len();
+        let reaped_stopped = engine
+            .worker_reap_stale_leases(
+                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1_000,
+                TEST_LEASE_TIMEOUT_MS,
+            )
+            .unwrap();
+        assert!(reaped_stopped
+            .iter()
+            .any(|(id, _, _)| id == &stopped_run.id));
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(stopped_run.id.as_str())
+                .unwrap()
+                .is_none(),
+            "stale lease on stopped run must be deactivated"
+        );
+        assert!(
+            !engine
+                .store_arc()
+                .list_worker_queue(None)
+                .unwrap()
+                .iter()
+                .any(|q| q.run_id == stopped_run.id.as_str()),
+            "reaping stale lease on stopped run must NOT re-enqueue it"
+        );
+        assert_eq!(
+            engine.events_for_run(&stopped_run.id).unwrap().len(),
+            ev_count_before_reap,
+            "reaping stale lease on stopped run must NOT append recovery events or failure decisions"
+        );
+        // Even if explicitly re-queued or explicitly claimed, stopped runs MUST be refused!
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: stopped_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 100,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&repeatable_spec).unwrap()),
+            })
+            .unwrap();
+        let exp_stopped_err = runner.claim_run_full(&stopped_run.id).await.unwrap_err();
+        assert_eq!(exp_stopped_err.code, ErrorCode::Refused);
+        assert_eq!(exp_stopped_err.rule.as_deref(), Some("run_stopped"));
+        assert!(
+            runner.claim_next_wfq(Some("retry-pool")).await.is_err(),
+            "implicit WFQ claim must skip stopped runs"
+        );
+
+        // 5e. Atomic `worker_release("parked")` on interrupted non-repeatable checkpoint commits
+        //     `WorkerReleased` + `WorkerInterruptionRecorded` + `DecisionOpened` together, and
+        //     `WorkerRunner::claim_run_full` exposes the full `WorkerClaimResult` with
+        //     `retry_authorization` after human `retry` resolution.
+        let parked_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let parked_cp = build_checkpoint_with_limit(
+            &git,
+            &project,
+            &parked_run.id,
+            &git.rev_parse(&project, "HEAD").unwrap(),
+            &[],
+            true,
+            TEST_MAX_CHECKPOINT_BYTES,
+        )
+        .unwrap();
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: parked_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 200,
+                is_merge_repair: false,
+                source_bundle_digest: Some(src_bundle_digest),
+                base_sha: Some(git.rev_parse(&project, "HEAD").unwrap()),
+                work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+            })
+            .unwrap();
+        let (parked_claim_1, _) = runner.claim_run_full(&parked_run.id).await.unwrap();
+        assert_eq!(parked_claim_1.lease.lease_epoch, 1);
+        runner
+            .upload_blob_presigned(
+                &parked_run.id,
+                1,
+                &parked_cp.artifact.bundle_digest,
+                &parked_cp.bundle_bytes,
+            )
+            .await
+            .unwrap();
+        runner
+            .upload_blob_presigned(
+                &parked_run.id,
+                1,
+                &parked_cp.artifact_digest,
+                &parked_cp.artifact_json,
+            )
+            .await
+            .unwrap();
+        runner
+            .append_fenced_events(
+                &parked_run.id,
+                1,
+                vec![EventBody::CheckpointSaved {
+                    digest: parked_cp.artifact_digest.clone(),
+                    refs: vec![parked_cp.artifact.bundle_digest.clone()],
+                }],
+            )
+            .await
+            .unwrap();
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: parked_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 1,
+                reason: "parked".into(),
+            }),
+        )
+        .await;
+        let parked_events = engine.events_for_run(&parked_run.id).unwrap();
+        assert!(parked_events
+            .iter()
+            .any(|ev| matches!(ev.body, EventBody::WorkerReleased { .. })));
+        let recorded_binding = parked_events
+            .iter()
+            .find_map(|ev| match &ev.body {
+                EventBody::WorkerInterruptionRecorded {
+                    decision,
+                    lease_epoch,
+                    checkpoint_digest,
+                } => Some((decision.clone(), lease_epoch.0, checkpoint_digest.clone())),
+                _ => None,
+            })
+            .expect("atomic parked release must record WorkerInterruptionRecorded binding");
+        assert_eq!(recorded_binding.1, 1);
+        assert_eq!(recorded_binding.2, Some(parked_cp.artifact_digest.clone()));
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: parked_run.id.clone(),
+                decision_id: recorded_binding.0.clone(),
+                option: OptionId::parse("retry").unwrap(),
+                text: Some("approve explicit retry".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+        let (full_claim_2, _) = runner.claim_run_full(&parked_run.id).await.unwrap();
+        assert_eq!(full_claim_2.lease.lease_epoch, 2);
+        assert_eq!(
+            full_claim_2.retry_authorization,
+            Some(WorkerRetryAuthorization {
+                decision_id: recorded_binding.0.as_str().to_string(),
+                checkpoint_digest: parked_cp.artifact_digest,
+                lease_epoch: 2,
+            }),
+            "claim_run_full must return the full WorkerClaimResult including retry_authorization"
+        );
     }
 }

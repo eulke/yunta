@@ -805,12 +805,26 @@ impl PostgresStore {
         bundle_json: &str,
         updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
+        self.save_policy_bundle_monotonic_with_notify(bundle_json, updated_at_ms, None)
+    }
+
+    /// Atomically persists a signed policy bundle monotonically and, when persisted and `notify`
+    /// is provided, emits `pg_notify(channel, payload)` inside the same PostgreSQL transaction
+    /// so no crash window exists between policy commit and cross-pod invalidation.
+    pub fn save_policy_bundle_monotonic_with_notify(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+        notify: Option<(&str, &str)>,
+    ) -> Result<bool, StoreError> {
         let pool = self.pool();
         let body = bundle_json.to_string();
+        let notify_owned = notify.map(|(ch, pl)| (ch.to_string(), pl.to_string()));
         self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let row = tx
+                .query_opt(
                     "INSERT INTO policy_state (id, bundle_json, updated_at_ms)
                      VALUES (1, $1, $2)
                      ON CONFLICT (id) DO UPDATE SET
@@ -818,14 +832,20 @@ impl PostgresStore {
                        updated_at_ms = EXCLUDED.updated_at_ms
                      WHERE policy_state.updated_at_ms < EXCLUDED.updated_at_ms
                      RETURNING id",
+                    &[&body, &updated_at_ms],
                 )
                 .await
                 .map_err(pg_err)?;
-            let row = client
-                .query_opt(&stmt, &[&body, &updated_at_ms])
-                .await
-                .map_err(pg_err)?;
-            Ok(row.is_some())
+            let persisted = row.is_some();
+            if persisted {
+                if let Some((ref channel, ref payload)) = notify_owned {
+                    tx.execute("SELECT pg_notify($1, $2)", &[channel, payload])
+                        .await
+                        .map_err(pg_err)?;
+                }
+            }
+            tx.commit().await.map_err(pg_err)?;
+            Ok(persisted)
         })
     }
 

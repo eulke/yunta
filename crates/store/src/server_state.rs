@@ -1751,6 +1751,16 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
+    /// Monotonic save entry point matching PostgreSQL's transactional notify signature.
+    pub fn save_policy_bundle_monotonic_with_notify(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+        _notify: Option<(&str, &str)>,
+    ) -> Result<bool, StoreError> {
+        self.save_policy_bundle_monotonic(bundle_json, updated_at_ms)
+    }
+
     /// Loads the persisted signed organization policy bundle JSON, if any.
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;

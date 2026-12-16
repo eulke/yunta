@@ -6875,43 +6875,52 @@ impl Engine {
             _ => {}
         }
         let worker_retry_enqueue = if open_dec.kind == DecisionKind::Failure
-            && open_dec.node.as_str() == "worker"
             && params.option.as_str() == "retry"
         {
-            if let Some(lease_row) = self
-                .store
-                .get_worker_lease_row(params.run_id.as_str())
-                .map_err(store_err)?
-            {
-                let raw_proj = self
+            if let Some(binding) = state.worker_interruptions.get(&params.decision_id) {
+                if let Some(lease_row) = self
                     .store
-                    .get_run_project(params.run_id.as_str())
-                    .map_err(store_err)?;
-                let project_id = match raw_proj.as_deref() {
-                    Some(p) if !p.trim().is_empty() && p != "01J00000000000000000000000" => {
-                        p.to_string()
-                    }
-                    _ => "default".to_string(),
-                };
-                let pool = self
-                    .store
-                    .list_worker_nodes()
+                    .get_worker_lease_row(params.run_id.as_str())
                     .map_err(store_err)?
-                    .into_iter()
-                    .find(|n| n.worker_id == lease_row.worker_id)
-                    .map(|n| n.capabilities.pool)
-                    .unwrap_or_else(|| "linux-default".to_string());
-                Some(yunta_store::traits::WorkerQueueRow {
-                    run_id: params.run_id.as_str().to_string(),
-                    project_id,
-                    pool,
-                    priority: yunta_domain::cluster::QueuePriority::High,
-                    enqueued_at_ms: (self.clock)().as_millis(),
-                    is_merge_repair: false,
-                    source_bundle_digest: lease_row.source_bundle_digest,
-                    base_sha: lease_row.base_sha,
-                    work_spec_json: lease_row.work_spec_json,
-                })
+                {
+                    if lease_row.lease_epoch == binding.lease_epoch.0 {
+                        let raw_proj = self
+                            .store
+                            .get_run_project(params.run_id.as_str())
+                            .map_err(store_err)?;
+                        let project_id = match raw_proj.as_deref() {
+                            Some(p)
+                                if !p.trim().is_empty() && p != "01J00000000000000000000000" =>
+                            {
+                                p.to_string()
+                            }
+                            _ => "default".to_string(),
+                        };
+                        let pool = self
+                            .store
+                            .list_worker_nodes()
+                            .map_err(store_err)?
+                            .into_iter()
+                            .find(|n| n.worker_id == lease_row.worker_id)
+                            .map(|n| n.capabilities.pool)
+                            .unwrap_or_else(|| "linux-default".to_string());
+                        Some(yunta_store::traits::WorkerQueueRow {
+                            run_id: params.run_id.as_str().to_string(),
+                            project_id,
+                            pool,
+                            priority: yunta_domain::cluster::QueuePriority::High,
+                            enqueued_at_ms: (self.clock)().as_millis(),
+                            is_merge_repair: false,
+                            source_bundle_digest: lease_row.source_bundle_digest,
+                            base_sha: lease_row.base_sha,
+                            work_spec_json: lease_row.work_spec_json,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -10101,7 +10110,86 @@ impl Engine {
                     let mut cur_rev = cur_item.updated_at_ms;
                     let Some(child_id_str) = cur_item.repair_run_id.clone() else {
                         // Recover unbound `Repairing` items left behind by transient errors or
-                        // lock loss between failed rejudgment and child spawn.
+                        // lock loss between failed rejudgment and child spawn. Always verify
+                        // live forge PR identity and head SHA BEFORE evaluating repair exhaustion
+                        // so an external push never triggers a stale-head eviction.
+                        let live_pr = match crate::merge_queue::verify_live_pr_for_queue_item(
+                            self.forge.as_ref(),
+                            cur_item.pr_number,
+                            &cur_item.branch_name,
+                            &cur_item.target_branch,
+                            None,
+                        ) {
+                            Ok(pr) => pr,
+                            Err(pr_err)
+                                if pr_err.code == ErrorCode::Refused
+                                    || pr_err.code == ErrorCode::NotFound =>
+                            {
+                                if crate::merge_queue::evict_item_fenced(
+                                    store,
+                                    self.forge.as_ref(),
+                                    &yunta_protocol::methods::MergeQueueEvictParams {
+                                        item_id: cur_item.item_id.clone(),
+                                        reason: format!(
+                                            "PR #{} became ineligible before merge-repair recovery: {}",
+                                            cur_item.pr_number, pr_err.fix
+                                        ),
+                                    },
+                                    now,
+                                    cur_rev,
+                                    yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                                    check_lock,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                                {
+                                    *watcher_changed = true;
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                // Transient forge failure: leave unbound Repairing intact for next tick.
+                                continue;
+                            }
+                        };
+                        if live_pr.head_sha != cur_item.pr_head_sha {
+                            let mut refreshed = cur_item;
+                            refreshed.pr_head_sha = live_pr.head_sha.clone();
+                            if cfg.on_stale_approval
+                                == yunta_domain::merge_queue::StaleApprovalPolicy::RequireReapproval
+                                && refreshed.human_approved_sha.as_deref()
+                                    != Some(live_pr.head_sha.as_str())
+                            {
+                                refreshed.requires_human_reapproval = true;
+                            }
+                            refreshed.state = if refreshed.requires_human_reapproval
+                                && refreshed.human_approved_sha.as_deref()
+                                    != Some(live_pr.head_sha.as_str())
+                            {
+                                yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                            } else {
+                                yunta_domain::merge_queue::MergeQueueItemState::Queued
+                            };
+                            refreshed.repair_run_id = None;
+                            refreshed.repair_expected_sha = None;
+                            refreshed.updated_at_ms =
+                                crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                            if check_lock().unwrap_or(false)
+                                && store
+                                    .cas_upsert_merge_queue_item(
+                                        &refreshed,
+                                        cur_rev,
+                                        Some(
+                                            yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                                        ),
+                                    )
+                                    .unwrap_or(false)
+                            {
+                                *watcher_changed = true;
+                            }
+                            continue;
+                        }
                         if cur_item.repair_count >= cfg.max_repairs {
                             if crate::merge_queue::evict_item_fenced(
                                 store,
@@ -12092,11 +12180,14 @@ impl Engine {
                         return Err(ProtocolError::not_found("run", explicit_run.as_str()));
                     }
                     yunta_store::traits::ExplicitClaimOutcome::RunTerminal(status) => {
+                        let rule = if status == "stopped" {
+                            "run_stopped"
+                        } else {
+                            "run_already_final"
+                        };
                         return Err(ProtocolError::refused(
-                            "run_already_final",
-                            format!(
-                                "run `{explicit_run}` is already `{status}` and cannot be leased"
-                            ),
+                            rule,
+                            format!("run `{explicit_run}` is `{status}` and cannot be leased"),
                         ));
                     }
                     yunta_store::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization => {
@@ -12185,17 +12276,9 @@ impl Engine {
                 dequeued_row.as_ref(),
             );
         };
-        if let Err(err) = self.append_next(
-            &run_id,
-            Actor::engine(),
-            EventBody::WorkerLeased {
-                worker_id: wid,
-                lease_epoch: epoch,
-            },
-        ) {
-            rollback();
-            return Err(err);
-        }
+        // Read checkpoint history and derive any one-use retry authorization BEFORE appending
+        // `WorkerLeased` so a transient history read failure rolls back cleanly without writing
+        // an orphaned `WorkerLeased` event that would burn the human retry authorization.
         let events = match self.events_for_run(&run_id) {
             Ok(evs) => evs,
             Err(err) => {
@@ -12207,11 +12290,22 @@ impl Engine {
             EventBody::CheckpointSaved { digest, .. } => Some(digest.clone()),
             _ => None,
         });
-        let retry_authorization = derive_worker_retry_authorization(
+        let retry_authorization = yunta_domain::cluster::derive_worker_retry_authorization(
             &events,
             lease.lease_epoch,
             checkpoint_digest.as_ref(),
         );
+        if let Err(err) = self.append_next(
+            &run_id,
+            Actor::engine(),
+            EventBody::WorkerLeased {
+                worker_id: wid,
+                lease_epoch: epoch,
+            },
+        ) {
+            rollback();
+            return Err(err);
+        }
         let work_spec = work_spec_json
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
@@ -12409,6 +12503,20 @@ impl Engine {
                         body.kind_name()
                     ),
                 ));
+            }
+            if let EventBody::WorkerRetryConsumed {
+                worker_id: ev_wid,
+                lease_epoch: ev_ep,
+                ..
+            } = body
+            {
+                if ev_wid.as_str() != params.worker_id || ev_ep.0 != params.lease_epoch {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("worker_event_forbidden"),
+                        "worker_retry_consumed event must match the authenticated worker_id and active lease_epoch",
+                    ));
+                }
             }
             if let EventBody::CheckpointSaved { digest, .. } = body {
                 if !self
@@ -12627,46 +12735,30 @@ impl Engine {
             .store
             .get_worker_lease_with_meta(params.run_id.as_str())
             .map_err(store_err)?;
-        let released = self
-            .store
-            .release_worker_lease(
-                params.run_id.as_str(),
-                &params.worker_id,
-                params.lease_epoch,
-            )
-            .map_err(store_err)?;
-        if !released {
-            return Err(ProtocolError::new(
-                ErrorCode::Conflict,
-                Some("stale_lease"),
-                format!(
-                    "worker `{}` cannot release stale lease_epoch {}",
-                    params.worker_id, params.lease_epoch
-                ),
-            ));
-        }
         let reason = match params.reason.as_str() {
             "parked" => yunta_domain::event::WorkerReleaseReason::Parked,
             "preempted" => yunta_domain::event::WorkerReleaseReason::Preempted,
             _ => yunta_domain::event::WorkerReleaseReason::Completed,
         };
-        self.append_next(
-            &params.run_id,
+        let always_events = vec![(
             Actor::engine(),
             EventBody::WorkerReleased {
                 worker_id: wid,
                 lease_epoch: yunta_domain::id::LeaseEpoch(params.lease_epoch),
                 reason,
             },
-        )?;
+        )];
+        let mut active_only_events = Vec::new();
+        let mut requeue_row = None;
         if matches!(
             reason,
             yunta_domain::event::WorkerReleaseReason::Parked
                 | yunta_domain::event::WorkerReleaseReason::Preempted
         ) {
-            let interrupted = self
-                .latest_checkpoint_digest(&params.run_id)?
-                .and_then(|d| self.blobs.get(&d).ok())
+            let cp_digest = self.latest_checkpoint_digest(&params.run_id)?;
+            let interrupted = cp_digest
+                .as_ref()
+                .and_then(|d| self.blobs.get(d).ok())
                 .and_then(|raw| {
                     serde_json::from_slice::<yunta_domain::cluster::CheckpointArtifact>(&raw).ok()
                 })
@@ -12676,7 +12768,11 @@ impl Engine {
                 .and_then(|m| m.work_spec_json.as_deref())
                 .and_then(|raw| serde_json::from_str(raw).ok());
             if interrupted {
-                self.open_interrupted_non_repeatable_decision(&params.run_id, work_spec.as_ref())?;
+                active_only_events = self.build_interrupted_non_repeatable_events(
+                    work_spec.as_ref(),
+                    params.lease_epoch,
+                    cp_digest,
+                );
             } else if self
                 .fold_run_state(&params.run_id)
                 .is_ok_and(|st| st.status == RunStatus::Running)
@@ -12685,10 +12781,11 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|s| s.has_network_or_secrets && !s.repeatable);
                 if non_repeatable_effect {
-                    self.open_interrupted_non_repeatable_decision(
-                        &params.run_id,
+                    active_only_events = self.build_interrupted_non_repeatable_events(
                         work_spec.as_ref(),
-                    )?;
+                        params.lease_epoch,
+                        cp_digest,
+                    );
                 } else {
                     let pool = self
                         .store
@@ -12701,37 +12798,63 @@ impl Engine {
                                 .map(|n| n.capabilities.pool)
                         })
                         .unwrap_or_else(|| "linux-default".to_string());
-                    let project_id = self
+                    let raw_proj = self
                         .store
                         .get_run_project(params.run_id.as_str())
-                        .map_err(store_err)?
-                        .unwrap_or_else(|| "default".to_string());
-                    self.store
-                        .enqueue_worker_run(&yunta_store::traits::WorkerQueueRow {
-                            run_id: params.run_id.as_str().to_string(),
-                            project_id,
-                            pool,
-                            priority: yunta_domain::cluster::QueuePriority::High,
-                            enqueued_at_ms: (self.clock)().as_millis(),
-                            is_merge_repair: false,
-                            source_bundle_digest: lease_meta
-                                .as_ref()
-                                .and_then(|m| m.source_bundle_digest.clone()),
-                            base_sha: lease_meta.as_ref().and_then(|m| m.base_sha.clone()),
-                            work_spec_json: lease_meta
-                                .as_ref()
-                                .and_then(|m| m.work_spec_json.clone()),
-                        })
                         .map_err(store_err)?;
+                    let project_id = match raw_proj.as_deref() {
+                        Some(p) if !p.trim().is_empty() && p != "01J00000000000000000000000" => {
+                            p.to_string()
+                        }
+                        _ => "default".to_string(),
+                    };
+                    requeue_row = Some(yunta_store::traits::WorkerQueueRow {
+                        run_id: params.run_id.as_str().to_string(),
+                        project_id,
+                        pool,
+                        priority: yunta_domain::cluster::QueuePriority::High,
+                        enqueued_at_ms: (self.clock)().as_millis(),
+                        is_merge_repair: false,
+                        source_bundle_digest: lease_meta
+                            .as_ref()
+                            .and_then(|m| m.source_bundle_digest.clone()),
+                        base_sha: lease_meta.as_ref().and_then(|m| m.base_sha.clone()),
+                        work_spec_json: lease_meta.as_ref().and_then(|m| m.work_spec_json.clone()),
+                    });
                 }
             }
         }
+        let released = self
+            .store
+            .release_worker_lease_atomic(
+                &params.run_id,
+                &params.worker_id,
+                params.lease_epoch,
+                (self.clock)(),
+                always_events,
+                active_only_events,
+                requeue_row,
+            )
+            .map_err(store_err)?;
+        if !released {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("stale_lease"),
+                format!(
+                    "worker `{}` cannot release stale lease_epoch {}",
+                    params.worker_id, params.lease_epoch
+                ),
+            ));
+        }
+        self.emit_run_event(&params.run_id);
         Ok(())
     }
 
     fn build_interrupted_non_repeatable_events(
         &self,
         work_spec: Option<&yunta_domain::cluster::WorkerWorkSpec>,
+        lease_epoch: u64,
+        checkpoint_digest: Option<Digest>,
     ) -> Vec<(Actor, EventBody)> {
         let node = NodePath::parse("worker").unwrap_or_else(|_| NodePath::example());
         let network = if work_spec.is_some_and(|s| s.has_network_or_secrets) {
@@ -12760,7 +12883,7 @@ impl Engine {
             (
                 Actor::engine(),
                 EventBody::DecisionOpened {
-                    decision: dec_id,
+                    decision: dec_id.clone(),
                     decision_kind: DecisionKind::Failure,
                     node,
                     menu: vec![
@@ -12794,17 +12917,15 @@ impl Engine {
                     allowed_approvers: None,
                 },
             ),
+            (
+                Actor::engine(),
+                EventBody::WorkerInterruptionRecorded {
+                    decision: dec_id,
+                    lease_epoch: yunta_domain::id::LeaseEpoch(lease_epoch),
+                    checkpoint_digest,
+                },
+            ),
         ]
-    }
-
-    fn open_interrupted_non_repeatable_decision(
-        &self,
-        run_id: &RunId,
-        work_spec: Option<&yunta_domain::cluster::WorkerWorkSpec>,
-    ) -> Result<(), ProtocolError> {
-        let batch = self.build_interrupted_non_repeatable_events(work_spec);
-        self.append_next_batch_raw(run_id, batch)?;
-        Ok(())
     }
 
     /// Scans active worker leases for workers whose heartbeat expired beyond
@@ -12843,9 +12964,28 @@ impl Engine {
                 .work_spec_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str(raw).ok());
-            let non_repeatable_effect = work_spec
+            let cp_digest = match self.latest_checkpoint_digest(&run_id) {
+                Ok(d) => d,
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %run_id.as_str(),
+                        error = %err,
+                        "transient error reading checkpoint history while reaping stale worker lease; retrying next tick"
+                    );
+                    continue;
+                }
+            };
+            let cp_interrupted_non_repeatable = cp_digest
                 .as_ref()
-                .is_some_and(|s| s.has_network_or_secrets && !s.repeatable);
+                .and_then(|d| self.blobs.get(d).ok())
+                .and_then(|raw| {
+                    serde_json::from_slice::<yunta_domain::cluster::CheckpointArtifact>(&raw).ok()
+                })
+                .is_some_and(|art| art.interrupted_non_repeatable);
+            let non_repeatable_effect = cp_interrupted_non_repeatable
+                || work_spec
+                    .as_ref()
+                    .is_some_and(|s| s.has_network_or_secrets && !s.repeatable);
             let cause = if non_repeatable_effect {
                 "heartbeat_timeout:non_repeatable".to_string()
             } else {
@@ -12860,8 +13000,11 @@ impl Engine {
                 },
             )];
             let requeue_row = if non_repeatable_effect {
-                reap_events
-                    .extend(self.build_interrupted_non_repeatable_events(work_spec.as_ref()));
+                reap_events.extend(self.build_interrupted_non_repeatable_events(
+                    work_spec.as_ref(),
+                    lease.lease_epoch,
+                    cp_digest,
+                ));
                 None
             } else {
                 let pool = nodes
@@ -13604,69 +13747,6 @@ fn sanitize_remote_discovery_note(note: Option<String>) -> Option<String> {
     }
 }
 
-/// Derives a strictly one-use [`yunta_domain::cluster::WorkerRetryAuthorization`] from the
-/// immutable run event log when a person resolved an interrupted `worker` failure decision with
-/// `retry` after `checkpoint_digest` was saved and no earlier worker lease epoch has consumed
-/// that decision.
-fn derive_worker_retry_authorization(
-    events: &[Event],
-    lease_epoch: u64,
-    checkpoint_digest: Option<&Digest>,
-) -> Option<yunta_domain::cluster::WorkerRetryAuthorization> {
-    let cp_digest = checkpoint_digest?;
-    let cp_idx = events.iter().rposition(|ev| {
-        matches!(
-            &ev.body,
-            EventBody::CheckpointSaved { digest, .. } if digest == cp_digest
-        )
-    })?;
-    let mut worker_failure_decisions: BTreeSet<DecisionId> = BTreeSet::new();
-    for ev in events {
-        if let EventBody::DecisionOpened {
-            decision,
-            decision_kind: DecisionKind::Failure,
-            node,
-            ..
-        } = &ev.body
-        {
-            if node.as_str() == "worker" {
-                worker_failure_decisions.insert(decision.clone());
-            }
-        }
-    }
-    let after_cp = events.get(cp_idx.saturating_add(1)..)?;
-    let (rel_res_idx, decision_id) =
-        after_cp
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, ev)| match &ev.body {
-                EventBody::DecisionResolved {
-                    decision, option, ..
-                } if option.as_str() == "retry" && worker_failure_decisions.contains(decision) => {
-                    Some((idx, decision.clone()))
-                }
-                _ => None,
-            })?;
-    let after_res = after_cp.get(rel_res_idx.saturating_add(1)..).unwrap_or(&[]);
-    let consumed_by_other_epoch = after_res.iter().any(|ev| {
-        matches!(
-            &ev.body,
-            EventBody::WorkerLeased {
-                lease_epoch: ep, ..
-            } if ep.0 != lease_epoch
-        )
-    });
-    if consumed_by_other_epoch {
-        return None;
-    }
-    Some(yunta_domain::cluster::WorkerRetryAuthorization {
-        decision_id: decision_id.as_str().to_string(),
-        checkpoint_digest: cp_digest.clone(),
-        lease_epoch,
-    })
-}
-
 fn validate_policy_for_run(
     wf: &Workflow,
     cfg: &Config,
@@ -14332,6 +14412,9 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
             Some("run_finalized"),
             format!("cannot append event to finalized run `{run}`"),
         ),
+        StoreError::RetryAuthorizationConsumed(detail) => {
+            ProtocolError::refused("retry_authorization_consumed", detail)
+        }
         StoreError::SequenceMismatch { run, expected, got } => ProtocolError::new(
             ErrorCode::Conflict,
             Some("sequence_mismatch"),
@@ -14385,6 +14468,7 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
     matches!(
         body,
         EventBody::CheckpointSaved { .. }
+            | EventBody::WorkerRetryConsumed { .. }
             | EventBody::CommitRecorded { .. }
             | EventBody::SessionOpened { .. }
             | EventBody::SessionModelResolved { .. }
