@@ -281,6 +281,8 @@ pub enum SessionFailureCause {
 #[serde(rename_all = "snake_case")]
 pub enum CapKind {
     Tokens,
+    /// A per-session allowance, including a tighter ceiling supplied by the node.
+    SessionTokens,
     WallTime,
     Visits,
     Depth,

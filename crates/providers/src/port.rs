@@ -22,6 +22,9 @@ use crate::skills::{
 /// Error returned by a provider driver when opening or driving a session.
 #[derive(Debug, Error)]
 pub enum ProviderError {
+    /// The driver refuses a turn before writing any part of it to the transport.
+    #[error("turn not dispatched: {0}")]
+    NotSent(String),
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
     #[error("io error: {0}")]

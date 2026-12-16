@@ -911,7 +911,7 @@ fn open_failure_decision_step(
     route_target: Option<&NodeId>,
 ) -> Step {
     let mut menu = Vec::new();
-    if matches!(failure, Failure::Cap { .. }) {
+    if matches!(failure, Failure::Cap { cap, .. } if *cap != CapKind::SessionTokens) {
         if let Ok(grant_id) = OptionId::parse("grant") {
             menu.push(DecisionOption {
                 id: grant_id,

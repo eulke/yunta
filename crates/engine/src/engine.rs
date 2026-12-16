@@ -705,6 +705,27 @@ fn apply_run_request_overrides(
     req: &RunRequest,
     cfg: &Config,
 ) -> Result<(), ProtocolError> {
+    // Check explicit answers on new requests only. Replaying frozen workflows
+    // must preserve the gate choices that the run originally accepted.
+    for (name, answer) in &req.gates {
+        let gate = NodeId::parse(name.as_str()).ok()
+            .and_then(|id| wf.nodes.get(&id))
+            .and_then(|node| match &node.kind {
+                NodeKind::Gate(gate) => Some(gate),
+                _ => None,
+            })
+            .ok_or_else(|| ProtocolError::invalid("unknown_gate",
+                format!("Workflow {} has no gate {name}. Remove that answer or select the workflow that defines it.", req.workflow)))?;
+        if !gate.options.iter().any(|option| option.id == *answer) {
+            return Err(ProtocolError::invalid(
+                "unknown_gate_option",
+                format!(
+                    "Gate {name} in {} has no option {answer}. Check the workflow before starting.",
+                    req.workflow
+                ),
+            ));
+        }
+    }
     apply_run_request_overrides_raw(wf, effective_gates, req.ask_always, &req.runners, cfg)
 }
 
@@ -5200,7 +5221,7 @@ impl Engine {
                     issues.push(PreflightIssue {
                         kind: PreflightIssueKind::WorkflowInvalid { rule },
                         message: err.fix,
-                        fix: "check `--runner` / `--ask` overrides against declared nodes and config runners"
+                        fix: "check the workflow gates, options, overrides and configured runners"
                             .to_string(),
                         remediation: Some(RemediationAction::InspectWorkflow {
                             workflow: req.workflow.clone(),
@@ -8892,9 +8913,11 @@ impl Engine {
         }
         for session in &mut view.sessions {
             if let Some(a) = &mut session.accounting {
-                a.in_flight_weighted = live.get(&session.id).copied().unwrap_or_default();
-                a.reserved_weighted = a.reserved_weighted.saturating_sub(a.in_flight_weighted);
-                a.uncertain |= a.reserved_weighted > 0 && !live.contains_key(&session.id);
+                if let Some(reported) = live.get(&session.id) {
+                    let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
+                    a.in_flight_weighted = *reported;
+                    a.reserved_weighted = held.saturating_sub(*reported);
+                }
             }
         }
         Ok(view)
@@ -15195,6 +15218,54 @@ nodes:
 
         assert_eq!(run.status, RunStatus::Waiting);
         let approve_dec = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+
+        // A concurrent submission can arrive last without winning the declared output.
+        let mut log = engine.events_for_run(&run.id).unwrap();
+        let shown = engine
+            .get_decision(&run.id, &approve_dec)
+            .unwrap()
+            .plan
+            .unwrap();
+        let mut other = shown.clone();
+        other.summary = "Unpublished sibling proposal".into();
+        let index = log
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.body,
+                    EventBody::DocumentAccepted {
+                        doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let mut sibling = log[index].clone();
+        if let EventBody::DocumentAccepted { digest, .. } = &mut sibling.body {
+            *digest = engine
+                .blobs
+                .put(&serde_json::to_vec(&other).unwrap(), 65536)
+                .unwrap();
+        }
+        log.insert(index + 1, sibling);
+        for (i, event) in log.iter_mut().enumerate() {
+            event.seq = yunta_domain::id::Seq::new(i as u64 + 1).unwrap();
+        }
+        let projected = project_decision_view(
+            &run.id,
+            &approve_dec,
+            &log,
+            engine.workflow_for_run(&run.id).as_ref(),
+            engine.blobs.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(projected.plan.as_ref(), Some(&shown));
+        assert_eq!(
+            crate::exec_loop::prompt::latest_plan_and_spec(&engine, &log)
+                .0
+                .as_ref(),
+            Some(&shown)
+        );
 
         let noted = engine
             .note_decision(

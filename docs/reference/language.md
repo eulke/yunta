@@ -48,6 +48,8 @@ The limit covers checks on the base, proof files, live work, task integration an
 
 Yunta counts a completed turn once. Each turn reserves capacity in the run log before the provider receives the prompt. Reported usage consumes that reservation first. With 100 reserved and 35 reported, 65 remain reserved. Final usage replaces the estimate. A lost connection leaves uncertain capacity committed until the matching receipt arrives. A retry needs its own available allowance.
 
+A session that reaches its own token limit offers a retry. Yunta checks the remaining run balance before opening another session. A grant increases only the run budget and leaves the session and node limits intact.
+
 An explicit `limits.strict_token_budget: true` requires an enforceable ceiling. Providers that can only report or interrupt cannot satisfy a strict finite limit. Preflight explains the incompatibility. With ordinary budgets Yunta adds usage reported by every active turn when enforcing the run limit. It asks active providers to interrupt when the total crosses that limit. A provider that reports usage only at the end can exceed the limit before Yunta can intervene.
 
 Set `limits.downstream_tokens` to hold back part of a finite run budget for agents outside assigned tasks, such as reviewers. For example, a run limit of 500000 with 100000 held back gives task workers a cumulative ceiling of 400000, including earlier planning spend. The largest configured reserve applies. Omitting it leaves the full budget available.

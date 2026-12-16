@@ -1004,7 +1004,12 @@ pub(crate) fn latest_plan_and_spec(
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
     let mut plan = None;
     let mut spec = None;
-    for event in events.iter().rev() {
+    let selected = super::published_documents(events);
+    for event in events
+        .iter()
+        .rev()
+        .filter(|ev| selected.contains(&ev.seq.get()))
+    {
         if let EventBody::DocumentAccepted {
             doc_kind, digest, ..
         } = &event.body

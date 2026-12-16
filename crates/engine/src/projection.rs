@@ -140,11 +140,13 @@ pub fn project_run_view(
                     .and_then(|s| s.accounting.as_mut())
                 {
                     if metrics.as_ref().is_some_and(|m| m.unsettled) {
-                        a.reserved_weighted = a.reserved_weighted.max(usage.weighted_tokens);
-                        a.uncertain = true;
+                        let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
+                        a.in_flight_weighted = a.in_flight_weighted.max(usage.weighted_tokens);
+                        a.reserved_weighted = held.saturating_sub(a.in_flight_weighted);
                         continue;
                     }
                     a.reserved_weighted = 0;
+                    a.in_flight_weighted = 0;
                     a.turns = a.turns.saturating_add(1);
                     a.tokens.add_assign(*usage);
                     if let Some(m) = metrics {
@@ -502,6 +504,12 @@ pub fn project_run_view(
         }
     }
 
+    for id in state.allocations.keys() {
+        if let Some(a) = sessions_map.get_mut(id).and_then(|s| s.accounting.as_mut()) {
+            a.uncertain = true;
+        }
+    }
+
     let total_in = state
         .tokens
         .uncached_input
@@ -595,6 +603,7 @@ pub fn project_decision_view<B: BlobStore>(
     let mut session_commits: BTreeMap<SessionId, String> = BTreeMap::new();
     let mut sessions_by_node_visit: BTreeMap<(NodePath, u32), (SessionId, String, String)> =
         BTreeMap::new();
+    let mut session_info = BTreeMap::new();
     let mut started_tasks: BTreeSet<TaskId> = BTreeSet::new();
     let target = events.iter().find_map(|e| match &e.body {
         EventBody::DecisionOpened {
@@ -624,6 +633,16 @@ pub fn project_decision_view<B: BlobStore>(
             _ => None,
         })
         .collect();
+    let until_decision = events
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.body, EventBody::DecisionOpened {decision, ..} if decision == decision_id
+            )
+        })
+        .unwrap_or(events.len());
+    let published =
+        crate::exec_loop::published_documents(events.get(..until_decision).unwrap_or_default());
     let mut prior = None;
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
@@ -651,12 +670,14 @@ pub fn project_decision_view<B: BlobStore>(
                 if let Some(id) = task {
                     session_tasks.insert(session.clone(), id);
                 }
-                sessions_by_node_visit.insert(
-                    (node.clone(), *visit),
-                    (session.clone(), provider.to_string(), model.clone()),
-                );
+                let info = (session.clone(), provider.to_string(), model.clone());
+                session_info.insert(session.clone(), info.clone());
+                sessions_by_node_visit.insert((node.clone(), *visit), info);
             }
             EventBody::SessionModelResolved { session, model } => {
+                if let Some((_, _, observed)) = session_info.get_mut(session) {
+                    *observed = model.clone();
+                }
                 for (sid, _, m) in sessions_by_node_visit.values_mut() {
                     if sid == session {
                         *m = model.clone();
@@ -711,7 +732,18 @@ pub fn project_decision_view<B: BlobStore>(
                 digest,
                 session,
             } => {
-                if target_node.is_some() {
+                if target_node.is_some()
+                    || (workflow.is_some()
+                        && matches!(target, Some((_, DecisionKind::Gate | DecisionKind::Reopen)))
+                        && matches!(
+                            doc_kind,
+                            DocumentKind::Tasks
+                                | DocumentKind::Spec
+                                | DocumentKind::Recommendation
+                                | DocumentKind::Findings
+                        )
+                        && !published.contains(&ev.seq.get()))
+                {
                     continue;
                 }
                 let shown =
@@ -724,7 +756,11 @@ pub fn project_decision_view<B: BlobStore>(
                 } else if *doc_kind == DocumentKind::Recommendation {
                     latest_recommendation_digest = Some(digest.clone());
                 }
-                let info = sessions_by_node_visit.get(&(node.clone(), *visit));
+                let info = if let Some(session) = session {
+                    session_info.get(session)
+                } else {
+                    sessions_by_node_visit.get(&(node.clone(), *visit))
+                };
                 document_deliverers.insert(
                     output.to_string(),
                     DocumentDelivererView {
@@ -854,8 +890,14 @@ pub fn project_decision_view<B: BlobStore>(
                                         )
                                     })
                                     .unwrap_or_default();
-                                let cap = yunta_domain::fold::cap_key(*cap);
-                                request_question=Some(format!("The {cap} limit at {node} is {allowed}. Usage or commitments total {used}.{gap} Grant adds the amount entered to the run only. Session, node and organization limits still apply."));
+                                request_question = Some(
+                                    if *cap == yunta_domain::event::CapKind::SessionTokens {
+                                        format!("The session at {node} used {used} of {allowed} tokens. Retry checks the remaining run balance before starting a new session. A run grant cannot raise this session limit.")
+                                    } else {
+                                        let resource = yunta_domain::fold::cap_key(*cap);
+                                        format!("The {resource} limit at {node} is {allowed}. Usage or commitments total {used}.{gap} Grant adds the amount entered to the run only. Session, node and organization limits still apply.")
+                                    },
+                                );
                             }
                         }
                         DecisionKind::Failure => {

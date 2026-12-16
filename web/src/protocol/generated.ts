@@ -186,7 +186,7 @@ export type BranchNamingConfig = {
 
 export type ByteSize = number;
 
-export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk";
+export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk" | "session_tokens";
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
 

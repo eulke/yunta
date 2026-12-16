@@ -549,7 +549,7 @@ pub async fn execute_run_tasks(
                                 &current_head,
                                 &current_head,
                                 false,
-                                false,
+                                shared.contains(&task.id),
                                 &runners,
                                 load_person_config,
                                 tasks_node,
@@ -1633,12 +1633,14 @@ fn task_contract(
             .get(digest)
             .ok()
             .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
-            .ok_or_else(|| format!("Missing or corrupt task evidence {digest}"))
+            .ok_or_else(|| format!("Missing or corrupt task document {digest}"))
     };
     let mut plan = None;
     let mut spec = None;
     let mut plan_seq = 0;
     let mut spec_seq = 0;
+    let mut spec_selected = false;
+    let selected_documents = super::published_documents(events);
     let required_spec = match &tasks.spec {
         Some((_, ReadKind::NodeOutput { node, optional, .. })) => {
             !*optional || !excluded.contains_key(&NodePath::from_node(node))
@@ -1664,8 +1666,10 @@ fn task_contract(
                         if source.trim().trim_end_matches('?') != format!("nodes.{node}.{output}") {
                             continue;
                         }
-                        if !published(node, output, digest) {
-                            return Err(format!("Plan {source} has no verified completed output"));
+                        if !published(node, output, digest)
+                            || !selected_documents.contains(&event.seq.get())
+                        {
+                            continue;
                         }
                     }
                     TaskPlanSource::SelfPlan if node != path => continue,
@@ -1700,10 +1704,11 @@ fn task_contract(
                 if !selected {
                     continue;
                 }
-                if !published(node, output, digest) {
-                    return Err(format!(
-                        "Spec nodes.{node}.{output} has no verified completed output"
-                    ));
+                spec_selected = true;
+                if !published(node, output, digest)
+                    || !selected_documents.contains(&event.seq.get())
+                {
+                    continue;
                 }
                 spec = Some(
                     serde_json::from_slice(&verified(digest)?)
@@ -1714,7 +1719,7 @@ fn task_contract(
             _ => {}
         }
     }
-    if required_spec && spec.is_none() {
+    if (required_spec || spec_selected) && spec.is_none() {
         return Err(format!("Missing proof document for {path}"));
     }
     let plan = plan.ok_or_else(|| format!("Missing published plan for {path}"))?;
@@ -1734,6 +1739,25 @@ pub(crate) fn delivery_contracts(
     events: &[Event],
     checked: &CheckedWorkflow,
 ) -> Result<Vec<(TasksDocument, Option<SpecDocument>)>, String> {
+    // A gate can approve a plan even when a command performs the work. Its
+    // supporting documents remain required independently of task execution.
+    let published = super::published_documents(events);
+    for event in events.iter().filter(|e| published.contains(&e.seq.get())) {
+        if let EventBody::DocumentAccepted {
+            digest,
+            doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
+            ..
+        } = &event.body
+        {
+            let bytes = engine
+                .blobs()
+                .get(digest)
+                .map_err(|_| format!("Missing task document {digest}"))?;
+            if yunta_domain::id::Digest::of_bytes(&bytes) != *digest {
+                return Err(format!("Corrupt task document {digest}"));
+            }
+        }
+    }
     let nodes: BTreeSet<_> = events
         .iter()
         .filter_map(|event| match &event.body {
@@ -1796,7 +1820,13 @@ fn unchanged_assignments(
     let mut closed = BTreeSet::new();
     let mut found_spec = None;
     let mut integrated = false;
+    let published = super::published_documents(events);
     for event in events.iter().rev() {
+        if matches!(event.body, EventBody::DocumentAccepted { .. })
+            && !published.contains(&event.seq.get())
+        {
+            continue;
+        }
         match &event.body {
             EventBody::DocumentAccepted {
                 node: owner,

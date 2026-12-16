@@ -67,6 +67,37 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
     s.get(s.len().saturating_sub(10)..).unwrap_or(s)
 }
 
+/// A submission is a proposal until the producer publishes that exact digest.
+/// Roles can submit in either order or complete on separate visits.
+pub(crate) fn published_documents(events: &[Event]) -> BTreeSet<u64> {
+    let mut submitted = BTreeMap::new();
+    let mut selected = BTreeSet::new();
+    for event in events {
+        match &event.body {
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                digest,
+                ..
+            } => {
+                submitted.insert((node, output, digest.as_str()), event.seq.get());
+            }
+            EventBody::NodeFinished { node, outputs, .. } => {
+                for (output, value) in outputs {
+                    let Some(digest) = value.get("digest").unwrap_or(value).as_str() else {
+                        continue;
+                    };
+                    if let Some(seq) = submitted.get(&(node, output, digest)) {
+                        selected.insert(*seq);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    selected
+}
+
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> BTreeSet<String> {
     accepted_deviations(events, false)

@@ -387,7 +387,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             criteria: vec![TaskCriterion::Cmd {
                 cmd: "PASS_ON_BASE".into(),
                 proves: "returns 42".into(),
-                proof: vec!["src/lib.rs".into()],
+                proof: vec![],
                 guard: false,
                 environment: None,
             }],
@@ -403,6 +403,22 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             unproven: None,
         }],
     };
+    let mut copied = green_plan.clone();
+    if let TaskCriterion::Cmd { proof, .. } = &mut copied.tasks[0].criteria[0] {
+        proof.push("src/lib.rs".into());
+    }
+    let copied_reply = socket_rpc(
+        &mut reader,
+        &mut wr,
+        30,
+        "tools/call",
+        json!({"name": "submit", "arguments": {"output": "tasks", "value": copied}}),
+    )
+    .await;
+    assert_eq!(
+        copied_reply["result"]["structuredContent"]["refused"]["rule"],
+        "proof-declared"
+    );
     let rejected = socket_rpc(
         &mut reader,
         &mut wr,
@@ -425,7 +441,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         criteria: vec![TaskCriterion::Cmd {
             cmd: "NO_RESULT_CMD".into(),
             proves: "never runs".into(),
-            proof: vec!["src/lib.rs".into()],
+            proof: vec![],
             guard: false,
             environment: None,
         }],
@@ -456,7 +472,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         criteria: vec![TaskCriterion::Cmd {
             cmd: "FAIL_ON_BASE".into(),
             proves: "returns 42".into(),
-            proof: vec!["src/lib.rs".into()],
+            proof: vec![],
             guard: false,
             environment: None,
         }],
@@ -6670,7 +6686,7 @@ nodes:
     );
 
     // Case B: Exceeding `limits.weighted_tokens_per_session` when usage arrives ONLY on `TurnEnded`
-    // must trigger `Failure::Cap { cap: CapKind::Tokens, used: 800, allowed: 500 }`.
+    // must identify the session as the limiting resource.
     let (status_b, evs_b) = run_case(
         r#"version: 1
 limits:
@@ -6702,7 +6718,7 @@ nodes:
             &e.body,
             EventBody::NodeFailed {
                 failure: yunta_domain::event::Failure::Cap {
-                    cap: yunta_domain::event::CapKind::Tokens,
+                    cap: yunta_domain::event::CapKind::SessionTokens,
                     used: 800,
                     allowed: 500,
                 },
@@ -8073,6 +8089,7 @@ nodes:
                 let (tx, events) = mpsc::channel(1);
                 Ok(Session {
                     control: Arc::new(ReviewControl {
+                        model: spec.model,
                         socket: spec.mcp_socket.unwrap(),
                         summary: if self.kind == ProviderKind::Claude {
                             "logic passes"
@@ -8092,6 +8109,7 @@ nodes:
     }
 
     struct ReviewControl {
+        model: Option<String>,
         socket: std::path::PathBuf,
         summary: &'static str,
         interrupted: bool,
@@ -8100,8 +8118,34 @@ nodes:
     }
 
     impl SessionControl for ReviewControl {
+        fn resolved_model(&self) -> Option<String> {
+            self.model.as_ref().map(|m| match m.as_str() {
+                "sonnet" => "claude-sonnet-4-6".to_owned(),
+                _ => m.clone(),
+            })
+        }
+
         fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
             Box::pin(async move {
+                if self.model.as_deref() == Some("lost-ack") {
+                    self.tx
+                        .send(SessionEvent::Usage(Usage::from_counters(35, 0, 0, 0, None)))
+                        .await
+                        .map_err(|_| ProviderError::Closed)?;
+                    return Err(ProviderError::Protocol("start acknowledgement lost".into()));
+                }
+                if self.model.as_deref() == Some("lost-usage") {
+                    return self
+                        .tx
+                        .send(SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: TurnStop::Interrupted,
+                            usage: None,
+                            response_text: String::new(),
+                        })
+                        .await
+                        .map_err(|_| ProviderError::Closed);
+                }
                 // A valid submission alone cannot certify a turn that fails before judgment.
                 let summary = if self.interrupted {
                     "unfinished draft"
@@ -8168,6 +8212,163 @@ nodes:
             })
         }));
         trace
+    }
+
+    #[tokio::test]
+    async fn incomplete_handoffs_keep_the_balance_and_any_reported_usage_on_restart() {
+        for (model, observed) in [("lost-ack", 35), ("lost-usage", 0)] {
+            let tmp = project(false);
+            let config = tmp.path().join("repo/.yunta/config.yaml");
+            let mut source = std::fs::read_to_string(&config)
+                .unwrap()
+                .replace("model: sonnet", &format!("model: {model}"));
+            source.push_str(
+                "limits:\n  weighted_tokens_per_run: 100\n  weighted_tokens_per_session: 100\n",
+            );
+            std::fs::write(config, source).unwrap();
+            let engine = open(&tmp);
+            let trace = reviewers(&engine, None);
+            let blocked = start(&engine).await;
+            assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
+            drop(engine);
+            let run = open(&tmp).get_run(&blocked.id).unwrap();
+            assert_eq!(run.status, RunStatus::Waiting);
+            assert_eq!(run.pending_tokens(), (observed, 100 - observed), "{model}");
+            assert_eq!(run.available_tokens(), Some(0));
+            assert!(run
+                .sessions
+                .iter()
+                .any(|s| s.accounting.as_ref().is_some_and(|a| a.uncertain)));
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/engine/src/engine.rs`
+    #[tokio::test]
+    async fn opting_into_independent_controls_preserves_open_runs_and_gate_answers() {
+        let root = TempDir::new().unwrap();
+        let repo = root.path().join("repo");
+        let project = repo.join(".yunta");
+        std::fs::create_dir_all(project.join("workflows")).unwrap();
+        std::fs::create_dir_all(project.join("prompts")).unwrap();
+        let config = format!(
+            "# Local choices\n{}",
+            include_str!("../../domain/tests/fixtures/pack-config.yaml")
+                .replace("cargo test", "echo ok")
+        );
+        std::fs::write(project.join("config.yaml"), &config).unwrap();
+        let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/fragua");
+        for entry in std::fs::read_dir(pack.join("prompts")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                project.join("prompts").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        for name in ["fragua", "fragua-guided"] {
+            let file = format!("workflows/{name}.yaml");
+            std::fs::copy(pack.join(&file), project.join(file)).unwrap();
+        }
+        std::fs::write(repo.join("app.txt"), "base\n").unwrap();
+        init_git_repo(&repo, root.path());
+        let engine = open(&root);
+        engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+        let person = Actor::person("alice", Surface::Cli);
+        let mut request = RunRequest {
+            workflow: "fragua".into(),
+            ask_always: true,
+            request: Some("Fix app.txt".into()),
+            ..Default::default()
+        };
+        let original = engine.start_run(&request, person.clone()).await.unwrap();
+        assert!(
+            original
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "kind"),
+            "{original:?}"
+        );
+        request.workflow = "fragua-guided".into();
+        request.ask_always = false;
+        let guided = engine.start_run(&request, person.clone()).await.unwrap();
+        assert!(
+            guided
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "approve-plan"),
+            "{guided:?}"
+        );
+        request.gates.insert(
+            yunta_domain::id::GateId::parse("depth").unwrap(),
+            OptionId::parse("quick").unwrap(),
+        );
+        let preview = engine.preflight(&request).unwrap();
+        assert!(
+            preview.errors.iter().any(|e| e.contains("depth")),
+            "{preview:?}"
+        );
+        assert_eq!(
+            engine
+                .start_run(&request, person.clone())
+                .await
+                .unwrap_err()
+                .rule
+                .as_deref(),
+            Some("unknown_gate")
+        );
+        request.workflow = "fragua".into();
+        request.gates.insert(
+            yunta_domain::id::GateId::parse("kind").unwrap(),
+            OptionId::parse("bug").unwrap(),
+        );
+        let restored = engine.start_run(&request, person).await.unwrap();
+        assert!(restored
+            .route
+            .nodes
+            .iter()
+            .any(|n| n.path.as_str() == "depth"));
+        drop(engine);
+        let reopened = open(&root);
+        for snapshot in [original, guided] {
+            let current = reopened.get_run(&snapshot.id).unwrap();
+            assert_eq!(current.revision, snapshot.revision);
+            assert_eq!(current.decisions, snapshot.decisions);
+            assert_eq!(current.route, snapshot.route);
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("config.yaml")).unwrap(),
+            config
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_overrun_does_not_request_a_run_grant_when_the_next_slot_fits() {
+        let tmp = project(false);
+        let config = tmp.path().join("repo/.yunta/config.yaml");
+        let mut source = std::fs::read_to_string(&config).unwrap();
+        source.push_str(
+            "limits:\n  weighted_tokens_per_run: 600\n  weighted_tokens_per_session: 90\n",
+        );
+        std::fs::write(config, source).unwrap();
+        let engine = open(&tmp);
+        reviewers(&engine, None);
+        let run = start(&engine).await;
+        let id = &run.decisions.iter().find(|d| d.open).unwrap().id;
+        let decision = engine.get_decision(&run.id, id).unwrap();
+        assert!(
+            decision.question.contains("session"),
+            "{}",
+            decision.question
+        );
+        assert!(!decision.question.contains("Shortfall"));
+        assert!(decision
+            .menu
+            .iter()
+            .any(|e| e.option.as_str() == "retry" && e.offered));
+        assert!(!decision
+            .menu
+            .iter()
+            .any(|e| e.option.as_str() == "grant" && e.offered));
     }
 
     #[tokio::test]
@@ -8249,6 +8450,11 @@ nodes:
 
     async fn recover(quota: ProviderKind, covered: &str, pending: &str) {
         let tmp = project(false);
+        let workflow = tmp.path().join("repo/.yunta/workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("    runners:", "    independence: model\n    runners:");
+        std::fs::write(workflow, source).unwrap();
         let engine = open(&tmp);
         let initial = reviewers(&engine, Some(quota));
         let stopped = start(&engine).await;

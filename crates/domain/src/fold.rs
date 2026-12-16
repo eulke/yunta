@@ -661,7 +661,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         if closed.kind == DecisionKind::Cap {
                             node_state.last_failed = None;
                             node_state.consecutive_failures = 0;
-                            if option.as_str() == "grant" && node_state.last_visit_was_routed {
+                            if matches!(option.as_str(), "grant" | "retry")
+                                && node_state.last_visit_was_routed
+                            {
                                 node_state.owed_by_route = true;
                             }
                         }
@@ -796,6 +798,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
 pub fn cap_key(cap: CapKind) -> &'static str {
     match cap {
         CapKind::Tokens => "tokens",
+        CapKind::SessionTokens => "session_tokens",
         CapKind::WallTime => "wall_time",
         CapKind::Visits => "visits",
         CapKind::Depth => "depth",

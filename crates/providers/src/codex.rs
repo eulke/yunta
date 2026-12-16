@@ -77,7 +77,7 @@ impl SessionControl for CodexControl {
                 .ok()
                 .and_then(|g| g.clone())
                 .ok_or_else(|| {
-                    ProviderError::Protocol("codex thread not initialized".to_string())
+                    ProviderError::NotSent("codex thread not initialized".to_string())
                 })?;
 
             if let Ok(mut st) = self.turn_state.lock() {

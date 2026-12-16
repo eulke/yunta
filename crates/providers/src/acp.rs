@@ -95,9 +95,7 @@ impl SessionControl for AcpControl {
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
-                .ok_or_else(|| {
-                    ProviderError::Protocol("ACP session not initialized".to_string())
-                })?;
+                .ok_or_else(|| ProviderError::NotSent("ACP session not initialized".to_string()))?;
 
             if let Ok(mut buf) = self.turn_text.lock() {
                 buf.clear();

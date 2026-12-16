@@ -305,7 +305,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .send(SessionEvent::TurnEnded {
                                     turn_id: turn.id.clone(),
                                     stop_reason: StopReason::Interrupted,
-                                    usage: None,
+                                    usage: Some(Usage::from_counters(35, 0, 0, 0, None)),
                                     response_text: "interrupted".to_string(),
                                 })
                                 .await;
@@ -685,8 +685,21 @@ fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<S
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }
         "spec" => {
+            let task = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
             let doc = SpecDocument {
-                tasks: BTreeMap::new(),
+                tasks: BTreeMap::from([(
+                    task,
+                    yunta_domain::document::TaskSpec {
+                        files: vec![yunta_domain::document::SpecFile {
+                            path: "tests/check-feature.sh".into(),
+                            content: "test -f feature.txt\n".into(),
+                        }],
+                        tests: vec![yunta_domain::document::SpecTest {
+                            cmd: "sh tests/check-feature.sh".into(),
+                            proves: "The feature file exists".into(),
+                        }],
+                    },
+                )]),
             };
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }

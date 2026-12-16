@@ -1968,16 +1968,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -3288,16 +3297,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -4622,16 +4640,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -5993,16 +6020,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -7367,16 +7403,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -8717,16 +8762,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -10256,16 +10310,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -11576,16 +11639,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -12965,16 +13037,25 @@
           },
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "CommandName": {
             "description": "Identifier of a configured project command.",
@@ -21754,16 +21835,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
@@ -34717,16 +34807,25 @@
           },
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "CommandName": {
             "description": "Identifier of a configured project command.",
@@ -40027,16 +40126,25 @@
         "$defs": {
           "CapKind": {
             "description": "Resource cap discriminant.",
-            "enum": [
-              "tokens",
-              "wall_time",
-              "visits",
-              "depth",
-              "memory",
-              "processes",
-              "disk"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "tokens",
+                  "wall_time",
+                  "visits",
+                  "depth",
+                  "memory",
+                  "processes",
+                  "disk"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "session_tokens",
+                "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+                "type": "string"
+              }
+            ]
           },
           "DecisionId": {
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",

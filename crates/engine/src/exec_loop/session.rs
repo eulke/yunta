@@ -123,18 +123,31 @@ fn matches_review_checkout(engine: &Engine, tree: &std::path::Path, candidate: &
 
 fn review_evidence_exists(
     engine: &Engine,
+    declared: &BTreeMap<OutputName, OutputType>,
     outputs: &BTreeMap<OutputName, serde_json::Value>,
 ) -> bool {
-    outputs.values().all(|v| {
-        v.get("digest").is_none_or(|d| {
-            d.as_str()
-                .and_then(|s| Digest::parse(s).ok())
-                .is_some_and(|digest| {
-                    engine
-                        .blobs()
-                        .get(&digest)
-                        .is_ok_and(|b| Digest::of_bytes(&b) == digest)
-                })
+    declared.iter().all(|(name, kind)| {
+        let OutputType::Document(document) = kind else {
+            return true;
+        };
+        let Some(value) = outputs.get(name) else {
+            return false;
+        };
+        let digest = match document {
+            DocumentKind::Text => value.as_str().map(|s| Digest::of_bytes(s.as_bytes())),
+            DocumentKind::Questions | DocumentKind::Spec => {
+                value.as_str().and_then(|s| Digest::parse(s).ok())
+            }
+            DocumentKind::Tasks | DocumentKind::Findings | DocumentKind::Recommendation => value
+                .get("digest")
+                .and_then(|d| d.as_str())
+                .and_then(|s| Digest::parse(s).ok()),
+        };
+        digest.is_some_and(|d| {
+            engine
+                .blobs()
+                .get(&d)
+                .is_ok_and(|bytes| Digest::of_bytes(&bytes) == d)
         })
     })
 }
@@ -371,7 +384,7 @@ pub async fn execute_run_agent(
                 } if *owner == node
                     && candidate == &base_commit
                     && digest == &contract
-                    && review_evidence_exists(engine, outputs) =>
+                    && review_evidence_exists(engine, &declared_outputs, outputs) =>
                 {
                     reports
                         .entry(role.clone())
@@ -854,7 +867,12 @@ impl OpenTaskSession {
         });
         Ok(
             breached.map(|(used, limit)| SessionFailureCause::CapExceeded {
-                cap: "tokens".into(),
+                cap: if global.is_some() {
+                    "tokens"
+                } else {
+                    "session_tokens"
+                }
+                .into(),
                 used,
                 limit,
             }),
@@ -912,7 +930,7 @@ impl OpenTaskSession {
                 return Ok((
                     None,
                     Some(VisitOutcome::Failed(Failure::Cap {
-                        cap: yunta_domain::event::CapKind::Tokens,
+                        cap: yunta_domain::event::CapKind::SessionTokens,
                         used: self.session_usage.weighted_tokens,
                         allowed: self.session_token_cap,
                     })),
@@ -979,6 +997,8 @@ impl OpenTaskSession {
                 ..Default::default()
             };
             let expected_turn = format!("turn-{}", self.turn_ordinal);
+            let mut terminal_fail = None;
+            let mut buffered = None;
             if let Err(err) = self
                 .session
                 .control
@@ -991,64 +1011,83 @@ impl OpenTaskSession {
                 if engine.is_shutting_down() {
                     return Ok((None, Some(VisitOutcome::Parked)));
                 }
-                // The command channel rejects the send before it reaches the provider.
-                active.finish(
-                    engine,
-                    EventBody::TurnFinished {
-                        session: self.session_id.clone(),
-                        usage: Default::default(),
-                        stop_reason: "not_sent".into(),
-                        metrics: Some(metrics),
-                    },
-                )?;
-                return Ok((
-                    None,
-                    Some(VisitOutcome::Failed(Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal {
-                            detail: format!("cannot send turn to `{}`: {err}", self.runner_name),
+                let message = self
+                    .redactor
+                    .redact(&format!("cannot send turn to {}: {err}", self.runner_name));
+                if matches!(err, yunta_providers::port::ProviderError::NotSent(_)) {
+                    active.finish(
+                        engine,
+                        EventBody::TurnFinished {
+                            session: self.session_id.clone(),
+                            usage: Default::default(),
+                            stop_reason: "not_sent".into(),
+                            metrics: Some(metrics),
                         },
-                    })),
-                ));
+                    )?;
+                    return Ok((
+                        None,
+                        Some(VisitOutcome::Failed(Failure::Session {
+                            cause: DomainSessionFailureCause::RefusedFinal { detail: message },
+                        })),
+                    ));
+                }
+                // A failed acknowledgement can follow delivery. Reconcile queued counters
+                // through the same path as a normal stream and retain any unresolved balance.
+                terminal_fail = Some(SessionFailureCause::ProtocolError { message });
+                // best-effort: the provider can already be disconnected.
+                let _ = self.session.control.interrupt().await;
+                buffered = Some(self.session.events.len());
             }
 
             let previous_turns = self.session_usage;
             let mut turn_usage = Usage::default();
             let mut reported = false;
+            let mut received_total = false;
             let mut turn_stop: Option<ProviderStopReason> = None;
-            let mut terminal_fail: Option<SessionFailureCause> = None;
 
             loop {
-                let ev = tokio::select! {
-                    biased;
-                    Ok(()) = active.limit.changed(), if terminal_fail.is_none() => {
-                        let breach = *active.limit.borrow_and_update();
-                        if let Some((used, limit)) = breach {
-                            terminal_fail = Some(SessionFailureCause::CapExceeded {
-                                cap: "tokens".into(), used, limit,
-                            });
-                            // best-effort: a sibling crosses the shared ceiling while this provider streams.
-                            let _ = self.session.control.interrupt().await;
-                        }
-                        continue;
-                    }
-                    () = async {
-                        match deadline {
-                            Some(dl) => tokio::time::sleep_until(dl).await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        // best-effort: interrupt the provider at the node deadline.
-                        let _ = self.session.control.interrupt().await;
-                        let limit = self.inv.node_timeout.map_or(0, |d| d.as_secs());
-                        terminal_fail.get_or_insert(SessionFailureCause::CapExceeded {
-                            cap: "wall_time".into(), used: limit, limit,
-                        });
+                let ev = if let Some(left) = buffered.as_mut() {
+                    if *left == 0 {
                         break;
                     }
-                    incoming = self.session.events.recv() => match incoming {
-                        Some(ev) => ev,
-                        None => break,
-                    },
+                    *left -= 1;
+                    let Ok(queued) = self.session.events.try_recv() else {
+                        break;
+                    };
+                    queued
+                } else {
+                    tokio::select! {
+                        biased;
+                        Ok(()) = active.limit.changed(), if terminal_fail.is_none() => {
+                            let breach = *active.limit.borrow_and_update();
+                            if let Some((used, limit)) = breach {
+                                terminal_fail = Some(SessionFailureCause::CapExceeded {
+                                    cap: "tokens".into(), used, limit,
+                                });
+                                // best-effort: a sibling crosses the shared ceiling while this provider streams.
+                                let _ = self.session.control.interrupt().await;
+                            }
+                            continue;
+                        }
+                        () = async {
+                            match deadline {
+                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            // best-effort: interrupt the provider at the node deadline.
+                            let _ = self.session.control.interrupt().await;
+                            let limit = self.inv.node_timeout.map_or(0, |d| d.as_secs());
+                            terminal_fail.get_or_insert(SessionFailureCause::CapExceeded {
+                                cap: "wall_time".into(), used: limit, limit,
+                            });
+                            break;
+                        }
+                        incoming = self.session.events.recv() => match incoming {
+                            Some(ev) => ev,
+                            None => break,
+                        },
+                    }
                 };
                 match ev {
                     SessionEvent::Voice { delta } => {
@@ -1161,6 +1200,7 @@ impl OpenTaskSession {
                         ..
                     } => {
                         if let Some(u) = usage {
+                            received_total = true;
                             reported = true;
                             if !turn_usage.is_zero()
                                 && turn_usage.to_token_totals() != u.to_token_totals()
@@ -1204,7 +1244,9 @@ impl OpenTaskSession {
                         | SessionFailureCause::RefusedAuthentication { .. }
                 )
             );
-            metrics.unsettled = turn_stop.is_none() && (reported || !refused);
+            metrics.unsettled = !received_total
+                && (reported || !refused)
+                && !matches!(turn_stop, Some(ProviderStopReason::EndTurn));
             metrics.uncertain = turn_usage.uncertain || !reported || metrics.unsettled;
             metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
             // Re-check graceful daemon shutdown right after the turn stream ends so an
@@ -1320,6 +1362,7 @@ impl OpenTaskSession {
                     }
                     SessionFailureCause::CapExceeded { cap, used, limit } => {
                         let kind = match cap.as_str() {
+                            "session_tokens" => yunta_domain::event::CapKind::SessionTokens,
                             "wall_time" => yunta_domain::event::CapKind::WallTime,
                             "memory" => yunta_domain::event::CapKind::Memory,
                             "processes" => yunta_domain::event::CapKind::Processes,
@@ -2771,8 +2814,7 @@ async fn run_assigned_session(
                 .clone()
                 .or_else(|| runner.model.clone())
                 .unwrap_or_else(|| "auto".to_string());
-            if let Err(err) = engine.append_next_event(
-                &inv.run_id,
+            let mut opening = vec![(
                 Actor::engine(),
                 EventBody::SessionOpened {
                     task: inv.current_task.as_ref().map(|t| t.id.clone()),
@@ -2785,7 +2827,17 @@ async fn run_assigned_session(
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
                 },
-            ) {
+            )];
+            if let Some(model) = initial_resolved_model.as_ref() {
+                opening.push((
+                    Actor::engine(),
+                    EventBody::SessionModelResolved {
+                        session: session_id.clone(),
+                        model: model.clone(),
+                    },
+                ));
+            }
+            if let Err(err) = engine.append_next_events(&inv.run_id, opening) {
                 // best-effort: close newly opened provider session before unwinding.
                 let _ = session.control.close().await;
                 if let Some(p) = proxy {
@@ -3029,7 +3081,7 @@ async fn run_assigned_session(
                 (&review, &session_result)
             {
                 if !matches_review_checkout(engine, &open.inv.tree, &open.inv.base_commit)
-                    || !review_evidence_exists(engine, outputs)
+                    || !review_evidence_exists(engine, &open.inv.declared_outputs, outputs)
                 {
                     open.close_with_reason(engine, "candidate_changed").await?;
                     return Ok(VisitOutcome::Failed(Failure::Infra {
