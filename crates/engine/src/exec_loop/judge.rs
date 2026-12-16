@@ -3057,6 +3057,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         let old_digest = plans_by_producer.insert(key, digest.clone());
                         if let Some(prev) = old_digest {
                             if prev != *digest && !plans_by_producer.values().any(|d| d == &prev) {
+                                latest_plan_by_scope.retain(|_, d| d != &prev);
                                 closed_bindings_by_plan.remove(&prev);
                             }
                         }
@@ -3090,6 +3091,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         let old_spec = specs_by_producer.insert(key, digest.clone());
                         if let Some(prev) = old_spec {
                             if prev != *digest && !specs_by_producer.values().any(|d| d == &prev) {
+                                latest_spec_by_scope.retain(|_, (d, _)| d != &prev);
                                 // Evict obsolete closures bound to the replaced spec digest so
                                 // revised spec criteria are re-executed and enforced cleanly.
                                 for task_map in closed_bindings_by_plan.values_mut() {

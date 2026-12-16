@@ -6741,7 +6741,7 @@ impl Engine {
                             let active_cp = active_call_frame.as_ref().map(|(p, _)| p);
                             let (call_invs, inv_errors) = self
                                 .collect_completed_call_invariant_workflows(
-                                    &events, &state, &checked, active_cp,
+                                    run_id, &events, &state, &checked, active_cp,
                                 );
                             if let Some(first_err) = inv_errors.into_iter().next() {
                                 crate::exec_loop::judge::emit_run_stopped(
@@ -11786,6 +11786,7 @@ impl Engine {
                                 .fold(RunState::default(), yunta_domain::fold::fold);
                             let (call_invs, inv_errors) = self
                                 .collect_completed_call_invariant_workflows(
+                                    &parent_id,
                                     &events,
                                     &parent_state,
                                     root_checked,
@@ -11871,13 +11872,18 @@ impl Engine {
                         let run_has_any_task_closed = events
                             .iter()
                             .any(|ev| matches!(ev.body, EventBody::TaskClosed { .. }));
+                        let run_uses_calls = events
+                            .iter()
+                            .any(|ev| matches!(ev.body, EventBody::CallEntered { .. }));
                         for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
                             let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
                             for task in &entry.plan.tasks {
                                 // Enforce criteria for every closed task (falling back to all tasks
-                                // only for synthetic historical parent logs with zero `TaskClosed`).
+                                // only for synthetic historical parent logs without `CallEntered`
+                                // and with zero `TaskClosed`).
                                 let bindings: Vec<crate::exec_loop::judge::ClosedTaskSpecBinding> =
                                     if !run_has_any_task_closed
+                                        && !run_uses_calls
                                         && entry.closed_task_bindings.is_empty()
                                     {
                                         vec![
@@ -14867,7 +14873,7 @@ impl Engine {
 
     /// Returns the immutable workflow definition owning `node_path` (either the root workflow
     /// or the enclosing `CallEntered` sub-workflow recorded in `events`).
-    fn workflow_for_node_path(
+    pub(crate) fn workflow_for_node_path(
         &self,
         run_id: &RunId,
         events: &[Event],
@@ -14918,6 +14924,7 @@ impl Engine {
     /// invariants while ignoring failed or gate-excluded calls and preserving completed standby calls.
     fn collect_completed_call_invariant_workflows(
         &self,
+        run_id: &RunId,
         events: &[Event],
         root_state: &RunState,
         root_checked: &CheckedWorkflow,
@@ -15025,7 +15032,7 @@ impl Engine {
         }
 
         let root_active = yunta_domain::scheduler::active_walk_nodes(root_state, root_checked);
-        let mut active_by_prefix: BTreeMap<NodePath, BTreeSet<NodeId>> = BTreeMap::new();
+        let mut active_by_prefix: BTreeMap<NodePath, Option<BTreeSet<NodeId>>> = BTreeMap::new();
         let mut out = Vec::new();
         for (cp, rec) in &records {
             if !rec.completed || exclude_path == Some(cp) {
@@ -15062,33 +15069,44 @@ impl Engine {
                     }
                     let is_standby = parent_wf.nodes.get(&nid).is_some_and(|n| n.common.standby);
                     if !is_standby {
-                        let parent_active =
-                            active_by_prefix.entry(prefix.clone()).or_insert_with(|| {
-                                let mut ctx = self.workflows.build_check_context_for_workflow(
-                                    parent_wf,
-                                    Some(parent_rec.workflow.as_str()),
-                                    None,
-                                    CheckProfile::Standard,
-                                    !self.is_remote_mode(),
-                                );
-                                ctx.call_path_prefix = Some(prefix.clone());
-                                self.rehydrate_entered_calls(events, &mut ctx);
-                                let check_res = yunta_domain::check::check_workflow(
-                                    parent_wf.clone(),
-                                    &root_state.config,
-                                    &ctx,
-                                );
-                                match (check_res, parent_rec.frame.as_ref()) {
-                                    (Ok(checked), Some(frame)) => {
-                                        let projected =
-                                            project_call_state(root_state, prefix, frame);
-                                        yunta_domain::scheduler::active_walk_nodes(
-                                            &projected, &checked,
-                                        )
-                                    }
-                                    _ => parent_wf.nodes.keys().cloned().collect(),
+                        if !active_by_prefix.contains_key(prefix) {
+                            let mut ancestor_wfs: Vec<WorkflowName> = Vec::new();
+                            let mut anc_cursor = prefix.parent();
+                            let mut anc_rev = Vec::new();
+                            while let Some(anc) = anc_cursor {
+                                if let Some(ar) = records.get(&anc) {
+                                    anc_rev.push(ar.workflow.clone());
                                 }
+                                anc_cursor = anc.parent();
+                            }
+                            anc_rev.reverse();
+                            ancestor_wfs.extend(anc_rev);
+                            let computed = parent_rec.frame.as_ref().and_then(|frame| {
+                                let checked = self.checked_workflow_for_recorded_call(
+                                    run_id,
+                                    events,
+                                    root_state,
+                                    prefix,
+                                    frame,
+                                    &ancestor_wfs,
+                                )?;
+                                let projected = project_call_state(root_state, prefix, frame);
+                                Some(yunta_domain::scheduler::active_walk_nodes(
+                                    &projected, &checked,
+                                ))
                             });
+                            if computed.is_none() {
+                                errors.push(format!(
+                                    "failed to reconstruct enclosing call workflow `{}` at `{prefix}` for invariant verification",
+                                    parent_rec.workflow
+                                ));
+                            }
+                            active_by_prefix.insert(prefix.clone(), computed);
+                        }
+                        let Some(Some(parent_active)) = active_by_prefix.get(prefix) else {
+                            included = false;
+                            break;
+                        };
                         if !parent_active.contains(&nid) {
                             included = false;
                             break;
@@ -15189,6 +15207,36 @@ impl Engine {
         call_path: &NodePath,
         frame: &ActiveCallFrame,
     ) -> Option<CheckedWorkflow> {
+        let events = self.events_for_run(run_id).unwrap_or_default();
+        let mut ancestors: Vec<&ActiveCallFrame> = root_state
+            .active_calls
+            .values()
+            .filter(|f| f.call_depth < frame.call_depth)
+            .collect();
+        ancestors.sort_by_key(|f| f.call_depth);
+        let ancestor_wfs: Vec<WorkflowName> =
+            ancestors.into_iter().map(|f| f.workflow.clone()).collect();
+        self.checked_workflow_for_recorded_call(
+            run_id,
+            &events,
+            root_state,
+            call_path,
+            frame,
+            &ancestor_wfs,
+        )
+    }
+
+    /// Canonical call-frame reconstruction helper shared by live execution (`checked_workflow_for_call`)
+    /// and replay-based invariant verification (`collect_completed_call_invariant_workflows`).
+    fn checked_workflow_for_recorded_call(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        root_state: &RunState,
+        call_path: &NodePath,
+        frame: &ActiveCallFrame,
+        ancestor_workflows: &[WorkflowName],
+    ) -> Option<CheckedWorkflow> {
         let (active_pol, _) = self.active_policy_snapshot();
         let bytes = self.blobs.get(&frame.workflow_digest).ok()?;
         let src = String::from_utf8(bytes).ok()?;
@@ -15214,9 +15262,7 @@ impl Engine {
             CheckProfile::Standard,
             !self.is_remote_mode(),
         );
-        if let Ok(events) = self.events_for_run(run_id) {
-            self.rehydrate_entered_calls(&events, &mut ctx);
-        }
+        self.rehydrate_entered_calls(events, &mut ctx);
         ctx.call_depth = frame.call_depth;
         ctx.call_path_prefix = Some(call_path.clone());
         ctx.runner_overrides = root_state.runner_overrides.clone();
@@ -15256,14 +15302,8 @@ impl Engine {
         if let Some(root_wf) = &root_state.workflow {
             ctx.call_stack.push(root_wf.as_str().to_string());
         }
-        let mut ancestors: Vec<&ActiveCallFrame> = root_state
-            .active_calls
-            .values()
-            .filter(|f| f.call_depth < frame.call_depth)
-            .collect();
-        ancestors.sort_by_key(|f| f.call_depth);
-        for anc in ancestors {
-            ctx.call_stack.push(anc.workflow.as_str().to_string());
+        for anc in ancestor_workflows {
+            ctx.call_stack.push(anc.as_str().to_string());
         }
         let mut checked = check_workflow(wf, &root_state.config, &ctx).ok()?;
         checked.ignore_given_gates = active_pol.as_ref().is_some_and(|p| p.no_self_approval);

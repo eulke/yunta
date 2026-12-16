@@ -299,20 +299,24 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 let is_reexport = tasks_by_producer.values().any(|d| d == digest);
                 let prev = tasks_by_producer.insert((node.clone(), output.clone()), digest.clone());
                 latest_plan_by_scope.insert(scope.clone(), digest.clone());
-                if !is_reexport {
-                    if let Some(old) = prev {
-                        if old != *digest && !tasks_by_producer.values().any(|d| d == &old) {
-                            entries.retain(|(_, pd, _, crit)| {
-                                !((crit.starts_with("task:") || crit.starts_with("spec:"))
-                                    && pd.as_ref() == Some(&old))
-                            });
-                            open.retain(|_, (_, pd, _, crit)| {
-                                !(crit.as_deref().is_none_or(|c| {
-                                    c.starts_with("task:") || c.starts_with("spec:")
-                                }) && pd.as_ref() == Some(&old))
-                            });
-                        }
+                // Always evict waivers bound to an outgoing digest when its last producer changes,
+                // even when the replacement digest is already live on another producer.
+                if let Some(old) = prev {
+                    if old != *digest && !tasks_by_producer.values().any(|d| d == &old) {
+                        latest_plan_by_scope.retain(|_, d| d != &old);
+                        entries.retain(|(_, pd, _, crit)| {
+                            !((crit.starts_with("task:") || crit.starts_with("spec:"))
+                                && pd.as_ref() == Some(&old))
+                        });
+                        open.retain(|_, (_, pd, _, crit)| {
+                            !(crit
+                                .as_deref()
+                                .is_none_or(|c| c.starts_with("task:") || c.starts_with("spec:"))
+                                && pd.as_ref() == Some(&old))
+                        });
                     }
+                }
+                if !is_reexport {
                     // Also invalidate any pre-plan (digest-less) task/spec waivers and open
                     // contests in the same scope without disturbing unrelated node-criterion waivers.
                     entries.retain(|(s, pd, _, crit)| {
@@ -340,18 +344,21 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 let is_reexport = specs_by_producer.values().any(|d| d == digest);
                 let prev = specs_by_producer.insert((node.clone(), output.clone()), digest.clone());
                 latest_spec_by_scope.insert(scope.clone(), digest.clone());
-                if !is_reexport {
-                    if let Some(old) = prev {
-                        if old != *digest && !specs_by_producer.values().any(|d| d == &old) {
-                            entries.retain(|(_, _, sd, crit)| {
-                                !(crit.starts_with("spec:") && sd.as_ref() == Some(&old))
-                            });
-                            open.retain(|_, (_, _, sd, crit)| {
-                                !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
-                                    && sd.as_ref() == Some(&old))
-                            });
-                        }
+                // Always evict waivers bound to an outgoing spec digest when its last producer
+                // changes, even when the replacement digest is already live on another producer.
+                if let Some(old) = prev {
+                    if old != *digest && !specs_by_producer.values().any(|d| d == &old) {
+                        latest_spec_by_scope.retain(|_, d| d != &old);
+                        entries.retain(|(_, _, sd, crit)| {
+                            !(crit.starts_with("spec:") && sd.as_ref() == Some(&old))
+                        });
+                        open.retain(|_, (_, _, sd, crit)| {
+                            !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
+                                && sd.as_ref() == Some(&old))
+                        });
                     }
+                }
+                if !is_reexport {
                     entries.retain(|(s, _, sd, crit)| {
                         !(crit.starts_with("spec:") && s == &scope && sd.is_none())
                     });
@@ -1350,5 +1357,197 @@ mod tests {
         let after = collect_accepted_contested_criteria(&events);
         assert!(!after.is_accepted_for_plan(Some(&plan_d), Some(&spec_1), None, "spec:edit:t1"));
         assert!(!after.is_accepted_for_plan(Some(&plan_d), Some(&spec_1), None, "spec:edit:t2"));
+    }
+
+    #[test]
+    fn replacing_digest_with_already_live_sibling_still_evicts_outgoing_waivers() {
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor: Actor::engine(),
+            body,
+        };
+        let plan_a = Digest::of_bytes(b"plan-a");
+        let plan_b = Digest::of_bytes(b"plan-b");
+        let spec_a = Digest::of_bytes(b"spec-a");
+        let spec_b = Digest::of_bytes(b"spec-b");
+        let dec_task = DecisionId::from_parts(1_750_000_000_000, 10);
+        let dec_spec = DecisionId::from_parts(1_750_000_000_000, 11);
+
+        let events = vec![
+            // Producer P accepts plan_a + spec_a; sibling Q accepts plan_b + spec_b.
+            event(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-p").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_a.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-q").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_b.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-p").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_a.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                4,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-q").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_b.clone(),
+                    session: None,
+                },
+            ),
+            // Approve task waiver on plan_a and spec waiver on spec_a.
+            event(
+                5,
+                EventBody::CriterionContested {
+                    decision: Some(dec_task.clone()),
+                    node: NodePath::parse("impl").unwrap(),
+                    task: None,
+                    criterion: "task:edit:c1".into(),
+                    reason: "waive plan_a".into(),
+                    plan_digest: Some(plan_a.clone()),
+                    plan_session: None,
+                    spec_digest: None,
+                    spec_session: None,
+                },
+            ),
+            event(
+                6,
+                EventBody::DecisionOpened {
+                    decision: dec_task.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: NodePath::parse("impl").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            event(
+                7,
+                EventBody::ContestResolved {
+                    decision: dec_task,
+                    accepted_criterion: Some("task:edit:c1".into()),
+                },
+            ),
+            event(
+                8,
+                EventBody::CriterionContested {
+                    decision: Some(dec_spec.clone()),
+                    node: NodePath::parse("impl").unwrap(),
+                    task: None,
+                    criterion: "spec:edit:t1".into(),
+                    reason: "waive spec_a".into(),
+                    plan_digest: Some(plan_b.clone()),
+                    plan_session: None,
+                    spec_digest: Some(spec_a.clone()),
+                    spec_session: None,
+                },
+            ),
+            event(
+                9,
+                EventBody::DecisionOpened {
+                    decision: dec_spec.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: NodePath::parse("impl").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            event(
+                10,
+                EventBody::ContestResolved {
+                    decision: dec_spec,
+                    accepted_criterion: Some("spec:edit:t1".into()),
+                },
+            ),
+            // Producer P replaces plan_a -> plan_b (already live on Q) and spec_a -> spec_b
+            // (already live on Q), then later produces plan_a and spec_a again (A -> B -> A).
+            event(
+                11,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-p").unwrap(),
+                    visit: 2,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_b.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                12,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-p").unwrap(),
+                    visit: 2,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_b.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                13,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-p").unwrap(),
+                    visit: 3,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_a.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                14,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-p").unwrap(),
+                    visit: 3,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_a.clone(),
+                    session: None,
+                },
+            ),
+        ];
+
+        let after = collect_accepted_contested_criteria(&events);
+        assert!(
+            !after.is_accepted_for_plan(Some(&plan_a), None, None, "task:edit:c1"),
+            "outgoing plan_a waiver must be evicted even when replaced by already-live plan_b"
+        );
+        assert!(
+            !after.is_accepted_for_plan(Some(&plan_b), Some(&spec_a), None, "spec:edit:t1"),
+            "outgoing spec_a waiver must be evicted even when replaced by already-live spec_b"
+        );
     }
 }

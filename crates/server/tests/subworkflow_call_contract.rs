@@ -2541,3 +2541,112 @@ nodes:
         "PR must never open when a completed gate-selected child invariant is RED"
     );
 }
+
+#[tokio::test]
+async fn adoption_level_0_enforces_test_paths_on_forwarded_plan_at_consuming_child_tasks_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+workspace:
+  test_paths:
+    - "tests/**"
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let exec_wf = r#"version: 1
+description: Child executor consuming forwarded tasks plan
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan:
+    type: tasks
+nodes:
+  run-tasks:
+    kind: tasks
+    runner: coder
+    plan: inputs.plan
+"#;
+    let root_wf = r#"version: 1
+description: Planning-only parent forwarding plan to child executor under Adoption Level 0
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  planner:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "Produce a plan"
+    outputs:
+      plan: tasks
+  exec:
+    kind: call
+    workflow: exec-child
+    inputs:
+      plan: "${nodes.planner.plan}"
+"#;
+    init_git_repo(&repo, cfg, &[("exec-child", exec_wf), ("root-l0", root_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Enforce Adoption Level 0 (`repro_only`) via active org policy ceiling.
+    disp.engine().set_active_policy(Some(OrgPolicy {
+        adoption_max_level: 0,
+        ..OrgPolicy::default()
+    }));
+
+    let run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-l0".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        run.status,
+        RunStatus::Waiting,
+        "child tasks node must fail and pause on failure decision when forwarded plan violates Level 0 test_paths"
+    );
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": run.id })).await;
+    let rejected_at_child_tasks = events_page.items.iter().any(|e| match &e.body {
+        EventBody::NodeFailed {
+            node,
+            failure: yunta_domain::event::Failure::Document { output, problems },
+            ..
+        } => {
+            node.as_str() == "exec/run-tasks"
+                && output.as_str() == "tasks"
+                && problems
+                    .iter()
+                    .any(|p| p.contains("workspace.test_paths") || p.contains("Adoption Level 0"))
+        }
+        _ => false,
+    });
+    assert!(
+        rejected_at_child_tasks,
+        "expected NodeFailed(Failure::Document) at `exec/run-tasks` enforcing Level 0 test_paths, events: {:#?}",
+        events_page.items
+    );
+    let task_started = events_page
+        .items
+        .iter()
+        .any(|e| matches!(e.body, EventBody::TaskStarted { .. }));
+    assert!(
+        !task_started,
+        "child tasks node must reject invalid Level 0 plan before starting tasks or materializing proofs"
+    );
+}

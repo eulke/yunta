@@ -145,7 +145,9 @@ pub async fn execute_run_tasks(
                     return Ok(false);
                 }
             };
-            let carried_notes = collect_carried_notes(engine, events, state, checked, &node, None);
+            let carried_notes = collect_carried_notes(
+                engine, run_id, events, state, checked, &node, None, None, None,
+            );
             let context_sections = resolve_context_reads(
                 engine,
                 run_id,
@@ -384,10 +386,80 @@ pub async fn execute_run_tasks(
                 None => (None, None, None),
             };
 
+            // Canonical consuming `tasks` entry validation boundary: validate every resolved
+            // `(plan, spec)` pair (direct, forwarded `inputs`, or child `exports`) against
+            // adoption-level scope rules and `spec-covers-plan` BEFORE preparing worktrees or
+            // materializing proof files.
+            if let Some(lvl) = state.effective_level {
+                let level = yunta_domain::ingestion::AdoptionLevel::from_u8(lvl);
+                if let Err(refusal) = crate::tools::validate::validate_adoption_level_0_tasks(
+                    level,
+                    &plan,
+                    &state.config,
+                ) {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Document {
+                                output: OutputName::parse("tasks")
+                                    .unwrap_or_else(|_| OutputName::example()),
+                                problems: vec![refusal.why],
+                            },
+                            retry_at: None,
+                        },
+                    )?;
+                    return Ok(false);
+                }
+                if let Err(errs) = yunta_domain::ingestion::validate_adoption_level_2_tasks(
+                    level,
+                    &plan,
+                    state.merge_repair_item_id.is_some(),
+                ) {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Document {
+                                output: OutputName::parse("tasks")
+                                    .unwrap_or_else(|_| OutputName::example()),
+                                problems: errs,
+                            },
+                            retry_at: None,
+                        },
+                    )?;
+                    return Ok(false);
+                }
+            }
+            if let Some(ref spec_doc) = accepted_spec {
+                if let Err(refusal) =
+                    crate::tools::validate::validate_spec_against_plan(spec_doc, &plan)
+                {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Document {
+                                output: OutputName::parse("spec")
+                                    .unwrap_or_else(|_| OutputName::example()),
+                                problems: vec![refusal.why],
+                            },
+                            retry_at: None,
+                        },
+                    )?;
+                    return Ok(false);
+                }
+            }
+
             // Seed already-closed tasks from the exact `(plan, spec)` binding boundary so retries
             // continue from the first unclosed task while re-running tasks whenever a plan or spec
             // (explicit or implicit) is replaced or invalidated.
-            let plan_seq = resolved_docs.plan_seq;
             let binding_seq = resolved_docs.binding_seq;
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
@@ -446,10 +518,23 @@ pub async fn execute_run_tasks(
                     .unwrap_or_default();
                 // Tree ownership survives a provider restart, independently of a native handle.
                 // A run without isolation metadata may have a manually restored checkout.
-                // Older `TaskStarted` events without `binding_seq` recover using `plan_seq` so
-                // suspended parallel worktrees survive upgrades seamlessly.
+                // Earlier `TaskStarted` events lacking `binding_seq` derive their worktree label
+                // from the latest global `DocumentAccepted(Tasks)` sequence at that start and
+                // retain that identity across subsequent resumes and repairs.
+                let mut global_tasks_doc_seq: u64 = 0;
+                let mut prior_tree_seqs: BTreeMap<&TaskId, u64> = BTreeMap::new();
                 let mut saved = BTreeMap::new();
-                for event in plan_events {
+                for event in events {
+                    if let EventBody::DocumentAccepted {
+                        doc_kind: DocumentKind::Tasks,
+                        ..
+                    } = &event.body
+                    {
+                        global_tasks_doc_seq = event.seq.get();
+                    }
+                    if event.seq.get() <= binding_seq {
+                        continue;
+                    }
                     match &event.body {
                         EventBody::TaskStarted {
                             node: n,
@@ -460,10 +545,22 @@ pub async fn execute_run_tasks(
                             binding_seq: ev_binding_seq,
                             ..
                         } if *n == node => {
-                            if ev_binding_seq.is_some_and(|bs| bs != binding_seq) {
-                                continue;
-                            }
-                            let tree_seq = ev_binding_seq.unwrap_or(plan_seq);
+                            let tree_seq = match ev_binding_seq {
+                                Some(bs) => {
+                                    if *bs != binding_seq && prior_tree_seqs.get(task) != Some(bs) {
+                                        continue;
+                                    }
+                                    *bs
+                                }
+                                None => {
+                                    let seq = saved
+                                        .get(task)
+                                        .map(|(_, _, s)| *s)
+                                        .unwrap_or(global_tasks_doc_seq);
+                                    prior_tree_seqs.insert(task, seq);
+                                    seq
+                                }
+                            };
                             let label = task_tree_label(tree_seq, &node, task);
                             if *isolated
                                 || engine
@@ -486,6 +583,7 @@ pub async fn execute_run_tasks(
                         } if *n == node => {
                             // A closed task's isolated worktree was already integrated and removed.
                             saved.remove(task);
+                            prior_tree_seqs.remove(task);
                         }
                         _ => {}
                     }
@@ -831,9 +929,18 @@ pub async fn execute_run_tasks(
                                                     )
                                                     .unwrap_or_default();
                                                 // A repair can itself pause for approval. Record the
-                                                // new base before the next turn can open a decision.
+                                                // new base and worktree binding before the next turn
+                                                // can open a decision.
+                                                let repair_tree_seq = saved
+                                                    .get(&task.id)
+                                                    .map_or(binding_seq, |(_, _, s)| *s);
                                                 if let Err(err) = restart_for_repair(
-                                                    engine, &sess.inv, task, &commit, &prev_head,
+                                                    engine,
+                                                    &sess.inv,
+                                                    task,
+                                                    &commit,
+                                                    &prev_head,
+                                                    Some(repair_tree_seq),
                                                 ) {
                                                     if let Some(open) = live_session.take() {
                                                         // best-effort: close after a failed checkout.
@@ -1211,6 +1318,7 @@ fn restart_for_repair(
     task: &TaskItem,
     commit: &str,
     base: &str,
+    tree_binding_seq: Option<u64>,
 ) -> Result<(), ProtocolError> {
     if base != session.base_commit {
         engine.append_next_event(
@@ -1218,7 +1326,7 @@ fn restart_for_repair(
             Actor::engine(),
             EventBody::TaskStarted {
                 isolated: true,
-                binding_seq: None,
+                binding_seq: tree_binding_seq,
                 repair: Some(yunta_domain::event::TaskRepair {
                     previous_base: session.base_commit.clone(),
                     task_commit: commit.to_owned(),
@@ -1445,8 +1553,17 @@ async fn run_single_plan_task(
         .get(&node.leaf())
         .and_then(|n| n.common.timeout)
         .map(|d| Duration::from_secs(d.0.max(1)));
-    let carried_notes =
-        collect_carried_notes(engine, &fresh_events, state, checked, node, Some(&task.id));
+    let carried_notes = collect_carried_notes(
+        engine,
+        run_id,
+        &fresh_events,
+        state,
+        checked,
+        node,
+        Some(&task.id),
+        Some((plan_digest, plan)),
+        accepted_spec,
+    );
     let context_sections = resolve_context_reads(
         engine,
         run_id,
