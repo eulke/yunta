@@ -99,10 +99,6 @@ pub(crate) fn published_documents(events: &[Event]) -> BTreeMap<u64, usize> {
     selected
 }
 
-/// No list means there are no explicit output reads. An empty list means
-/// all the declared reads are excluded, so no fallback document can appear.
-pub(crate) type GateOutputs<'a> = Vec<(&'a str, &'a str)>;
-
 /// Resolve the same reads for presentation and delivery against the facts
 /// available when the decision opens, even after the candidate changes.
 pub(crate) fn gate_outputs<'a>(
@@ -110,8 +106,7 @@ pub(crate) fn gate_outputs<'a>(
     path: &yunta_domain::id::NodePath,
     history: &[Event],
     checked: Option<&yunta_domain::check::CheckedWorkflow>,
-) -> Result<Option<GateOutputs<'a>>, String> {
-    use yunta_domain::expr::{eval_expr, ExprValue};
+) -> Result<Option<yunta_domain::scheduler::GateOutputs<'a>>, String> {
     use yunta_domain::workflow::{NodeKind, ReadKind};
     let gate = yunta_domain::id::NodeId::parse(path.as_str())
         .ok()
@@ -144,40 +139,7 @@ pub(crate) fn gate_outputs<'a>(
     } else {
         None
     };
-    let mut sources = None;
-    for read in &gate.shows {
-        let ReadKind::NodeOutput {
-            node,
-            output,
-            optional,
-        } = &read.kind
-        else {
-            continue;
-        };
-        let selected = sources.get_or_insert_with(Vec::new);
-        if let Some(values) = &env {
-            // An earlier visit can leave a digest behind after the producer
-            // drops out of the walk. Consult the scheduler's current values.
-            if *optional
-                && matches!(
-                    values.values.get(&format!("nodes.{node}.{output}")),
-                    None | Some(ExprValue::Absent)
-                )
-            {
-                continue;
-            }
-            if read.when.as_ref().is_some_and(|condition| {
-                !matches!(
-                    eval_expr(condition, values),
-                    Ok(Some(ExprValue::Bool(true)))
-                )
-            }) {
-                continue;
-            }
-        }
-        selected.push((node.as_str(), output.as_str()));
-    }
-    Ok(sources)
+    yunta_domain::scheduler::gate_outputs(workflow, gate, env.as_ref())
 }
 
 /// Criterion names are local to the executing node and the documents it uses.

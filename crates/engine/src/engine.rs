@@ -15493,6 +15493,119 @@ nodes:
         (tmp, engine, forge)
     }
 
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn a_revised_plan_can_be_approved_before_its_implementation_restarts() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+        let (_temp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root.join(".yunta/config.yaml"),
+            "version: 1\nrunners: {builder: {provider: codex}}\n",
+        )
+        .unwrap();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfill,
+            TestProviderTrace::new(),
+        ));
+        engine
+            .workflows()
+            .save(
+                "adjust-plan",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks, changes]
+    ask: always
+    options: [{id: approve, label: Approve}]
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    after: [approve]
+    prompt: Implement
+  apply:
+    kind: command
+    after: [implement]
+    permissions: edit
+    scope: tree
+    script: "echo updated >> README.md"
+  ship:
+    kind: gate
+    after: [apply]
+    ask: always
+    shows: [changes]
+    options:
+      - {id: adjust, label: Revise, to: plan, max: 2}
+      - {id: local, label: Keep locally}
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let actor = Actor::person("alice", Surface::Cli);
+        let mut run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "adjust-plan".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        for (node, option) in [
+            ("approve", "approve"),
+            ("ship", "adjust"),
+            ("approve", "approve"),
+            ("ship", "local"),
+        ] {
+            let gate = run.decisions.iter().find(|d| d.open).unwrap();
+            assert_eq!(
+                (gate.node.as_str(), gate.kind),
+                (node, DecisionKind::Gate),
+                "{:?}",
+                run.decisions
+            );
+            run = engine
+                .resolve_decision(
+                    &DecisionResolveParams {
+                        run_id: run.id.clone(),
+                        decision_id: gate.id.clone(),
+                        option: OptionId::parse(option).unwrap(),
+                        text: None,
+                        answers: BTreeMap::new(),
+                        delegated_actor: None,
+                        expected_revision: Some(run.revision),
+                    },
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(run.status, RunStatus::Finished);
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TaskClosed { passed: true, .. }))
+                .count(),
+            2
+        );
+        assert!(events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                EventBody::DeliveryJudged { results, .. } =>
+                    Some(results.iter().any(|r| r.name == "task:implement-change:c1")),
+                _ => None,
+            })
+            .unwrap());
+    }
+
     /// An approval can bind a new check without changing the candidate commit.
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`, `crates/engine/src/projection.rs`
     #[tokio::test]

@@ -1911,8 +1911,10 @@ fn task_contract<'a>(
 /// An editor guards completed work. Delivery also requires every assignment
 /// of each applied plan to close against its current proof document.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Checkpoint {
+pub(super) enum Checkpoint<'a> {
     Edit,
+    /// The gate can itself be a prerequisite of the next implementation.
+    BeforeGate(&'a NodeId),
     Delivery,
 }
 
@@ -1931,8 +1933,14 @@ fn include_approved_plans<'a>(
     use yunta_domain::event::DecisionKind;
     let mut pending = BTreeMap::new();
     let mut approvals = BTreeMap::new();
+    let mut publications = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         match &event.body {
+            EventBody::DocumentAccepted { node, output, .. }
+                if published.contains_key(&event.seq.get()) =>
+            {
+                publications.insert((node, output), event.seq.get());
+            }
             EventBody::DecisionOpened {
                 decision,
                 node,
@@ -1969,6 +1977,10 @@ fn include_approved_plans<'a>(
     let excluded = yunta_domain::scheduler::excluded_reasons(state, checked);
     let mut plans: BTreeSet<_> = contracts.iter().map(|(_, c)| c.plan_sequence).collect();
     let mut proofs: BTreeSet<_> = contracts.iter().map(|(_, c)| c.spec_sequence).collect();
+    let current = |node, output, digest, seq| {
+        publications.get(&(node, output)) == Some(&seq)
+            && current_document(state, node, output, digest)
+    };
     for (gate, opened) in approvals {
         if excluded.contains_key(gate) {
             continue;
@@ -2005,43 +2017,55 @@ fn include_approved_plans<'a>(
         }
         // A replacement needs its own decision. Never transfer the old
         // approval or attach its proofs to a different plan.
-        if plan
-            .is_some_and(|(_, digest, node, output)| !current_document(state, node, output, digest))
-        {
+        if plan.is_some_and(|(seq, digest, node, output)| !current(node, output, digest, seq)) {
             continue;
         }
         let mut plan = plan.map(|(seq, digest, ..)| (seq, digest));
         let include_plan = plan.is_some_and(|(seq, _)| plans.insert(seq));
-        let proof = proof.and_then(|(seq, digest, node, output)| {
-            (current_document(state, node, output, digest) && proofs.insert(seq))
-                .then_some((seq, digest))
+        let proof = proof.filter(|(seq, digest, node, output)| {
+            current(node, output, digest, *seq) && !proofs.contains(seq)
         });
         if !include_plan && proof.is_none() {
             continue;
         }
-        // A separately approved proof is validated against the plan available
-        // to its producer. It does not grant approval to that plan's commands.
-        if plan.is_none() {
-            if let Some((proof_seq, _)) = proof {
-                plan = history.iter().enumerate().rev().find_map(|(index, event)| {
-                    let EventBody::DocumentAccepted {
-                        doc_kind: DocumentKind::Tasks,
-                        digest,
-                        ..
-                    } = &event.body
-                    else {
-                        return None;
-                    };
-                    let seq = event.seq.get();
-                    let at = *published.get(&seq)?;
-                    (index < at
-                        && history
-                            .get(at)
-                            .is_some_and(|finish| finish.seq.get() < proof_seq))
-                    .then_some((seq, digest))
-                });
+        // Resolve a standalone proof against the publication available at
+        // the start of its producer's visit. Do not move it to a newer plan.
+        if let (None, Some((proof_seq, _, author, _))) = (plan, proof) {
+            let entry = history
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.seq.get() < proof_seq
+                        && matches!(&event.body,
+                    EventBody::NodeStarted {node,..} if node==author)
+                })
+                .map_or(proof_seq, |event| event.seq.get());
+            let source = history.iter().rev().find_map(|event| {
+                let EventBody::DocumentAccepted {
+                    doc_kind: DocumentKind::Tasks,
+                    digest,
+                    node,
+                    output,
+                    ..
+                } = &event.body
+                else {
+                    return None;
+                };
+                let seq = event.seq.get();
+                let finish = history.get(*published.get(&seq)?)?;
+                (finish.seq.get() < entry).then_some((seq, digest, node, output))
+            });
+            if let Some((seq, digest, node, output)) = source {
+                if !current(node, output, digest, seq) {
+                    continue;
+                }
+                plan = Some((seq, digest));
             }
         }
+        let proof = proof.map(|(seq, digest, ..)| {
+            proofs.insert(seq);
+            (seq, digest)
+        });
         let (plan_sequence, digest) =
             plan.ok_or_else(|| format!("Missing plan for the proof shown at {gate}"))?;
         let mut plan = task_document(engine, digest)?;
@@ -2085,7 +2109,7 @@ fn applied_contracts<'a>(
     state: &RunState,
     events: &'a [Event],
     checked: &CheckedWorkflow,
-    point: Checkpoint,
+    point: Checkpoint<'_>,
 ) -> Result<Vec<(NodePath, TaskContract<'a>)>, String> {
     let nodes: BTreeSet<_> = events
         .iter()
@@ -2113,7 +2137,11 @@ fn applied_contracts<'a>(
                 _ => None,
             })
             .collect();
-        if point == Checkpoint::Edit {
+        // Before an upstream gate we can verify completed assignments only.
+        // A revised plan still needs this decision before its tasks can run.
+        let pending = matches!(point, Checkpoint::BeforeGate(gate)
+            if NodeId::parse(path.as_str()).is_ok_and(|id| checked.ancestors(&id).contains(gate)));
+        if point == Checkpoint::Edit || pending {
             contract.plan.tasks.retain(|task| closed.contains(&task.id));
         } else if let Some(task) = contract
             .plan
@@ -2128,7 +2156,7 @@ fn applied_contracts<'a>(
         }
         contracts.push((path.clone(), contract));
     }
-    if point == Checkpoint::Delivery {
+    if point != Checkpoint::Edit {
         let published = super::published_documents(events);
         for event in events
             .iter()
@@ -2175,13 +2203,13 @@ pub(crate) fn delivery_tasks(
     applied_checks(engine, state, events, checked, config, Checkpoint::Delivery)
 }
 
-fn applied_checks(
+pub(super) fn applied_checks(
     engine: &Engine,
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
     config: &yunta_domain::config::Config,
-    point: Checkpoint,
+    point: Checkpoint<'_>,
 ) -> Result<TaskChecks, String> {
     let contracts = applied_contracts(engine, state, events, checked, point)?;
     let mut seen = BTreeSet::new();
@@ -3036,6 +3064,26 @@ nodes:
         let together = delivery_tasks(&engine, &state, &events, &joined, &cfg).unwrap();
         assert!(!together.proofs.is_empty());
         assert_eq!(together.specs.len(), 2);
+        // A standalone proof belongs to the plan its author saw. Even
+        // republishing identical bytes starts a new approval round.
+        let mut renewed = events.clone();
+        for event in events.iter().take(2) {
+            let mut newer = event.clone();
+            newer.seq = Seq::new(u64::try_from(renewed.len()).unwrap() + 1).unwrap();
+            match &mut newer.body {
+                EventBody::DocumentAccepted { visit, .. }
+                | EventBody::NodeFinished { visit, .. } => *visit = 2,
+                _ => panic!("plan publication"),
+            }
+            renewed.push(newer);
+        }
+        let renewed_state = renewed
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        let before_proofs =
+            delivery_tasks(&engine, &renewed_state, &renewed, &checked, &cfg).unwrap();
+        assert!(before_proofs.proofs.is_empty() && before_proofs.specs.is_empty());
+
         let mut routed = events.clone();
         for name in ["approve", "verify"] {
             gate_answer(

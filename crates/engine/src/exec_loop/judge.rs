@@ -861,7 +861,7 @@ pub async fn execute_delivery_judge(
                 specs: task_specs,
             },
         missing,
-    } = collect_delivery_checks(engine, state, events, checked);
+    } = collect_delivery_checks(engine, state, events, checked, &step, &delivery_point);
 
     let nonce = next_temp_nonce();
     // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
@@ -2472,6 +2472,8 @@ fn collect_delivery_checks(
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
+    step: &StepId,
+    delivery_point: &str,
 ) -> DeliveryChecks {
     let mut specs = Vec::new();
 
@@ -2541,7 +2543,19 @@ fn collect_delivery_checks(
         }
     }
 
-    match super::tasks::delivery_tasks(engine, state, events, checked, &state.config) {
+    let gate = NodeId::parse(delivery_point).ok().filter(|id| {
+        *step != StepId::run_level(StepKind::DeliveryJudge, 1)
+            && checked
+                .workflow
+                .nodes
+                .get(id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Gate(_)))
+    });
+    let point = gate.as_ref().map_or(
+        super::tasks::Checkpoint::Delivery,
+        super::tasks::Checkpoint::BeforeGate,
+    );
+    match super::tasks::applied_checks(engine, state, events, checked, &state.config, point) {
         Ok(tasks) => DeliveryChecks {
             specs,
             tasks,

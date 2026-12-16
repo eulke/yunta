@@ -130,7 +130,8 @@ pub fn expiry_option<'a>(
 }
 
 /// Publishing a document or approving it can add checks to an unchanged tree.
-/// A gate showing only the diff can reuse the judgment that precedes it.
+/// A final gate showing only the diff can reuse its preceding judgment.
+/// A check before a new implementation cannot certify the finished work.
 fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
     if !state.has_changes() {
         return false;
@@ -144,28 +145,39 @@ fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
             OutputType::Document(DocumentKind::Tasks | DocumentKind::Spec)
         )
     };
-    plan.workflow.nodes.iter().any(|(id, node)| {
-        let completed = state
+    let newer = |id: &NodeId| {
+        state
             .nodes
             .get(&NodePath::from_node(id))
-            .and_then(|visit| visit.last_finished_seq);
-        if completed.is_none_or(|seq| seq <= at.get()) {
-            return false;
-        }
+            .and_then(|visit| visit.last_finished_seq)
+            .is_some_and(|seq| seq > at.get())
+    };
+    plan.workflow.nodes.iter().any(|(id, node)| {
         match &node.kind {
-            NodeKind::Gate(gate) => gate.shows.iter().any(|read| {
-                let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
-                    return false;
-                };
-                plan.workflow.nodes.get(node).is_some_and(|source| {
-                    source
-                        .declared_outputs()
-                        .get(output)
-                        .is_some_and(obligation)
-                })
-            }),
-            NodeKind::Agent(agent) => agent.outputs.values().any(obligation),
-            NodeKind::Tasks(_) => true,
+            NodeKind::Gate(gate) => {
+                let approves = gate.shows.iter().any(|read| {
+                    let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
+                        return false;
+                    };
+                    plan.workflow.nodes.get(node).is_some_and(|source| {
+                        source
+                            .declared_outputs()
+                            .get(output)
+                            .is_some_and(obligation)
+                    })
+                });
+                // A predicate producer can put an earlier approval back
+                // in the walk without a new answer at the gate itself.
+                (approves && (newer(id) || plan.ancestors(id).iter().any(newer)))
+                    || (newer(id)
+                        && gate.shows.iter().any(|r| r.kind == ReadKind::Changes)
+                        && plan.workflow.nodes.iter().any(|(task, node)| {
+                            matches!(node.kind, NodeKind::Tasks(_))
+                                && plan.ancestors(task).contains(id)
+                        }))
+            }
+            NodeKind::Agent(agent) => newer(id) && agent.outputs.values().any(obligation),
+            NodeKind::Tasks(_) => newer(id),
             _ => false,
         }
     })
@@ -342,6 +354,16 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                                             .as_ref()
                                             .map(|(_, t)| NodePath::from_node(t)),
                                     });
+                                }
+                                if let Err(detail) = gate_outputs(&plan.workflow, g, Some(&env)) {
+                                    return vec![guard_failure(
+                                        NodePath::from_node(&nid),
+                                        state
+                                            .nodes
+                                            .get(&NodePath::from_node(&nid))
+                                            .map_or(1, |ns| ns.visits + 1),
+                                        detail,
+                                    )];
                                 }
                                 return vec![Step::ReopenGate {
                                     step: StepId::derive(
@@ -606,6 +628,79 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
             Ok(ExprValue::Text(raw.to_string()))
         }
     }
+}
+
+/// A gate can address one plan and its proof set. A missing selection
+/// uses the implicit display. An empty selection excludes all explicit reads.
+#[derive(Default)]
+pub struct GateOutputs<'a> {
+    plan: Option<(&'a str, &'a str)>,
+    proof: Option<(&'a str, &'a str)>,
+}
+
+impl GateOutputs<'_> {
+    /// Whether this output is part of the displayed agreement.
+    pub fn contains(&self, source: &(&str, &str)) -> bool {
+        self.plan.as_ref() == Some(source) || self.proof.as_ref() == Some(source)
+    }
+}
+
+/// One decision addresses a single plan and a single proof set. Task IDs
+/// and notes are local to that pair. Detect unconditional conflicts during
+/// checking and resolve conditional alternatives against the opening facts.
+pub fn gate_outputs<'a>(
+    workflow: &crate::workflow::Workflow,
+    gate: &'a crate::workflow::GateNode,
+    env: Option<&MapValueEnv>,
+) -> Result<Option<GateOutputs<'a>>, String> {
+    let mut sources = None;
+    for read in &gate.shows {
+        let ReadKind::NodeOutput {
+            node,
+            output,
+            optional,
+        } = &read.kind
+        else {
+            continue;
+        };
+        let selected = sources.get_or_insert_with(GateOutputs::default);
+        if *optional
+            && matches!(
+                env.and_then(|values| values.values.get(&format!("nodes.{node}.{output}"))),
+                None | Some(ExprValue::Absent)
+            )
+        {
+            continue;
+        }
+        if let Some(condition) = &read.when {
+            if !env.is_some_and(|values| {
+                matches!(
+                    eval_expr(condition, values),
+                    Ok(Some(ExprValue::Bool(true)))
+                )
+            }) {
+                continue;
+            }
+        }
+        let source = (node.as_str(), output.as_str());
+        let kind = workflow
+            .nodes
+            .get(node)
+            .and_then(|producer| producer.declared_outputs().get(output).copied());
+        let (slot, name) = match kind {
+            Some(OutputType::Document(DocumentKind::Tasks)) => (&mut selected.plan, "tasks"),
+            Some(OutputType::Document(DocumentKind::Spec)) => (&mut selected.proof, "spec"),
+            _ => continue,
+        };
+        if let Some((previous, key)) = slot.replace(source) {
+            if (previous, key) != source {
+                return Err(format!(
+                    "A decision cannot show both {name} documents nodes.{previous}.{key} and nodes.{node}.{output}. Use separate gates or select one document."
+                ));
+            }
+        }
+    }
+    Ok(sources)
 }
 
 /// Builds a [`MapValueEnv`] containing typed run inputs, built-in run/project/workflow/work_item/vars
@@ -1099,6 +1194,7 @@ pub fn may_request_reopen(
             env.values.get(&format!("gates.{gid}")),
             Some(ExprValue::Text(_))
         )
+        && gate_outputs(&plan.workflow, gate, Some(&env)).is_ok()
         && target.as_str() != "keep"
         && gate
             .options
@@ -1280,6 +1376,9 @@ fn step_for_node(
             visit,
         },
         NodeKind::Gate(g) => {
+            if let Err(detail) = gate_outputs(&plan.workflow, g, Some(env)) {
+                return guard_failure(path, visit, detail);
+            }
             let mut menu = Vec::new();
             for opt in &g.options {
                 let mut offered = true;
@@ -1805,6 +1904,82 @@ mod tests {
             workflow_pack: None,
             workflow_pack_digest: None,
         }
+    }
+
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/exec_loop/tasks.rs`
+    #[test]
+    fn settled_findings_reactivate_delivery_checks_on_the_same_commit() {
+        let workflow = parse_workflow(
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks]
+    when: 'open("major") == 0'
+    options: [{id: ok, label: Approve}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &Default::default()).unwrap();
+        let mut state = RunState {
+            head_commit: "candidate".into(),
+            ..Default::default()
+        };
+        let gate = NodePath::parse("approve").unwrap();
+        state
+            .nodes
+            .entry(gate.clone())
+            .or_default()
+            .last_finished_seq = Some(1);
+        state.gates.insert(
+            GateId::parse("approve").unwrap(),
+            OptionId::parse("ok").unwrap(),
+        );
+        let id = crate::id::FindingId::example();
+        state = fold(
+            state,
+            &mk_ev(
+                2,
+                EventBody::FindingPosted {
+                    id: id.clone(),
+                    node: NodePath::parse("review").unwrap(),
+                    severity: crate::document::FindingSeverity::Major,
+                    title: "Review".into(),
+                    location: crate::document::FindingLocation::Tree {
+                        path: "README.md".into(),
+                        line: None,
+                    },
+                },
+            ),
+        );
+        assert!(excluded_reasons(&state, &plan).contains_key(&gate));
+        state = fold(
+            state,
+            &mk_ev(
+                3,
+                EventBody::DeliveryJudged {
+                    step: StepId::run_level(StepKind::DeliveryJudge, 1),
+                    commit: "candidate".into(),
+                    delivery_point: "settle".into(),
+                    results: vec![],
+                },
+            ),
+        );
+        assert!(!needs_delivery_judgment(&state, &plan));
+        state = fold(
+            state,
+            &mk_ev(
+                4,
+                EventBody::FindingSettled {
+                    id,
+                    how: "fixed".into(),
+                },
+            ),
+        );
+        assert!(!excluded_reasons(&state, &plan).contains_key(&gate));
+        assert!(needs_delivery_judgment(&state, &plan));
     }
 
     fn test_cfg() -> Config {

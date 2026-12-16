@@ -1332,6 +1332,15 @@ fn check_gate_rules(
         return;
     };
 
+    if let Err(message) = crate::scheduler::gate_outputs(workflow, g, None) {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::ReadsResolve,
+            span: node.common.span,
+            node: Some(id.clone()),
+            message,
+            fix: "Use one approval per plan and its proofs".into(),
+        });
+    }
     let opt_ids: BTreeSet<&OptionId> = g.options.iter().map(|o| &o.id).collect();
 
     // `expiry-option-exists`
@@ -2718,6 +2727,10 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
 
         match &node.kind {
             NodeKind::Gate(g) => {
+                if crate::scheduler::gate_outputs(wf, g, Some(&env)).is_err() {
+                    blocked = Some(nid);
+                    break;
+                }
                 for opt in &g.options {
                     let target_ok = match &opt.to {
                         None => true,

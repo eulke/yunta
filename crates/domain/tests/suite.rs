@@ -120,6 +120,92 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/projection.rs`
+#[test]
+fn a_decision_cannot_hide_a_second_plan_or_proof_document() {
+    let config = fixture_config();
+    let source = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {also: {type: bool, default: false}}
+nodes:
+  a: {kind: agent, prompt: A, outputs: {doc: tasks}}
+  b: {kind: agent, prompt: B, outputs: {doc: tasks}}
+  agree:
+    kind: gate
+    shows: [nodes.a.doc, nodes.b.doc]
+    ask: always
+    options: [{id: ok, label: Approve}]
+"#;
+    for kind in ["tasks", "spec"] {
+        let source = source.replace("doc: tasks", &format!("doc: {kind}"));
+        let errors = check_workflow(
+            parse_workflow(&source).unwrap(),
+            &config,
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.rule == CheckRule::ReadsResolve && e.message.contains(kind)),
+            "{errors:?}"
+        );
+        let conditional = source.replace(
+            ", nodes.b.doc]",
+            ", {read: nodes.b.doc, when: 'inputs.also'}]",
+        );
+        let plan = check_workflow(
+            parse_workflow(&conditional).unwrap(),
+            &config,
+            &Default::default(),
+        )
+        .unwrap();
+        for also in [false, true] {
+            let mut state = RunState {
+                config: config.clone(),
+                status: RunStatus::Running,
+                inputs: BTreeMap::from([("also".into(), also.to_string())]),
+                ..Default::default()
+            };
+            for (offset, name) in [(1, "a"), (2, "b")] {
+                let node = state
+                    .nodes
+                    .entry(NodePath::parse(name).unwrap())
+                    .or_default();
+                node.last_started_seq = Some(offset);
+                node.last_finished_seq = Some(offset);
+                node.outputs.insert(
+                    yunta_domain::id::OutputName::parse("doc").unwrap(),
+                    serde_json::json!({"digest":name}),
+                );
+            }
+            let steps = next(&state, &plan);
+            if also {
+                assert!(
+                    matches!(steps.as_slice(), [Step::OpenFailureDecision { .. }]),
+                    "{steps:?}"
+                );
+            } else {
+                assert!(
+                    matches!(steps.as_slice(), [Step::OpenGate { .. }]),
+                    "{steps:?}"
+                );
+            }
+            let preview = simulate_walk(
+                &plan,
+                &WalkOptions {
+                    inputs: state.inputs.clone(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                preview.blocked.as_ref().map(NodeId::as_str),
+                also.then_some("agree")
+            );
+        }
+    }
+}
+
 /// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `packs/fragua/workflows/fragua.yaml`
 #[test]
 fn preview_pins_never_replace_a_required_read_from_the_adviser() {

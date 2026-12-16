@@ -528,21 +528,26 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::ContestResolved { .. } => {}
         EventBody::ScopeRequested { .. } => {}
         EventBody::ScopeDecided { .. } => {}
+        // These facts can change walk membership without a new commit or
+        // a new visit to a gate that approves delivery checks.
         EventBody::TreeAudited { changed_paths, .. } => {
-            for p in changed_paths {
-                state.changed_paths.insert(p.clone());
+            let previous = state.changed_paths.len();
+            state.changed_paths.extend(changed_paths.iter().cloned());
+            if state.changed_paths.len() != previous {
+                state.delivery_judgments.clear();
             }
         }
         EventBody::FindingPosted { id, severity, .. } => {
-            state.open_findings.insert(id.clone(), *severity);
+            if state.open_findings.insert(id.clone(), *severity) != Some(*severity) {
+                state.delivery_judgments.clear();
+            }
         }
         EventBody::FindingUpdated { .. } => {}
         EventBody::FindingAnswered { .. } => {}
-        EventBody::FindingWithdrawn { id, .. } => {
-            state.open_findings.remove(id);
-        }
-        EventBody::FindingSettled { id, .. } => {
-            state.open_findings.remove(id);
+        EventBody::FindingWithdrawn { id, .. } | EventBody::FindingSettled { id, .. } => {
+            if state.open_findings.remove(id).is_some() {
+                state.delivery_judgments.clear();
+            }
         }
         EventBody::DecisionOpened {
             decision,
