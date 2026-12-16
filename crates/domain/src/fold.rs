@@ -19,6 +19,14 @@ use crate::id::{
     ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
+/// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkerInterruptionBinding {
+    pub lease_epoch: crate::id::LeaseEpoch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<Digest>,
+}
+
 /// Folded per-node visit state derived strictly from the event log.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NodeVisitState {
@@ -119,7 +127,7 @@ pub struct RunState {
     pub merge_repair_item_id: Option<String>,
     /// Explicit Control-Plane worker interruption bindings keyed by opened decision ID.
     #[serde(default)]
-    pub worker_interruptions: BTreeMap<DecisionId, crate::cluster::WorkerInterruptionBinding>,
+    pub worker_interruptions: BTreeMap<DecisionId, WorkerInterruptionBinding>,
 }
 
 impl Default for RunState {
@@ -627,7 +635,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         } => {
             state.worker_interruptions.insert(
                 decision.clone(),
-                crate::cluster::WorkerInterruptionBinding {
+                WorkerInterruptionBinding {
                     lease_epoch: *lease_epoch,
                     checkpoint_digest: checkpoint_digest.clone(),
                 },

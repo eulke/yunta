@@ -220,14 +220,6 @@ pub struct WorkerRetryAuthorization {
     pub lease_epoch: u64,
 }
 
-/// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WorkerInterruptionBinding {
-    pub lease_epoch: crate::id::LeaseEpoch,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_digest: Option<Digest>,
-}
-
 /// Evidence for the current worker step. A settled checkpoint still restores
 /// workspace files, but its interruption flag belongs to the completed step.
 #[derive(Default)]
