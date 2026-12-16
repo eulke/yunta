@@ -561,6 +561,12 @@ nodes:
         err.fix.contains("cycle"),
         "expected cycle rejection message, got {err:?}"
     );
+    let stopped: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": paused.id })).await;
+    assert_eq!(
+        stopped.status,
+        RunStatus::Stopped,
+        "dynamic call cycle refusal must transition run to Stopped instead of stranding Running"
+    );
 }
 
 #[tokio::test]
@@ -714,6 +720,12 @@ nodes:
     assert!(
         err.fix.contains("call_depth"),
         "expected call_depth refusal, got {err:?}"
+    );
+    let stopped: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": paused.id })).await;
+    assert_eq!(
+        stopped.status,
+        RunStatus::Stopped,
+        "dynamic call_depth refusal must transition run to Stopped instead of stranding Running"
     );
 }
 
@@ -1015,4 +1027,505 @@ nodes:
         )),
         "expected visit 2 of child node after loop-back"
     );
+}
+
+#[tokio::test]
+async fn child_delivery_judgment_cannot_bypass_root_invariant() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child edits tree and has its own passing invariant
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  child-inv:
+    kind: command
+    invariant: true
+    script: "true"
+  mutate:
+    kind: command
+    permissions: edit
+    scope: ["child.txt"]
+    script: |
+      printf 'changed\n' > child.txt
+"#;
+    let parent_wf = r#"version: 1
+description: Parent has a failing invariant that must still run after child judgment
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  root-inv:
+    kind: command
+    invariant: true
+    script: "false"
+  sub:
+    kind: call
+    workflow: child
+"#;
+
+    init_git_repo(&repo, cfg, &[("child", child_wf), ("parent", parent_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_ne!(
+        run.status,
+        RunStatus::Finished,
+        "child delivery judgment must not allow parent to finish while root invariant fails"
+    );
+
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": run.id })).await;
+    assert!(
+        events_page.items.iter().any(|e| matches!(
+            &e.body,
+            EventBody::DeliveryJudged { delivery_point, .. } if delivery_point == "sub/end"
+        )),
+        "expected child delivery judgment at sub/end"
+    );
+    assert!(
+        events_page.items.iter().any(|e| matches!(
+            &e.body,
+            EventBody::DeliveryJudged { delivery_point, results, .. }
+                if delivery_point == "end"
+                    && results.iter().any(|r| r.name == "invariant:root-inv")
+        )),
+        "root invariant must still be evaluated at root `end` after child judgment"
+    );
+}
+
+#[tokio::test]
+async fn child_gate_expiry_uses_owning_workflow_even_with_colliding_root_gate() {
+    /// Two minutes in milliseconds to advance past the child gate's 1m expiry.
+    const TWO_MINUTES_MS: i64 = 120_000;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child with colliding gate name and 1m expiry
+outputs:
+  picked: gates.confirm
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  confirm:
+    kind: gate
+    ask: always
+    expires: 1m
+    on_expiry: child-proceed
+    options:
+      - { id: child-proceed, label: Child proceed }
+      - { id: child-stop, label: Child stop }
+"#;
+    let parent_wf = r#"version: 1
+description: Parent with same-named gate and different on_expiry
+outputs:
+  child-choice: nodes.sub.picked
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  confirm:
+    kind: gate
+    ask: always
+    expires: 10m
+    on_expiry: root-fallback
+    options:
+      - { id: root-go, label: Root go }
+      - { id: root-fallback, label: Root fallback }
+  sub:
+    kind: call
+    after: [confirm]
+    workflow: child
+"#;
+
+    init_git_repo(&repo, cfg, &[("child", child_wf), ("parent", parent_wf)]);
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(
+        Dispatcher::new(engine.clone(), data.join("daemon.sock"), "alice".into()).unwrap(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    let r1: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(r1.decisions[0].node.as_str(), "confirm");
+
+    let r2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: r1.id.clone(),
+            decision_id: r1.decisions[0].id.clone(),
+            option: OptionId::parse("root-go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(r2.status, RunStatus::Waiting);
+    let child_dec = r2.decisions.iter().find(|d| d.open).unwrap();
+    assert_eq!(child_dec.node.as_str(), "sub/confirm");
+
+    let processed = engine
+        .tick_expired_decisions_at(FIXED_NOW_MS + TWO_MINUTES_MS, None)
+        .await
+        .unwrap();
+    assert_eq!(processed, 1);
+
+    let finished: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": r1.id })).await;
+    assert_eq!(finished.status, RunStatus::Finished);
+    let receipt_val: Value = rpc_ok(&disp, &admin, "run.receipt", json!({ "run_id": r1.id })).await;
+    assert_eq!(
+        receipt_val["workflow_outputs"]["child-choice"],
+        json!("child-proceed")
+    );
+}
+
+#[tokio::test]
+async fn nested_restart_replay_survives_deleted_leaf_corrupted_mid_and_active_policy() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\nlimits:\n  call_depth: 3\n";
+    let leaf_wf = r#"version: 1
+description: Leaf with gate
+outputs:
+  done: nodes.work.done
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: ok, label: Ok }
+  work:
+    kind: command
+    after: [approve]
+    outputs:
+      done: text
+    script: |
+      printf '{"done":"nested-replayed"}' > "$YUNTA_OUTPUTS"
+"#;
+    let mid_wf = r#"version: 1
+description: Middle calling leaf
+outputs:
+  val: nodes.inner.done
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  inner:
+    kind: call
+    workflow: leaf
+"#;
+    let root_wf = r#"version: 1
+description: Root calling mid
+outputs:
+  final-val: nodes.mid.val
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  mid:
+    kind: call
+    workflow: mid
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[("leaf", leaf_wf), ("mid", mid_wf), ("root", root_wf)],
+    );
+    let disp1 = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+    let policy = OrgPolicy {
+        providers_allow: vec!["claude".to_string()],
+        ..Default::default()
+    };
+    let _: Value = rpc_ok(
+        &disp1,
+        &admin,
+        "policy.save",
+        json!({ "policy": policy, "ttl_ms": TEST_POLICY_TTL_MS }),
+    )
+    .await;
+
+    let paused: RunView = rpc_ok(
+        &disp1,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    assert_eq!(paused.decisions[0].node.as_str(), "mid/inner/approve");
+
+    // Restart, delete `leaf.yaml`, and corrupt `mid.yaml` on disk.
+    drop(disp1);
+    std::fs::remove_file(repo.join(".yunta/workflows/leaf.yaml")).unwrap();
+    std::fs::write(repo.join(".yunta/workflows/mid.yaml"), ":::broken yaml[[[").unwrap();
+
+    let disp2 = build_dispatcher(&repo, &data, &person);
+    let _: Value = rpc_ok(
+        &disp2,
+        &admin,
+        "policy.save",
+        json!({ "policy": policy, "ttl_ms": TEST_POLICY_TTL_MS }),
+    )
+    .await;
+
+    let finished: RunView = rpc_ok(
+        &disp2,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: paused.decisions[0].id.clone(),
+            option: OptionId::parse("ok").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, RunStatus::Finished);
+    let receipt_val: Value = rpc_ok(
+        &disp2,
+        &admin,
+        "run.receipt",
+        json!({ "run_id": paused.id }),
+    )
+    .await;
+    assert_eq!(
+        receipt_val["workflow_outputs"]["final-val"],
+        json!("nested-replayed")
+    );
+}
+
+#[tokio::test]
+async fn call_gate_template_orders_after_gate_and_rejects_invalid_workflow_outputs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Echoes choice input
+inputs:
+  choice:
+    type: text
+    required: true
+outputs:
+  echoed: inputs.choice
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  ok:
+    kind: command
+    script: "true"
+"#;
+    let parent_wf = r#"version: 1
+description: Forwards gate choice into call.inputs without explicit after
+outputs:
+  forwarded: nodes.sub.echoed
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  mode:
+    kind: gate
+    ask: always
+    options:
+      - { id: fast, label: Fast }
+      - { id: deep, label: Deep }
+  sub:
+    kind: call
+    workflow: child
+    inputs:
+      choice: "${gates.mode}"
+"#;
+    let bad_outputs_wf = r#"version: 1
+description: Invalid workflow output reference
+outputs:
+  broken: nodes.missing.out
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  ok:
+    kind: command
+    script: "true"
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("child", child_wf),
+            ("parent", parent_wf),
+            ("bad-outputs", bad_outputs_wf),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Invalid workflow.outputs fails static check.
+    let bad_chk: WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "bad-outputs" }),
+    )
+    .await;
+    assert!(
+        !bad_chk.ok
+            && bad_chk
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("unknown node output")),
+        "expected invalid workflow output diagnostic, got {:?}",
+        bad_chk.diagnostics
+    );
+
+    // 2. `${gates.mode}` implicitly orders `sub` after `mode`, pausing at `mode` first.
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    assert_eq!(paused.decisions[0].node.as_str(), "mode");
+
+    let done: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: paused.decisions[0].id.clone(),
+            option: OptionId::parse("deep").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::Finished);
+    let receipt_val: Value =
+        rpc_ok(&disp, &admin, "run.receipt", json!({ "run_id": paused.id })).await;
+    assert_eq!(receipt_val["workflow_outputs"]["forwarded"], json!("deep"));
+}
+
+#[tokio::test]
+async fn child_command_failure_opens_failure_decision_and_recovers_on_retry() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child command fails once on first visit and succeeds on retry
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  flaky:
+    kind: command
+    script: |
+      if [ ! -f ready.flag ]; then
+        touch ready.flag
+        exit 1
+      fi
+"#;
+    let parent_wf = r#"version: 1
+description: Parent invoking flaky child
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child
+"#;
+
+    init_git_repo(&repo, cfg, &[("child", child_wf), ("parent", parent_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let fail_dec = paused.decisions.iter().find(|d| d.open).unwrap();
+    assert_eq!(fail_dec.node.as_str(), "sub/flaky");
+
+    let done: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: fail_dec.id.clone(),
+            option: OptionId::parse("retry").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::Finished);
 }

@@ -12914,7 +12914,7 @@
                 "type": "object"
               },
               {
-                "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\nresolved typed inputs, bound gates, and nesting depth for deterministic replay.",
+                "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\npack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.",
                 "properties": {
                   "call_depth": {
                     "default": 0,
@@ -12953,6 +12953,24 @@
                   },
                   "workflow_digest": {
                     "$ref": "#/$defs/Digest"
+                  },
+                  "workflow_pack": {
+                    "description": "Originating pack scope and slug recorded when the called workflow resolved from a pack.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "workflow_pack_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Content digest of the originating pack directory captured at call entry."
                   }
                 },
                 "required": [
@@ -34319,7 +34337,7 @@
                 "type": "object"
               },
               {
-                "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\nresolved typed inputs, bound gates, and nesting depth for deterministic replay.",
+                "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\npack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.",
                 "properties": {
                   "call_depth": {
                     "default": 0,
@@ -34358,6 +34376,24 @@
                   },
                   "workflow_digest": {
                     "$ref": "#/$defs/Digest"
+                  },
+                  "workflow_pack": {
+                    "description": "Originating pack scope and slug recorded when the called workflow resolved from a pack.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "workflow_pack_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Content digest of the originating pack directory captured at call entry."
                   }
                 },
                 "required": [

@@ -346,14 +346,34 @@ pub async fn execute_run_tasks(
 
             // Seed already-closed tasks from the current plan so retries continue from the
             // first unclosed task while still enforcing earlier closed tasks as guards.
+            let target_plan_node_out = plan_ref
+                .trim()
+                .trim_end_matches('?')
+                .strip_prefix("nodes.")
+                .and_then(|rest| rest.split_once('.'))
+                .map(|(n, o)| {
+                    let qualified = match node.parent() {
+                        Some(prefix) => format!("{}/{n}", prefix.as_str()),
+                        None => n.to_string(),
+                    };
+                    (qualified, o.to_string())
+                });
             let latest_plan_seq = events
                 .iter()
                 .rev()
                 .find_map(|e| match &e.body {
                     EventBody::DocumentAccepted {
+                        node: doc_node,
+                        output: doc_out,
                         doc_kind: DocumentKind::Tasks,
                         ..
-                    } => Some(e.seq.get()),
+                    } => {
+                        let matches_target =
+                            target_plan_node_out.as_ref().is_none_or(|(rn, ro)| {
+                                doc_node.as_str() == rn && doc_out.as_str() == ro
+                            });
+                        matches_target.then(|| e.seq.get())
+                    }
                     _ => None,
                 })
                 .unwrap_or(0);

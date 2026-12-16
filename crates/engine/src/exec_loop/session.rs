@@ -216,7 +216,8 @@ pub async fn execute_run_agent(
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, events, &node, None);
     let parked_resume = find_parked_resume_candidate(events, &node, None);
-    let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
+    let recommended_gate_menus =
+        collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
     let (accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
     let context_sections = resolve_context_reads(
@@ -1558,12 +1559,27 @@ pub(crate) async fn run_confined_session(
                     let state = events
                         .iter()
                         .fold(RunState::default(), yunta_domain::fold::fold);
+                    let (scoped_state, local_gate_node) = match node.parent() {
+                        Some(call_path) => {
+                            let Some(frame) = state.active_calls.get(&call_path) else {
+                                return Err("the enclosing sub-workflow call is no longer active"
+                                    .to_string());
+                            };
+                            (
+                                yunta_domain::scheduler::project_call_state(
+                                    &state, &call_path, frame,
+                                ),
+                                NodePath::from_node(&node.leaf()),
+                            )
+                        }
+                        None => (state, node.clone()),
+                    };
                     // A reopen request places the proposed answer before the keep choice.
                     if !menu.first().is_some_and(|target| {
                         yunta_domain::scheduler::may_request_reopen(
-                            &state,
+                            &scoped_state,
                             &session_plan,
-                            node,
+                            &local_gate_node,
                             &target.id,
                         )
                     }) {

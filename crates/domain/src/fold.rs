@@ -81,6 +81,15 @@ pub struct ActiveCallFrame {
     /// Standing gate answers resolved inside this sub-workflow invocation.
     #[serde(default)]
     pub gates: BTreeMap<GateId, OptionId>,
+    /// Commits judged green specifically within this sub-workflow invocation.
+    #[serde(default)]
+    pub delivered_judged_commits: BTreeSet<String>,
+    /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
+    #[serde(default)]
+    pub workflow_pack: Option<String>,
+    /// Content digest of the originating pack directory captured at call entry.
+    #[serde(default)]
+    pub workflow_pack_digest: Option<Digest>,
 }
 
 /// Complete deterministic run state derived purely by folding recorded events.
@@ -407,9 +416,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             inputs,
             given_gates,
             call_depth,
+            workflow_pack,
+            workflow_pack_digest,
         } => {
-            // Reset any prior descendant node/call states under `node/` so repeatable or
-            // re-routed call visits start cleanly without inheriting an earlier visit's state.
+            // Reset any prior descendant node/call states and previous call outputs under `node`
+            // so repeatable or re-routed call visits start cleanly without inheriting an earlier visit.
             state.nodes.retain(|p, _| p.strip_prefix(node).is_none());
             state
                 .active_calls
@@ -417,6 +428,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.visits = (*visit).max(entry.visits);
             entry.in_flight = true;
+            entry.outputs.clear();
+            entry.documents.clear();
             state.active_calls.insert(
                 node.clone(),
                 ActiveCallFrame {
@@ -428,6 +441,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     inputs: inputs.clone(),
                     given_gates: given_gates.clone(),
                     gates: BTreeMap::new(),
+                    delivered_judged_commits: BTreeSet::new(),
+                    workflow_pack: workflow_pack.clone(),
+                    workflow_pack_digest: workflow_pack_digest.clone(),
                 },
             );
         }
@@ -461,7 +477,10 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::JudgmentStarted { .. } => {}
         EventBody::CriteriaJudged { .. } => {}
         EventBody::DeliveryJudged {
-            commit, results, ..
+            commit,
+            delivery_point,
+            results,
+            ..
         } => {
             if results.iter().all(|r| {
                 matches!(
@@ -469,7 +488,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
                 )
             }) {
-                state.delivered_judged_commits.insert(commit.clone());
+                if let Some((call_prefix, _)) = delivery_point.rsplit_once('/') {
+                    if let Ok(call_path) = NodePath::parse(call_prefix) {
+                        if let Some(frame) = state.active_calls.get_mut(&call_path) {
+                            frame.delivered_judged_commits.insert(commit.clone());
+                        }
+                    }
+                } else {
+                    state.delivered_judged_commits.insert(commit.clone());
+                }
             }
         }
         EventBody::TaskClosed { commit, .. } => {
@@ -662,8 +689,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                             state.writer_lease_held_by = None;
                         }
                         if had_parked {
-                            for ns in state.nodes.values_mut() {
-                                ns.in_flight = false;
+                            for (path, ns) in &mut state.nodes {
+                                ns.in_flight = state.active_calls.contains_key(path);
                             }
                             state.writer_lease_held_by = None;
                         }
@@ -679,8 +706,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         } => {
             state.active_leases.insert(lease_id.clone());
             if *writable {
-                // Track active writer node if one is in flight.
-                if let Some((path, _)) = state.nodes.iter().find(|(_, ns)| ns.in_flight) {
+                // Track active leaf writer node if one is in flight (never an enclosing call frame).
+                if let Some((path, _)) = state
+                    .nodes
+                    .iter()
+                    .find(|(p, ns)| ns.in_flight && !state.active_calls.contains_key(*p))
+                {
                     state.writer_lease_held_by = Some(path.clone());
                 }
             }

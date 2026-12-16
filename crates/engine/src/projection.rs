@@ -1216,8 +1216,11 @@ pub fn verify_run_receipt<B: BlobStore>(
             Some(delivered) => {
                 let latest_delivery = prefix.iter().rev().find_map(|ev| match &ev.body {
                     EventBody::DeliveryJudged {
-                        commit, results, ..
-                    } if commit == delivered => Some(results),
+                        commit,
+                        delivery_point,
+                        results,
+                        ..
+                    } if commit == delivered && !delivery_point.contains('/') => Some(results),
                     _ => None,
                 });
                 if let Some(results) = latest_delivery {

@@ -1113,7 +1113,13 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         let target_opt = OptionId::parse(&to)
             .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `to` option id: {e}"))))?;
         let dec_id = (self.rt.next_decision_id)();
-        let gate_node = NodePath::parse(&gate).unwrap_or_else(|_| self.rt.node.clone());
+        let gate_node = match (
+            self.rt.node.parent(),
+            yunta_domain::id::NodeId::parse(&gate),
+        ) {
+            (Some(call_path), Ok(gid)) => call_path.join(&gid),
+            _ => NodePath::parse(&gate).unwrap_or_else(|_| self.rt.node.clone()),
+        };
         let allowed_approvers = self.rt.gate_approvers.get(&gate).cloned();
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),

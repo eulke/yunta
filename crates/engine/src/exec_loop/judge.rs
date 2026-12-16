@@ -377,11 +377,15 @@ pub async fn execute_run_command(
         .map(|d| Duration::from_secs(d.0.max(1)))
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS));
 
+    let cmd_nonce = next_temp_nonce();
     let sess_dir = engine
         .data_dir()
         .join("r")
         .join(short_run_id(run_id))
-        .join(format!("cmd-{}-{visit}", node.as_str()));
+        .join(format!(
+            "cmd-{}-{visit}-{cmd_nonce}",
+            sanitize_dir_token(node.as_str())
+        ));
     tokio::fs::create_dir_all(&sess_dir)
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
@@ -821,12 +825,42 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
     Ok(waited)
 }
 
+/// Produces a short, path-safe directory token without `/` separators so deeply nested
+/// `call` paths never create unintended subdirectories or exceed Unix socket `SUN_LEN`.
+fn sanitize_dir_token(raw: &str) -> String {
+    /// Maximum readable prefix length kept before appending a short digest suffix.
+    const MAX_PREFIX_LEN: usize = 16;
+    if !raw.contains('/') && raw.len() <= MAX_PREFIX_LEN {
+        return raw.to_string();
+    }
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_PREFIX_LEN)
+        .collect();
+    let digest = Digest::of_bytes(raw.as_bytes());
+    let short_hash = digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(digest.as_str());
+    format!("{clean}-{}", &short_hash[..short_hash.len().min(8)])
+}
+
 /// Parameters for [`execute_delivery_judge`].
 pub struct DeliveryJudgeRequest<'a> {
     pub run_id: &'a RunId,
     pub state: &'a RunState,
     pub events: &'a [Event],
     pub checked: &'a CheckedWorkflow,
+    /// Additional enclosing workflows (root + outer calls) whose invariants must also hold
+    /// when a sub-workflow judges before an external delivery action (such as `pull_request`).
+    pub extra_invariant_plans: &'a [CheckedWorkflow],
     pub step: StepId,
     pub commit: String,
     pub delivery_point: String,
@@ -844,11 +878,14 @@ pub async fn execute_delivery_judge(
         state,
         events,
         checked,
+        extra_invariant_plans,
         step,
         commit,
         delivery_point,
     } = req;
-    let (specs, gone_criteria) = collect_delivery_checks(engine, state, events, checked);
+    let (specs, gone_criteria) =
+        collect_delivery_checks(engine, state, events, checked, extra_invariant_plans);
+    let dp_token = sanitize_dir_token(&delivery_point);
     let accepted_contested = collect_accepted_contested_criteria(events);
 
     let nonce = next_temp_nonce();
@@ -860,7 +897,7 @@ pub async fn execute_delivery_judge(
         .join(".git")
         .exists()
     {
-        let label = format!("{}-{delivery_point}-{nonce}", short_run_id(run_id));
+        let label = format!("{}-{dp_token}-{nonce}", short_run_id(run_id));
         let jt = engine
             .workspace()
             .prepare_judgment_tree_with_warm(&label, &commit, &state.config.workspace.warm, None)
@@ -953,7 +990,7 @@ pub async fn execute_delivery_judge(
             .data_dir()
             .join("r")
             .join(short_run_id(run_id))
-            .join(format!("judge-{delivery_point}-{nonce}"));
+            .join(format!("judge-{dp_token}-{nonce}"));
         let env_endpoints = virgin_lease
             .as_ref()
             .map(|l| (l.sandbox_endpoints.clone(), l.env_vars.clone()));
@@ -1123,7 +1160,7 @@ pub async fn execute_delivery_judge(
                             .data_dir()
                             .join("r")
                             .join(short_run_id(run_id))
-                            .join(format!("judge-{delivery_point}-{nonce}-s{pass}"));
+                            .join(format!("judge-{dp_token}-{nonce}-s{pass}"));
                         let stab_env = virgin_lease
                             .as_ref()
                             .map(|l| (l.sandbox_endpoints.clone(), l.env_vars.clone()));
@@ -2208,6 +2245,9 @@ fn build_and_store_receipt(
         match &ev.body {
             EventBody::RunCreated {
                 workflow_digest, ..
+            }
+            | EventBody::CallEntered {
+                workflow_digest, ..
             } => {
                 cited_set.insert(workflow_digest.clone());
             }
@@ -2433,51 +2473,60 @@ fn collect_delivery_checks(
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
+    extra_invariant_plans: &[CheckedWorkflow],
 ) -> (Vec<CheckSpec>, Vec<(String, String, String)>) {
     let mut specs = Vec::new();
     let mut gone = Vec::new();
+    let mut seen_invariants: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Workflow invariants (`command` nodes with `invariant: true`).
-    for inv_id in &checked.invariants {
-        if let Some(node) = checked.workflow.nodes.get(inv_id) {
-            if let NodeKind::Command(c) = &node.kind {
-                let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
-                    (Some(s.clone()), None, None)
-                } else if let Some((_, name)) = &c.run {
-                    let def = state.config.commands.get(name);
-                    (
-                        def.map(|d| d.cmd.clone()),
-                        def,
-                        Some(name.as_str().to_string()),
-                    )
-                } else {
-                    (None, None, None)
-                };
-                if let Some(command) = cmd {
-                    let env_opt = c
-                        .environment
-                        .as_ref()
-                        .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
-                        .map(|e| e.as_str().to_string());
-                    specs.push(CheckSpec {
-                        id: format!("invariant:{inv_id}"),
-                        proves: node
-                            .common
-                            .description
-                            .clone()
-                            .unwrap_or_else(|| format!("Invariant `{inv_id}` holds")),
-                        command,
-                        is_guard: true,
-                        is_compile_fast_fail: false,
-                        has_proof_files: false,
-                        report_junit: cmd_spec.is_some_and(|d| {
-                            d.report == yunta_domain::config::CommandReportFormat::JunitXml
-                        }),
-                        flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
-                        repeatable: cmd_spec.is_some_and(|d| d.repeatable),
-                        environment: env_opt,
-                        command_name: cmd_name,
-                    });
+    // 1. Workflow invariants (`command` nodes with `invariant: true`) across the active workflow
+    //    and any enclosing workflows required for external delivery points.
+    for plan in std::iter::once(checked).chain(extra_invariant_plans.iter()) {
+        for inv_id in &plan.invariants {
+            let check_id = format!("invariant:{inv_id}");
+            if !seen_invariants.insert(check_id.clone()) {
+                continue;
+            }
+            if let Some(node) = plan.workflow.nodes.get(inv_id) {
+                if let NodeKind::Command(c) = &node.kind {
+                    let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
+                        (Some(s.clone()), None, None)
+                    } else if let Some((_, name)) = &c.run {
+                        let def = state.config.commands.get(name);
+                        (
+                            def.map(|d| d.cmd.clone()),
+                            def,
+                            Some(name.as_str().to_string()),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    if let Some(command) = cmd {
+                        let env_opt = c
+                            .environment
+                            .as_ref()
+                            .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
+                            .map(|e| e.as_str().to_string());
+                        specs.push(CheckSpec {
+                            id: check_id,
+                            proves: node
+                                .common
+                                .description
+                                .clone()
+                                .unwrap_or_else(|| format!("Invariant `{inv_id}` holds")),
+                            command,
+                            is_guard: true,
+                            is_compile_fast_fail: false,
+                            has_proof_files: false,
+                            report_junit: cmd_spec.is_some_and(|d| {
+                                d.report == yunta_domain::config::CommandReportFormat::JunitXml
+                            }),
+                            flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
+                            repeatable: cmd_spec.is_some_and(|d| d.repeatable),
+                            environment: env_opt,
+                            command_name: cmd_name,
+                        });
+                    }
                 }
             }
         }
@@ -2505,6 +2554,7 @@ fn collect_delivery_checks(
 
     // 3. Criteria from closed tasks in the latest accepted `TasksDocument` + `SpecDocument`.
     let mut closed_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut latest_tasks_digest: Option<Digest> = None;
     let mut latest_tasks: Option<TasksDocument> = None;
     let mut latest_spec: Option<SpecDocument> = None;
     for ev in events {
@@ -2519,7 +2569,12 @@ fn collect_delivery_checks(
                 digest,
                 ..
             } => {
-                closed_tasks.clear();
+                // Re-exporting the exact same tasks document digest from a `call` node onto its
+                // parent preserves closed-task delivery criteria instead of clearing them.
+                if latest_tasks_digest.as_ref() != Some(digest) {
+                    closed_tasks.clear();
+                    latest_tasks_digest = Some(digest.clone());
+                }
                 if let Ok(bytes) = engine.blobs().get(digest) {
                     if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
                         latest_tasks = Some(doc);

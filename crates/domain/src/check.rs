@@ -375,6 +375,7 @@ pub fn check_workflow(
         check_gate_rules(id, node, &workflow, &checked_stub, ctx, &mut diags);
         check_failure_routed(id, node, &workflow, &mut diags);
     }
+    check_workflow_outputs(&workflow, &type_env, ctx, &mut diags);
 
     // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
     let structural_stub = CheckedWorkflow {
@@ -482,6 +483,115 @@ pub fn check_workflow(
         Ok(checked_stub)
     } else {
         Err(diags)
+    }
+}
+
+fn check_workflow_outputs(
+    workflow: &Workflow,
+    type_env: &WorkflowTypeEnv<'_>,
+    ctx: &CheckContext,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    for (out_name, (span, target_ref)) in &workflow.outputs {
+        let trimmed = target_ref.trim().trim_end_matches('?');
+        if trimmed.is_empty() {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ReadsResolve,
+                span: *span,
+                node: None,
+                message: format!("workflow output `{out_name}` cannot be empty"),
+                fix: "point the output to `nodes.<id>.<output>`, `inputs.<name>`, `gates.<id>`, or a valid expression"
+                    .to_string(),
+            });
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("nodes.") {
+            let valid = rest.split_once('.').is_some_and(|(nid_s, out_s)| {
+                NodeId::parse(nid_s)
+                    .ok()
+                    .zip(OutputName::parse(out_s).ok())
+                    .is_some_and(|(nid, on)| {
+                        workflow.nodes.get(&nid).is_some_and(|n| {
+                            resolve_node_outputs(n, &ctx.called_workflows).contains_key(&on)
+                        })
+                    })
+            });
+            if !valid {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ReadsResolve,
+                    span: *span,
+                    node: None,
+                    message: format!(
+                        "workflow output `{out_name}` references unknown node output `{trimmed}`"
+                    ),
+                    fix: "reference an existing node and declared output in `outputs:`".to_string(),
+                });
+            }
+            continue;
+        }
+        if let Some(in_s) = trimmed.strip_prefix("inputs.") {
+            let valid = crate::id::InputName::parse(in_s)
+                .ok()
+                .is_some_and(|in_id| workflow.inputs.contains_key(&in_id));
+            if !valid {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: *span,
+                    node: None,
+                    message: format!(
+                        "workflow output `{out_name}` references unknown input `{in_s}`"
+                    ),
+                    fix: format!("declare `{in_s}` under `inputs:` or update `outputs.{out_name}`"),
+                });
+            }
+            continue;
+        }
+        if let Some(gate_s) = trimmed.strip_prefix("gates.") {
+            let valid = NodeId::parse(gate_s)
+                .ok()
+                .and_then(|nid| workflow.nodes.get(&nid))
+                .is_some_and(|n| matches!(n.kind, NodeKind::Gate(_)));
+            if !valid {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: *span,
+                    node: None,
+                    message: format!(
+                        "workflow output `{out_name}` references unknown gate `{gate_s}`"
+                    ),
+                    fix: format!("declare gate `{gate_s}` or update `outputs.{out_name}`"),
+                });
+            }
+            continue;
+        }
+        match crate::expr::parse_expr(trimmed) {
+            Ok(expr) => {
+                if let Err(err) = type_check_expr(&expr, type_env) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::ExprType,
+                        span: *span,
+                        node: None,
+                        message: format!(
+                            "workflow output `{out_name}` expression `{trimmed}` failed type check: {err}"
+                        ),
+                        fix: "reference a declared node output, input, gate, or valid expression"
+                            .to_string(),
+                    });
+                }
+            }
+            Err(err) => {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ExprType,
+                    span: *span,
+                    node: None,
+                    message: format!(
+                        "workflow output `{out_name}` has invalid expression `{trimmed}`: {err}"
+                    ),
+                    fix: "use `nodes.<id>.<output>`, `inputs.<name>`, `gates.<id>`, or a valid expression"
+                        .to_string(),
+                });
+            }
+        }
     }
 }
 
@@ -2690,7 +2800,7 @@ fn collect_template_node_reads(
             let mut refs = Vec::new();
             collect_refs(&e, &mut refs);
             for r in refs {
-                if r.root == "nodes" {
+                if r.root == "nodes" || r.root == "gates" {
                     if let Some(ns) = r.segments.first() {
                         if let Ok(nid) = NodeId::parse(ns) {
                             acc.push((span, nid, r.optional));

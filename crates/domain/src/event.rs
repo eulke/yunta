@@ -654,7 +654,7 @@ pub enum EventBody {
         rule: String,
     },
     /// Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,
-    /// resolved typed inputs, bound gates, and nesting depth for deterministic replay.
+    /// pack provenance, resolved typed inputs, bound gates, and nesting depth for deterministic replay.
     CallEntered {
         node: NodePath,
         visit: u32,
@@ -666,6 +666,12 @@ pub enum EventBody {
         given_gates: BTreeMap<GateId, OptionId>,
         #[serde(default)]
         call_depth: u32,
+        /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack: Option<String>,
+        /// Content digest of the originating pack directory captured at call entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack_digest: Option<Digest>,
     },
     SessionOpened {
         session: SessionId,

@@ -382,12 +382,32 @@ pub(crate) fn build_parked_resume_turn_prompt(inv: &SessionInvocation) -> String
 }
 
 /// Recovers the parked session metadata (provider, model, and durable `resume_handle`)
+/// Restricts `events` to the current invocation of `node`'s enclosing `kind: call` frame
+/// (if any) so repeatable or re-routed calls never inherit prior invocation session state.
+fn events_for_active_invocation<'a>(events: &'a [Event], node: &NodePath) -> &'a [Event] {
+    let Some(call_path) = node.parent() else {
+        return events;
+    };
+    let start_idx = events
+        .iter()
+        .rposition(|ev| {
+            matches!(
+                &ev.body,
+                EventBody::CallEntered { node: entered, .. } if entered == &call_path
+            )
+        })
+        .unwrap_or(0);
+    &events[start_idx..]
+}
+
+/// Finds the latest parked session candidate matching `(node, task_id)` whose
 /// for a node visit resuming after a resolved parked decision.
 pub(crate) fn find_parked_resume_candidate(
     events: &[Event],
     node: &NodePath,
     task_id: Option<&TaskId>,
 ) -> Option<ParkedResumeCandidate> {
+    let events = events_for_active_invocation(events, node);
     struct SessionMeta {
         node: NodePath,
         task: Option<TaskId>,
@@ -987,12 +1007,17 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             }
         }
     }
+    let resolved_plan = if target_node_out.is_some() {
+        matched_plan
+    } else {
+        fallback_plan
+    };
     let resolved_spec = if target_spec_out.is_some() {
         matched_spec
     } else {
         fallback_spec
     };
-    (matched_plan.or(fallback_plan), resolved_spec)
+    (resolved_plan, resolved_spec)
 }
 
 /// Resolves declared `context:` reads on a node into formatted markdown sections, spilling
@@ -1671,6 +1696,7 @@ pub(crate) fn collect_resolved_parked_context(
     let mut granted_scope = Vec::new();
     let mut resolutions = Vec::new();
 
+    let events = events_for_active_invocation(events, node);
     for ev in events {
         match &ev.body {
             EventBody::NodeStarted { node: n, .. } if n == node => active.clear(),
@@ -1819,6 +1845,7 @@ pub(crate) fn collect_carried_notes(
     node: &NodePath,
     task_id: Option<&TaskId>,
 ) -> Vec<CarriedNoteInfo> {
+    let events = events_for_active_invocation(events, node);
     let (plan, spec) = latest_plan_and_spec(engine, events);
     let mut proof_files = BTreeMap::new();
     if let Some(s) = &spec {

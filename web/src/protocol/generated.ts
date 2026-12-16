@@ -605,6 +605,8 @@ export type EventBody = {
   visit: number;
   workflow: WorkflowName;
   workflow_digest: Digest;
+  workflow_pack?: string | null | undefined;
+  workflow_pack_digest?: Digest | null | undefined;
 } | {
   kind: "session_opened";
   model: string;

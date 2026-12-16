@@ -219,7 +219,7 @@ pub fn project_call_state(
         tokens: root_state.tokens,
         grants: root_state.grants.clone(),
         open_findings: root_state.open_findings.clone(),
-        delivered_judged_commits: root_state.delivered_judged_commits.clone(),
+        delivered_judged_commits: frame.delivered_judged_commits.clone(),
         expired_decisions,
         total_node_visits: root_state.total_node_visits,
         writer_lease_held_by,
@@ -251,65 +251,81 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             .collect()
     };
     match step {
-        Step::LeaseTree {
-            step,
-            node,
-            writable,
-        } => Step::LeaseTree {
-            step,
-            node: call_path.join_path(&node),
-            writable,
-        },
+        Step::LeaseTree { node, writable, .. } => {
+            let full = call_path.join_path(&node);
+            Step::LeaseTree {
+                step: StepId::derive(&full, 1, None, StepKind::LeaseTree, 1),
+                node: full,
+                writable,
+            }
+        }
         Step::ReleaseTree { step } => Step::ReleaseTree { step },
-        Step::ProvisionEnv {
-            step,
-            node,
-            env_name,
-        } => Step::ProvisionEnv {
-            step,
-            node: call_path.join_path(&node),
-            env_name,
-        },
+        Step::ProvisionEnv { node, env_name, .. } => {
+            let full = call_path.join_path(&node);
+            Step::ProvisionEnv {
+                step: StepId::derive(&full, 1, None, StepKind::ProvisionEnv, 1),
+                node: full,
+                env_name,
+            }
+        }
         Step::ReleaseEnv { step, env_name } => Step::ReleaseEnv { step, env_name },
-        Step::CheckpointToBlob { step, node } => Step::CheckpointToBlob {
-            step,
-            node: call_path.join_path(&node),
-        },
-        Step::RunAgent { step, node, visit } => Step::RunAgent {
-            step,
-            node: call_path.join_path(&node),
-            visit,
-        },
-        Step::RunCommand { step, node, visit } => Step::RunCommand {
-            step,
-            node: call_path.join_path(&node),
-            visit,
-        },
-        Step::RunCall { step, node, visit } => Step::RunCall {
-            step,
-            node: call_path.join_path(&node),
-            visit,
-        },
-        Step::RunTasks { step, node, visit } => Step::RunTasks {
-            step,
-            node: call_path.join_path(&node),
-            visit,
-        },
+        Step::CheckpointToBlob { node, .. } => {
+            let full = call_path.join_path(&node);
+            Step::CheckpointToBlob {
+                step: StepId::derive(&full, 1, None, StepKind::Checkpoint, 1),
+                node: full,
+            }
+        }
+        Step::RunAgent { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunAgent {
+                step: StepId::derive(&full, visit, None, StepKind::Turn, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::RunCommand { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunCommand {
+                step: StepId::derive(&full, visit, None, StepKind::Command, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::RunCall { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunCall {
+                step: StepId::derive(&full, visit, None, StepKind::Call, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::RunTasks { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunTasks {
+                step: StepId::derive(&full, visit, None, StepKind::Turn, 1),
+                node: full,
+                visit,
+            }
+        }
         Step::OpenGate {
-            step,
             node,
             visit,
             menu,
             auto_answer,
             discarded_auto,
-        } => Step::OpenGate {
-            step,
-            node: call_path.join_path(&node),
-            visit,
-            menu: prefix_menu(menu),
-            auto_answer,
-            discarded_auto,
-        },
+            ..
+        } => {
+            let full = call_path.join_path(&node);
+            Step::OpenGate {
+                step: StepId::derive(&full, visit, None, StepKind::Decision, 1),
+                node: full,
+                visit,
+                menu: prefix_menu(menu),
+                auto_answer,
+                discarded_auto,
+            }
+        }
         Step::ReopenGate {
             step,
             gate,
@@ -326,29 +342,36 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             auto_by_fit,
         },
         Step::RouteFailure {
-            step,
             from,
             to,
             round,
             rule,
-        } => Step::RouteFailure {
-            step,
-            from: call_path.join_path(&from),
-            to: call_path.join_path(&to),
-            round,
-            rule,
-        },
+            ..
+        } => {
+            let full_from = call_path.join_path(&from);
+            let full_to = call_path.join_path(&to);
+            Step::RouteFailure {
+                step: StepId::derive(&full_from, round.max(1), None, StepKind::Decision, 1),
+                from: full_from,
+                to: full_to,
+                round,
+                rule,
+            }
+        }
         Step::OpenFailureDecision {
-            step,
             node,
             failure,
             menu,
-        } => Step::OpenFailureDecision {
-            step,
-            node: call_path.join_path(&node),
-            failure,
-            menu: prefix_menu(menu),
-        },
+            ..
+        } => {
+            let full = call_path.join_path(&node);
+            Step::OpenFailureDecision {
+                step: StepId::derive(&full, 1, None, StepKind::Decision, 1),
+                node: full,
+                failure,
+                menu: prefix_menu(menu),
+            }
+        }
         Step::ResolveExpiredDecision {
             step,
             decision,
@@ -359,19 +382,26 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             option,
         },
         Step::DeliveryJudge {
-            step,
             commit,
             delivery_point,
-        } => Step::DeliveryJudge {
-            step,
-            commit,
-            delivery_point: format!("{}/{delivery_point}", call_path.as_str()),
-        },
-        Step::OpenPullRequest { step, node, visit } => Step::OpenPullRequest {
-            step,
-            node: call_path.join_path(&node),
-            visit,
-        },
+            ..
+        } => {
+            let dp = format!("{}/{delivery_point}", call_path.as_str());
+            let dp_node = NodePath::parse(&dp).unwrap_or_else(|_| call_path.clone());
+            Step::DeliveryJudge {
+                step: StepId::derive(&dp_node, 1, None, StepKind::DeliveryJudge, 1),
+                commit,
+                delivery_point: dp,
+            }
+        }
+        Step::OpenPullRequest { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::OpenPullRequest {
+                step: StepId::derive(&full, visit, None, StepKind::PullRequest, 1),
+                node: full,
+                visit,
+            }
+        }
         Step::Finish { step, outcome } => Step::Finish { step, outcome },
     }
 }
