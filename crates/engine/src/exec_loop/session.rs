@@ -129,50 +129,68 @@ fn undelivered_messages(
     task: Option<&yunta_domain::id::TaskId>,
     role: Option<&yunta_domain::id::RunnerName>,
 ) -> Vec<(Digest, bool)> {
-    // Preserve the original order, including repeated identical messages.
-    // Only an explicit refusal before dispatch proves that a start did not
-    // deliver its instructions. A lost acknowledgement can follow delivery.
-    let not_sent = events
-        .iter()
-        .filter_map(|event| match &event.body {
+    let events = events
+        .rsplit(|event| match &event.body {
+            EventBody::NodeFinished { node, .. } | EventBody::NodeRouted { to: node, .. } => {
+                node == owner
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
+                ..
+            } => task.is_some(),
+            _ => false,
+        })
+        .next()
+        .unwrap_or_default();
+
+    // Bind ownership before processing messages. Logs without the opening role
+    // still identify it in the first allocation, possibly after a message.
+    let mut roles = BTreeMap::new();
+    let mut not_sent = BTreeSet::new();
+    for event in events {
+        match &event.body {
+            EventBody::SessionOpened {
+                session,
+                node,
+                task: assignment,
+                review_role,
+                ..
+            } if node == owner && assignment.as_ref() == task => {
+                roles.insert(session, review_role.as_ref());
+            }
+            EventBody::TurnStarted {
+                session,
+                allocation: Some(a),
+                ..
+            } if &a.node == owner && a.task.as_ref() == task => {
+                roles.insert(session, a.role.as_ref());
+            }
             EventBody::TurnFinished {
                 session,
                 stop_reason,
                 metrics: Some(metrics),
                 ..
-            } if stop_reason == "not_sent" => metrics.start.map(|start| (session, start)),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let mut sessions = BTreeSet::new();
+            } if stop_reason == "not_sent" => {
+                if let Some(start) = metrics.start {
+                    not_sent.insert((session, start));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Preserve repeats and ordering. Only an explicit pre-dispatch refusal
+    // proves that a start did not deliver its instructions.
     let mut messages = Vec::new();
     for event in events {
         match &event.body {
-            EventBody::NodeFinished { node, .. } if node == owner => {
-                sessions.clear();
-                messages.clear();
-            }
-            EventBody::NodeRouted { to, .. } if to == owner => {
-                sessions.clear();
-                messages.clear();
-            }
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
-                ..
-            } if task.is_some() => {
-                sessions.clear();
-                messages.clear();
-            }
             EventBody::TurnStarted {
                 session,
-                allocation: Some(a),
                 carried_messages,
                 ..
-            } if &a.node == owner && a.task.as_ref() == task && a.role.as_ref() == role => {
-                sessions.insert(session);
-                if not_sent.contains(&(session, event.seq.get())) {
-                    continue;
-                }
+            } if roles.get(session) == Some(&role)
+                && !not_sent.contains(&(session, event.seq.get())) =>
+            {
                 for digest in carried_messages {
                     if let Some(index) = messages.iter().position(|(d, _)| d == digest) {
                         messages.remove(index);
@@ -183,7 +201,7 @@ fn undelivered_messages(
                 session,
                 text,
                 interrupt,
-            } if sessions.contains(session) => {
+            } if roles.get(session) == Some(&role) => {
                 messages.push((text.clone(), *interrupt));
             }
             _ => {}
@@ -441,27 +459,6 @@ pub async fn execute_run_agent(
         return Ok(false);
     }
     if agent_node.runners.len() > 1 {
-        let contract = Digest::of_bytes(
-            &serde_json::to_vec(&(
-                &state.workflow_digest,
-                &state.base_sha,
-                &base_commit,
-                &prompt_body,
-                &context_sections,
-                &state.knowledge_pins,
-                &decision_resolutions,
-                &state.config,
-                &accepted_plan,
-                &accepted_spec,
-                carried_notes
-                    .iter()
-                    .map(|n| (&n.key, &n.text))
-                    .collect::<Vec<_>>(),
-            ))
-            .map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("review_inputs"), e.to_string())
-            })?,
-        );
         let ensure_candidate = || -> Result<bool, ProtocolError> {
             if matches_review_checkout(engine, &tree, &base_commit) {
                 return Ok(true);
@@ -474,31 +471,6 @@ pub async fn execute_run_agent(
         };
         if !ensure_candidate()? {
             return Ok(false);
-        }
-        let mut reports = BTreeMap::new();
-        // A completed visit consumes its reports. A quota stop or an interrupted
-        // attempt keeps independently judged reports on the exact same inputs.
-        for event in events.iter().rev() {
-            match &event.body {
-                EventBody::NodeFinished { node: owner, .. } if *owner == node => break,
-                EventBody::ReviewCompleted {
-                    node: owner,
-                    candidate,
-                    contract: digest,
-                    role,
-                    outputs,
-                    ..
-                } if *owner == node
-                    && candidate == &base_commit
-                    && digest == &contract
-                    && review_evidence_exists(engine, &declared_outputs, outputs) =>
-                {
-                    reports
-                        .entry(role.clone())
-                        .or_insert_with(|| outputs.clone());
-                }
-                _ => {}
-            }
         }
         let mut identities = BTreeSet::new();
         let mut pending = Vec::new();
@@ -538,10 +510,79 @@ pub async fn execute_run_agent(
                 // A fallback may share another role's identity.
                 chain.truncate(1);
             }
-            if !reports.contains_key(role) {
-                pending.push((role, chain));
+            pending.push((role, chain));
+        }
+        let knowledge = match SessionKnowledge::prepare(
+            engine,
+            run_id,
+            state,
+            &node_attributes,
+            pending.iter().filter_map(|(_, chain)| chain.first()),
+        ) {
+            Ok(knowledge) => knowledge,
+            Err(failure) => {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node,
+                        visit,
+                        failure,
+                        retry_at: None,
+                    },
+                )?;
+                return Ok(false);
+            }
+        };
+        let contract = Digest::of_bytes(
+            &serde_json::to_vec(&(
+                &state.workflow_digest,
+                &state.base_sha,
+                &base_commit,
+                &prompt_body,
+                &context_sections,
+                &state.knowledge_pins,
+                &skills,
+                &knowledge.markdown,
+                &decision_resolutions,
+                &state.config,
+                &accepted_plan,
+                &accepted_spec,
+                carried_notes
+                    .iter()
+                    .map(|n| (&n.key, &n.text))
+                    .collect::<Vec<_>>(),
+            ))
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("review_inputs"), e.to_string())
+            })?,
+        );
+        let mut reports = BTreeMap::new();
+        // A completed visit consumes its reports. A quota stop or an interrupted
+        // attempt keeps independently judged reports on the exact same inputs.
+        for event in events.iter().rev() {
+            match &event.body {
+                EventBody::NodeFinished { node: owner, .. } if *owner == node => break,
+                EventBody::ReviewCompleted {
+                    node: owner,
+                    candidate,
+                    contract: digest,
+                    role,
+                    outputs,
+                    ..
+                } if *owner == node
+                    && candidate == &base_commit
+                    && digest == &contract
+                    && review_evidence_exists(engine, &declared_outputs, outputs) =>
+                {
+                    reports
+                        .entry(role.clone())
+                        .or_insert_with(|| outputs.clone());
+                }
+                _ => {}
             }
         }
+        pending.retain(|(role, _)| !reports.contains_key(*role));
         let mut pending = pending.as_slice();
         while !pending.is_empty() {
             let snapshot = engine.fold_run_state(run_id)?;
@@ -628,6 +669,7 @@ pub async fn execute_run_agent(
                 let review = ReviewAssignment {
                     role: role.clone(),
                     contract: contract.clone(),
+                    knowledge: Arc::clone(&knowledge),
                     verify_model: agent_node.independence == Independence::Model,
                 };
                 async move { (role, run_assigned_session(engine, inv, Some(review)).await) }
@@ -1922,7 +1964,70 @@ pub(crate) async fn run_confined_session(
     Box::pin(run_assigned_session(engine, inv, None)).await
 }
 
+/// A review group resolves and writes one authorized snapshot for every seat.
+/// The exact bytes in the review digest also supply each role's initial prompt.
+struct SessionKnowledge {
+    project_id: String,
+    ro_dir: PathBuf,
+    markdown: String,
+}
+
+impl SessionKnowledge {
+    fn prepare<'a>(
+        engine: &Engine,
+        run_id: &RunId,
+        state: &RunState,
+        attributes: &BTreeMap<String, Vec<String>>,
+        primary_runners: impl Iterator<Item = &'a ResolvedRunner>,
+    ) -> Result<Arc<Self>, Failure> {
+        if let Some(policy) = engine.active_policy() {
+            for runner in primary_runners {
+                policy
+                    .check_provider_and_model(runner.provider_id.as_str(), runner.model.as_deref())
+                    .map_err(|(rule, msg)| Failure::Session {
+                        cause: DomainSessionFailureCause::RefusedFinal {
+                            detail: format!("[{rule}] {msg}"),
+                        },
+                    })?;
+            }
+        }
+        let project_id = state
+            .project
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "default".to_string());
+        let ro_dir = engine
+            .data_dir()
+            .join("runs")
+            .join(run_id.as_str())
+            .join("ro");
+        let resolved = engine
+            .knowledge()
+            .materialize_for_run_with_auth(
+                &ro_dir,
+                &KnowledgeResolveParams {
+                    project_id: Some(project_id.clone()),
+                    actor_groups: Vec::new(),
+                    attributes: attributes.clone(),
+                    budget_bytes: None,
+                },
+                Some(engine.workspace().git()),
+                || engine.remote_git_auth(),
+            )
+            .map_err(|_| Failure::Infra {
+                detail: "Cannot prepare the authorized knowledge for this session".into(),
+                retries: 0,
+            })?;
+        Ok(Arc::new(Self {
+            project_id,
+            ro_dir,
+            markdown: resolved.compiled.markdown,
+        }))
+    }
+}
+
 struct ReviewAssignment {
+    knowledge: Arc<SessionKnowledge>,
     role: yunta_domain::id::RunnerName,
     contract: Digest,
     verify_model: bool,
@@ -1956,50 +2061,26 @@ async fn run_assigned_session(
     let mut handover: Option<HandoverDigest> = None;
     let mut last_stop_reason = RunStopReason::QuotaExhausted;
 
-    let active_policy = engine.active_policy();
-    // Enforce organization policy on the primary runner before materializing knowledge to disk.
-    if let (Some(pol), Some(first_runner)) = (active_policy.as_ref(), inv.runners.first()) {
-        if let Err((rule, msg)) = pol.check_provider_and_model(
-            first_runner.provider_id.as_str(),
-            first_runner.model.as_deref(),
+    let knowledge = if let Some(assignment) = &review {
+        Arc::clone(&assignment.knowledge)
+    } else {
+        match SessionKnowledge::prepare(
+            engine,
+            &inv.run_id,
+            &inv.state,
+            &inv.node_attributes,
+            inv.runners.first().into_iter(),
         ) {
-            return Ok(VisitOutcome::Failed(Failure::Session {
-                cause: DomainSessionFailureCause::RefusedFinal {
-                    detail: format!("[{rule}] {msg}"),
-                },
-            }));
+            Ok(knowledge) => knowledge,
+            Err(failure) => return Ok(VisitOutcome::Failed(failure)),
         }
-    }
-
-    // Materialize authorized project/org knowledge once into `runs/<run>/ro/knowledge.md`.
-    let knowledge_ro_dir = engine
-        .data_dir()
-        .join("runs")
-        .join(inv.run_id.as_str())
-        .join("ro");
-    let project_id = inv
-        .state
-        .project
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "default".to_string());
+    };
+    let active_policy = engine.active_policy();
     let rag_attributes: BTreeMap<String, Value> = inv
         .node_attributes
         .iter()
         .map(|(k, vals)| (k.clone(), serde_json::json!(vals)))
         .collect();
-    let kb_res = engine.knowledge().materialize_for_run_with_auth(
-        &knowledge_ro_dir,
-        &KnowledgeResolveParams {
-            project_id: Some(project_id.clone()),
-            actor_groups: Vec::new(),
-            attributes: inv.node_attributes.clone(),
-            budget_bytes: None,
-        },
-        Some(engine.workspace().git()),
-        || engine.remote_git_auth(),
-    );
-    let materialized_knowledge = kb_res.ok();
     let has_on_demand_knowledge = engine
         .knowledge()
         .sources()
@@ -2414,7 +2495,7 @@ async fn run_assigned_session(
             let knowledge_handler = has_on_demand_knowledge.then(|| {
                 SessionRunToolHandler::<yunta_store::backend::BlobBackend>::knowledge_handler(
                     Arc::clone(engine.knowledge()),
-                    project_id.clone(),
+                    knowledge.project_id.clone(),
                     Vec::new(),
                 )
             });
@@ -2425,7 +2506,7 @@ async fn run_assigned_session(
                     let run_id_for_rag = inv.run_id.clone();
                     let node_for_rag = inv.node.clone();
                     let visit_for_rag = inv.visit;
-                    let project_for_rag = project_id.clone();
+                    let project_for_rag = knowledge.project_id.clone();
                     let declared_rag_sources: BTreeSet<String> = inv
                         .knowledge_rag
                         .iter()
@@ -2722,7 +2803,7 @@ async fn run_assigned_session(
             let gateway_cred = engine.mint_gateway_session_token(
                 &inv.run_id,
                 &session_id,
-                &project_id,
+                &knowledge.project_id,
                 &run_starter_actor,
                 runner.kind.as_str(),
                 effective_gateway_cap,
@@ -2792,7 +2873,7 @@ async fn run_assigned_session(
                 project_root: engine.project_root(),
                 data_dir: engine.data_dir(),
                 session_dir: &sess_dir,
-                knowledge_ro_dir: &knowledge_ro_dir,
+                knowledge_ro_dir: &knowledge.ro_dir,
                 session_mark: session_id.as_str(),
                 step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
                 writable_tree: writes_tree,
@@ -2985,6 +3066,7 @@ async fn run_assigned_session(
                 Actor::engine(),
                 EventBody::SessionOpened {
                     task: inv.current_task.as_ref().map(|t| t.id.clone()),
+                    review_role: review.as_ref().map(|r| r.role.clone()),
                     session: session_id.clone(),
                     node: inv.node.clone(),
                     visit: inv.visit,
@@ -3004,7 +3086,19 @@ async fn run_assigned_session(
                     },
                 ));
             }
+            // Install the inbox before subscribers can see the opening event.
+            let steer_inbox = Arc::new(Mutex::new(saved_instructions));
+            engine.register_live_session(
+                session_id.clone(),
+                LiveSessionHandle {
+                    run_id: inv.run_id.clone(),
+                    control: Arc::clone(&session.control),
+                    steer_inbox: Arc::clone(&steer_inbox),
+                },
+            );
+
             if let Err(err) = engine.append_next_events(&inv.run_id, opening) {
+                engine.unregister_live_session(&session_id);
                 // best-effort: close newly opened provider session before unwinding.
                 let _ = session.control.close().await;
                 if let Some(p) = proxy {
@@ -3029,6 +3123,7 @@ async fn run_assigned_session(
                         why,
                     },
                 ) {
+                    engine.unregister_live_session(&session_id);
                     // best-effort: close newly opened provider session before unwinding.
                     let _ = session.control.close().await;
                     if let Some(p) = proxy {
@@ -3049,25 +3144,8 @@ async fn run_assigned_session(
             } else {
                 // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
                 // `SessionSpec.system_prompt` above).
-                build_compiled_visit_prompt(
-                    &inv,
-                    materialized_knowledge
-                        .as_ref()
-                        .map(|k| k.compiled.markdown.as_str())
-                        .unwrap_or(""),
-                    handover.as_ref(),
-                )
+                build_compiled_visit_prompt(&inv, &knowledge.markdown, handover.as_ref())
             };
-
-            let steer_inbox = Arc::new(Mutex::new(saved_instructions));
-            engine.register_live_session(
-                session_id.clone(),
-                LiveSessionHandle {
-                    run_id: inv.run_id.clone(),
-                    control: Arc::clone(&session.control),
-                    steer_inbox: Arc::clone(&steer_inbox),
-                },
-            );
 
             let session_token_cap =
                 super::budget::session_ceiling(&inv.state, inv.max_weighted_tokens)
@@ -3424,5 +3502,76 @@ mod tests {
         ));
         assert!(undelivered_messages(&events, &node, None, Some(&owner)).is_empty());
         assert!(review_findings(&events, &node, &owner).is_empty());
+
+        // An instruction can arrive between publication and the first dispatch.
+        let opened = event(
+            1,
+            Actor::engine(),
+            EventBody::SessionOpened {
+                session: session.clone(),
+                node: node.clone(),
+                task: None,
+                visit: 1,
+                provider: yunta_domain::id::ProviderId::example(),
+                model: "test".into(),
+                resume_handle: None,
+                requested_model: None,
+                review_role: Some(owner.clone()),
+                runner_name: Some(owner.clone()),
+            },
+        );
+        let instruction = Digest::example();
+        let mut first = vec![
+            opened,
+            event(
+                2,
+                Actor::engine(),
+                EventBody::MessageAccepted {
+                    session: session.clone(),
+                    text: instruction.clone(),
+                    interrupt: true,
+                },
+            ),
+        ];
+        assert_eq!(
+            undelivered_messages(&first, &node, None, Some(&owner)),
+            [(instruction.clone(), true)]
+        );
+        assert!(undelivered_messages(&first, &node, None, Some(&other)).is_empty());
+        // The allocation also recovers ownership for a log without an opening role.
+        if let EventBody::SessionOpened { review_role, .. } = &mut first[0].body {
+            *review_role = None;
+        }
+        first.push(start(
+            3,
+            session.clone(),
+            owner.clone(),
+            vec![instruction.clone()],
+        ));
+        first.push(event(
+            4,
+            Actor::engine(),
+            EventBody::TurnFinished {
+                session,
+                usage: Default::default(),
+                stop_reason: "not_sent".into(),
+                metrics: Some(yunta_domain::event::TurnMetrics {
+                    start: Some(3),
+                    ..Default::default()
+                }),
+            },
+        ));
+        assert_eq!(
+            undelivered_messages(&first, &node, None, Some(&owner)),
+            [(instruction.clone(), true)]
+        );
+        assert!(undelivered_messages(&first, &node, None, Some(&other)).is_empty());
+        first.push(start(
+            5,
+            SessionId::from_parts(1, 5),
+            owner.clone(),
+            vec![instruction],
+        ));
+        assert!(undelivered_messages(&first, &node, None, Some(&owner)).is_empty());
     }
 }

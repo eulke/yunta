@@ -8768,6 +8768,69 @@ nodes:
         assert!(std::path::Path::new(path).join("unreviewed").exists());
     }
 
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`
+    #[tokio::test]
+    async fn changed_skill_requires_both_reviewers_to_read_the_same_instructions() {
+        let tmp = project(false);
+        let project = tmp.path().join("repo/.yunta");
+        let workflow = project.join("workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("    runners:", "    skills: [review-guide]\n    runners:");
+        std::fs::write(&workflow, source).unwrap();
+        let directory = project.join("skills/review-guide");
+        std::fs::create_dir_all(&directory).unwrap();
+        let skill = directory.join("SKILL.md");
+        std::fs::write(&skill, "Check names").unwrap();
+        let engine = open(&tmp);
+        let _initial = reviewers(&engine, Some(ProviderKind::Codex));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        drop(engine);
+
+        std::fs::write(&skill, "Check names and types").unwrap();
+        let engine = open(&tmp);
+        let retry = reviewers(&engine, None);
+        let done = resume(&engine, &stopped, None).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(done.head_commit, stopped.head_commit);
+        assert_eq!(retry.opened_providers.lock().unwrap().len(), 2);
+        assert_eq!(done.usage.weighted_tokens, 317);
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/knowledge.rs`
+    #[tokio::test]
+    async fn changed_knowledge_requires_both_reviewers_to_read_the_same_snapshot() {
+        let tmp = project(false);
+        let engine = open(&tmp);
+        let _initial = reviewers(&engine, Some(ProviderKind::Codex));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        drop(engine);
+        let guide = tmp.path().join("repo/guidance");
+        std::fs::create_dir_all(&guide).unwrap();
+        std::fs::write(
+            guide.join("rules.md"),
+            "# Conventions\nCheck public types.\n",
+        )
+        .unwrap();
+        let engine = open(&tmp);
+        engine
+            .knowledge()
+            .register_project_source(
+                serde_json::from_value(serde_json::json!({
+                    "source_id": "rules", "kind": "local", "location": "guidance", "mode": "inject"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let retry = reviewers(&engine, None);
+        let done = resume(&engine, &stopped, None).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(done.head_commit, stopped.head_commit);
+        assert_eq!(retry.opened_providers.lock().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn retry_only_the_second_reviewer_after_quota() {
         recover(ProviderKind::Codex, "logic", "compatibility").await;

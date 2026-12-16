@@ -606,6 +606,7 @@ export type EventBody = {
   provider: ProviderId;
   requested_model?: string | null | undefined;
   resume_handle?: string | null | undefined;
+  review_role?: RunnerName | null | undefined;
   runner_name?: RunnerName | null | undefined;
   session: SessionId;
   task?: TaskId | null | undefined;

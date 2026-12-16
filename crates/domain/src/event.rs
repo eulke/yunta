@@ -713,6 +713,10 @@ pub enum EventBody {
         /// Original model selector declared on the runner (`None` when automatic).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_model: Option<String>,
+        /// A review seat owns instructions even before the first turn starts.
+        /// Its fallback runner can differ from this role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_role: Option<crate::id::RunnerName>,
         /// Runner name that opened this session when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner_name: Option<crate::id::RunnerName>,

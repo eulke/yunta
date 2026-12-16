@@ -1053,6 +1053,17 @@
                 "null"
               ]
             },
+            "review_role": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A review seat owns instructions even before the first turn starts.\nIts fallback runner can differ from this role."
+            },
             "runner_name": {
               "anyOf": [
                 {

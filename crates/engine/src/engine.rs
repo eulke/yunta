@@ -9009,7 +9009,13 @@ impl Engine {
         let Ok(events) = self.store.events_for_run(&parsed) else {
             return 0;
         };
-        let t = events.iter().fold(RunState::default(), fold).tokens;
+        let state = events.iter().fold(RunState::default(), fold);
+        let mut t = state.tokens;
+        // Gateway quotas count raw observed tokens. A final receipt removes the
+        // partial observation in the same fold that adds its settled counters.
+        for reported in state.partial_usage.values() {
+            t.add_assign(*reported);
+        }
         t.uncached_input
             .saturating_add(t.cache_write)
             .saturating_add(t.cache_read)

@@ -376,6 +376,7 @@ nodes:
                 task: None,
                 model: "test".into(),
                 requested_model: None,
+                review_role: Some(role.clone()),
                 runner_name: Some(role.clone()),
                 provider: ProviderId::example(),
                 resume_handle: None,

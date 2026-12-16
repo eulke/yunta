@@ -158,6 +158,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             run_changed_digest: None,
         },
         EventBody::SessionOpened {
+            review_role: None,
             session: session.clone(),
             task: None,
             node: node.clone(),
@@ -1615,28 +1616,52 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             },
         })
         .unwrap();
-    // Persist 950 prior tokens via TurnFinished before gateway sees this run.
-    disp.engine()
-        .store_arc()
-        .append(&yunta_domain::event::Event {
-            run: live_run.clone(),
-            seq: yunta_domain::id::Seq::FIRST.next(),
-            at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_000),
-            actor: yunta_domain::event::Actor::engine(),
-            body: yunta_domain::event::EventBody::TurnFinished {
-                metrics: None,
-                session: yunta_domain::id::SessionId::example(),
-                usage: yunta_domain::document::TokenTotals {
-                    uncached_input: 500,
-                    cache_write: 0,
-                    cache_read: 0,
-                    output: 450,
-                    weighted_tokens: 2_750,
-                },
-                stop_reason: "end_turn".into(),
-            },
-        })
-        .unwrap();
+    // A lost provider connection leaves observed usage without a final receipt.
+    let append = |seq, body| {
+        disp.engine()
+            .store_arc()
+            .append(&yunta_domain::event::Event {
+                run: live_run.clone(),
+                seq: yunta_domain::id::Seq::new(seq).unwrap(),
+                at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_000),
+                actor: yunta_domain::event::Actor::engine(),
+                body,
+            })
+            .unwrap();
+    };
+    let session = yunta_domain::id::SessionId::example();
+    append(
+        2,
+        yunta_domain::event::EventBody::TurnStarted {
+            session: session.clone(),
+            step: yunta_domain::id::StepId::run_level(yunta_domain::id::StepKind::Turn, 1),
+            allocation: Some(yunta_domain::event::TurnAllocation {
+                node: yunta_domain::id::NodePath::example(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: false,
+                tokens: 3_000,
+            }),
+            carried_messages: Vec::new(),
+        },
+    );
+    let receipt = |output, unsettled| yunta_domain::event::EventBody::TurnFinished {
+        metrics: Some(yunta_domain::event::TurnMetrics {
+            start: Some(2),
+            unsettled,
+            ..Default::default()
+        }),
+        session: session.clone(),
+        usage: yunta_domain::document::TokenTotals {
+            uncached_input: 500,
+            output,
+            weighted_tokens: 500 + 5 * output,
+            ..Default::default()
+        },
+        stop_reason: "interrupted".into(),
+    };
+    append(3, receipt(450, true));
     disp.gateway()
         .configure(yunta_server::gateway::GatewayConfig {
             enabled: true,
@@ -1675,13 +1700,17 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "persisted TurnFinished usage must seed gateway budget across restarts"
     );
 
+    // The late receipt replaces the partial counters exactly once.
+    append(4, receipt(475, false));
+    assert_eq!(disp.engine().persisted_run_tokens(live_run.as_str()), 975);
+
     // Opening a decision transitions the run to `Waiting` — gateway MUST STILL treat the run
     // as live (in-flight tool-call turns & parallel sibling tasks finish while a gate is open).
     disp.engine()
         .store_arc()
         .append(&yunta_domain::event::Event {
             run: live_run.clone(),
-            seq: yunta_domain::id::Seq::FIRST.next().next(),
+            seq: yunta_domain::id::Seq::new(5).unwrap(),
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_500),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::DecisionOpened {
@@ -1715,7 +1744,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         .store_arc()
         .append(&yunta_domain::event::Event {
             run: live_run.clone(),
-            seq: yunta_domain::id::Seq::FIRST.next().next().next(),
+            seq: yunta_domain::id::Seq::new(6).unwrap(),
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_002_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunStopped {
