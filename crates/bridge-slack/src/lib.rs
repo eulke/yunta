@@ -312,12 +312,15 @@ impl SlackCorrelationTable {
         &mut self,
         started_seq: u64,
         nonterminal_ids: &BTreeSet<RunId>,
-    ) {
+    ) -> BTreeSet<RunId> {
+        let mut stale_absent = BTreeSet::new();
         for (rid, rec) in &mut self.runs {
-            if rec.live && rec.updated_seq <= started_seq && !nonterminal_ids.contains(rid) {
+            if rec.updated_seq <= started_seq && !nonterminal_ids.contains(rid) {
                 rec.live = false;
+                stale_absent.insert(rid.clone());
             }
         }
+        stale_absent
     }
 
     fn bind_thread(&mut self, channel: String, thread_ts: String, run_id: RunId) {
@@ -1021,6 +1024,9 @@ struct SlackServerState {
     channel_state: ChannelRunStateMap,
     /// Serializes async persistence of the Slack thread correlation store.
     thread_store_flush_lock: Arc<Mutex<()>>,
+    /// Single-flight lock serializing Slack recovery scans on `SlackServerState` so two
+    /// command-triggered recoveries never overlap.
+    recovery_lock: Arc<Mutex<()>>,
     /// Shared per-actor `openedPlaces` state synced from review links and Web sessions.
     opened_places: OpenedPlacesMap,
     /// Per-`(actor, decision, option)` last completed modal-open timestamp for `>= 400 ms` debounce.
@@ -1067,6 +1073,7 @@ impl SlackServerState {
     }
 
     async fn recover_mappings(&self) -> Result<(), ProtocolError> {
+        let _guard = self.recovery_lock.lock().await;
         recover_slack_mappings(&self.client, &self.correlations, &self.channel_state).await
     }
 }
@@ -1222,9 +1229,11 @@ async fn recover_slack_mappings(
         table.set_live_from_recovery(&inactive_id, false);
         still_inactive_threads.insert(inactive_id);
     }
-    // Clear stale pre-snapshot provisional `live` flags for runs absent from the complete
-    // `all: false` snapshot, while preserving `live = true` on concurrent post-snapshot runs.
-    table.clear_stale_pre_snapshot_live(started_seq, &nonterminal_ids);
+    // Clear stale pre-snapshot runs (including runs installed by an older overlapping recovery
+    // with `updated_seq <= started_seq`) that are absent from the complete `all: false` snapshot,
+    // while preserving concurrent post-snapshot lifecycle writes (`updated_seq > started_seq`).
+    let stale_absent_runs = table.clear_stale_pre_snapshot_live(started_seq, &nonterminal_ids);
+    confirmed_terminal_threads.extend(stale_absent_runs.iter().cloned());
     // Re-merge any matching-channel cached root timestamps recorded concurrently during `run.get`,
     // and reconcile snapshot liveness against post-snapshot concurrent lifecycle transitions
     // (`updated_seq > started_seq` resume OR stop, `stopped_seq > started_seq`, or terminal state).
@@ -1257,6 +1266,7 @@ async fn recover_slack_mappings(
         .map(|(_, _, rid, _)| rid.clone())
         .collect();
     inactive_runs.extend(still_inactive_threads);
+    inactive_runs.extend(stale_absent_runs);
     for (ch, ts, run_id, is_active) in discovered {
         let is_now_terminal = cstate.terminal_runs.contains(&run_id);
         let merged = table.upsert_run_from_snapshot(
@@ -1616,6 +1626,7 @@ impl SlackBridgeServer {
             correlations: Arc::clone(&correlations),
             channel_state: Arc::clone(&channel_state),
             thread_store_flush_lock: Arc::clone(&thread_store_flush_lock),
+            recovery_lock: Arc::new(Mutex::new(())),
             opened_places: Arc::clone(&opened_places),
             last_action_ms: Mutex::new(BTreeMap::new()),
             in_flight_opens: Mutex::new(BTreeSet::new()),
@@ -3665,6 +3676,7 @@ mod tests {
             correlations: Arc::new(Mutex::new(racing_corr)),
             channel_state: Arc::new(Mutex::new(ChannelRunState::default())),
             thread_store_flush_lock: Arc::new(Mutex::new(())),
+            recovery_lock: Arc::new(Mutex::new(())),
             opened_places: Arc::new(Mutex::new(BTreeMap::new())),
             last_action_ms: Mutex::new(BTreeMap::new()),
             in_flight_opens: Mutex::new(BTreeSet::new()),
@@ -4859,6 +4871,201 @@ mod tests {
             );
         }
         ov_server.abort();
+
+        // 5. Overlapping recovery where R1 observes A + newer B active, B finishes, R2 observes
+        // only A plus an unrelated revalidation, R1 commits B while R2 awaits revalidation, and
+        // R2 commits: R2 must classify stale R1-installed B as absent/inactive so active A wins.
+        let r36_unrel_active = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FK1").unwrap();
+        let r36_unrel_fin = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FK2").unwrap();
+        let r36_calls = Arc::new(AtomicU64::new(0));
+        let r36_r1_ready = Arc::new(tokio::sync::Notify::new());
+        let r36_r1_release = Arc::new(tokio::sync::Notify::new());
+        let r36_r2_reval_entered = Arc::new(tokio::sync::Notify::new());
+        let r36_r2_reval_release = Arc::new(tokio::sync::Notify::new());
+        let r36_a_json = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-R36:1700000000.000400",
+        );
+        let r36_b_json = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Running,
+            "slack:C-R36:1700000000.000400",
+        );
+        let r36_unrel_a_json = make_run_json(
+            &r36_unrel_active,
+            RunStatus::Running,
+            "slack:C-UNREL:1700000000.000401",
+        );
+        let r36_unrel_fin_json = make_run_json(
+            &r36_unrel_fin,
+            RunStatus::Finished,
+            "slack:C-UNREL:1700000000.000401",
+        );
+        let r36_unrel_fin_str = r36_unrel_fin.to_string();
+        let r36_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r36_addr = r36_listener.local_addr().unwrap();
+        let r36_app = Router::new().route(
+            "/rpc",
+            post({
+                let r36_calls = Arc::clone(&r36_calls);
+                let r36_r1_ready = Arc::clone(&r36_r1_ready);
+                let r36_r1_release = Arc::clone(&r36_r1_release);
+                let r36_r2_reval_entered = Arc::clone(&r36_r2_reval_entered);
+                let r36_r2_reval_release = Arc::clone(&r36_r2_reval_release);
+                move |Json(body): Json<Value>| {
+                    let r36_calls = Arc::clone(&r36_calls);
+                    let r36_r1_ready = Arc::clone(&r36_r1_ready);
+                    let r36_r1_release = Arc::clone(&r36_r1_release);
+                    let r36_r2_reval_entered = Arc::clone(&r36_r2_reval_entered);
+                    let r36_r2_reval_release = Arc::clone(&r36_r2_reval_release);
+                    let r36_a_json = r36_a_json.clone();
+                    let r36_b_json = r36_b_json.clone();
+                    let r36_unrel_a_json = r36_unrel_a_json.clone();
+                    let r36_unrel_fin_json = r36_unrel_fin_json.clone();
+                    let r36_unrel_fin_str = r36_unrel_fin_str.clone();
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => {
+                                let n = r36_calls.fetch_add(1, Ordering::SeqCst);
+                                if n == 0 {
+                                    r36_r1_ready.notify_one();
+                                    r36_r1_release.notified().await;
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "items": [r36_a_json, r36_b_json],
+                                                "next_cursor": null
+                                            }
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "items": [r36_a_json, r36_unrel_a_json],
+                                                "next_cursor": null
+                                            }
+                                        })),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            "run.get" => {
+                                let req_id = body
+                                    .get("params")
+                                    .and_then(|p| p.get("run_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if req_id == r36_unrel_fin_str {
+                                    r36_r2_reval_entered.notify_one();
+                                    r36_r2_reval_release.notified().await;
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": r36_unrel_fin_json
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        format!("unexpected run.get {req_id}"),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let r36_server = tokio::spawn(async move {
+            let _ = axum::serve(r36_listener, r36_app).await;
+        });
+        let r36_client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{r36_addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut r36_init = SlackCorrelationTable::default();
+        r36_init.record_posted_root(
+            r36_unrel_fin,
+            "C-UNREL".into(),
+            Some("1700000000.000401".into()),
+            true,
+            Some(false),
+            &BTreeSet::new(),
+        );
+        let r36_corr = Arc::new(Mutex::new(r36_init));
+        let r36_cstate = Arc::new(Mutex::new(ChannelRunState::default()));
+        let r36_r1 = tokio::spawn({
+            let r36_client = Arc::clone(&r36_client);
+            let r36_corr = Arc::clone(&r36_corr);
+            let r36_cstate = Arc::clone(&r36_cstate);
+            async move { recover_slack_mappings(&r36_client, &r36_corr, &r36_cstate).await }
+        });
+        r36_r1_ready.notified().await;
+        let r36_r2 = tokio::spawn({
+            let r36_client = Arc::clone(&r36_client);
+            let r36_corr = Arc::clone(&r36_corr);
+            let r36_cstate = Arc::clone(&r36_cstate);
+            async move { recover_slack_mappings(&r36_client, &r36_corr, &r36_cstate).await }
+        });
+        // Wait until R2 enters its unrelated revalidation, then let R1 commit finished B first.
+        r36_r2_reval_entered.notified().await;
+        r36_r1_release.notify_one();
+        r36_r1.await.unwrap().unwrap();
+        // Now let R2 finish revalidation and commit its snapshot where B is absent.
+        r36_r2_reval_release.notify_one();
+        r36_r2.await.unwrap().unwrap();
+        {
+            let guard = r36_corr.lock().await;
+            assert_eq!(
+                guard.get_thread("C-R36", "1700000000.000400"),
+                Some(&active_a),
+                "R2 must replace stale R1-installed B (absent from R2's complete snapshot) with active A"
+            );
+            assert!(
+                !guard.get_run(&stopped_mid_scan_b).is_some_and(|r| r.live),
+                "R1-installed B absent from R2's complete snapshot must not stay live"
+            );
+        }
+        r36_server.abort();
         server.abort();
     }
 
@@ -5094,6 +5301,7 @@ mod tests {
             correlations: Arc::new(Mutex::new(persisted_corr)),
             channel_state: Arc::new(Mutex::new(ChannelRunState::default())),
             thread_store_flush_lock: Arc::new(Mutex::new(())),
+            recovery_lock: Arc::new(Mutex::new(())),
             opened_places: Arc::new(Mutex::new(BTreeMap::new())),
             last_action_ms: Mutex::new(BTreeMap::new()),
             in_flight_opens: Mutex::new(BTreeSet::new()),
@@ -5358,6 +5566,7 @@ mod tests {
             correlations: Arc::clone(&correlations),
             channel_state: Arc::clone(&cstate),
             thread_store_flush_lock: Arc::new(Mutex::new(())),
+            recovery_lock: Arc::new(Mutex::new(())),
             opened_places: Arc::new(Mutex::new(BTreeMap::new())),
             last_action_ms: Mutex::new(BTreeMap::new()),
             in_flight_opens: Mutex::new(BTreeSet::new()),
