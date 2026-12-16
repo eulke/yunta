@@ -194,6 +194,7 @@ export function WorkflowStudioPage({
   const [conflictSha, setConflictSha] = useState<string | null>(null);
   const [conflictPlace, setConflictPlace] = useState<WorkflowPlace | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
+  const conflictBaselineUpdatedAtRef = useRef<number>(0);
   const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
   // Lazy-load domain-wasm strictly on the Studio route, supporting clean retry after transient errors.
@@ -224,12 +225,20 @@ export function WorkflowStudioPage({
     if (sourceQuery.data) {
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
+      // Reconcile fresh source responses against an active conflict even when a deleted file is restored byte-for-byte.
+      if (conflictActive && sourceQuery.dataUpdatedAt > conflictBaselineUpdatedAtRef.current) {
+        setConflictSha(sourceQuery.data.revision);
+        setConflictPlace(sourceQuery.data.place);
+        conflictBaselineUpdatedAtRef.current = sourceQuery.dataUpdatedAt;
+        return;
+      }
       if (loadedKey === key) return;
       const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
       if (hasLocalEdits) {
         setConflictActive(true);
         setConflictSha(sourceQuery.data.revision);
         setConflictPlace(sourceQuery.data.place);
+        conflictBaselineUpdatedAtRef.current = sourceQuery.dataUpdatedAt;
         return;
       }
       if (!conflictActive) {
@@ -259,6 +268,7 @@ export function WorkflowStudioPage({
     }
   }, [
     sourceQuery.data,
+    sourceQuery.dataUpdatedAt,
     sourceQuery.isError,
     sourceQuery.error,
     workflowName,
@@ -596,6 +606,7 @@ export function WorkflowStudioPage({
             setConflictActive(true);
             setConflictSha(extractConflictFoundSha(err));
             setConflictPlace(savePlace);
+            conflictBaselineUpdatedAtRef.current = sourceQuery.dataUpdatedAt;
           }
         },
       },

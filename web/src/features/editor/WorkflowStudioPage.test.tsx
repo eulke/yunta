@@ -615,4 +615,76 @@ describe("WorkflowStudioPage", () => {
       }),
     );
   });
+
+  it("invalidates an open deletion-conflict Overwrite modal if the original revision is restored byte-for-byte", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-original-A",
+          source: "version: 1\ndescription: Original\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: null },
+          fix: "Workflow was deleted on disk.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
+    });
+
+    // Edit locally, then trigger a deletion conflict (`found: null`).
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "edited" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+
+    // Open Overwrite confirmation and wait until it arms with the `absent` key.
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+
+    // Restore the exact original file byte-for-byte on disk and refresh `workflowSource`.
+    await qc.refetchQueries({ queryKey: ["workflowSource"] });
+
+    // ConfirmModal MUST immediately detect the restored revision and disable Overwrite!
+    await waitFor(() => {
+      expect(
+        screen.getByText(/underlying state changed while this confirmation was open/i),
+      ).toBeTruthy();
+    });
+    expect(
+      (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
 });
