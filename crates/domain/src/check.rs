@@ -246,9 +246,10 @@ pub fn check_workflow(
 #[derive(Clone)]
 struct CachedCallCheck {
     reachable: BTreeSet<String>,
+    required_ancestors: BTreeSet<String>,
 }
 
-type CheckedCallMemo = BTreeMap<(Option<NodePath>, String, u32), CachedCallCheck>;
+type CheckedCallMemo = BTreeMap<(Option<NodePath>, String, u32), Vec<CachedCallCheck>>;
 
 fn has_path_specific_called_workflow(
     child_path: &NodePath,
@@ -812,9 +813,10 @@ fn topo_sort(
 struct CachedOutputInference {
     outputs: IndexMap<OutputName, OutputType>,
     reachable: BTreeSet<String>,
+    required_ancestors: BTreeSet<String>,
 }
 
-type OutputInferenceMemo = BTreeMap<(Option<NodePath>, String, u32), CachedOutputInference>;
+type OutputInferenceMemo = BTreeMap<(Option<NodePath>, String, u32), Vec<CachedOutputInference>>;
 
 /// Resolves declared outputs of `node`, inferring `NodeKind::Call` outputs from preloaded
 /// called workflows while guarding against static cycles via `visited`.
@@ -897,9 +899,15 @@ fn resolve_node_outputs_for_path(
                 .filter(|cp| has_path_specific_called_workflow(cp, called_workflows_by_path))
                 .cloned();
             let cache_key = (path_key, wf_name.clone(), remaining_depth);
-            if let Some(cached) = memo.borrow().get(&cache_key) {
-                if visited.is_disjoint(&cached.reachable) {
+            if let Some(cached_entries) = memo.borrow().get(&cache_key) {
+                if let Some(cached) = cached_entries.iter().find(|entry| {
+                    entry.required_ancestors.is_subset(visited)
+                        && visited.iter().all(|w| {
+                            entry.required_ancestors.contains(w) || !entry.reachable.contains(w)
+                        })
+                }) {
                     reachable.extend(cached.reachable.iter().cloned());
+                    cycle_targets.extend(cached.required_ancestors.iter().cloned());
                     return cached.outputs.clone();
                 }
             }
@@ -930,21 +938,23 @@ fn resolve_node_outputs_for_path(
             }
             visited.remove(&wf_name);
             reachable.extend(local_reachable.iter().cloned());
-            let mut depends_on_ancestor = false;
+            let mut required_ancestors = BTreeSet::new();
             for target_cycle in &local_cycle_targets {
                 if visited.contains(target_cycle) {
-                    depends_on_ancestor = true;
+                    required_ancestors.insert(target_cycle.clone());
                     cycle_targets.insert(target_cycle.clone());
                 }
             }
-            if !depends_on_ancestor {
-                memo.borrow_mut().insert(
-                    cache_key,
-                    CachedOutputInference {
-                        outputs: out.clone(),
-                        reachable: local_reachable,
-                    },
-                );
+            let mut memo_guard = memo.borrow_mut();
+            let entries = memo_guard.entry(cache_key).or_default();
+            if !entries.iter().any(|e| {
+                e.required_ancestors == required_ancestors && e.reachable == local_reachable
+            }) {
+                entries.push(CachedOutputInference {
+                    outputs: out.clone(),
+                    reachable: local_reachable,
+                    required_ancestors,
+                });
             }
             out
         }
@@ -2032,19 +2042,28 @@ fn check_known_names(
                     None
                 };
                 let cache_key = (cache_path_key, target.to_string(), next_depth);
-                let cached_hit = checked_memo.borrow().get(&cache_key).and_then(|cached| {
-                    if active_stack.iter().all(|w| !cached.reachable.contains(w)) {
-                        Some(cached.reachable.clone())
-                    } else {
-                        None
-                    }
+                let cached_hit = checked_memo.borrow().get(&cache_key).and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|cached| {
+                            cached
+                                .required_ancestors
+                                .iter()
+                                .all(|req| active_stack.iter().any(|w| w == req))
+                                && active_stack.iter().all(|w| {
+                                    cached.required_ancestors.contains(w)
+                                        || !cached.reachable.contains(w)
+                                })
+                        })
+                        .cloned()
                 });
-                if let Some(cached_reachable) = cached_hit {
-                    // Any diagnostics for `cache_key` were already emitted on its first
-                    // (uncached) visit and propagated up to the top-level check result;
-                    // skip re-wrapping on duplicate diamond arms to avoid O(W^D) diagnostic
-                    // multiplication.
-                    subtree_reachable.extend(cached_reachable);
+                if let Some(cached) = cached_hit {
+                    // Any diagnostics for `cache_key` under this equivalent ancestor context were
+                    // already emitted on its first (uncached) visit and propagated up to the
+                    // top-level check result; skip re-wrapping on duplicate diamond arms to avoid
+                    // O(W^D) diagnostic multiplication.
+                    subtree_reachable.extend(cached.reachable);
+                    cycle_targets.extend(cached.required_ancestors);
                     return;
                 }
 
@@ -2117,20 +2136,24 @@ fn check_known_names(
                     Ok(_) => Vec::new(),
                     Err(ds) => ds,
                 };
-                let mut depends_on_ancestor = false;
+                let mut required_ancestors = BTreeSet::new();
                 for cyc in &child_cycle_targets {
                     if active_stack.iter().any(|w| w == cyc) {
-                        depends_on_ancestor = true;
+                        required_ancestors.insert(cyc.clone());
                         cycle_targets.insert(cyc.clone());
                     }
                 }
-                if !depends_on_ancestor {
-                    checked_memo.borrow_mut().insert(
-                        cache_key,
-                        CachedCallCheck {
+                {
+                    let mut memo_guard = checked_memo.borrow_mut();
+                    let entries = memo_guard.entry(cache_key).or_default();
+                    if !entries.iter().any(|e| {
+                        e.required_ancestors == required_ancestors && e.reachable == child_reachable
+                    }) {
+                        entries.push(CachedCallCheck {
                             reachable: child_reachable,
-                        },
-                    );
+                            required_ancestors,
+                        });
+                    }
                 }
                 for cd in child_diags {
                     diags.push(CheckDiagnostic {
@@ -4248,7 +4271,7 @@ nodes:
             )
             .unwrap(),
         );
-        let internal_diags = check_workflow(root_wf, &cfg, &internal_cycle_ctx)
+        let internal_diags = check_workflow(root_wf.clone(), &cfg, &internal_cycle_ctx)
             .expect_err("internal cycle at bottom of wide diamond must fail fast");
         assert!(
             internal_diags.len() <= 4,
@@ -4261,7 +4284,38 @@ nodes:
                 .any(|d| d.rule == CheckRule::ForwardAcyclic && d.message.contains("cycle")),
             "expected cycle diagnostic, got: {internal_diags:?}"
         );
+
+        // Wide 40-wide ancestor cycle (`root -> d1 -> d2 -> d3 -> root`) at default `call_depth=4`
+        // MUST also cache equivalent ancestor contexts in both `CheckedCallMemo` and
+        // `OutputInferenceMemo` instead of expanding 40^4 = 2.56M diagnostics.
         cfg.limits.call_depth = 4;
+        let mut ancestor_cycle_ctx = CheckContext::default();
+        ancestor_cycle_ctx.current_workflow = Some("root".into());
+        ancestor_cycle_ctx.called_workflows.insert(
+            "d3".into(),
+            crate::workflow::parse_workflow(&mk_diamond("root")).unwrap(),
+        );
+        ancestor_cycle_ctx.called_workflows.insert(
+            "d2".into(),
+            crate::workflow::parse_workflow(&mk_diamond("d3")).unwrap(),
+        );
+        ancestor_cycle_ctx.called_workflows.insert(
+            "d1".into(),
+            crate::workflow::parse_workflow(&mk_diamond("d2")).unwrap(),
+        );
+        let ancestor_diags = check_workflow(root_wf, &cfg, &ancestor_cycle_ctx)
+            .expect_err("40-wide ancestor cycle root -> d1 -> d2 -> d3 -> root must fail fast");
+        assert!(
+            ancestor_diags.len() <= width + 4,
+            "40-wide ancestor cycle must stay bounded, got {}",
+            ancestor_diags.len()
+        );
+        assert!(
+            ancestor_diags
+                .iter()
+                .any(|d| d.rule == CheckRule::ForwardAcyclic && d.message.contains("root")),
+            "expected ancestor cycle diagnostic mentioning `root`, got: {ancestor_diags:?}"
+        );
 
         // Soundness: caching a visit on `first` MUST NOT mask a cycle on `second`.
         let mut cycle_ctx = CheckContext::default();
