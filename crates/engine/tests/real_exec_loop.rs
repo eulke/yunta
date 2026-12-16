@@ -8245,7 +8245,8 @@ nodes:
                     .lock()
                     .unwrap()
                     .push(spec.provider.id);
-                let (tx, events) = mpsc::channel(1);
+                // Delivery can include a turn error and its terminal cause together.
+                let (tx, events) = mpsc::channel(2);
                 Ok(Session {
                     control: Arc::new(ReviewControl {
                         model: spec.model,
@@ -8286,6 +8287,38 @@ nodes:
 
         fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
             Box::pin(async move {
+                if let Some(message) = self
+                    .model
+                    .as_deref()
+                    .and_then(|m| m.strip_prefix("refuse-"))
+                {
+                    let usage = message.ends_with("-partial").then(|| Usage {
+                        uncertain: true,
+                        ..Usage::from_counters(35, 0, 0, 0, None)
+                    });
+                    self.tx
+                        .send(SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: TurnStop::Error {
+                                message: message.into(),
+                            },
+                            usage,
+                            response_text: String::new(),
+                        })
+                        .await
+                        .map_err(|_| ProviderError::Closed)?;
+                    if message != "429" {
+                        self.tx
+                            .send(SessionEvent::Ended(
+                                yunta_providers::port::SessionEnd::Failed(
+                                    yunta_providers::port::classify_provider_error(message),
+                                ),
+                            ))
+                            .await
+                            .map_err(|_| ProviderError::Closed)?;
+                    }
+                    return Ok(());
+                }
                 if self.model.as_deref() == Some("lost-ack") {
                     self.tx
                         .send(SessionEvent::Usage(Usage::from_counters(35, 0, 0, 0, None)))
@@ -8405,6 +8438,41 @@ nodes:
             .sessions
             .iter()
             .any(|s| s.accounting.as_ref().is_some_and(|a| a.uncertain)));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/providers/src/port.rs`
+    #[tokio::test]
+    async fn refused_turns_release_only_reservations_without_observed_spend() {
+        for message in [
+            "insufficient_quota",
+            "401",
+            "429",
+            "insufficient_quota-partial",
+        ] {
+            let tmp = project(false);
+            let config = tmp.path().join("repo/.yunta/config.yaml");
+            let mut source = std::fs::read_to_string(&config)
+                .unwrap()
+                .replace("model: sonnet", &format!("model: refuse-{message}"));
+            source.push_str(
+                "limits:\n  weighted_tokens_per_run: 100\n  weighted_tokens_per_session: 100\n",
+            );
+            std::fs::write(config, source).unwrap();
+            let engine = open(&tmp);
+            let trace = reviewers(&engine, None);
+            let blocked = start(&engine).await;
+            assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
+            assert_eq!(blocked.status, RunStatus::Stopped, "{message}");
+            drop(engine);
+            let run = open(&tmp).get_run(&blocked.id).unwrap();
+            if message.ends_with("-partial") {
+                assert_eq!(run.pending_tokens(), (35, 65));
+                assert_eq!(run.available_tokens(), Some(0));
+            } else {
+                assert_eq!(run.pending_tokens(), (0, 0), "{message}");
+                assert_eq!(run.available_tokens(), Some(100), "{message}");
+            }
+        }
     }
 
     #[tokio::test]

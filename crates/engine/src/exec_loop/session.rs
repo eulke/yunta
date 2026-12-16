@@ -1396,6 +1396,27 @@ impl OpenTaskSession {
                 }
             }
 
+            // A provider can report a refusal as a turn error before the session
+            // ends. Resolve its cause before persisting the reservation outcome.
+            if terminal_fail.is_none() {
+                while let Ok(buffered) = self.session.events.try_recv() {
+                    if let SessionEvent::Ended(SessionEnd::Failed(cause)) = buffered {
+                        terminal_fail = Some(cause);
+                        break;
+                    }
+                }
+            }
+            if terminal_fail.is_none() {
+                if let Some(ProviderStopReason::Error { message }) = &turn_stop {
+                    terminal_fail = Some(yunta_providers::port::classify_provider_error(message));
+                } else if turn_stop.is_none() {
+                    terminal_fail = Some(SessionFailureCause::Died {
+                        exit_code: None,
+                        stderr_tail: "provider session ended before completing turn".to_string(),
+                    });
+                }
+            }
+
             let refused = matches!(
                 terminal_fail,
                 Some(
@@ -1484,25 +1505,6 @@ impl OpenTaskSession {
                 turn_usage.weighted_tokens,
                 (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
             );
-
-            if terminal_fail.is_none() {
-                while let Ok(buffered) = self.session.events.try_recv() {
-                    if let SessionEvent::Ended(SessionEnd::Failed(cause)) = buffered {
-                        terminal_fail = Some(cause);
-                        break;
-                    }
-                }
-            }
-            if terminal_fail.is_none() {
-                if let Some(ProviderStopReason::Error { message }) = &turn_stop {
-                    terminal_fail = Some(yunta_providers::port::classify_provider_error(message));
-                } else if turn_stop.is_none() {
-                    terminal_fail = Some(SessionFailureCause::Died {
-                        exit_code: None,
-                        stderr_tail: "provider session ended before completing turn".to_string(),
-                    });
-                }
-            }
 
             if let Some(cause) = terminal_fail {
                 match cause {
