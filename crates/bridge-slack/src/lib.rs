@@ -255,6 +255,9 @@ impl SlackRunRecord {
 struct SlackCorrelationTable {
     runs: BTreeMap<RunId, SlackRunRecord>,
     thread_index: BTreeMap<(String, String), RunId>,
+    /// Sequence numbers of `run_stopped` / inactive transitions so recovery honors post-snapshot
+    /// stops even for runs that were not yet present in `runs` when `run_stopped` arrived.
+    stopped_seq: BTreeMap<RunId, u64>,
     write_seq: u64,
 }
 
@@ -273,13 +276,27 @@ impl SlackCorrelationTable {
             .get(&(channel.to_string(), thread_ts.to_string()))
     }
 
+    fn was_stopped_after(&self, run_id: &RunId, started_seq: u64) -> bool {
+        self.stopped_seq
+            .get(run_id)
+            .is_some_and(|&seq| seq > started_seq)
+    }
+
     fn set_live(&mut self, run_id: &RunId, live: bool) {
-        if self.runs.contains_key(run_id) {
-            let seq = self.next_seq();
-            if let Some(rec) = self.runs.get_mut(run_id) {
-                rec.live = live;
-                rec.updated_seq = seq;
-            }
+        let seq = self.next_seq();
+        if live {
+            self.stopped_seq.remove(run_id);
+        } else {
+            insert_bounded(
+                &mut self.stopped_seq,
+                run_id.clone(),
+                seq,
+                MAX_SLACK_CACHE_ENTRIES,
+            );
+        }
+        if let Some(rec) = self.runs.get_mut(run_id) {
+            rec.live = live;
+            rec.updated_seq = seq;
         }
     }
 
@@ -324,12 +341,15 @@ impl SlackCorrelationTable {
             let key = (record.channel.clone(), ts.clone());
             if self.thread_index.get(&key) == Some(run_id) {
                 self.thread_index.remove(&key);
-                // If another retained run shares the same Slack thread, promote the best survivor.
+                // If another retained run shares the same Slack thread, promote the best survivor
+                // while excluding the departing `run_id` (which may still be in `runs` during a
+                // channel switch).
                 let replacement = self
                     .runs
                     .iter()
-                    .filter(|(_, r)| {
-                        r.channel == record.channel
+                    .filter(|(other_rid, r)| {
+                        *other_rid != run_id
+                            && r.channel == record.channel
                             && (r.primary_thread_ts.as_deref() == Some(ts.as_str())
                                 || r.extra_thread_ts.contains(ts))
                     })
@@ -375,6 +395,9 @@ impl SlackCorrelationTable {
     ) -> SlackRunRecord {
         let incoming_ts = incoming_ts.filter(|ts| !ts.trim().is_empty());
         let seq = self.next_seq();
+        if live == Some(true) {
+            self.stopped_seq.remove(&run_id);
+        }
         if let Some(existing) = self.runs.get(&run_id).cloned() {
             let mut updated = existing.clone();
             updated.slack_origin |= slack_origin;
@@ -1026,7 +1049,7 @@ async fn recover_slack_mappings(
     // Channel-level `/yunta run` fingerprints have `ts = None`, while their established root
     // timestamp lives in `correlations`. Merge cached matching-channel Slack roots and identify
     // colliding persisted thread entries outside locks before calling `run.get`.
-    let stale_thread_candidates: Vec<RunId> = {
+    let (reval_started_seq, stale_thread_candidates): (u64, Vec<RunId>) = {
         let table = correlations.lock().await;
         for (ch, ts, run_id, _) in &mut discovered {
             if ts.is_none() {
@@ -1069,7 +1092,7 @@ async fn recover_slack_mappings(
                 }
             }
         }
-        to_check.into_iter().collect()
+        (table.write_seq, to_check.into_iter().collect())
     };
     let mut confirmed_inactive_threads = BTreeSet::new();
     let mut confirmed_terminal_threads = BTreeSet::new();
@@ -1110,24 +1133,35 @@ async fn recover_slack_mappings(
         table.set_live(term_id, false);
         cstate.mark_terminal(term_id.clone());
     }
-    for inactive_id in &confirmed_inactive_threads {
-        table.set_live(inactive_id, false);
+    let mut still_inactive_threads = BTreeSet::new();
+    for inactive_id in confirmed_inactive_threads {
+        // Do not undo a concurrent resume (`live = true`, `updated_seq > reval_started_seq`)
+        // that arrived while `run.get` was checking a non-terminal stopped candidate.
+        if !confirmed_terminal_threads.contains(&inactive_id)
+            && table
+                .get_run(&inactive_id)
+                .is_some_and(|r| r.live && r.updated_seq > reval_started_seq)
+        {
+            continue;
+        }
+        table.set_live(&inactive_id, false);
+        still_inactive_threads.insert(inactive_id);
     }
     // Clear stale pre-snapshot provisional `live` flags for runs absent from the complete
     // `all: false` snapshot, while preserving `live = true` on concurrent post-snapshot runs.
     table.clear_stale_pre_snapshot_live(started_seq, &nonterminal_ids);
     // Re-merge any matching-channel cached root timestamps recorded concurrently during `run.get`,
     // and reconcile snapshot liveness against post-snapshot concurrent lifecycle transitions
-    // (`updated_seq > started_seq` resume or terminal completion) before computing priority.
+    // (`updated_seq > started_seq` resume OR stop, `stopped_seq > started_seq`, or terminal state).
     for (ch, ts, run_id, is_active) in &mut discovered {
         if cstate.terminal_runs.contains(run_id) {
             *is_active = false;
-        } else if !*is_active
-            && table
-                .get_run(run_id)
-                .is_some_and(|r| r.live && r.updated_seq > started_seq)
-        {
-            *is_active = true;
+        } else if let Some(rec) = table.get_run(run_id) {
+            if rec.updated_seq > started_seq {
+                *is_active = rec.live;
+            }
+        } else if table.was_stopped_after(run_id, started_seq) {
+            *is_active = false;
         }
         if ts.is_none() {
             if let Some(cached) = table.get_run(run_id) {
@@ -1146,7 +1180,7 @@ async fn recover_slack_mappings(
         .filter(|(_, _, _, is_active)| !*is_active)
         .map(|(_, _, rid, _)| rid.clone())
         .collect();
-    inactive_runs.extend(confirmed_inactive_threads);
+    inactive_runs.extend(still_inactive_threads);
     for (ch, ts, run_id, is_active) in discovered {
         let is_now_terminal = cstate.terminal_runs.contains(&run_id);
         let merged = table.upsert_run(
@@ -4246,6 +4280,276 @@ mod tests {
         assert!(
             restored.get_run(&trailing_finished).is_none(),
             "trailing finished record must be skipped when all capacity holds live runs"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slack_recovery_preserves_reval_resume_honors_concurrent_stop_and_unlinks_channel_switch(
+    ) {
+        let active_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FJ1").unwrap();
+        let stopped_mid_scan_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FJ2").unwrap();
+        let reval_resumed_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FJ3").unwrap();
+        let make_run_json = |id: &RunId, status: RunStatus, fp: &str| {
+            serde_json::to_value(RunView {
+                id: id.clone(),
+                revision: 2,
+                workflow: "fix".into(),
+                status,
+                stop_reason: None,
+                outcome: None,
+                request: None,
+                base_sha: "abc1234".into(),
+                head_commit: "def5678".into(),
+                branch: None,
+                route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+                tasks: Vec::new(),
+                decisions: Vec::new(),
+                findings: Vec::new(),
+                sessions: Vec::new(),
+                usage: yunta_protocol::views::UsageView {
+                    tokens: Default::default(),
+                    weighted_tokens: 0,
+                    cap: 0,
+                    cache_hit_rate: 0.0,
+                },
+                trees: Vec::new(),
+                delivery: Vec::new(),
+                pull_request: None,
+                receipt: None,
+                worker_recovery: None,
+                work_item_fingerprint: Some(fp.into()),
+                project: None,
+            })
+            .unwrap()
+        };
+        let run_a_json = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-STOP:1700000000.000100",
+        );
+        // Snapshot observes B as Running before B stops mid-scan.
+        let run_b_running_json = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Running,
+            "slack:C-STOP:1700000000.000100",
+        );
+        // Secondary thread collision candidate C (absent from `run.list`) is observed Stopped by
+        // `run.get` while concurrently resuming during that lookup.
+        let run_c_stopped_json = make_run_json(
+            &reval_resumed_c,
+            RunStatus::Stopped,
+            "slack:C-STOP:1700000000.000200",
+        );
+        let run_c_str = reval_resumed_c.to_string();
+
+        let reval_entered = Arc::new(tokio::sync::Notify::new());
+        let reval_release = Arc::new(tokio::sync::Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post({
+                let reval_entered = Arc::clone(&reval_entered);
+                let reval_release = Arc::clone(&reval_release);
+                move |Json(body): Json<Value>| {
+                    let run_a_json = run_a_json.clone();
+                    let run_b_running_json = run_b_running_json.clone();
+                    let run_c_stopped_json = run_c_stopped_json.clone();
+                    let run_c_str = run_c_str.clone();
+                    let reval_entered = Arc::clone(&reval_entered);
+                    let reval_release = Arc::clone(&reval_release);
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "items": [run_a_json, run_b_running_json],
+                                        "next_cursor": null
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.get" => {
+                                let req_id = body
+                                    .get("params")
+                                    .and_then(|p| p.get("run_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if req_id == run_c_str {
+                                    reval_entered.notify_one();
+                                    reval_release.notified().await;
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": run_c_stopped_json
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        format!("unexpected run.get {req_id}"),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let mut initial = SlackCorrelationTable::default();
+        // Active A owns primary `1700000000.000100` and secondary `1700000000.000200`.
+        initial.record_posted_root(
+            active_a.clone(),
+            "C-STOP".into(),
+            Some("1700000000.000100".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        initial.record_posted_root(
+            active_a.clone(),
+            "C-STOP".into(),
+            Some("1700000000.000200".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        // Newer C (absent from `run.list`) currently owns `1700000000.000200`.
+        initial.record_posted_root(
+            reval_resumed_c.clone(),
+            "C-STOP".into(),
+            Some("1700000000.000200".into()),
+            true,
+            Some(false),
+            &BTreeSet::new(),
+        );
+        let correlations = Arc::new(Mutex::new(initial));
+        let cstate = Arc::new(Mutex::new(ChannelRunState::default()));
+
+        let rec_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let correlations = Arc::clone(&correlations);
+            let cstate = Arc::clone(&cstate);
+            async move { recover_slack_mappings(&client, &correlations, &cstate).await }
+        });
+        reval_entered.notified().await;
+        // 1. While `run.get(C)` is in flight, C resumes concurrently (`live = true`, `updated_seq > reval_started_seq`).
+        correlations.lock().await.set_live(&reval_resumed_c, true);
+        // 2. Simultaneously, snapshot-active B stops via `run_stopped` mid-recovery.
+        let stop_b_ev = PublicEventRecord {
+            position: 50,
+            kind: "run_stopped".into(),
+            run_id: stopped_mid_scan_b.clone(),
+            payload: json!({}),
+        };
+        apply_slack_poller_lifecycle_event(&client, &stop_b_ev, &correlations, &cstate)
+            .await
+            .unwrap();
+        reval_release.notify_one();
+        rec_task.await.unwrap().unwrap();
+
+        {
+            let guard = correlations.lock().await;
+            assert_eq!(
+                guard.get_thread("C-STOP", "1700000000.000200"),
+                Some(&reval_resumed_c),
+                "recovery must not undo a concurrent resume of revalidation candidate C"
+            );
+            assert!(
+                guard.get_run(&reval_resumed_c).is_some_and(|r| r.live),
+                "revalidation candidate C resumed mid-lookup must remain live"
+            );
+            assert_eq!(
+                guard.get_thread("C-STOP", "1700000000.000100"),
+                Some(&active_a),
+                "snapshot-active B stopped mid-recovery must not displace active A"
+            );
+            assert!(
+                !guard.get_run(&stopped_mid_scan_b).is_some_and(|r| r.live),
+                "snapshot-active B stopped mid-recovery must not be resurrected as live"
+            );
+            assert_eq!(
+                cstate.lock().await.get_latest("C-STOP"),
+                Some(active_a.clone()),
+                "channel latest_active must keep active A rather than concurrently stopped B"
+            );
+        }
+
+        // 3. Channel replacement in `upsert_run` must unlink the old channel's thread mapping
+        // without re-selecting the departing run.
+        let mut switch_table = SlackCorrelationTable::default();
+        switch_table.record_posted_root(
+            active_a.clone(),
+            "C-DEFAULT".into(),
+            Some("1700000000.555555".into()),
+            false,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        switch_table.record_posted_root(
+            active_a.clone(),
+            "C-SLACK".into(),
+            Some("1700000000.666666".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            switch_table.get_thread("C-DEFAULT", "1700000000.555555"),
+            None,
+            "channel switch must unlink the old channel root without re-selecting the departing run"
+        );
+        assert_eq!(
+            switch_table.get_thread("C-SLACK", "1700000000.666666"),
+            Some(&active_a)
+        );
+        switch_table.remove_run(&active_a);
+        assert!(
+            switch_table.thread_index.is_empty(),
+            "evicting the switched run must leave zero orphaned thread_index entries"
         );
         server.abort();
     }
