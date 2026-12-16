@@ -615,15 +615,16 @@ pub fn excluded_reasons(
         .collect()
 }
 
-struct Walk {
-    env: MapValueEnv,
-    active: BTreeSet<NodeId>,
-    unresolved: BTreeSet<NodeId>,
+pub(crate) struct Walk {
+    pub(crate) env: MapValueEnv,
+    pub(crate) active: BTreeSet<NodeId>,
+    pub(crate) unresolved: BTreeSet<NodeId>,
 }
 
-fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
+/// Apply declared types and defaults to the raw inputs of a run or simulation.
+pub(crate) fn input_env(inputs: &BTreeMap<String, String>, plan: &CheckedWorkflow) -> MapValueEnv {
     let mut env = MapValueEnv::default();
-    for (k, v) in &state.inputs {
+    for (k, v) in inputs {
         let is_declared = InputName::parse(k)
             .ok()
             .is_some_and(|id| plan.workflow.inputs.contains_key(&id));
@@ -633,7 +634,7 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         }
     }
     for (name, input) in &plan.workflow.inputs {
-        let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
+        let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) else {
             continue;
         };
         if let Ok(value) = input_value(input, raw) {
@@ -641,6 +642,11 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         }
     }
 
+    env
+}
+
+fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
+    let mut env = input_env(&state.inputs, plan);
     env.values.insert(
         "run.changed".to_string(),
         ExprValue::Paths(state.changed_paths.iter().cloned().collect()),
@@ -750,6 +756,17 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
     }
     env.findings = state.open_findings.values().copied().collect();
 
+    resolve_conditions(plan, env, |nid, node| {
+        is_recommender_skipped(nid, node, state, plan)
+    })
+}
+
+/// Evaluate one concrete set of facts, keeping pending and excluded branches distinct.
+pub(crate) fn resolve_conditions(
+    plan: &CheckedWorkflow,
+    mut env: MapValueEnv,
+    skip_advice: impl Fn(&NodeId, &crate::workflow::Node) -> bool,
+) -> Walk {
     // Mark outputs of nodes definitively excluded by `when == false` (or a required read of a
     // definitively excluded node) as `ExprValue::Absent` in topological order so downstream
     // `present(nodes.X.out?)` resolves to `false` instead of staying `NotYetKnown` forever.
@@ -775,7 +792,7 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
             .filter(|dep| plan.has_required_read(nid, dep));
         let absent = condition == Some(false)
             || required.clone().any(|dep| excluded.contains(dep))
-            || is_recommender_skipped(nid, node, state, plan);
+            || skip_advice(nid, node);
         if absent {
             excluded.insert(nid.clone());
         } else if condition.is_none() || required.any(|dep| unresolved.contains(dep)) {
@@ -1014,7 +1031,7 @@ fn when_matches(node: &crate::workflow::Node, env: &MapValueEnv) -> Option<bool>
     }
 }
 
-fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
+pub(crate) fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
     match &opt.requires {
         None => true,
         Some((_, req, _)) => matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(true)))),

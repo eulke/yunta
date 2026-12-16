@@ -97,6 +97,12 @@ cargo run -p yunta-domain --example check -- packs/fragua/workflows/fragua.yaml 
 cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua.yaml --config crates/domain/tests/fixtures/pack-config.yaml --gate kind=bug --gate depth=quick
 ```
 
+For a concrete preview, supply workflow inputs and sample outputs. A document output takes an item count. In the guided workflow, three tasks skip coordination and four require it. The other controls keep their declared defaults unless you set them. A missing predicate value or a gate answer that requires another visit stops the preview at that node.
+
+```sh
+cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided.yaml --config crates/domain/tests/fixtures/pack-config.yaml --input request="Update the guide" --input second=false --output nodes.plan.tasks=4
+```
+
 ## Event log, fold, and SQLite store
 
 - Every run transition is recorded in `events` ordered strictly by `(run_id, seq)` with a `PublicEvent` stream in `public_events`.

@@ -371,7 +371,7 @@ mod fragua_guided {
         }
     }
 
-    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/check.rs`
     #[test]
     fn independent_controls_join_before_writes_and_delivery() {
         let checked = workflow();
@@ -443,12 +443,51 @@ mod fragua_guided {
                 }
             }
             assert_eq!(started.join(" "), expected);
+            if let [count] = counts {
+                let preview = WalkOptions {
+                    inputs: script.inputs.clone(),
+                    outputs: BTreeMap::from([(
+                        "nodes.plan.tasks".into(),
+                        ExprValue::DocumentCount(i64::from(*count)),
+                    )]),
+                    gates: BTreeMap::from([(
+                        NodeId::parse("ship").unwrap(),
+                        OptionId::parse(delivery).unwrap(),
+                    )]),
+                    ..WalkOptions::default()
+                };
+                let trace = simulate_walk(&checked, &preview);
+                assert_eq!(trace.blocked, None);
+                let simulated: Vec<_> = trace.entries.iter().map(|e| e.node.as_str()).collect();
+                assert_eq!(simulated, started);
+            }
             assert_eq!(state.status, RunStatus::Finished);
             assert_eq!(replay, state);
         }
     }
 
-    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/check.rs`
+    #[test]
+    fn asking_for_another_plan_is_not_a_forward_approval_in_a_preview() {
+        let checked = workflow();
+        let approve = NodeId::parse("approve-plan").unwrap();
+        for choice in ["adjust", "unknown"] {
+            let preview = WalkOptions {
+                outputs: BTreeMap::from([("nodes.plan.tasks".into(), ExprValue::DocumentCount(1))]),
+                gates: BTreeMap::from([(approve.clone(), OptionId::parse(choice).unwrap())]),
+                ..WalkOptions::default()
+            };
+            let trace = simulate_walk(&checked, &preview);
+            assert_eq!(trace.blocked.as_ref(), Some(&approve));
+            assert!(!trace.final_gates.contains_key(&approve));
+            assert!(!trace
+                .entries
+                .iter()
+                .any(|e| matches!(e.node.as_str(), "implement" | "ship")));
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`, `crates/domain/src/check.rs`
     #[test]
     fn an_unknown_plan_or_invalid_consultation_cannot_skip_to_implementation() {
         let checked = workflow();
@@ -464,6 +503,21 @@ mod fragua_guided {
             let pending = state.open_decisions.values().next().unwrap();
             assert_eq!(pending.kind, DecisionKind::Failure);
             assert_eq!(pending.node.as_str(), guard);
+            let mut preview = WalkOptions {
+                inputs: script.inputs.clone(),
+                ..WalkOptions::default()
+            };
+            if guard != "coordination" {
+                preview
+                    .outputs
+                    .insert("nodes.plan.tasks".into(), ExprValue::DocumentCount(1));
+            }
+            let trace = simulate_walk(&checked, &preview);
+            assert_eq!(trace.blocked.as_ref().map(NodeId::as_str), Some(guard));
+            assert!(!trace
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.node.as_str(), "implement" | "ship")));
             assert!(!state
                 .nodes
                 .contains_key(&NodePath::parse("implement").unwrap()));

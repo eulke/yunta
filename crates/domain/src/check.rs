@@ -147,28 +147,22 @@ pub struct CheckedWorkflow {
     pub ignore_given_gates: bool,
 }
 
+/// Traverse either the structural graph or the graph including predicate producers.
+fn graph_ancestors(deps: &IndexMap<NodeId, BTreeSet<NodeId>>, node: &NodeId) -> BTreeSet<NodeId> {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<_> = deps.get(node).into_iter().flatten().collect();
+    while let Some(current) = stack.pop() {
+        if seen.insert(current.clone()) {
+            stack.extend(deps.get(current).into_iter().flatten());
+        }
+    }
+    seen
+}
+
 impl CheckedWorkflow {
     /// Returns all transitive forward ancestors of `node`.
     pub fn ancestors(&self, node: &NodeId) -> BTreeSet<NodeId> {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<NodeId> = self
-            .forward_deps
-            .get(node)
-            .into_iter()
-            .flat_map(|s| s.iter().cloned())
-            .collect();
-        while let Some(curr) = stack.pop() {
-            if seen.insert(curr.clone()) {
-                if let Some(parents) = self.forward_deps.get(&curr) {
-                    for p in parents {
-                        if !seen.contains(p) {
-                            stack.push(p.clone());
-                        }
-                    }
-                }
-            }
-        }
-        seen
+        graph_ancestors(&self.forward_deps, node)
     }
 
     /// Returns whether `node` has a required read of `producer`.
@@ -320,34 +314,27 @@ pub fn check_workflow(
         }
     };
 
-    let checked_stub = CheckedWorkflow {
-        workflow: workflow.clone(),
-        forward_deps: forward_deps.clone(),
-        topo_order: topo_order.clone(),
-        invariants: invariants.clone(),
-        required_reads: required_reads.clone(),
-        ignore_given_gates: false,
-    };
-
-    // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
-    let type_env = WorkflowTypeEnv::new(&workflow);
-    for (id, node) in &workflow.nodes {
-        check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
-        check_writers_have_scope(id, node, &mut diags);
-        check_known_names(id, node, &workflow, config, ctx, &mut diags);
-        check_gate_rules(id, node, &workflow, &checked_stub, &mut diags);
-        check_failure_routed(id, node, &workflow, &mut diags);
-    }
-
-    // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
-    let structural_stub = CheckedWorkflow {
-        workflow: workflow.clone(),
-        forward_deps: structural_deps,
-        topo_order: topo_order.clone(),
-        invariants: invariants.clone(),
+    let checked = CheckedWorkflow {
+        workflow,
+        forward_deps,
+        topo_order,
+        invariants,
         required_reads,
         ignore_given_gates: false,
     };
+    let workflow = &checked.workflow;
+
+    // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
+    let type_env = WorkflowTypeEnv::new(workflow);
+    for (id, node) in &workflow.nodes {
+        check_node_expressions(id, node, &type_env, &checked, ctx, &mut diags);
+        check_writers_have_scope(id, node, &mut diags);
+        check_known_names(id, node, workflow, config, ctx, &mut diags);
+        check_gate_rules(id, node, workflow, &checked, &mut diags);
+        check_failure_routed(id, node, workflow, &mut diags);
+    }
+
+    // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {
             let mut refs = Vec::new();
@@ -388,7 +375,7 @@ pub fn check_workflow(
                                         fix: "standby nodes only run when routed to; remove the read from `when`"
                                             .to_string(),
                                     });
-                                } else if structural_stub.ancestors(&target).contains(id) {
+                                } else if graph_ancestors(&structural_deps, &target).contains(id) {
                                     diags.push(CheckDiagnostic {
                                         rule: CheckRule::WhenReadsEarlier,
                                         span: *span,
@@ -409,16 +396,16 @@ pub fn check_workflow(
     }
 
     // 4. Enumerate gate combinations (bounded at MAX_GATE_COMBINATIONS).
-    let gate_combos = enumerate_gate_combinations(&workflow, &mut diags);
+    let gate_combos = enumerate_gate_combinations(workflow, &mut diags);
 
     // 5. Route checks: route-target-valid, route-target-builds, standby-ready, bounded-routes.
-    let standby_routes = check_routes(&workflow, &checked_stub, &gate_combos, &mut diags);
+    let standby_routes = check_routes(workflow, &checked, &gate_combos, &mut diags);
 
     // 6. Walk-level checks across every gate combination:
     //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
     check_walks(
-        &workflow,
-        &checked_stub,
+        workflow,
+        &checked,
         config,
         ctx,
         &gate_combos,
@@ -441,7 +428,7 @@ pub fn check_workflow(
     }
 
     if diags.is_empty() {
-        Ok(checked_stub)
+        Ok(checked)
     } else {
         Err(diags)
     }
@@ -2587,6 +2574,8 @@ pub fn check_pack_contents(
 /// Simulation inputs for [`simulate_walk`] (supporting gate answers, simulated outputs, and major findings).
 #[derive(Debug, Clone, Default)]
 pub struct WalkOptions {
+    /// Raw workflow inputs, decoded with the same types and defaults as a run.
+    pub inputs: BTreeMap<String, String>,
     pub gates: BTreeMap<NodeId, OptionId>,
     /// Simulated node output values keyed as `nodes.<node>.<output>`.
     pub outputs: BTreeMap<String, ExprValue>,
@@ -2606,6 +2595,9 @@ pub struct WalkEntry {
 /// Output of [`simulate_walk`].
 #[derive(Debug, Clone)]
 pub struct WalkTrace {
+    /// First node that needs more facts, an eligible answer or another visit.
+    /// A route asks for a new result, which one set of simulated outputs cannot supply.
+    pub blocked: Option<NodeId>,
     pub entries: Vec<WalkEntry>,
     pub final_gates: BTreeMap<NodeId, OptionId>,
     pub invariants: Vec<NodeId>,
@@ -2615,27 +2607,67 @@ pub struct WalkTrace {
 /// reopenings, optional major-finding repair rounds, delivery-point invariants, and offered menus.
 pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace {
     let wf = &checked.workflow;
-    let mut env = MapValueEnv::default();
-    let mut gates = opts.gates.clone();
-    for (gid, oid) in &gates {
-        env.values.insert(
-            format!("gates.{}", gid.as_str()),
-            ExprValue::Text(oid.as_str().to_string()),
-        );
-    }
-
+    let mut facts = crate::scheduler::input_env(&opts.inputs, checked);
+    let mut gates = BTreeMap::new();
+    let mut blocked = None;
     let mut entries = Vec::new();
     let mut visited: BTreeSet<NodeId> = BTreeSet::new();
     let mut triggered_finding = false;
     let mut changed_tree = false;
 
+    // A supplied recommendation answer stands in for advice in this simulation.
+    // Explicit simulated outputs still require a visit to their producer.
+    let mut skipped_recommenders = BTreeSet::new();
+    for (nid, node) in &wf.nodes {
+        let NodeKind::Agent(agent) = &node.kind else {
+            continue;
+        };
+        if !agent
+            .outputs
+            .values()
+            .any(|t| *t == OutputType::Document(DocumentKind::Recommendation))
+        {
+            continue;
+        }
+        let mut targets = wf
+            .nodes
+            .iter()
+            .filter_map(|(gid, gate)| match &gate.kind {
+                NodeKind::Gate(g) if g.recommended_by.as_ref().is_some_and(|(_, r)| r == nid) => {
+                    Some(gid)
+                }
+                _ => None,
+            })
+            .peekable();
+        if targets.peek().is_some()
+            && targets.all(|gid| opts.gates.contains_key(gid))
+            && !opts
+                .outputs
+                .keys()
+                .any(|k| k.starts_with(&format!("nodes.{nid}.")))
+        {
+            skipped_recommenders.insert(nid.clone());
+        }
+    }
+
     // Iteratively run the next ready node in topological order, recomputing walk on reopen.
     /// Safety cap on simulation loop iterations.
     const MAX_SIM_STEPS: usize = 256;
-    for _ in 0..MAX_SIM_STEPS {
+    'walk: for _ in 0..MAX_SIM_STEPS {
+        let crate::scheduler::Walk {
+            env,
+            active: active_walk,
+            unresolved,
+        } = crate::scheduler::resolve_conditions(checked, facts.clone(), |id, _| {
+            skipped_recommenders.contains(id)
+        });
+
         // Evaluate `fits` on all currently standing gates before starting the next node.
         let gate_ids: Vec<NodeId> = gates.keys().cloned().collect();
         for gid in gate_ids {
+            if !active_walk.contains(&gid) {
+                continue;
+            }
             let Some(standing) = gates.get(&gid).cloned() else {
                 continue;
             };
@@ -2652,7 +2684,9 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                         if let Ok(FitsOutcome::False) = eval_fits(fexpr, &env) {
                             // Reopen forward to the first later non-`to` option whose `fits` is not False.
                             for later in g.options.iter().skip(pos + 1) {
-                                if later.to.is_some() {
+                                if later.to.is_some()
+                                    || !crate::scheduler::option_requires_ok(later, &env)
+                                {
                                     continue;
                                 }
                                 let ok = match &later.fits {
@@ -2663,7 +2697,7 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                                 };
                                 if ok {
                                     gates.insert(gid.clone(), later.id.clone());
-                                    env.values.insert(
+                                    facts.values.insert(
                                         format!("gates.{}", gid.as_str()),
                                         ExprValue::Text(later.id.as_str().to_string()),
                                     );
@@ -2676,7 +2710,7 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                                         offered_options: Vec::new(),
                                         delivery_invariants: Vec::new(),
                                     });
-                                    break;
+                                    continue 'walk;
                                 }
                             }
                         }
@@ -2685,69 +2719,27 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
             }
         }
 
-        // Compute active walk for current gates.
-        let active_walk = compute_walk_for_assignment(wf, checked, &gates);
-
-        // Skip recommender-only nodes when all gates referencing them are already pinned.
-        let mut skipped_recommenders = BTreeSet::new();
-        for (nid, node) in &wf.nodes {
-            if let NodeKind::Agent(a) = &node.kind {
-                let only_rec_or_fit = !a.outputs.is_empty()
-                    && a.outputs
-                        .values()
-                        .any(|t| *t == OutputType::Document(DocumentKind::Recommendation));
-                if only_rec_or_fit {
-                    let target_gates: Vec<&NodeId> = wf
-                        .nodes
-                        .iter()
-                        .filter_map(|(gid, gn)| match &gn.kind {
-                            NodeKind::Gate(g)
-                                if g.recommended_by.as_ref().is_some_and(|(_, r)| r == nid) =>
-                            {
-                                Some(gid)
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    let all_pinned = !target_gates.is_empty()
-                        && target_gates.iter().all(|gid| gates.contains_key(*gid));
-                    let has_simulated_output = opts
-                        .outputs
-                        .keys()
-                        .any(|k| k.starts_with(&format!("nodes.{}.", nid.as_str())));
-                    if all_pinned && !has_simulated_output {
-                        skipped_recommenders.insert(nid.clone());
-                    }
-                }
-            }
-        }
-
-        // Find next unvisited node in active walk whose in-walk deps are visited.
+        // A producer always precedes its consumers. An unknown condition at this
+        // point cannot be resolved by visiting a downstream node.
         let next_node = checked.topo_order.iter().find(|id| {
-            active_walk.contains(*id)
-                && !visited.contains(*id)
-                && !skipped_recommenders.contains(*id)
-                && checked
-                    .forward_deps
-                    .get(*id)
-                    .into_iter()
-                    .flat_map(|s| s.iter())
-                    .filter(|d| active_walk.contains(*d) && !skipped_recommenders.contains(*d))
-                    .all(|d| visited.contains(d))
+            unresolved.contains(*id) || (active_walk.contains(*id) && !visited.contains(*id))
         });
-
         let Some(nid) = next_node.cloned() else {
             break;
         };
+        if unresolved.contains(&nid) {
+            blocked = Some(nid);
+            break;
+        }
         let Some(node) = wf.nodes.get(&nid) else {
             break;
         };
 
-        // Expose any simulated outputs of this node into `env`.
+        // Outputs become visible only after their producer runs.
         let prefix = format!("nodes.{}.", nid.as_str());
         for (k, v) in &opts.outputs {
             if k.starts_with(&prefix) {
-                env.values.insert(k.clone(), v.clone());
+                facts.values.insert(k.clone(), v.clone());
             }
         }
 
@@ -2765,25 +2757,35 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
                                 || wf.nodes.get(target).is_some_and(|t| t.common.standby)
                         }
                     };
-                    if target_ok {
+                    if target_ok
+                        && crate::scheduler::option_requires_ok(opt, &env)
+                        && (opt.to.is_none() || opt.max != Some(0))
+                    {
                         offered.push(opt.id.clone());
                     }
                 }
                 if g.shows.iter().any(|r| r.kind == ReadKind::Changes) && changed_tree {
                     delivery_invs.clone_from(&checked.invariants);
                 }
-                if !gates.contains_key(&nid) {
-                    if let Some(first_fwd) = g.options.iter().find(|o| o.to.is_none()) {
-                        gates.insert(nid.clone(), first_fwd.id.clone());
-                        env.values.insert(
-                            format!("gates.{}", nid.as_str()),
-                            ExprValue::Text(first_fwd.id.as_str().to_string()),
-                        );
-                    }
-                }
-                if let Some(chosen) = gates.get(&nid) {
-                    note = format!("gate={chosen}");
-                }
+                let choice = opts.gates.get(&nid).or_else(|| {
+                    g.options
+                        .iter()
+                        .find(|o| o.to.is_none() && offered.contains(&o.id))
+                        .map(|o| &o.id)
+                });
+                let Some(chosen) = choice.filter(|id| {
+                    offered.contains(id)
+                        && !g.options.iter().any(|o| &o.id == *id && o.to.is_some())
+                }) else {
+                    blocked = Some(nid);
+                    break;
+                };
+                gates.insert(nid.clone(), chosen.clone());
+                facts.values.insert(
+                    format!("gates.{nid}"),
+                    ExprValue::Text(chosen.as_str().to_string()),
+                );
+                note = format!("gate={chosen}");
             }
             NodeKind::Tasks(t) => {
                 changed_tree = true;
@@ -2847,6 +2849,7 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
     }
 
     WalkTrace {
+        blocked,
         entries,
         final_gates: gates,
         invariants: checked.invariants.clone(),
