@@ -129,6 +129,21 @@ fn undelivered_messages(
     task: Option<&yunta_domain::id::TaskId>,
     role: Option<&yunta_domain::id::RunnerName>,
 ) -> Vec<(Digest, bool)> {
+    // Preserve the original order, including repeated identical messages.
+    // Only an explicit refusal before dispatch proves that a start did not
+    // deliver its instructions. A lost acknowledgement can follow delivery.
+    let not_sent = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::TurnFinished {
+                session,
+                stop_reason,
+                metrics: Some(metrics),
+                ..
+            } if stop_reason == "not_sent" => metrics.start.map(|start| (session, start)),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     let mut sessions = BTreeSet::new();
     let mut messages = Vec::new();
     for event in events {
@@ -155,6 +170,9 @@ fn undelivered_messages(
                 ..
             } if &a.node == owner && a.task.as_ref() == task && a.role.as_ref() == role => {
                 sessions.insert(session);
+                if not_sent.contains(&(session, event.seq.get())) {
+                    continue;
+                }
                 for digest in carried_messages {
                     if let Some(index) = messages.iter().position(|(d, _)| d == digest) {
                         messages.remove(index);
@@ -571,6 +589,7 @@ pub async fn execute_run_agent(
                     granted_scope: granted_scope.clone(),
                     tree: tree.clone(),
                     base_commit: base_commit.clone(),
+                    prior_proof_base: None,
                     runners: chain.clone(),
                     prompt_body: prompt_body.clone(),
                     context_sections: context_sections.clone(),
@@ -734,6 +753,7 @@ pub async fn execute_run_agent(
             granted_scope,
             tree: tree.clone(),
             base_commit: base_commit.clone(),
+            prior_proof_base: None,
             runners,
             prompt_body,
             context_sections,
@@ -838,6 +858,9 @@ pub(crate) struct SessionInvocation {
     pub(crate) granted_scope: Vec<String>,
     pub(crate) tree: PathBuf,
     pub(crate) base_commit: String,
+    /// A revised assignment can already be integrated into its checkout.
+    /// Apply its proof against the baseline preceding that implementation.
+    pub(crate) prior_proof_base: Option<String>,
     pub(crate) runners: Vec<ResolvedRunner>,
     pub(crate) prompt_body: String,
     /// A rejected recovered edit consumes the first judgment step but no model turn.
@@ -3365,10 +3388,34 @@ mod tests {
             5,
             SessionId::from_parts(1, 3),
             owner.clone(),
-            vec![message],
+            vec![message.clone()],
         ));
         events.push(event(
             6,
+            Actor::engine(),
+            EventBody::TurnFinished {
+                session: SessionId::from_parts(1, 3),
+                usage: Default::default(),
+                stop_reason: "not_sent".into(),
+                metrics: Some(yunta_domain::event::TurnMetrics {
+                    start: Some(5),
+                    ..Default::default()
+                }),
+            },
+        ));
+        assert_eq!(
+            undelivered_messages(&events, &node, None, Some(&owner)),
+            [(message.clone(), true)]
+        );
+        assert!(undelivered_messages(&events, &node, None, Some(&other)).is_empty());
+        events.push(start(
+            7,
+            SessionId::from_parts(1, 4),
+            owner.clone(),
+            vec![message],
+        ));
+        events.push(event(
+            8,
             Actor::engine(),
             EventBody::FindingSettled {
                 id: finding,

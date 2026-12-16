@@ -283,6 +283,7 @@ async fn migrate_against_pre_migration_daemon_prints_daemon_restart_guidance() {
                     RpcResponse::ok(
                         req.id,
                         serde_json::to_value(InitializeResult {
+                            supports_criterion_scopes: false,
                             protocol_version: PROTOCOL_VERSION,
                             server_version: "0.1.0".into(),
                             capabilities: Vec::new(),

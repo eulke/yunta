@@ -1062,6 +1062,7 @@ impl DaemonService {
                     )
                 };
                 to_val(InitializeResult {
+                    supports_criterion_scopes: false,
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities: vec![Capability::Web],

@@ -42,13 +42,13 @@ use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, BoxRunResult,
-    DecisionNoteParams, DecisionResolveParams, IngestionSubmitParams, IngestionSubmitResult,
-    KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult,
-    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult,
-    LearningDismissParams, LearningProposalsResult, LearningSignalsParams, LearningSignalsResult,
-    LearningTriggerParams, LearningTriggerResult, MetricsExportResult, MetricsFlakyResult,
-    RunDeleteParams, RunDeleteResult, RunGrantParams, RunPruneParams, RunPruneResult, RunRequest,
-    RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionSubmission, IngestionSubmitParams,
+    IngestionSubmitResult, KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams,
+    KnowledgeResolveResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams,
+    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
+    LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
+    MetricsFlakyResult, RunDeleteParams, RunDeleteResult, RunGrantParams, RunPruneParams,
+    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind, PreflightReport,
@@ -7025,7 +7025,9 @@ impl Engine {
         actor: Actor,
         actor_groups: &[String],
     ) -> Result<RunView, ProtocolError> {
-        if self.commit_decision(params, expected_revision, actor.clone(), actor_groups, None)? {
+        let mut request = DecisionSubmission::scoped(params.clone());
+        request.answer.expected_revision = expected_revision;
+        if self.commit_decision(&request, actor.clone(), actor_groups, None)? {
             self.drive_run(&params.run_id, actor).await?;
         }
         self.get_run(&params.run_id)
@@ -7035,12 +7037,13 @@ impl Engine {
     /// continue execution. Stops and equivalent replays need no continuation.
     pub fn commit_decision(
         &self,
-        params: &DecisionResolveParams,
-        expected_revision: Option<u64>,
+        request: &DecisionSubmission,
         actor: Actor,
         actor_groups: &[String],
         relay_key: Option<String>,
     ) -> Result<bool, ProtocolError> {
+        let params = &request.answer;
+        let expected_revision = params.expected_revision;
         let events = self.events_for_run(&params.run_id)?;
         if self.already_resolved(&actor, params, expected_revision, &events)? {
             return Ok(false);
@@ -7098,6 +7101,19 @@ impl Engine {
             }
         }
 
+        if open_dec.kind == DecisionKind::Contest
+            && !request.supports_criterion_scopes
+            && matches!(params.option.as_str(), "approve" | "approve_base")
+            && open_dec
+                .menu
+                .iter()
+                .any(|option| option.offered && option.id.as_str() == "approve_base")
+        {
+            return Err(ProtocolError::refused(
+                "criterion_scopes_required",
+                "Use a client that distinguishes waiving the base proof from waiving all checks for this criterion",
+            ));
+        }
         if open_dec.kind == DecisionKind::Reopen
             && open_dec.parked_session.is_some()
             && params.option.as_str() != "keep"
@@ -9197,11 +9213,9 @@ impl Engine {
         })
     }
 
-    /// Resumes one interrupted `Running` run after a daemon crash or restart.
-    ///
-    /// If the folded event log still shows any node `in_flight` from the previous process,
-    /// appends `EventBody::RunResumed` first so replay clears stale in-flight flags before
-    /// driving the run forward.
+    /// Recover a driver's state after restart. A waiting run can lose its process
+    /// between opening a question and closing the session. Release only process
+    /// ownership, preserving parked handles, pending decisions and token claims.
     pub async fn resume_interrupted_run(
         &self,
         run_id: &RunId,
@@ -9209,25 +9223,61 @@ impl Engine {
     ) -> Result<(), ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let state = self.fold_run_state(run_id)?;
-            if state.status != RunStatus::Running {
+            if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
+                || self
+                    .run_drivers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(run_id)
+                    .and_then(|driver| driver.upgrade())
+                    .is_some()
+            {
                 return Ok(());
             }
-            self.validate_run_continuation_policy(run_id, &state)?;
-            if state.nodes.values().any(|ns| ns.in_flight) {
-                let resumed = EventBody::RunResumed {
-                    runner_override: None,
-                };
+            let waiting = state.status == RunStatus::Waiting;
+            let recovery = if waiting {
+                state
+                    .active_sessions
+                    .keys()
+                    .map(|session| {
+                        (
+                            actor.clone(),
+                            EventBody::SessionLost {
+                                session: session.clone(),
+                                cause: "Driver restarted while waiting for a decision".to_string(),
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                self.validate_run_continuation_policy(run_id, &state)?;
+                if !state.active_sessions.is_empty() || state.nodes.values().any(|ns| ns.in_flight)
+                {
+                    vec![(
+                        actor.clone(),
+                        EventBody::RunResumed {
+                            runner_override: None,
+                        },
+                    )]
+                } else {
+                    Vec::new()
+                }
+            };
+            if !recovery.is_empty() {
                 match self.store.append_checked_batch(
                     run_id,
                     state.last_seq,
                     (self.clock)(),
-                    vec![(actor.clone(), resumed)],
+                    recovery,
                 ) {
                     Ok(Some(_)) => self.emit_run_event(run_id),
                     Err(StoreError::SequenceMismatch { .. }) => continue,
                     Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(()),
                     Err(err) => return Err(store_err(err)),
                 }
+            }
+            if waiting {
+                return Ok(());
             }
             return self.drive_run(run_id, actor).await;
         }
@@ -15510,7 +15560,12 @@ nodes:
             expected_revision: Some(run.revision),
         };
         assert!(engine
-            .commit_decision(&params, params.expected_revision, actor.clone(), &[], None)
+            .commit_decision(
+                &DecisionSubmission::scoped(params.clone()),
+                actor.clone(),
+                &[],
+                None
+            )
             .unwrap());
         let source = engine
             .events_for_run(&run.id)

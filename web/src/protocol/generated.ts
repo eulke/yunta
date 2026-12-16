@@ -389,6 +389,7 @@ export type DecisionResolveParams = {
   option: OptionId;
   return_after_commit?: boolean | undefined;
   run_id: RunId;
+  supports_criterion_scopes?: boolean | undefined;
   text?: string | null | undefined;
 };
 
@@ -1150,6 +1151,7 @@ export type InitializeResult = {
   protocol_version: number;
   role: Role;
   server_version: string;
+  supports_criterion_scopes?: boolean | undefined;
 };
 
 export type InitiativeAbortResult = {

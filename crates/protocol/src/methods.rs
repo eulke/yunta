@@ -953,6 +953,9 @@ pub struct InitializeResult {
     pub protocol_version: u32,
     pub server_version: String,
     pub capabilities: Vec<Capability>,
+    /// Advertise separately so clients with a closed capability enum can still initialize.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_criterion_scopes: bool,
     pub actor_id: String,
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1218,6 +1221,20 @@ pub struct DecisionSubmission {
     pub answer: DecisionResolveParams,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub return_after_commit: bool,
+    /// The client distinguishes a waived base proof from a waived criterion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_criterion_scopes: bool,
+}
+
+impl DecisionSubmission {
+    /// Submit an answer from a client that presents both criterion scopes.
+    pub fn scoped(answer: DecisionResolveParams) -> Self {
+        Self {
+            answer,
+            supports_criterion_scopes: true,
+            return_after_commit: false,
+        }
+    }
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.

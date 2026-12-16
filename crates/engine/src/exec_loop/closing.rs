@@ -594,7 +594,8 @@ pub(crate) async fn evaluate_closing_judgment(
         let mut proof_failures = Vec::new();
         let mut proof_feedback = Vec::new();
         let short_run = short_run_id(&inv.run_id);
-        let has_git = inv.tree.join(".git").exists() && !inv.base_commit.is_empty();
+        let proof_base = inv.prior_proof_base.as_deref().unwrap_or(&inv.base_commit);
+        let has_git = inv.tree.join(".git").exists() && !proof_base.is_empty();
 
         for (spec, proof_files) in proof_checks {
             if inconclusive.is_some() {
@@ -653,7 +654,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 .workspace()
                 .prepare_proof_tree(
                     &format!("proof-{short_run}-{nonce}"),
-                    &inv.base_commit,
+                    proof_base,
                     None,
                     Some(&inv.tree),
                     &proof_files,

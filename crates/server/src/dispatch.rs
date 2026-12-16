@@ -727,7 +727,7 @@ impl Dispatcher {
         ));
     }
 
-    /// Auto-resumes every run still marked `Running` after a daemon crash or restart,
+    /// Recover interrupted processes after a restart without advancing waiting decisions,
     /// dispatching each run strictly to its owning project's engine and forge with
     /// bounded concurrency across projects and within each repository.
     pub async fn resume_interrupted_runs(&self) -> Vec<RunId> {
@@ -740,7 +740,9 @@ impl Dispatcher {
         ));
         let mut project_slots = BTreeMap::new();
         for run in runs {
-            if run.status != RunStatus::Running {
+            if run.status != RunStatus::Running
+                && !(run.status == RunStatus::Waiting && run.sessions.iter().any(|s| s.active))
+            {
                 continue;
             }
             let target_engine = match self.engine_for_run(&run.id) {
@@ -1970,6 +1972,7 @@ impl Dispatcher {
                     (self.build_id(), self.exe_path(), self.exe_fingerprint())
                 };
                 to_val(InitializeResult {
+                    supports_criterion_scopes: true,
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities,
@@ -3050,8 +3053,7 @@ impl Dispatcher {
             }
             "decision.resolve" => {
                 let request: yunta_protocol::methods::DecisionSubmission = parse_params(params)?;
-                let p = request.answer;
-                let expected_revision = p.expected_revision;
+                let p = &request.answer;
                 let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng =
@@ -3061,8 +3063,7 @@ impl Dispatcher {
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
                 let continue_run = eng.commit_decision(
-                    &p,
-                    expected_revision,
+                    &request,
                     effective_actor.clone(),
                     &auth.groups,
                     replay.map(|r| r.replay_key),
@@ -3076,7 +3077,7 @@ impl Dispatcher {
                         .ok()
                         .and_then(|g| g.as_ref()?.upgrade());
                     if request.return_after_commit && (!remote || dispatcher.is_some()) {
-                        let id = p.run_id;
+                        let id = p.run_id.clone();
                         tokio::spawn(async move {
                             if let Err(error) = eng.drive_run(&id, effective_actor).await {
                                 tracing::warn!(run = %id, ?error, "Cannot continue after recording a decision");

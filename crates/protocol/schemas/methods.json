@@ -159,6 +159,10 @@
           },
           "server_version": {
             "type": "string"
+          },
+          "supports_criterion_scopes": {
+            "description": "Advertise separately so clients with a closed capability enum can still initialize.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -21878,6 +21882,10 @@
           },
           "run_id": {
             "$ref": "#/$defs/RunId"
+          },
+          "supports_criterion_scopes": {
+            "description": "The client distinguishes a waived base proof from a waived criterion.",
+            "type": "boolean"
           },
           "text": {
             "default": null,

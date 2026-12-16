@@ -750,6 +750,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                     "text": args.text,
                     "answers": answers,
                     "return_after_commit": interactive,
+                    "supports_criterion_scopes": true,
                 }),
             )
             .await;

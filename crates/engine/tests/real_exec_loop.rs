@@ -2928,6 +2928,16 @@ nodes:
 
 #[tokio::test]
 async fn spec_proof_files_untracked_silencers_contested_skills_and_findings_gate() {
+    exercise_proof_revision(false).await;
+}
+
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/closing.rs`
+#[tokio::test]
+async fn revised_proof_uses_the_pre_implementation_baseline() {
+    exercise_proof_revision(true).await;
+}
+
+async fn exercise_proof_revision(revise: bool) {
     let tmp = TempDir::new().unwrap();
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(proj.join(".yunta/skills/my-skill")).unwrap();
@@ -3146,6 +3156,12 @@ nodes:
                         let (mut reader, mut wr) = connect_mcp_socket(sock).await;
 
                         if turn.prompt.contains("`tasks`: tasks") {
+                            let mut plan = plan.clone();
+                            if impl_visits.load(Ordering::SeqCst) > 0 {
+                                // Reissue the task without the previously waived criterion.
+                                plan.tasks[0].criteria.truncate(1);
+                                plan.summary = "Keep the fix and verify it again".into();
+                            }
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -3384,6 +3400,45 @@ nodes:
         )),
         "expected discarded_auto recorded when open findings block recommendation auto-answer"
     );
+
+    if revise {
+        let revised = engine
+            .resolve_decision(
+                &DecisionResolveParams {
+                    run_id: parked.id.clone(),
+                    decision_id: ship_dec.id.clone(),
+                    option: OptionId::parse("redo").unwrap(),
+                    text: None,
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: Some(at_ship.revision),
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let history = engine.events_for_run(&parked.id).unwrap();
+        let proofs: Vec<_> = history
+            .iter()
+            .filter(|e| e.seq.get() > at_ship.revision)
+            .filter_map(|e| match &e.body {
+                EventBody::CriteriaJudged { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .filter(|result| result.phase == yunta_domain::event::CriterionPhase::Proof)
+            .collect();
+        assert!(proofs.iter().any(|r| r.red_on_base), "{proofs:?}");
+        assert!(
+            revised
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "ship"),
+            "{:?}",
+            revised.decisions
+        );
+        return;
+    }
 
     // 3. Person approves `ship` -> `FindingSettled` emitted -> DeliveryJudge passes (skipping contested c2) -> Delivered!
     let finished = engine
@@ -7457,6 +7512,7 @@ nodes:
     kind: tasks
     plan: nodes.plan.tasks
     concurrency: 1
+    context: [changes]
     prompt: "Do task"
 "#,
             &ExpectedRevision::Absent,
@@ -7609,6 +7665,13 @@ nodes:
                             if turn.prompt.contains("Current Task (`t1`)") {
                                 std::fs::write(tree.join("a.txt"), "done\n").unwrap();
                             } else {
+                                if steering.is_none() {
+                                    assert!(
+                                        turn.prompt.contains("diff --git a/a.txt b/a.txt")
+                                            && turn.prompt.contains("+done"),
+                                        "Missing integrated prerequisite diff"
+                                    );
+                                }
                                 std::fs::write(tree.join("b.txt"), "done\n").unwrap();
                                 if let Some(release) = &steering {
                                     if turn.prompt.contains("Preserve the second instruction") {

@@ -478,6 +478,7 @@ impl Effect {
                 expected_revision,
             } => to_json(yunta_protocol::methods::DecisionSubmission {
                 return_after_commit: true,
+                supports_criterion_scopes: true,
                 answer: DecisionResolveParams {
                     run_id: run_id.clone(),
                     decision_id: decision_id.clone(),

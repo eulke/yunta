@@ -1398,6 +1398,7 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     if let Some(obj) = resolve_payload.as_object_mut() {
         let effective_rev = params.expected_revision.unwrap_or(run.revision);
         obj.insert("expected_revision".to_string(), json!(effective_rev));
+        obj.insert("supports_criterion_scopes".to_string(), json!(true));
     }
     match transport
         .invoke(Method::DecisionResolve, resolve_payload)

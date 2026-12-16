@@ -2615,6 +2615,7 @@ impl DaemonConnection {
                             Method::DecisionResolve,
                             json!(yunta_protocol::methods::DecisionSubmission {
                                 return_after_commit: true,
+                                supports_criterion_scopes: true,
                                 answer: DecisionResolveParams {
                                     run_id,
                                     decision_id,

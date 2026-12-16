@@ -178,6 +178,7 @@ pub async fn execute_run_tasks(
                     granted_scope,
                     tree: run_tree.clone(),
                     base_commit: base_commit.clone(),
+                    prior_proof_base: None,
                     runners,
                     prompt_body,
                     context_sections,
@@ -1475,6 +1476,25 @@ async fn run_single_plan_task(
     };
     let spec_protected_files = materialize_proofs(tree, task, accepted_spec, checkout)?;
 
+    // A dependency can integrate after node entry. A resumed isolated tree
+    // can also lag behind the current run head. Bind every read to this assignment.
+    let mut assignment = state.clone();
+    if assignment.head_commit != base_commit {
+        assignment.head_commit = base_commit.to_owned();
+        if tree.join(".git").exists() && !base_commit.is_empty() && !assignment.base_sha.is_empty()
+        {
+            assignment.changed_paths = engine
+                .workspace()
+                .git()
+                .diff_name_only_strict(tree, &assignment.base_sha, base_commit)
+                .map_err(|err| {
+                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+                })?
+                .into_iter()
+                .collect();
+        }
+    }
+    let state = &assignment;
     let prompt_body = match load_and_render_prompt(
         engine,
         run_id,
@@ -1521,9 +1541,16 @@ async fn run_single_plan_task(
         task.scope.clone()
     };
 
+    let node_ask = if checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
+        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+    {
+        Some(yunta_domain::config::AskPolicy::Always)
+    } else {
+        checked.workflow.defaults.ask
+    };
     let mut inv = SessionInvocation {
         run_id: run_id.clone(),
-        state: state.clone(),
+        state: assignment,
         checked: checked.clone(),
         node: node.clone(),
         visit,
@@ -1533,6 +1560,7 @@ async fn run_single_plan_task(
         granted_scope,
         tree: tree.to_path_buf(),
         base_commit: base_commit.to_string(),
+        prior_proof_base: prior_base.map(str::to_owned),
         runners: runners.to_vec(),
         prompt_body,
         context_sections,
@@ -1569,13 +1597,7 @@ async fn run_single_plan_task(
         knowledge_rag: tasks_node.knowledge_rag.clone(),
         run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
         node_timeout,
-        node_ask: if checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
-            || state.config.default_ask == yunta_domain::config::AskPolicy::Always
-        {
-            Some(yunta_domain::config::AskPolicy::Always)
-        } else {
-            checked.workflow.defaults.ask
-        },
+        node_ask,
         node_attributes: BTreeMap::new(),
         allows_protected_proposal: Vec::new(),
     };
