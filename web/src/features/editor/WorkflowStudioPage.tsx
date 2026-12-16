@@ -44,6 +44,7 @@ import {
   currentWorkflowSourceFetchSeq,
   getWorkflowSourceSettledSeq,
   queryKeys,
+  recordWorkflowSourceCacheWrite,
   useConfig,
   useMaintenanceState,
   useProjects,
@@ -227,7 +228,8 @@ export function WorkflowStudioPage({
   const [reloadError, setReloadError] = useState<unknown>(null);
   const editEpochRef = useRef<number>(0);
   const pendingPlaceNavRef = useRef<string | null>(null);
-  const confirmedAbsentPlaceRef = useRef<WorkflowPlace | null>(null);
+  const manualDestinationRef = useRef(false);
+  const confirmedAbsentRef = useRef<{ places: WorkflowPlace[]; evidenceSeq?: number } | null>(null);
   const mountedRef = useRef(true);
   const currentPlaceSearchRef = useRef(search.place);
   currentPlaceSearchRef.current = search.place;
@@ -235,11 +237,14 @@ export function WorkflowStudioPage({
   currentRunSearchRef.current = search.run;
 
   const evictDeletedWorkflowCaches = useCallback(
-    (absentPlace: WorkflowPlace, includeActiveSourceKey: boolean) => {
+    (absentPlace: WorkflowPlace, includeActiveSourceKey: boolean, evidenceSeq?: number) => {
       const targetKey = queryKeys.workflowSource(workflowName, absentPlace);
       const activeTag = requestedPlace ? encodeSavePlace(requestedPlace) : null;
       const absentTag = encodeSavePlace(absentPlace);
-      if (includeActiveSourceKey || activeTag !== absentTag) {
+      if (
+        (includeActiveSourceKey || activeTag !== absentTag) &&
+        (evidenceSeq === undefined || evidenceSeq > getWorkflowSourceSettledSeq(targetKey).dataSeq)
+      ) {
         qc.removeQueries({ queryKey: targetKey, exact: true });
       }
       const unqualifiedKey = queryKeys.workflowSource(workflowName, null);
@@ -247,7 +252,9 @@ export function WorkflowStudioPage({
       if (
         cachedUnqualified &&
         encodeSavePlace(cachedUnqualified.place) === absentTag &&
-        (includeActiveSourceKey || requestedPlace !== undefined)
+        (includeActiveSourceKey || requestedPlace !== undefined) &&
+        (evidenceSeq === undefined ||
+          evidenceSeq > getWorkflowSourceSettledSeq(unqualifiedKey).dataSeq)
       ) {
         qc.removeQueries({ queryKey: unqualifiedKey, exact: true });
       }
@@ -269,6 +276,7 @@ export function WorkflowStudioPage({
       prevPlaceSearchRef.current = search.place;
       if (pendingPlaceNavRef.current !== search.place) {
         externalPlaceSwitchRef.current = true;
+        manualDestinationRef.current = false;
         setSaveError(null);
         setReloadError(null);
         setConflictActive(false);
@@ -286,8 +294,11 @@ export function WorkflowStudioPage({
 
   useEffect(() => {
     return () => {
-      if (confirmedAbsentPlaceRef.current) {
-        evictDeletedWorkflowCaches(confirmedAbsentPlaceRef.current, true);
+      const pending = confirmedAbsentRef.current;
+      if (pending) {
+        for (const place of pending.places) {
+          evictDeletedWorkflowCaches(place, true, pending.evidenceSeq);
+        }
       }
     };
   }, [evictDeletedWorkflowCaches]);
@@ -368,10 +379,12 @@ export function WorkflowStudioPage({
         conflictBaselineErrorCountRef.current = sourceErrorCount;
         if (matchesPlace) {
           setConflictSha(null);
-          const absentPlace = conflictPlace ?? requestedPlace ?? null;
-          if (absentPlace) {
-            confirmedAbsentPlaceRef.current = absentPlace;
-            evictDeletedWorkflowCaches(absentPlace, false);
+          const absentPlaces: WorkflowPlace[] = requestedPlace
+            ? [requestedPlace]
+            : [{ kind: "project" }, { kind: "person" }];
+          confirmedAbsentRef.current = { places: absentPlaces, evidenceSeq: settled.errorSeq };
+          for (const place of absentPlaces) {
+            evictDeletedWorkflowCaches(place, false, settled.errorSeq);
           }
         }
         return;
@@ -380,7 +393,7 @@ export function WorkflowStudioPage({
         const placeTag = encodeSavePlace(sourceQuery.data.place);
         conflictBaselineUpdateCountRef.current = sourceUpdateCount;
         if (conflictPlace === null || encodeSavePlace(conflictPlace) === placeTag) {
-          confirmedAbsentPlaceRef.current = null;
+          confirmedAbsentRef.current = null;
           setConflictSha(sourceQuery.data.revision);
           setConflictPlace(sourceQuery.data.place);
         } else if (
@@ -390,8 +403,11 @@ export function WorkflowStudioPage({
         ) {
           // Unqualified resolution checks the project layer before the personal layer;
           // falling through to the personal layer proves the project copy is absent.
-          confirmedAbsentPlaceRef.current = conflictPlace;
-          evictDeletedWorkflowCaches(conflictPlace, false);
+          confirmedAbsentRef.current = {
+            places: [conflictPlace],
+            evidenceSeq: settled.dataSeq,
+          };
+          evictDeletedWorkflowCaches(conflictPlace, false, settled.dataSeq);
           setConflictSha(null);
         }
         return;
@@ -433,14 +449,16 @@ export function WorkflowStudioPage({
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
           externalPlaceSwitchRef.current = false;
           const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
-          const evictPlace = hasLocalEdits ? conflictTargetPlace : defaultPlace;
-          const lookupCoversEvictPlace =
-            requestedPlace !== undefined ||
-            evictPlace.kind === "project" ||
-            evictPlace.kind === "person";
-          if (lookupCoversEvictPlace && isWorkflowNotFoundError(sourceQuery.error, workflowName)) {
-            confirmedAbsentPlaceRef.current = evictPlace;
-            evictDeletedWorkflowCaches(evictPlace, false);
+          if (isWorkflowNotFoundError(sourceQuery.error, workflowName)) {
+            // Explicit lookup proves requestedPlace is absent; unqualified lookup proves both
+            // default project and personal layers are absent without touching any secondary project.
+            const absentPlaces: WorkflowPlace[] = requestedPlace
+              ? [requestedPlace]
+              : [{ kind: "project" }, { kind: "person" }];
+            confirmedAbsentRef.current = { places: absentPlaces, evidenceSeq: settled.errorSeq };
+            for (const place of absentPlaces) {
+              evictDeletedWorkflowCaches(place, false, settled.errorSeq);
+            }
           }
           if (hasLocalEdits) {
             setConflictActive(true);
@@ -470,10 +488,11 @@ export function WorkflowStudioPage({
     }
 
     if (sourceQuery.data) {
-      if (!requestedPlace && sourceQuery.data.place.kind === "person") {
+      const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
+      if (!requestedPlace && sourceQuery.data.place.kind === "person" && settled.dataSeq > 0) {
         // Unqualified resolution checks the project layer before the personal layer;
-        // resolving to personal proves any cached default project copy is absent.
-        evictDeletedWorkflowCaches({ kind: "project" }, false);
+        // only evict cached project entries older than this personal resolution.
+        evictDeletedWorkflowCaches({ kind: "project" }, false, settled.dataSeq);
       }
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
@@ -491,12 +510,15 @@ export function WorkflowStudioPage({
           sourceQuery.data.place.kind === "person"
         ) {
           // Unqualified resolution fell through from project to person, proving the project copy is absent.
-          confirmedAbsentPlaceRef.current = originPlace;
-          evictDeletedWorkflowCaches(originPlace, false);
+          confirmedAbsentRef.current = {
+            places: [originPlace],
+            evidenceSeq: settled.dataSeq,
+          };
+          evictDeletedWorkflowCaches(originPlace, false, settled.dataSeq);
           setConflictSha(null);
           setConflictPlace(originPlace);
         } else {
-          confirmedAbsentPlaceRef.current = null;
+          confirmedAbsentRef.current = null;
           setConflictSha(sourceQuery.data.revision);
           setConflictPlace(sourceQuery.data.place);
         }
@@ -514,13 +536,9 @@ export function WorkflowStudioPage({
       setRevision(sourceQuery.data.revision);
       setOriginPlace(nextPlace);
       setLoadedPlace(nextPlace);
-      setSavePlace((prev) =>
-        loadedKey === null ||
-        routeSwitchedPlace ||
-        (originPlace !== null && encodeSavePlace(prev) === encodeSavePlace(originPlace))
-          ? nextPlace
-          : prev,
-      );
+      if (loadedKey === null || routeSwitchedPlace || !manualDestinationRef.current) {
+        setSavePlace(nextPlace);
+      }
       setLoadedKey(key);
     }
   }, [
@@ -837,23 +855,22 @@ export function WorkflowStudioPage({
             gates: prev?.gates ?? {},
             inputs: prev?.inputs ?? [],
           });
-          qc.setQueryData<WorkflowSourceView>(
-            queryKeys.workflowSource(workflowName, res.place),
-            buildView,
-          );
+          const savedKey = queryKeys.workflowSource(workflowName, res.place);
+          qc.setQueryData<WorkflowSourceView>(savedKey, buildView);
+          recordWorkflowSourceCacheWrite(savedKey);
           const placeTag = encodeSavePlace(res.place);
           if (!requestedPlace && placeTag === "project") {
-            qc.setQueryData<WorkflowSourceView>(
-              queryKeys.workflowSource(workflowName, null),
-              buildView,
-            );
+            const unqualifiedKey = queryKeys.workflowSource(workflowName, null);
+            qc.setQueryData<WorkflowSourceView>(unqualifiedKey, buildView);
+            recordWorkflowSourceCacheWrite(unqualifiedKey);
           }
           // If the user unmounted or switched to a different ?place= route while saving,
           // do not overwrite the newer route's editor state or redirect back.
           if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
             return;
           }
-          confirmedAbsentPlaceRef.current = null;
+          confirmedAbsentRef.current = null;
+          manualDestinationRef.current = false;
           setSaveError(null);
           setRevision(res.revision);
           setOriginPlace(res.place);
@@ -899,7 +916,7 @@ export function WorkflowStudioPage({
             if (foundSha === null) {
               evictDeletedWorkflowCaches(targetSavePlace, !sameRoute);
               if (sameRoute) {
-                confirmedAbsentPlaceRef.current = targetSavePlace;
+                confirmedAbsentRef.current = { places: [targetSavePlace] };
               }
             }
             if (!sameRoute) {
@@ -913,7 +930,7 @@ export function WorkflowStudioPage({
               liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
             void qc.cancelQueries({ queryKey: sourceQueryKey });
             if (foundSha !== null) {
-              confirmedAbsentPlaceRef.current = null;
+              confirmedAbsentRef.current = null;
             }
             setSaveError(err);
             setConflictActive(true);
@@ -965,10 +982,9 @@ export function WorkflowStudioPage({
           if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
             return;
           }
-          qc.setQueryData<WorkflowSourceView>(
-            queryKeys.workflowSource(workflowName, fetched.place),
-            fetched,
-          );
+          const fetchedKey = queryKeys.workflowSource(workflowName, fetched.place);
+          qc.setQueryData<WorkflowSourceView>(fetchedKey, fetched);
+          recordWorkflowSourceCacheWrite(fetchedKey);
           freshData = fetched;
         } catch (err) {
           if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
@@ -983,7 +999,7 @@ export function WorkflowStudioPage({
             conflictBaselineErrorCountRef.current =
               liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
             void qc.cancelQueries({ queryKey: sourceQueryKey });
-            confirmedAbsentPlaceRef.current = targetPlace;
+            confirmedAbsentRef.current = { places: [targetPlace] };
             evictDeletedWorkflowCaches(targetPlace, false);
             void qc.invalidateQueries({
               queryKey: sourceQueryKey,
@@ -1013,7 +1029,7 @@ export function WorkflowStudioPage({
           liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
         conflictBaselineErrorCountRef.current =
           liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
-        confirmedAbsentPlaceRef.current = null;
+        confirmedAbsentRef.current = null;
         setConflictSha(freshData.revision);
         setConflictPlace(freshData.place);
         return;
@@ -1021,7 +1037,8 @@ export function WorkflowStudioPage({
 
       const nextPlace = freshData.place;
       const placeTag = encodeSavePlace(nextPlace);
-      confirmedAbsentPlaceRef.current = null;
+      confirmedAbsentRef.current = null;
+      manualDestinationRef.current = false;
       setHistory({ yaml: freshData.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(freshData.source);
@@ -1328,7 +1345,10 @@ export function WorkflowStudioPage({
                 aria-label="Save destination"
                 value={encodeSavePlace(savePlace)}
                 disabled={mutations.saveWorkflow.isPending || reloadingConflict}
-                onChange={(e) => setSavePlace(decodeSavePlace(e.target.value))}
+                onChange={(e) => {
+                  manualDestinationRef.current = true;
+                  setSavePlace(decodeSavePlace(e.target.value));
+                }}
                 className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
               >
                 <option value="project">This project</option>

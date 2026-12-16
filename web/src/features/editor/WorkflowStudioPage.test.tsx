@@ -2432,8 +2432,9 @@ describe("WorkflowStudioPage", () => {
     });
     v3.unmount();
 
-    // 5. Clean unqualified personal deletion keeps Save destination on `person` across re-renders.
-    let personalMissing = false;
+    // 5. Clean unqualified personal deletion keeps Save destination on `person` across re-renders,
+    //    and a subsequent refresh resolving an existing project updates Save destination to `project`.
+    let personalStage: "personal" | "missing" | "project_created" = "personal";
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "project.list") return { items: [] } as never;
@@ -2441,13 +2442,23 @@ describe("WorkflowStudioPage", () => {
       if (method === "config.get") return SAMPLE_CONFIG as never;
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get") {
-        if (personalMissing) {
+        if (personalStage === "missing") {
           throw new YuntaRpcError({
             code: "not_found",
             rule: "not_found",
             data: { entity: "workflow", id: "fragua" },
             fix: "verify `workflow` identifier `fragua` exists",
           });
+        }
+        if (personalStage === "project_created") {
+          return {
+            name: "fragua",
+            place: { kind: "project" },
+            revision: "rev-proj-new",
+            source: "version: 1\ndescription: New Project\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
         }
         return {
           name: "fragua",
@@ -2461,11 +2472,11 @@ describe("WorkflowStudioPage", () => {
       return {} as never;
     });
     const qc4 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    renderStudio("fragua", {}, qc4);
+    const v4 = renderStudio("fragua", {}, qc4);
     await waitFor(() => {
       expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
     });
-    personalMissing = true;
+    personalStage = "missing";
     await act(async () => {
       await qc4.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
       await Promise.resolve();
@@ -2474,6 +2485,139 @@ describe("WorkflowStudioPage", () => {
       await Promise.resolve();
     });
     expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+
+    personalStage = "project_created";
+    await act(async () => {
+      await qc4.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
+    v4.unmount();
+
+    // 6. Older cached unqualified personal data must NOT evict a newer explicit project cache on return.
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "project") {
+          return {
+            name: "fragua",
+            place: { kind: "project" },
+            revision: "rev-proj-newer",
+            source: "version: 1\ndescription: Newer Project\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "person" },
+          revision: "rev-person-older",
+          source: "version: 1\ndescription: Older Personal\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+    const qc5 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v5 = renderStudio("fragua", {}, qc5);
+    await waitFor(() => {
+      expect(qc5.getQueryData(["workflowSource", "fragua", null])).toBeDefined();
+    });
+    // Navigate to explicit project (fetched newer -> higher seq), then return to cached unqualified person within staleTime.
+    await act(async () => {
+      await v5.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "project" },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(qc5.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+    });
+    await act(async () => {
+      await v5.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: {},
+      });
+      await Promise.resolve();
+    });
+    expect(qc5.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+    v5.unmount();
+
+    // 7. Initial unqualified not_found (even with activeProject="beta") evicts stale personal cache while keeping beta intact.
+    let personExists = true;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "other_project") {
+          return {
+            name: "fragua",
+            place: { kind: "other_project", project: "beta" },
+            revision: "rev-beta-1",
+            source: "version: 1\ndescription: Beta\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        if (place?.kind === "person" && personExists) {
+          return {
+            name: "fragua",
+            place: { kind: "person" },
+            revision: "rev-person-stale",
+            source: "version: 1\ndescription: Stale Personal\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        throw new YuntaRpcError({
+          code: "not_found",
+          rule: "not_found",
+          data: { entity: "workflow", id: "fragua" },
+          fix: "verify `workflow` identifier `fragua` exists",
+        });
+      }
+      return {} as never;
+    });
+    const qc6 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v6a = renderStudio("fragua", { place: "person" }, qc6, "beta");
+    await waitFor(() => {
+      expect(qc6.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeDefined();
+    });
+    v6a.unmount();
+    const v6b = renderStudio("fragua", { place: "other:beta" }, qc6, "beta");
+    await waitFor(() => {
+      expect(
+        qc6.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
+      ).toBeDefined();
+    });
+    v6b.unmount();
+
+    // Personal copy is deleted; fresh unqualified mount sees not_found -> evicts personal cache, preserves beta cache.
+    personExists = false;
+    renderStudio("fragua", {}, qc6, "beta");
+    await waitFor(() => {
+      expect(qc6.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeUndefined();
+    });
+    expect(
+      qc6.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
+    ).toBeDefined();
   });
 
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {
