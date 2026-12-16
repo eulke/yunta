@@ -16,16 +16,18 @@
 //! Auto-adapts cleanly at narrow widths (`< 1024px`, such as `728px` Focus Frame)
 //! by keeping the center pane legible while docks remain one chord away.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Render, SharedString, Window, WindowControlArea,
+    div, prelude::*, px, uniform_list, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Render, SharedString, UniformListScrollHandle,
+    Window, WindowControlArea,
 };
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
+use yunta_protocol::views::RunView;
 
 use crate::actions::{
     ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusAgent, FocusComposer,
@@ -36,21 +38,22 @@ use crate::actions::{
 };
 use crate::connection::DaemonConnection;
 use crate::geometry::{
-    MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX, MAX_RIGHT_DOCK_PX, MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
-    MIN_RIGHT_DOCK_PX,
+    FOCUS_FRAME_BREAKPOINT_PX, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX, MAX_RIGHT_DOCK_PX,
+    MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX, MIN_RIGHT_DOCK_PX,
 };
 use crate::terminal::TerminalPane;
 use crate::theme::{mono_font_family, ui_font_family, ZOOM_STEP};
 use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
-use crate::views::diff_and_plan::PlanReviewView;
+use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
 use crate::views::palette::PaletteOverlay;
 use crate::views::session_view::AgentDockView;
+use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::windows::tearoff::{execute_canonical_tear_off, render_tab_body, TabViewHosts};
 use crate::workspace::{
-    run_status_glyph, DesktopStore, FactorySection, FocusedPane, TabKind, WindowOrigin,
-    WorktreeFileStatus,
+    run_status_glyph, DesktopStore, FactorySection, FocusedPane, ProjectEntry, TabKind,
+    WindowOrigin, WorktreeFileStatus, CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Unified custom titlebar height in logical pixels (`38px`).
@@ -68,9 +71,6 @@ const BREADCRUMB_HEIGHT_PX: f32 = 24.0;
 
 /// Status bar height in logical pixels (`24px`).
 const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
-
-/// Logical width threshold below which the workstation enters compact Focus Frame mode (`1024px`).
-const FOCUS_FRAME_BREAKPOINT_PX: f32 = 1024.0;
 
 /// Maximum number of frame durations retained in the ring buffer (`1,000`).
 const FRAME_RING_CAP: usize = 1000;
@@ -121,6 +121,45 @@ enum DockResizeDrag {
     Bottom { start_y: f32, start_px: f32 },
 }
 
+/// Groups `runs` under their owning [`ProjectEntry`] by matching `run.project`
+/// (exact path or name) and falling back to worktree path containment. Unmatched
+/// runs are returned in the trailing overflow vector so no run is ever dropped.
+#[must_use]
+pub fn group_runs_by_project<'a>(
+    projects: &'a [ProjectEntry],
+    runs: &'a [RunView],
+) -> (Vec<(&'a ProjectEntry, Vec<&'a RunView>)>, Vec<&'a RunView>) {
+    let mut grouped: Vec<(&'a ProjectEntry, Vec<&'a RunView>)> =
+        projects.iter().map(|p| (p, Vec::new())).collect();
+    let mut unmatched: Vec<&'a RunView> = Vec::new();
+
+    for run in runs {
+        let mut matched_idx = run
+            .project
+            .as_deref()
+            .and_then(|rp| projects.iter().position(|p| p.path == rp || p.name == rp));
+        if matched_idx.is_none() {
+            matched_idx = run.trees.iter().find_map(|tree| {
+                let wt_path = Path::new(&tree.path);
+                projects
+                    .iter()
+                    .position(|p| !p.path.is_empty() && wt_path.starts_with(Path::new(&p.path)))
+            });
+        }
+        if matched_idx.is_none() && projects.len() == 1 && run.project.is_none() {
+            matched_idx = Some(0);
+        }
+        if let Some(idx) = matched_idx {
+            if let Some((_, bucket)) = grouped.get_mut(idx) {
+                bucket.push(run);
+            }
+        } else {
+            unmatched.push(run);
+        }
+    }
+    (grouped, unmatched)
+}
+
 /// Root GPUI view of the primary Yunta engineering workstation window.
 pub struct MainWindow {
     pub store: Entity<DesktopStore>,
@@ -130,16 +169,26 @@ pub struct MainWindow {
     pub palette: Entity<PaletteOverlay>,
     pub confirmation: Entity<ConfirmationSheet>,
     pub plan_review: Entity<PlanReviewView>,
+    pub file_inspector: Entity<FileInspectorView>,
     pub workflow_canvas: Entity<WorkflowCanvasView>,
     pub factory_view: Entity<FactoryWorkspaceView>,
     split_plan_review: Entity<PlanReviewView>,
+    split_file_inspector: Entity<FileInspectorView>,
     split_workflow_canvas: Entity<WorkflowCanvasView>,
     split_factory_view: Entity<FactoryWorkspaceView>,
+    files_scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    sessions_focus: FocusHandle,
+    files_focus: FocusHandle,
+    connect_url_input: Entity<TextInput>,
+    connect_token_input: Entity<TextInput>,
+    project_path_input: Entity<TextInput>,
     frame_times: Vec<Duration>,
     was_compact: bool,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
+    armed_delete_run: Option<(yunta_domain::id::RunId, String, Instant)>,
+    _delete_unlock_task: Option<gpui::Task<()>>,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
 
@@ -182,6 +231,7 @@ impl MainWindow {
                 cx,
             )
         });
+        let file_inspector = cx.new(|cx| FileInspectorView::new(store.clone(), cx));
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let factory_view = cx.new(|cx| {
@@ -197,12 +247,71 @@ impl MainWindow {
                 cx,
             )
         });
+        let split_file_inspector = cx.new(|cx| FileInspectorView::new(store.clone(), cx));
         let split_workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let split_factory_view = cx.new(|cx| {
             FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
                 .with_confirmation(confirmation.clone(), WindowOrigin::Main)
         });
+        let initial_theme = store.read(cx).theme;
+        let connect_url_input = cx.new(|cx| {
+            TextInput::new(
+                "https://yunta.example.com (remote team server URL)",
+                false,
+                initial_theme,
+                cx,
+            )
+        });
+        let connect_token_input = cx.new(|cx| {
+            TextInput::new(
+                "Bearer token (optional for local dev)",
+                false,
+                initial_theme,
+                cx,
+            )
+        });
+        let project_path_input = cx.new(|cx| {
+            TextInput::new(
+                "/path/to/git/repository (or drop folder onto left dock)",
+                false,
+                initial_theme,
+                cx,
+            )
+        });
+
+        let conn_submit_url = connection.clone();
+        let token_for_url = connect_token_input.clone();
+        cx.subscribe(&connect_url_input, move |_, _, ev, cx| {
+            if let TextInputEvent::Submitted(url) = ev {
+                let token = token_for_url.read(cx).text().to_string();
+                let url = url.clone();
+                conn_submit_url.update(cx, |c, cx| c.connect_remote(url, token, cx));
+            }
+        })
+        .detach();
+        let conn_submit_tok = connection.clone();
+        let url_for_tok = connect_url_input.clone();
+        cx.subscribe(&connect_token_input, move |_, _, ev, cx| {
+            if let TextInputEvent::Submitted(token) = ev {
+                let url = url_for_tok.read(cx).text().to_string();
+                let token = token.clone();
+                conn_submit_tok.update(cx, |c, cx| c.connect_remote(url, token, cx));
+            }
+        })
+        .detach();
+        let conn_submit_proj = connection.clone();
+        cx.subscribe(&project_path_input, move |_, _, ev, cx| {
+            if let TextInputEvent::Submitted(raw) = ev {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    conn_submit_proj.update(cx, |c, cx| {
+                        c.add_project_folder(PathBuf::from(trimmed), cx);
+                    });
+                }
+            }
+        })
+        .detach();
 
         let store_for_tear = store.clone();
         let conn_for_tear = connection.clone();
@@ -224,7 +333,32 @@ impl MainWindow {
             )
         });
 
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this, store, cx| {
+            let (theme, ctx_run, daemon_id) = {
+                let s = store.read(cx);
+                (
+                    s.theme,
+                    s.context_menu_run.clone(),
+                    s.active_daemon.id.clone(),
+                )
+            };
+            if this
+                .armed_delete_run
+                .as_ref()
+                .is_some_and(|(id, armed_daemon, _)| {
+                    ctx_run.as_ref() != Some(id) || armed_daemon != &daemon_id
+                })
+            {
+                this.disarm_delete_run();
+            }
+            this.connect_url_input.update(cx, |i, _| i.set_theme(theme));
+            this.connect_token_input
+                .update(cx, |i, _| i.set_theme(theme));
+            this.project_path_input
+                .update(cx, |i, _| i.set_theme(theme));
+            cx.notify();
+        })
+        .detach();
 
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -282,18 +416,88 @@ impl MainWindow {
             palette,
             confirmation,
             plan_review,
+            file_inspector,
             workflow_canvas,
             factory_view,
             split_plan_review,
+            split_file_inspector,
             split_workflow_canvas,
             split_factory_view,
+            files_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            sessions_focus: cx.focus_handle(),
+            files_focus: cx.focus_handle(),
+            connect_url_input,
+            connect_token_input,
+            project_path_input,
             frame_times: Vec::with_capacity(64),
             was_compact: initial_compact,
             active_drag: None,
             tab_overflow_open: false,
+            armed_delete_run: None,
+            _delete_unlock_task: None,
             _bounds_persist_task: None,
         }
+    }
+
+    fn arm_delete_run(&mut self, run_id: yunta_domain::id::RunId, cx: &mut Context<Self>) {
+        let daemon_id = self.store.read(cx).active_daemon.id.clone();
+        self.armed_delete_run = Some((run_id, daemon_id, Instant::now()));
+        self._delete_unlock_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10))
+                .await;
+            // best-effort: main window may have closed before the arm-lock delay elapsed.
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    fn disarm_delete_run(&mut self) {
+        self.armed_delete_run = None;
+        self._delete_unlock_task = None;
+    }
+
+    fn try_confirm_delete_run(
+        &mut self,
+        expected: &yunta_domain::id::RunId,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((ref armed_id, ref armed_daemon, armed_at)) = self.armed_delete_run else {
+            return;
+        };
+        if armed_id != expected {
+            return;
+        }
+        if now.saturating_duration_since(armed_at) < Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+        {
+            return;
+        }
+        let target_still_deletable = {
+            let s = self.store.read(cx);
+            s.active_daemon.id == *armed_daemon
+                && !s.is_read_only()
+                && s.runs.iter().any(|r| {
+                    &r.id == expected
+                        && matches!(
+                            r.status,
+                            RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
+                        )
+                })
+        };
+        let target_id = expected.clone();
+        self.disarm_delete_run();
+        self.store.update(cx, |st, cx| {
+            st.context_menu_run = None;
+            cx.notify();
+        });
+        if target_still_deletable {
+            self.connection.update(cx, |c, cx| {
+                c.run_lifecycle_action(Method::RunDelete, target_id, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn handle_dock_drag_move(
@@ -395,16 +599,18 @@ impl MainWindow {
             match active_tab.map(|t| &t.kind) {
                 Some(TabKind::File { path, line }) => {
                     let full = worktree
+                        .as_ref()
                         .map(|w| w.join(path))
                         .unwrap_or_else(|| PathBuf::from(path));
-                    Some((full, *line))
+                    Some((full, *line, worktree))
                 }
-                _ => worktree.map(|w| (w, None)),
+                _ => worktree.map(|w| (w.clone(), None, Some(w))),
             }
         };
-        if let Some((path, line)) = target {
-            self.connection
-                .update(cx, |c, cx| c.open_local_file(path, line, cx));
+        if let Some((path, line, preferred_wt)) = target {
+            self.connection.update(cx, |c, cx| {
+                c.open_local_file_in_worktree(path, line, preferred_wt, cx)
+            });
         }
     }
 
@@ -615,7 +821,9 @@ impl MainWindow {
                     .text_size(theme.scaled(12.0))
                     .text_color(theme.ink_body())
                     .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
-                        if active_daemon.is_remote {
+                        if active_daemon.is_unconfigured() {
+                            theme.ink_disabled()
+                        } else if active_daemon.is_remote {
                             theme.tone_info_fg()
                         } else {
                             theme.tone_success_fg()
@@ -696,6 +904,353 @@ impl MainWindow {
         let ctx_menu_run = s.context_menu_run.clone();
         let is_readonly = s.is_read_only();
 
+        let render_run_row = |run: &RunView,
+                              sessions_list: gpui::Div,
+                              active_session_id: &str,
+                              ctx_menu_run: &Option<yunta_domain::id::RunId>,
+                              is_readonly: bool,
+                              cx: &mut Context<Self>|
+         -> gpui::Div {
+            let rid = run.id.clone();
+            let rid_str = rid.as_str().to_string();
+            let is_sel = active_session_id == rid_str;
+            let glyph = run_status_glyph(run.status);
+            let glyph_col = match run.status {
+                RunStatus::Waiting => theme.tone_warning_fg(),
+                RunStatus::Running => theme.tone_info_fg(),
+                RunStatus::Finished => theme.tone_success_fg(),
+                _ => theme.ink_muted(),
+            };
+            let rid_click = rid.clone();
+            let rid_ctx = rid.clone();
+            let show_ctx = ctx_menu_run.as_ref() == Some(&rid);
+            let is_deletable = matches!(
+                run.status,
+                RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
+            );
+
+            let mut list = sessions_list.child(
+                div()
+                    .id(SharedString::from(format!("left-run-row-{rid_str}")))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(theme.scaled(24.0))
+                    .pl(theme.space(surco_tokens::Space::Lg))
+                    .pr(theme.space(surco_tokens::Space::Sm))
+                    .bg(if is_sel {
+                        theme.control_selected()
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id_str = rid_click.as_str().to_string();
+                        this.store.update(cx, |st, cx| {
+                            st.switch_session(&id_str);
+                            st.focused_pane = FocusedPane::Sessions;
+                            cx.notify();
+                        });
+                        this.connection
+                            .update(cx, |c, cx| c.sync_active_session_data(cx));
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |st, cx| {
+                                st.context_menu_run = Some(rid_ctx.clone());
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space(surco_tokens::Space::Sm))
+                            .child(
+                                div()
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                    .text_color(glyph_col)
+                                    .child(glyph),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.mono_compact_px())
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(format!("r/{}", run.id.short_id()))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(run.workflow.clone())),
+                    ),
+            );
+
+            if show_ctx {
+                let rid_tear = rid.clone();
+                let rid_stop = rid.clone();
+                let rid_resume = rid.clone();
+                let rid_close = rid.clone();
+                let rid_delete = rid.clone();
+                list = list.child(
+                    div()
+                        .mx(theme.space(surco_tokens::Space::Md))
+                        .my(theme.space(surco_tokens::Space::Xxs))
+                        .p(theme.space(surco_tokens::Space::Xs))
+                        .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                        .bg(theme.surface_overlay())
+                        .border_1()
+                        .border_color(theme.border_default())
+                        .shadow(theme.shadow(theme.tokens.shadows.sm))
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(surco_tokens::Space::Xxs))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ctx-tear-{rid_str}")))
+                                .cursor_pointer()
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xs))
+                                .hover(|st| st.bg(theme.control_highlight()))
+                                .text_size(theme.scaled(12.0))
+                                .text_color(theme.ink_primary())
+                                .child("Open in Tear-Off Window")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let target_sid = rid_tear.as_str().to_string();
+                                    this.store.update(cx, |st, cx| {
+                                        st.context_menu_run = None;
+                                        st.switch_session(&target_sid);
+                                        cx.notify();
+                                    });
+                                    this.connection
+                                        .update(cx, |c, cx| c.sync_active_session_data(cx));
+                                    execute_canonical_tear_off(
+                                        None,
+                                        WindowOrigin::Main,
+                                        &this.store,
+                                        &this.connection,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ctx-stop-{rid_str}")))
+                                .when(!is_readonly, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|st| st.bg(theme.control_highlight()))
+                                })
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xs))
+                                .text_size(theme.scaled(12.0))
+                                .text_color(if is_readonly {
+                                    theme.ink_disabled()
+                                } else {
+                                    theme.ink_body()
+                                })
+                                .child("Stop Run")
+                                .when(!is_readonly, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| {
+                                            st.context_menu_run = None;
+                                            cx.notify();
+                                        });
+                                        this.connection.update(cx, |c, cx| {
+                                            c.run_lifecycle_action(
+                                                Method::RunStop,
+                                                rid_stop.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ctx-resume-{rid_str}")))
+                                .when(!is_readonly, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|st| st.bg(theme.control_highlight()))
+                                })
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xs))
+                                .text_size(theme.scaled(12.0))
+                                .text_color(if is_readonly {
+                                    theme.ink_disabled()
+                                } else {
+                                    theme.ink_body()
+                                })
+                                .child("Resume Run")
+                                .when(!is_readonly, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| {
+                                            st.context_menu_run = None;
+                                            cx.notify();
+                                        });
+                                        this.connection.update(cx, |c, cx| {
+                                            c.run_lifecycle_action(
+                                                Method::RunResume,
+                                                rid_resume.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ctx-close-{rid_str}")))
+                                .when(!is_readonly, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|st| st.bg(theme.control_highlight()))
+                                })
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xs))
+                                .text_size(theme.scaled(12.0))
+                                .text_color(if is_readonly {
+                                    theme.ink_disabled()
+                                } else {
+                                    theme.tone_danger_fg()
+                                })
+                                .child("Close Run")
+                                .when(!is_readonly, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| {
+                                            st.context_menu_run = None;
+                                            cx.notify();
+                                        });
+                                        this.connection.update(cx, |c, cx| {
+                                            c.run_lifecycle_action(
+                                                Method::RunClose,
+                                                rid_close.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }))
+                                }),
+                        )
+                        .when(is_deletable, |menu| {
+                            let cur_daemon_id = self.store.read(cx).active_daemon.id.clone();
+                            let armed_for_run = self
+                                .armed_delete_run
+                                .as_ref()
+                                .filter(|(id, d, _)| id == &rid_delete && d == &cur_daemon_id)
+                                .map(|(_, _, at)| {
+                                    at.elapsed() >= Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+                                });
+                            if let Some(unlocked) = armed_for_run {
+                                let rid_confirm = rid_delete.clone();
+                                menu.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(theme.space(surco_tokens::Space::Xs))
+                                        .px(theme.space(surco_tokens::Space::Sm))
+                                        .py(theme.space(surco_tokens::Space::Xs))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ctx-delete-cancel-{rid_str}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(theme.space(surco_tokens::Space::Xs))
+                                                .py(theme.space(surco_tokens::Space::Xxs))
+                                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                                .border_1()
+                                                .border_color(theme.border_default())
+                                                .hover(|st| st.bg(theme.control_highlight()))
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
+                                                .text_color(theme.ink_primary())
+                                                .child("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.disarm_delete_run();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ctx-delete-confirm-{rid_str}"
+                                                )))
+                                                .when(!is_readonly && unlocked, |el| {
+                                                    el.cursor_pointer().hover(|st| {
+                                                        st.bg(theme.control_highlight())
+                                                    })
+                                                })
+                                                .px(theme.space(surco_tokens::Space::Xs))
+                                                .py(theme.space(surco_tokens::Space::Xxs))
+                                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                                .border_1()
+                                                .border_color(theme.tone_danger_fg())
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
+                                                .text_color(if !is_readonly && unlocked {
+                                                    theme.tone_danger_fg()
+                                                } else {
+                                                    theme.ink_disabled()
+                                                })
+                                                .child(if unlocked {
+                                                    "Confirm Delete"
+                                                } else {
+                                                    "Wait 0.4s..."
+                                                })
+                                                .when(!is_readonly && unlocked, |el| {
+                                                    el.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.try_confirm_delete_run(
+                                                                &rid_confirm,
+                                                                Instant::now(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                }),
+                                        ),
+                                )
+                            } else {
+                                menu.child(
+                                    div()
+                                        .id(SharedString::from(format!("ctx-delete-{rid_str}")))
+                                        .when(!is_readonly, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|st| st.bg(theme.control_highlight()))
+                                        })
+                                        .px(theme.space(surco_tokens::Space::Sm))
+                                        .py(theme.space(surco_tokens::Space::Xs))
+                                        .text_size(theme.scaled(12.0))
+                                        .text_color(if is_readonly {
+                                            theme.ink_disabled()
+                                        } else {
+                                            theme.tone_danger_fg()
+                                        })
+                                        .child("Delete Run...")
+                                        .when(!is_readonly, |el| {
+                                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.arm_delete_run(rid_delete.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                            }
+                        }),
+                );
+            }
+            list
+        };
+
         let mut sessions_list = div()
             .flex()
             .flex_col()
@@ -710,7 +1265,8 @@ impl MainWindow {
                     .child("Drop a git repository folder here to add a project."),
             );
         } else {
-            for proj in &projects {
+            let (grouped, unmatched) = group_runs_by_project(&projects, &runs);
+            for (proj, proj_runs) in grouped {
                 sessions_list = sessions_list.child(
                     div()
                         .h(theme.scaled(24.0))
@@ -722,309 +1278,177 @@ impl MainWindow {
                         .text_color(theme.ink_primary())
                         .child(SharedString::from(format!("▾ {}", proj.name))),
                 );
+                for run in proj_runs {
+                    sessions_list = render_run_row(
+                        run,
+                        sessions_list,
+                        &active_session_id,
+                        &ctx_menu_run,
+                        is_readonly,
+                        cx,
+                    );
+                }
             }
-            for run in &runs {
-                let rid = run.id.clone();
-                let rid_str = rid.as_str().to_string();
-                let is_sel = active_session_id == rid_str;
-                let glyph = run_status_glyph(run.status);
-                let glyph_col = match run.status {
-                    RunStatus::Waiting => theme.tone_warning_fg(),
-                    RunStatus::Running => theme.tone_info_fg(),
-                    RunStatus::Finished => theme.tone_success_fg(),
-                    _ => theme.ink_muted(),
-                };
-                let rid_click = rid.clone();
-                let rid_ctx = rid.clone();
-                let show_ctx = ctx_menu_run.as_ref() == Some(&rid);
-
-                sessions_list = sessions_list.child(
-                    div()
-                        .id(SharedString::from(format!("left-run-row-{rid_str}")))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .h(theme.scaled(24.0))
-                        .pl(theme.space(surco_tokens::Space::Lg))
-                        .pr(theme.space(surco_tokens::Space::Sm))
-                        .bg(if is_sel {
-                            theme.control_selected()
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|st| st.bg(theme.control_highlight()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id_str = rid_click.as_str().to_string();
-                            this.store.update(cx, |st, cx| {
-                                st.switch_session(&id_str);
-                                st.focused_pane = FocusedPane::Sessions;
-                                cx.notify();
-                            });
-                            this.connection
-                                .update(cx, |c, cx| c.sync_active_session_data(cx));
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |st, cx| {
-                                    st.context_menu_run = Some(rid_ctx.clone());
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(theme.space(surco_tokens::Space::Sm))
-                                .child(
-                                    div()
-                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                        .text_color(glyph_col)
-                                        .child(glyph),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono_font_family())
-                                        .text_size(theme.mono_compact_px())
-                                        .text_color(theme.ink_primary())
-                                        .child(SharedString::from(format!(
-                                            "r/{}",
-                                            run.id.short_id()
-                                        ))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.ink_muted())
-                                .child(SharedString::from(run.workflow.clone())),
-                        ),
-                );
-
-                if show_ctx {
-                    let rid_tear = rid.clone();
-                    let rid_stop = rid.clone();
-                    let rid_resume = rid.clone();
-                    let rid_close = rid.clone();
+            if !unmatched.is_empty() {
+                if !projects.is_empty() {
                     sessions_list = sessions_list.child(
                         div()
-                            .mx(theme.space(surco_tokens::Space::Md))
-                            .my(theme.space(surco_tokens::Space::Xxs))
-                            .p(theme.space(surco_tokens::Space::Xs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
-                            .bg(theme.surface_overlay())
-                            .border_1()
-                            .border_color(theme.border_default())
-                            .shadow(theme.shadow(theme.tokens.shadows.sm))
+                            .h(theme.scaled(24.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
                             .flex()
-                            .flex_col()
-                            .gap(theme.space(surco_tokens::Space::Xxs))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ctx-tear-{rid_str}")))
-                                    .cursor_pointer()
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xs))
-                                    .hover(|st| st.bg(theme.control_highlight()))
-                                    .text_size(theme.scaled(12.0))
-                                    .text_color(theme.ink_primary())
-                                    .child("Open in Tear-Off Window")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let target_sid = rid_tear.as_str().to_string();
-                                        this.store.update(cx, |st, cx| {
-                                            st.context_menu_run = None;
-                                            st.switch_session(&target_sid);
-                                            cx.notify();
-                                        });
-                                        this.connection
-                                            .update(cx, |c, cx| c.sync_active_session_data(cx));
-                                        execute_canonical_tear_off(
-                                            None,
-                                            WindowOrigin::Main,
-                                            &this.store,
-                                            &this.connection,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ctx-stop-{rid_str}")))
-                                    .when(!is_readonly, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|st| st.bg(theme.control_highlight()))
-                                    })
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xs))
-                                    .text_size(theme.scaled(12.0))
-                                    .text_color(if is_readonly {
-                                        theme.ink_disabled()
-                                    } else {
-                                        theme.ink_body()
-                                    })
-                                    .child("Stop Run")
-                                    .when(!is_readonly, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store
-                                                .update(cx, |st, _| st.context_menu_run = None);
-                                            this.connection.update(cx, |c, cx| {
-                                                c.run_lifecycle_action(
-                                                    Method::RunStop,
-                                                    rid_stop.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ctx-resume-{rid_str}")))
-                                    .when(!is_readonly, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|st| st.bg(theme.control_highlight()))
-                                    })
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xs))
-                                    .text_size(theme.scaled(12.0))
-                                    .text_color(if is_readonly {
-                                        theme.ink_disabled()
-                                    } else {
-                                        theme.ink_body()
-                                    })
-                                    .child("Resume Run")
-                                    .when(!is_readonly, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store
-                                                .update(cx, |st, _| st.context_menu_run = None);
-                                            this.connection.update(cx, |c, cx| {
-                                                c.run_lifecycle_action(
-                                                    Method::RunResume,
-                                                    rid_resume.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ctx-close-{rid_str}")))
-                                    .when(!is_readonly, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|st| st.bg(theme.control_highlight()))
-                                    })
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xs))
-                                    .text_size(theme.scaled(12.0))
-                                    .text_color(if is_readonly {
-                                        theme.ink_disabled()
-                                    } else {
-                                        theme.tone_danger_fg()
-                                    })
-                                    .child("Close Run")
-                                    .when(!is_readonly, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store
-                                                .update(cx, |st, _| st.context_menu_run = None);
-                                            this.connection.update(cx, |c, cx| {
-                                                c.run_lifecycle_action(
-                                                    Method::RunClose,
-                                                    rid_close.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                        }))
-                                    }),
-                            ),
+                            .items_center()
+                            .text_size(theme.scaled(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.ink_muted())
+                            .child("▾ Other runs"),
+                    );
+                }
+                for run in unmatched {
+                    sessions_list = render_run_row(
+                        run,
+                        sessions_list,
+                        &active_session_id,
+                        &ctx_menu_run,
+                        is_readonly,
+                        cx,
                     );
                 }
             }
         }
 
-        let mut files_list = div()
-            .flex()
-            .flex_col()
-            .py(theme.space(surco_tokens::Space::Xs));
-        for f in files.iter().take(60) {
-            let is_sel = active_file.as_deref() == Some(f.path.as_str());
-            let status_col = match f.status {
-                WorktreeFileStatus::Modified => theme.tone_warning_fg(),
-                WorktreeFileStatus::Added => theme.tone_success_fg(),
-                WorktreeFileStatus::Deleted => theme.tone_danger_fg(),
-                WorktreeFileStatus::Unmodified => theme.ink_muted(),
-            };
-            let path_click = f.path.clone();
-            files_list = files_list.child(
-                div()
-                    .id(SharedString::from(format!("left-file-row-{}", f.path)))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(theme.scaled(24.0))
-                    .px(theme.space(surco_tokens::Space::Md))
-                    .bg(if is_sel {
-                        theme.control_selected()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |st, cx| {
-                            st.open_file_tab(path_click.clone(), Some(1));
-                            st.mark_place_opened(path_click.clone());
-                            st.focused_pane = FocusedPane::Files;
-                            cx.notify();
-                        });
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(status_col)
-                                    .child(f.status.letter()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.scaled(12.0))
-                                    .text_color(if is_sel {
-                                        theme.ink_primary()
-                                    } else {
-                                        theme.ink_body()
-                                    })
-                                    .child(SharedString::from(f.path.clone())),
-                            ),
-                    )
-                    .when(f.additions > 0 || f.deletions > 0, |row| {
-                        row.child(
+        let files_count = files.len();
+        let files_list: gpui::AnyElement = if files_count == 0 {
+            div()
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Sm))
+                .text_size(theme.scaled(12.0))
+                .text_color(theme.ink_muted())
+                .child("No worktree files indexed yet.")
+                .into_any_element()
+        } else {
+            let store_files = self.store.clone();
+            let conn_files = self.connection.clone();
+            let active_file_for_list = active_file.clone();
+            let files_arc = std::sync::Arc::new(files);
+            uniform_list(
+                "left-files-uniform-list",
+                files_count,
+                move |range, _, _| {
+                    range
+                        .map(|idx| {
+                            let Some(f) = files_arc.get(idx) else {
+                                return div().into_any_element();
+                            };
+                            let is_sel = active_file_for_list.as_deref() == Some(f.path.as_str());
+                            let status_col = match f.status {
+                                WorktreeFileStatus::Modified => theme.tone_warning_fg(),
+                                WorktreeFileStatus::Added => theme.tone_success_fg(),
+                                WorktreeFileStatus::Deleted => theme.tone_danger_fg(),
+                                WorktreeFileStatus::Unmodified => theme.ink_muted(),
+                            };
+                            let path_click = f.path.clone();
+                            let st_c = store_files.clone();
+                            let conn_c = conn_files.clone();
                             div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                .text_color(theme.ink_muted())
-                                .child(SharedString::from(format!(
-                                    "+{} -{}",
-                                    f.additions, f.deletions
-                                ))),
-                        )
-                    }),
-            );
-        }
+                                .id(("left-file-row", idx))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .h(theme.scaled(24.0))
+                                .px(theme.space(surco_tokens::Space::Md))
+                                .bg(if is_sel {
+                                    theme.control_selected()
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|st| st.bg(theme.control_highlight()))
+                                .on_click(move |_, _, cx| {
+                                    let emit_target = st_c.update(cx, |st, cx| {
+                                        st.open_file_tab(path_click.clone(), Some(1));
+                                        let active_dec = st.active_run().and_then(|r| {
+                                            let did = st
+                                                .open_decisions
+                                                .get(&r.id)
+                                                .and_then(|ds| ds.first())
+                                                .map(|d| d.id.clone())?;
+                                            Some((r.id.clone(), did))
+                                        });
+                                        let opened = active_dec.and_then(|(rid, did)| {
+                                            st.mark_place_opened_for_decision(
+                                                &rid,
+                                                &did,
+                                                path_click.clone(),
+                                            )
+                                            .then_some((rid, did))
+                                        });
+                                        st.focused_pane = FocusedPane::Files;
+                                        cx.notify();
+                                        opened
+                                    });
+                                    if let Some((rid, did)) = emit_target {
+                                        conn_c.update(cx, |c, cx| {
+                                            c.mark_decision_place_opened(
+                                                rid,
+                                                did,
+                                                path_click.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(theme.space(surco_tokens::Space::Sm))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .font_family(mono_font_family())
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
+                                                .text_color(status_col)
+                                                .child(f.status.letter()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.scaled(12.0))
+                                                .text_color(if is_sel {
+                                                    theme.ink_primary()
+                                                } else {
+                                                    theme.ink_body()
+                                                })
+                                                .child(SharedString::from(f.path.clone())),
+                                        ),
+                                )
+                                .when(f.additions > 0 || f.deletions > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .font_family(mono_font_family())
+                                            .text_size(
+                                                theme.type_px(surco_tokens::TypeRole::Caption),
+                                            )
+                                            .text_color(theme.ink_muted())
+                                            .child(SharedString::from(format!(
+                                                "+{} -{}",
+                                                f.additions, f.deletions
+                                            ))),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                },
+            )
+            .track_scroll(&self.files_scroll)
+            .flex_1()
+            .w_full()
+            .into_any_element()
+        };
 
         div()
             .id("left-dock-root")
@@ -1074,6 +1498,7 @@ impl MainWindow {
             .child(
                 div()
                     .id("left-sessions-scroll")
+                    .track_focus(&self.sessions_focus)
                     .flex_1()
                     .overflow_y_scroll()
                     .child(sessions_list),
@@ -1107,8 +1532,11 @@ impl MainWindow {
             .child(
                 div()
                     .id("left-files-scroll")
+                    .track_focus(&self.files_focus)
                     .flex_1()
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
                     .child(files_list),
             )
             .child(
@@ -1207,6 +1635,7 @@ impl MainWindow {
             left_tabs = left_tabs.child(
                 div()
                     .id(SharedString::from(format!("center-tab-{}", tab.id)))
+                    .relative()
                     .cursor_pointer()
                     .flex()
                     .flex_row()
@@ -1221,11 +1650,16 @@ impl MainWindow {
                     })
                     .border_r_1()
                     .border_color(theme.border_subtle())
-                    .border_t_1()
-                    .border_color(if is_active {
-                        theme.control_selected_border()
-                    } else {
-                        gpui::transparent_black()
+                    .when(is_active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(theme.control_selected_border()),
+                        )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |st, cx| {
@@ -1409,44 +1843,218 @@ impl MainWindow {
                     .into_any_element()
             });
 
+        let active_session_id = self.store.read(cx).active_session_id.clone();
         let primary_hosts = TabViewHosts {
+            session_id: &active_session_id,
             plan_review: &self.plan_review,
+            file_inspector: &self.file_inspector,
             workflow_canvas: &self.workflow_canvas,
             factory_view: &self.factory_view,
         };
-        let primary_pane = active_tab
-            .as_ref()
-            .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
-            .unwrap_or_else(|| {
-                let maintenance_msg = self.store.read(cx).maintenance_reason.clone();
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(theme.space(Space::Md))
-                    .p(theme.space(Space::Xl))
-                    .child(
-                        div()
-                            .text_size(theme.scaled(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.ink_primary())
-                            .child(if let Some(ref reason) = maintenance_msg {
-                                SharedString::from(format!("Maintenance mode: {reason}"))
-                            } else {
-                                SharedString::from(format!(
-                                    "Press {PRIMARY_MOD_LABEL}+K to switch sessions or launch a run."
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(Space::Sm))
-                            .child(
-                                div()
+        let (is_unconfigured, is_remote_daemon, is_preview_daemon, needs_picker, maintenance_msg) = {
+            let s = self.store.read(cx);
+            (
+                s.active_daemon.is_unconfigured(),
+                s.active_daemon.is_remote,
+                s.active_daemon.is_preview,
+                s.needs_project_picker,
+                s.maintenance_reason.clone(),
+            )
+        };
+        let show_project_picker =
+            needs_picker && !is_remote_daemon && !is_preview_daemon && maintenance_msg.is_none();
+        let primary_pane = if is_unconfigured {
+            div()
+                .id("unconfigured-connect-prompt")
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(theme.space(Space::Xl))
+                .child(
+                    div()
+                        .w(theme.scaled(460.0))
+                        .p(theme.space(Space::Lg))
+                        .rounded(theme.radius(RadiusStep::Md))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_default())
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(Space::Md))
+                        .child(
+                            div()
+                                .text_size(theme.scaled(14.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_primary())
+                                .child("Connect to a Yunta server"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.scaled(12.5))
+                                .text_color(theme.ink_muted())
+                                .child("Local daemons run on macOS and Linux. Enter a remote server URL and token, launch with --server <url>, or open Preview Mode explicitly."),
+                        )
+                        .child(self.connect_url_input.clone())
+                        .child(self.connect_token_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
+                                        .id("connect-prompt-submit-btn")
+                                        .cursor_pointer()
+                                        .px(theme.space(Space::Md))
+                                        .py(theme.space(Space::Xs))
+                                        .rounded(theme.radius(RadiusStep::Sm))
+                                        .bg(theme.control_primary_bg())
+                                        .hover(|st| st.bg(theme.control_primary_highlight()))
+                                        .text_size(theme.scaled(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.control_primary_ink())
+                                        .child("Connect")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let url =
+                                                this.connect_url_input.read(cx).text().to_string();
+                                            let token = this
+                                                .connect_token_input
+                                                .read(cx)
+                                                .text()
+                                                .to_string();
+                                            this.connection.update(cx, |c, cx| {
+                                                c.connect_remote(url, token, cx);
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("connect-prompt-preview-btn")
+                                        .cursor_pointer()
+                                        .px(theme.space(Space::Md))
+                                        .py(theme.space(Space::Xs))
+                                        .rounded(theme.radius(RadiusStep::Sm))
+                                        .border_1()
+                                        .border_color(theme.border_default())
+                                        .bg(theme.surface_base())
+                                        .hover(|st| st.bg(theme.control_highlight()))
+                                        .text_size(theme.scaled(12.5))
+                                        .text_color(theme.ink_primary())
+                                        .child("Open Preview Mode")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.connection.update(cx, |c, cx| {
+                                                c.switch_to_preview(cx);
+                                            });
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else if show_project_picker {
+            div()
+                .id("empty-workspace-project-picker")
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(theme.space(Space::Xl))
+                .child(
+                    div()
+                        .w(theme.scaled(460.0))
+                        .p(theme.space(Space::Lg))
+                        .rounded(theme.radius(RadiusStep::Md))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_default())
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(Space::Md))
+                        .child(
+                            div()
+                                .text_size(theme.scaled(14.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_primary())
+                                .child("Open a project workspace"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.scaled(12.5))
+                                .text_color(theme.ink_muted())
+                                .child("Enter a local git repository path or drop a project folder onto the left dock."),
+                        )
+                        .child(self.project_path_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
+                                        .id("project-picker-open-btn")
+                                        .cursor_pointer()
+                                        .px(theme.space(Space::Md))
+                                        .py(theme.space(Space::Xs))
+                                        .rounded(theme.radius(RadiusStep::Sm))
+                                        .bg(theme.control_primary_bg())
+                                        .hover(|st| st.bg(theme.control_primary_highlight()))
+                                        .text_size(theme.scaled(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.control_primary_ink())
+                                        .child("Open Project")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let raw = this
+                                                .project_path_input
+                                                .read(cx)
+                                                .text()
+                                                .trim()
+                                                .to_string();
+                                            if !raw.is_empty() {
+                                                this.connection.update(cx, |c, cx| {
+                                                    c.add_project_folder(PathBuf::from(raw), cx);
+                                                });
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            active_tab
+                .as_ref()
+                .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
+                .unwrap_or_else(|| {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(theme.space(Space::Md))
+                        .p(theme.space(Space::Xl))
+                        .child(
+                            div()
+                                .text_size(theme.scaled(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.ink_primary())
+                                .child(if let Some(ref reason) = maintenance_msg {
+                                    SharedString::from(format!("Maintenance mode: {reason}"))
+                                } else {
+                                    SharedString::from(format!(
+                                        "Press {PRIMARY_MOD_LABEL}+K to switch sessions or launch a run."
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
                                     .id("empty-center-start-run-btn")
                                     .cursor_pointer()
                                     .px(theme.space(Space::Md))
@@ -1529,11 +2137,14 @@ impl MainWindow {
                             ),
                     )
                     .into_any_element()
-            });
+                })
+        };
 
         let editor_area = if let Some(ref right_tab) = split_tab {
             let split_hosts = TabViewHosts {
+                session_id: &active_session_id,
                 plan_review: &self.split_plan_review,
+                file_inspector: &self.split_file_inspector,
                 workflow_canvas: &self.split_workflow_canvas,
                 factory_view: &self.split_factory_view,
             };
@@ -1942,6 +2553,9 @@ impl MainWindow {
 
             for d in daemons {
                 let is_cur = d.id == active_id;
+                let is_unconf = d.is_unconfigured();
+                let is_rem = d.is_remote;
+                let is_prev = d.is_preview;
                 let target_id = d.id.clone();
                 pop = pop.child(
                     div()
@@ -1975,9 +2589,11 @@ impl MainWindow {
                                 .font_family(mono_font_family())
                                 .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
-                                .child(if d.is_remote {
+                                .child(if is_unconf {
+                                    "not connected"
+                                } else if is_rem {
                                     "remote"
-                                } else if d.is_preview {
+                                } else if is_prev {
                                     "preview"
                                 } else {
                                     "local"
@@ -1985,6 +2601,26 @@ impl MainWindow {
                         ),
                 );
             }
+            pop = pop.child(
+                div()
+                    .id("daemon-opt-connect-remote")
+                    .cursor_pointer()
+                    .mt(theme.space(surco_tokens::Space::Xxs))
+                    .pt(theme.space(surco_tokens::Space::Xs))
+                    .border_t_1()
+                    .border_color(theme.border_subtle())
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Sm))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.tone_accent_fg())
+                    .child("Connect Remote Server...")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.connection
+                            .update(cx, |c, cx| c.switch_to_unconfigured(cx));
+                    })),
+            );
             let store_dismiss = self.store.clone();
             return Some(
                 div()
@@ -2266,6 +2902,7 @@ impl Render for MainWindow {
 
         let root = div()
             .id("yunta-main-window-root")
+            .key_context("Workspace")
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -2277,6 +2914,7 @@ impl Render for MainWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.disarm_delete_run();
                     if this.store.read(cx).context_menu_run.is_some() {
                         this.store.update(cx, |s, cx| {
                             s.context_menu_run = None;
@@ -2315,14 +2953,19 @@ impl Render for MainWindow {
                     }
                 });
             }))
-            .on_action(cx.listener(|this, _: &ToggleTearOff, _, cx| {
-                execute_canonical_tear_off(
-                    None,
-                    WindowOrigin::Main,
-                    &this.store,
-                    &this.connection,
-                    cx,
-                );
+            .on_action(cx.listener(|this, _: &ToggleTearOff, window, cx| {
+                if this.store.read(cx).is_palette_open_in(WindowOrigin::Main) {
+                    this.palette
+                        .update(cx, |p, cx| p.tear_off_selected(Some(window), cx));
+                } else {
+                    execute_canonical_tear_off(
+                        None,
+                        WindowOrigin::Main,
+                        &this.store,
+                        &this.connection,
+                        cx,
+                    );
+                }
             }))
             .on_action(cx.listener(|this, _: &SplitRight, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -2366,26 +3009,30 @@ impl Render for MainWindow {
                 this.connection
                     .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
             }))
-            .on_action(cx.listener(|this, _: &FocusSessions, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusSessions, window, cx| {
                 this.store.update(cx, |s, cx| {
                     s.left_dock_open = true;
                     s.focused_pane = FocusedPane::Sessions;
                     cx.notify();
                 });
+                window.focus(&this.sessions_focus, cx);
             }))
-            .on_action(cx.listener(|this, _: &FocusFiles, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusFiles, window, cx| {
                 this.store.update(cx, |s, cx| {
                     s.left_dock_open = true;
                     s.focused_pane = FocusedPane::Files;
                     cx.notify();
                 });
+                window.focus(&this.files_focus, cx);
             }))
-            .on_action(cx.listener(|this, _: &FocusAgent, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusAgent, window, cx| {
                 this.store.update(cx, |s, cx| {
                     s.right_dock_open = true;
                     s.focused_pane = FocusedPane::Agent;
                     cx.notify();
                 });
+                let fh = this.agent_dock.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
                 this.store.update(cx, |s, cx| {
@@ -2484,6 +3131,9 @@ impl Render for MainWindow {
                 if this.tab_overflow_open {
                     this.tab_overflow_open = false;
                     handled = true;
+                }
+                if this.armed_delete_run.is_some() {
+                    this.disarm_delete_run();
                 }
                 this.store.update(cx, |s, cx| {
                     if handled {

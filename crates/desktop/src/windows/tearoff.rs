@@ -28,7 +28,7 @@ use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
 use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
-use crate::views::diff_and_plan::{render_highlighted_file_pane, PlanReviewView};
+use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
 use crate::views::palette::PaletteOverlay;
 use crate::workspace::{
@@ -45,7 +45,9 @@ const BOUNDS_PERSIST_DEBOUNCE_MS: u64 = 250;
 /// Per-pane entity hosts mounted inside [`render_tab_body`] for both the main
 /// workstation window (primary and split-right panes) and every tear-off window.
 pub struct TabViewHosts<'a> {
+    pub session_id: &'a str,
     pub plan_review: &'a Entity<PlanReviewView>,
+    pub file_inspector: &'a Entity<FileInspectorView>,
     pub workflow_canvas: &'a Entity<WorkflowCanvasView>,
     pub factory_view: &'a Entity<FactoryWorkspaceView>,
 }
@@ -60,6 +62,7 @@ pub struct TearOffWindow {
     palette: Entity<PaletteOverlay>,
     confirmation: Entity<ConfirmationSheet>,
     plan_review: Entity<PlanReviewView>,
+    file_inspector: Entity<FileInspectorView>,
     workflow_canvas: Entity<WorkflowCanvasView>,
     factory_view: Entity<FactoryWorkspaceView>,
     focus: FocusHandle,
@@ -108,6 +111,7 @@ impl TearOffWindow {
                 cx,
             )
         });
+        let file_inspector = cx.new(|cx| FileInspectorView::new(store.clone(), cx));
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let factory_view = cx.new(|cx| {
@@ -161,6 +165,7 @@ impl TearOffWindow {
             palette,
             confirmation,
             plan_review,
+            file_inspector,
             workflow_canvas,
             factory_view,
             focus: cx.focus_handle(),
@@ -295,7 +300,9 @@ impl Render for TearOffWindow {
             );
 
         let hosts = TabViewHosts {
+            session_id: &self.session_id,
             plan_review: &self.plan_review,
+            file_inspector: &self.file_inspector,
             workflow_canvas: &self.workflow_canvas,
             factory_view: &self.factory_view,
         };
@@ -346,6 +353,7 @@ impl Render for TearOffWindow {
 
         div()
             .id("tearoff-window-root")
+            .key_context("Workspace")
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -492,7 +500,28 @@ pub fn open_tear_off_window(
     connection: Entity<DaemonConnection>,
     cx: &mut App,
 ) -> gpui::Task<gpui::Result<WindowHandle<TearOffWindow>>> {
-    let geom = store.read(cx).tearoff_window_geometry;
+    let display_bounds: Vec<(f32, f32, f32, f32)> = cx
+        .displays()
+        .into_iter()
+        .map(|d| {
+            let b = d.bounds();
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            )
+        })
+        .collect();
+    let geom = store
+        .read(cx)
+        .tearoff_window_geometry
+        .validated_for_displays(
+            crate::geometry::MIN_WINDOW_WIDTH,
+            crate::geometry::MIN_WINDOW_HEIGHT,
+            crate::geometry::WindowGeometry::default_tearoff(),
+            &display_bounds,
+        );
     let bounds = match (geom.x, geom.y) {
         (Some(x), Some(y)) => {
             Bounds::new(point(px(x), px(y)), size(px(geom.width), px(geom.height)))
@@ -554,10 +583,16 @@ pub fn execute_canonical_tear_off(
             cx.spawn(async move |cx: &mut gpui::AsyncApp| match open_task.await {
                 Ok(handle) => {
                     cx.update(|cx| {
-                        store_for_task.update(cx, |s, cx| {
-                            s.register_tear_off_handle(tear_off_id, handle.into());
+                        let any_handle: gpui::AnyWindowHandle = handle.into();
+                        let kept = store_for_task.update(cx, |s, cx| {
+                            let ok = s.register_tear_off_handle(tear_off_id, any_handle);
                             cx.notify();
+                            ok
                         });
+                        if !kept {
+                            // best-effort: close orphan window when tear-off was already removed.
+                            let _ = any_handle.update(cx, |_, window, _| window.remove_window());
+                        }
                     });
                 }
                 Err(_) => {
@@ -698,7 +733,10 @@ pub fn render_tab_body(
         }
         TabKind::Session { run_id } => render_session_pane(run_id, store, &theme, cx),
         TabKind::File { path, line } => {
-            render_highlighted_file_pane(path, *line, store, &theme, cx)
+            hosts.file_inspector.update(cx, |view, _| {
+                view.bind(hosts.session_id.to_string(), path.clone(), *line);
+            });
+            hosts.file_inspector.clone().into_any_element()
         }
         TabKind::Workflow { name } => {
             hosts.workflow_canvas.update(cx, |view, cx| {

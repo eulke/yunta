@@ -27,10 +27,10 @@ pub mod views;
 pub mod windows;
 pub mod workspace;
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     point, px, size, App as GpuiApp, AppContext as _, Bounds, Focusable as _, SharedString,
@@ -66,6 +66,9 @@ const WINDOW_MIN_HEIGHT_PX: f32 = 520.0;
 /// Polling cadence in milliseconds for draining main-thread OS tray events (`150ms`).
 const TRAY_EVENT_POLL_MS: u64 = 150;
 
+/// Maximum wait in milliseconds for decision hydration before emitting a fallback OS notification (`2000ms`).
+const NOTIFY_HYDRATION_GRACE_MS: u64 = 2_000;
+
 /// Environment variable specifying an automatic clean quit timer in milliseconds
 /// for headless Xvfb and live runtime verification gates.
 pub const QUIT_AFTER_MS_ENV: &str = "YUNTA_DESKTOP_QUIT_AFTER_MS";
@@ -92,7 +95,7 @@ impl Default for DesktopConfig {
             auto_start: true,
         };
         #[cfg(not(unix))]
-        let target = DaemonTarget::OfflinePreview;
+        let target = DaemonTarget::Unconfigured;
         Self {
             available_targets: vec![target.clone()],
             target,
@@ -100,6 +103,33 @@ impl Default for DesktopConfig {
             yunta_bin: None,
         }
     }
+}
+
+/// Resolves the initial local project root on startup.
+///
+/// When launched from macOS Finder or Dock (`cwd == /`), falls back to the last
+/// opened project directory saved in `desktop-geometry.json` if it still exists,
+/// returning `(None, true)` so the workspace opens an explicit project picker
+/// instead of silently binding to `/`.
+#[must_use]
+pub fn resolve_launch_project_root(
+    cwd: Option<&Path>,
+    persisted_last_project: Option<&str>,
+) -> (Option<PathBuf>, bool) {
+    let cwd_is_root_or_missing = cwd.is_none_or(|p| p == Path::new("/") || !p.is_dir());
+    if !cwd_is_root_or_missing {
+        return (None, false);
+    }
+    if let Some(saved) = persisted_last_project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(saved);
+        if p != Path::new("/") && p.is_dir() {
+            return (Some(p), false);
+        }
+    }
+    (None, true)
 }
 
 /// Launches the native GPUI Yunta desktop workstation.
@@ -112,6 +142,10 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
         .map(load_workspace_geometry)
         .unwrap_or_default();
 
+    let cwd = std::env::current_dir().ok();
+    let (launch_project_root, needs_project_picker) =
+        resolve_launch_project_root(cwd.as_deref(), persisted.last_project_root.as_deref());
+
     let mut targets = config.available_targets;
     if !targets.iter().any(|t| t.id() == config.target.id()) {
         targets.insert(0, config.target.clone());
@@ -119,11 +153,10 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
     let daemon_options: Vec<DaemonOption> = targets.iter().map(DaemonTarget::to_option).collect();
     let active_option = config.target.to_option();
 
-    let transport: Arc<dyn DesktopTransport> = Arc::new(TargetDesktopTransport::with_targets(
-        config.target,
-        targets,
-        config.yunta_bin,
-    ));
+    let transport: Arc<dyn DesktopTransport> = Arc::new(
+        TargetDesktopTransport::with_targets(config.target, targets, config.yunta_bin)
+            .with_project_root(launch_project_root),
+    );
 
     let hold_ms = std::env::var(QUIT_AFTER_MS_ENV)
         .ok()
@@ -150,12 +183,14 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
         };
 
         let store = cx.new(|_| {
-            DesktopStore::new(
+            let mut st = DesktopStore::new(
                 active_option,
                 daemon_options,
                 persisted.clone(),
                 geometry_path,
-            )
+            );
+            st.needs_project_picker = needs_project_picker && !st.active_daemon.is_preview && !st.active_daemon.is_remote && !st.active_daemon.is_unconfigured();
+            st
         });
         let store_for_app_quit = store.clone();
         cx.on_action(move |_: &actions::QuitApp, cx: &mut GpuiApp| {
@@ -165,7 +200,25 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
         let runtime_for_notify = runtime.clone();
         let connection = cx.new(|cx| DaemonConnection::new(transport, runtime, store.clone(), cx));
 
-        let main_geom = persisted.main_window;
+        let display_rects: Vec<(f32, f32, f32, f32)> = cx
+            .displays()
+            .into_iter()
+            .map(|d| {
+                let b = d.bounds();
+                (
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                )
+            })
+            .collect();
+        let main_geom = persisted.main_window.validated_for_displays(
+            WINDOW_MIN_WIDTH_PX,
+            WINDOW_MIN_HEIGHT_PX,
+            WindowGeometry::default(),
+            &display_rects,
+        );
         let bounds = match (main_geom.x, main_geom.y) {
             (Some(x), Some(y)) => Bounds::new(
                 point(px(x), px(y)),
@@ -217,6 +270,10 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                     let notifier_bg = Arc::clone(&notifier);
                     let rt_bg = runtime_for_notify.clone();
                     let mut seen_decisions: BTreeSet<DecisionId> = BTreeSet::new();
+                    let mut pending_notify: BTreeMap<
+                        DecisionId,
+                        (yunta_domain::id::RunId, String, Instant),
+                    > = BTreeMap::new();
                     let mut seeded_daemon_id: Option<String> = None;
                     cx.spawn(async move |cx: &mut gpui::AsyncApp| loop {
                         cx.background_executor()
@@ -237,7 +294,7 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                             ) = {
                                 let s = store_tray.read(cx);
                                 let open = s.all_open_decisions();
-                                let qmap: Vec<(DecisionId, String)> = open
+                                let qmap: BTreeMap<DecisionId, String> = open
                                     .iter()
                                     .filter_map(|(_, d)| {
                                         s.loaded_decisions
@@ -265,23 +322,71 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                                     // Seed pre-existing decisions on initial connect or daemon switch
                                     // so startup never spams notifications for already-open decisions.
                                     seen_decisions = live_ids;
+                                    pending_notify.clear();
                                     seeded_daemon_id = Some(daemon_id);
                                 } else {
                                     seen_decisions.retain(|id| live_ids.contains(id));
+                                    pending_notify.retain(|id, _| live_ids.contains(id));
+                                    let now = Instant::now();
+                                    let mut to_hydrate: Vec<(
+                                        yunta_domain::id::RunId,
+                                        DecisionId,
+                                    )> = Vec::new();
+                                    let mut ready_to_fire: Vec<(
+                                        DecisionId,
+                                        yunta_domain::id::RunId,
+                                        String,
+                                        String,
+                                    )> = Vec::new();
+
                                     for (run_id, dec) in &open_list {
-                                        if seen_decisions.insert(dec.id.clone()) {
+                                        if seen_decisions.contains(&dec.id) {
+                                            continue;
+                                        }
+                                        if let Some(q) = questions_map
+                                            .get(&dec.id)
+                                            .filter(|q| !q.trim().is_empty())
+                                        {
+                                            ready_to_fire.push((
+                                                dec.id.clone(),
+                                                run_id.clone(),
+                                                dec.node.to_string(),
+                                                q.clone(),
+                                            ));
+                                        } else if let Some((_, _, first_seen)) =
+                                            pending_notify.get(&dec.id)
+                                        {
+                                            if now.saturating_duration_since(*first_seen)
+                                                >= Duration::from_millis(NOTIFY_HYDRATION_GRACE_MS)
+                                            {
+                                                ready_to_fire.push((
+                                                    dec.id.clone(),
+                                                    run_id.clone(),
+                                                    dec.node.to_string(),
+                                                    "Decision waiting for Layer 2 confirmation in Yunta."
+                                                        .to_string(),
+                                                ));
+                                            }
+                                        } else {
+                                            pending_notify.insert(
+                                                dec.id.clone(),
+                                                (run_id.clone(), dec.node.to_string(), now),
+                                            );
+                                            to_hydrate.push((run_id.clone(), dec.id.clone()));
+                                        }
+                                    }
+
+                                    for (rid, did) in to_hydrate {
+                                        conn_tray.update(cx, |c, cx| {
+                                            c.load_decision(rid, did, cx);
+                                        });
+                                    }
+
+                                    for (dec_id, run_id, node_name, body) in ready_to_fire {
+                                        pending_notify.remove(&dec_id);
+                                        if seen_decisions.insert(dec_id) {
                                             let notifier_task = Arc::clone(&notifier_bg);
                                             let run_short = run_id.short_id().to_string();
-                                            let node_name = dec.node.to_string();
-                                            let body = questions_map
-                                                .iter()
-                                                .find(|(id, _)| id == &dec.id)
-                                                .map(|(_, q)| q.clone())
-                                                .filter(|q| !q.trim().is_empty())
-                                                .unwrap_or_else(|| {
-                                                    "Decision waiting for Layer 2 confirmation in Yunta."
-                                                        .to_string()
-                                                });
                                             rt_bg.spawn_blocking(move || {
                                                 // best-effort: OS desktop notification is advisory only.
                                                 let _ = notifier_task.notify_decision_waiting(

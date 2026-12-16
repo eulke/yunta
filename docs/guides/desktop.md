@@ -27,7 +27,7 @@ yunta-desktop --preview
 yunta-desktop --geometry /path/to/desktop-geometry.json
 ```
 
-On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` connects to `--server` / `$YUNTA_SERVER` when configured and opens in offline preview otherwise.
+On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` connects to `--server` / `$YUNTA_SERVER` when configured and shows a remote server connect prompt otherwise (pass `--preview` or choose **Open Preview Mode** to explore sample data).
 
 ### Environment variables
 
@@ -51,7 +51,7 @@ On Windows, where there is no local Unix domain socket daemon, `yunta-desktop` c
 
 Open the left dock with **Cmd+B** or **Ctrl+B** for sessions and files. Open the agent dock with **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance.
 
-On a local macOS or Linux worktree, open a shell with **Ctrl+backtick** or use **Open in $EDITOR**. A Windows or remote connection offers a read-only file inspector. Use the daemon selector in the title bar to change servers.
+On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Use the daemon selector in the title bar to change servers.
 
 ## Start or edit work
 

@@ -76,6 +76,7 @@ impl ConfirmationSheet {
                 initial_theme,
                 cx,
             )
+            .with_submit_on_enter(false)
         });
         cx.subscribe(&adjustment_input, |this, _, event, cx| {
             if let TextInputEvent::Changed(text) = event {
@@ -1124,7 +1125,9 @@ impl Render for ConfirmationSheet {
                             .children(unopened_rows)
                             .children(unanswered_row)
                             .children(block_notice)
-                            .when(arm.option.as_str() == "adjust", |col| {
+                            .when(
+                                arm.option.as_str() == "adjust" || arm.next_round.is_some(),
+                                |col| {
                                 col.child(
                                     div()
                                         .flex()
