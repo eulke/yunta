@@ -753,6 +753,16 @@ async fn recover_jira_issue_mappings(
     issue_to_run: &Mutex<BTreeMap<String, RunId>>,
     run_to_issue: &Mutex<BTreeMap<RunId, String>>,
 ) -> Result<(), ProtocolError> {
+    recover_jira_issue_mappings_with_known(client, config, issue_to_run, run_to_issue, &[]).await
+}
+
+async fn recover_jira_issue_mappings_with_known(
+    client: &HttpClient,
+    config: &JiraBridgeConfig,
+    issue_to_run: &Mutex<BTreeMap<String, RunId>>,
+    run_to_issue: &Mutex<BTreeMap<RunId, String>>,
+    known_priorities: &[(RunId, JiraRunPriority)],
+) -> Result<(), ProtocolError> {
     let prefix = format!("jira:{}:", config.site_id);
 
     // 1. Recover all live non-terminal runs (`all: false`) first in a single bounded snapshot so
@@ -793,12 +803,18 @@ async fn recover_jira_issue_mappings(
     if !nonterminal_discovered.is_empty() {
         let mut r2i = run_to_issue.lock().await;
         let mut i2r = issue_to_run.lock().await;
-        merge_recovered_jira_mappings(nonterminal_discovered, &mut r2i, &mut i2r);
+        merge_recovered_jira_mappings(
+            nonterminal_discovered,
+            known_priorities,
+            true,
+            &mut r2i,
+            &mut i2r,
+        );
     }
 
     // 2. Bounded best-effort backfill for historical terminal runs (`all: true`) so finished-run
-    // correlation stays warm without ever failing or rejecting active/stopped mappings when
-    // historical volume exceeds 2,000 runs.
+    // correlation stays warm without ever failing, rejecting, or evicting live mappings when
+    // historical volume exceeds 2,000 runs or the cache is at capacity.
     let mut cursor: Option<String> = None;
     let mut terminal_discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
     let mut exhausted = false;
@@ -845,31 +861,58 @@ async fn recover_jira_issue_mappings(
     if !terminal_discovered.is_empty() {
         let mut r2i = run_to_issue.lock().await;
         let mut i2r = issue_to_run.lock().await;
-        merge_recovered_jira_mappings(terminal_discovered, &mut r2i, &mut i2r);
+        merge_recovered_jira_mappings(
+            terminal_discovered,
+            known_priorities,
+            false,
+            &mut r2i,
+            &mut i2r,
+        );
     }
     Ok(())
 }
 
+fn insert_if_room<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: usize) {
+    if map.contains_key(&key) || map.len() < max {
+        map.insert(key, value);
+    }
+}
+
 fn merge_recovered_jira_mappings(
     discovered: Vec<(String, RunId, JiraRunPriority)>,
+    known_priorities: &[(RunId, JiraRunPriority)],
+    allow_eviction: bool,
     run_to_issue: &mut BTreeMap<RunId, String>,
     issue_to_run: &mut BTreeMap<String, RunId>,
 ) {
-    let observed_priorities: BTreeMap<RunId, JiraRunPriority> = discovered
+    let mut observed_priorities: BTreeMap<RunId, JiraRunPriority> = discovered
         .iter()
         .map(|(_, rid, prio)| (rid.clone(), *prio))
         .collect();
+    for (rid, prio) in known_priorities {
+        observed_priorities.entry(rid.clone()).or_insert(*prio);
+    }
     for (issue_key, run_id, prio) in discovered {
         if !run_to_issue.contains_key(&run_id) {
-            insert_bounded(
-                run_to_issue,
-                run_id.clone(),
-                issue_key.clone(),
-                MAX_JIRA_CACHE_ENTRIES,
-            );
+            if allow_eviction {
+                insert_bounded(
+                    run_to_issue,
+                    run_id.clone(),
+                    issue_key.clone(),
+                    MAX_JIRA_CACHE_ENTRIES,
+                );
+            } else {
+                insert_if_room(
+                    run_to_issue,
+                    run_id.clone(),
+                    issue_key.clone(),
+                    MAX_JIRA_CACHE_ENTRIES,
+                );
+            }
         }
         // Rank `(Active > Stopped > Terminal, RunId)` so resumable stopped runs supersede
-        // terminal history, while preserving concurrent newer runs not observed in the scan.
+        // terminal history (including confirmed-terminal cached runs excluded from `all: false`),
+        // while preserving concurrent newer runs not observed in the scan.
         let should_update = match issue_to_run.get(&issue_key) {
             None => true,
             Some(existing) => match observed_priorities.get(existing) {
@@ -878,7 +921,11 @@ fn merge_recovered_jira_mappings(
             },
         };
         if should_update {
-            insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
+            if allow_eviction {
+                insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
+            } else {
+                insert_if_room(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
+            }
         }
     }
 }
@@ -998,12 +1045,14 @@ async fn dispatch_jira_event(
                             {
                                 resolved_run = Some(cached);
                             }
-                            Ok(_) => {
-                                recover_jira_issue_mappings(
+                            Ok(run) => {
+                                let known = [(cached.clone(), jira_run_priority(run.status))];
+                                recover_jira_issue_mappings_with_known(
                                     client,
                                     config,
                                     issue_to_run,
                                     run_to_issue,
+                                    &known,
                                 )
                                 .await?;
                                 resolved_run = issue_to_run
@@ -2144,6 +2193,8 @@ mod tests {
                     JiraRunPriority::Stopped,
                 ),
             ],
+            &[],
+            true,
             &mut scan_r2i,
             &mut scan_i2r,
         );
@@ -2161,6 +2212,58 @@ mod tests {
             scan_i2r.get("PAY-12"),
             Some(&stopped_run_d),
             "paginated recovery must prefer a newer resumable stopped run over terminal history"
+        );
+
+        // When cached finished run A is absent from both `all: false` and historical pages,
+        // passing its confirmed Terminal priority from `run.get` allows newer Stopped run D to supersede A.
+        let mut absent_r2i = BTreeMap::new();
+        let mut absent_i2r = BTreeMap::new();
+        absent_i2r.insert("PAY-13".to_string(), old_run_id.clone());
+        merge_recovered_jira_mappings(
+            vec![(
+                "PAY-13".to_string(),
+                stopped_run_d.clone(),
+                JiraRunPriority::Stopped,
+            )],
+            &[(old_run_id.clone(), JiraRunPriority::Terminal)],
+            true,
+            &mut absent_r2i,
+            &mut absent_i2r,
+        );
+        assert_eq!(
+            absent_i2r.get("PAY-13"),
+            Some(&stopped_run_d),
+            "confirmed terminal cached run absent from scan must be superseded by newer stopped run"
+        );
+
+        // Historical terminal backfill (`allow_eviction = false`) must never evict a live mapping
+        // like `AAA-1` when `issue_to_run` is already at `MAX_JIRA_CACHE_ENTRIES`.
+        let mut full_r2i = BTreeMap::new();
+        let mut full_i2r = BTreeMap::new();
+        full_i2r.insert("AAA-1".to_string(), active_run_id.clone());
+        for idx in 1..MAX_JIRA_CACHE_ENTRIES {
+            full_i2r.insert(format!("MMM-{idx:05}"), active_run_id.clone());
+        }
+        assert_eq!(full_i2r.len(), MAX_JIRA_CACHE_ENTRIES);
+        merge_recovered_jira_mappings(
+            vec![(
+                "ZZZ-9999".to_string(),
+                old_run_id,
+                JiraRunPriority::Terminal,
+            )],
+            &[],
+            false,
+            &mut full_r2i,
+            &mut full_i2r,
+        );
+        assert_eq!(
+            full_i2r.get("AAA-1"),
+            Some(&active_run_id),
+            "historical terminal backfill must never evict a live mapping from a full cache"
+        );
+        assert!(
+            !full_i2r.contains_key("ZZZ-9999"),
+            "historical terminal backfill must skip inserting new keys when cache is at capacity"
         );
     }
 

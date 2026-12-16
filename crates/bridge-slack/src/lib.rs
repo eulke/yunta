@@ -703,7 +703,9 @@ async fn recover_slack_mappings(
         ));
     }
     let mut discovered: Vec<(String, Option<String>, RunId, bool)> = Vec::new();
+    let mut nonterminal_ids = BTreeSet::new();
     for run in page.items {
+        nonterminal_ids.insert(run.id.clone());
         if let Some((ch, ts)) = run
             .work_item_fingerprint
             .as_deref()
@@ -711,6 +713,55 @@ async fn recover_slack_mappings(
         {
             let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
             discovered.push((ch, ts, run.id, is_active));
+        }
+    }
+    // Check if any non-terminal thread candidate collides with a persisted `thread_to_run`
+    // entry that was absent from `all: false` (e.g. a persisted finished run on disk).
+    // Revalidate those candidates via `run.get` outside the lock so active or resumable
+    // stopped runs replace finished entries without clobbering concurrent active runs.
+    let stale_thread_candidates: Vec<RunId> = {
+        let t2r_guard = thread_to_run.lock().await;
+        let mut to_check = BTreeSet::new();
+        for (ch, ts, run_id, is_active) in &discovered {
+            if let Some(ref thread_ts) = ts {
+                if let Some(existing) = t2r_guard.get(&(ch.clone(), thread_ts.clone())) {
+                    let needs_revalidation = if *is_active {
+                        existing > run_id
+                    } else {
+                        existing != run_id
+                    };
+                    if needs_revalidation && !nonterminal_ids.contains(existing) {
+                        to_check.insert(existing.clone());
+                    }
+                }
+            }
+        }
+        to_check.into_iter().collect()
+    };
+    let mut confirmed_inactive_threads = BTreeSet::new();
+    let mut confirmed_terminal_threads = BTreeSet::new();
+    for rid in stale_thread_candidates {
+        match client
+            .call::<_, RunView>(
+                "run.get",
+                &RunIdParams {
+                    run_id: rid.clone(),
+                },
+            )
+            .await
+        {
+            Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {}
+            Ok(view) => {
+                confirmed_inactive_threads.insert(rid.clone());
+                if view.status.is_final() {
+                    confirmed_terminal_threads.insert(rid);
+                }
+            }
+            Err(err) if err.code == ErrorCode::NotFound => {
+                confirmed_inactive_threads.insert(rid.clone());
+                confirmed_terminal_threads.insert(rid);
+            }
+            Err(err) => return Err(err),
         }
     }
     let mut r2t = run_to_thread.lock().await;
@@ -723,14 +774,18 @@ async fn recover_slack_mappings(
             "Slack run recovery was invalidated by a concurrent lifecycle lookup error; retry",
         ));
     }
+    for term_id in &confirmed_terminal_threads {
+        cstate.mark_terminal(term_id.clone());
+    }
     // `run.list` orders by `updated_at_ms DESC, run_id DESC`, so an older recently-updated active
     // run A can appear before newer active run B. Feed every active candidate through monotonic
     // ULID selection so the newest active run B always wins.
-    let inactive_runs: BTreeSet<RunId> = discovered
+    let mut inactive_runs: BTreeSet<RunId> = discovered
         .iter()
         .filter(|(_, _, _, is_active)| !*is_active)
         .map(|(_, _, rid, _)| rid.clone())
         .collect();
+    inactive_runs.extend(confirmed_inactive_threads);
     for (ch, ts, run_id, is_active) in discovered {
         if let Some(existing) = r2t.get_mut(&run_id) {
             existing.slack_origin = true;
@@ -759,8 +814,17 @@ async fn recover_slack_mappings(
                 if should_update {
                     insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
                 }
-            } else if !t2r.contains_key(&key) {
-                insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+            } else {
+                let should_update = match t2r.get(&key) {
+                    None => true,
+                    Some(existing) => {
+                        confirmed_terminal_threads.contains(existing)
+                            || (inactive_runs.contains(existing) && existing < &run_id)
+                    }
+                };
+                if should_update {
+                    insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+                }
             }
         }
         if is_active {
@@ -2549,12 +2613,13 @@ mod tests {
     ) {
         let older_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE1").unwrap();
         let newer_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE2").unwrap();
-        let make_run_json = |id: &RunId| {
+        let persisted_finished_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE3").unwrap();
+        let make_run_json = |id: &RunId, status: RunStatus| {
             serde_json::to_value(RunView {
                 id: id.clone(),
                 revision: 2,
                 workflow: "fix".into(),
-                status: RunStatus::Running,
+                status,
                 stop_reason: None,
                 outcome: None,
                 request: None,
@@ -2582,8 +2647,9 @@ mod tests {
             })
             .unwrap()
         };
-        let run_a_json = make_run_json(&older_a);
-        let run_b_json = make_run_json(&newer_b);
+        let run_a_json = make_run_json(&older_a, RunStatus::Running);
+        let run_b_json = make_run_json(&newer_b, RunStatus::Running);
+        let run_c_finished_json = make_run_json(&persisted_finished_c, RunStatus::Finished);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2592,6 +2658,7 @@ mod tests {
             post(move |Json(body): Json<Value>| {
                 let run_a_json = run_a_json.clone();
                 let run_b_json = run_b_json.clone();
+                let run_c_finished_json = run_c_finished_json.clone();
                 async move {
                     let id = body.get("id").cloned().unwrap_or(json!(1));
                     let method = body.get("method").and_then(Value::as_str).unwrap_or("");
@@ -2617,11 +2684,17 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    // Simulate `updated_at_ms DESC` returning older resumed run A before newer active run B.
+                                    // Simulate `updated_at_ms DESC` returning older resumed run A before newer active run B;
+                                    // finished run C is excluded from `all: false`.
                                     "items": [run_a_json, run_b_json],
                                     "next_cursor": null
                                 }
                             })),
+                        )
+                            .into_response(),
+                        "run.get" => (
+                            StatusCode::OK,
+                            Json(json!({ "jsonrpc": "2.0", "id": id, "result": run_c_finished_json })),
                         )
                             .into_response(),
                         other => {
@@ -2645,7 +2718,13 @@ mod tests {
         .await
         .unwrap();
         let r2t = Mutex::new(BTreeMap::new());
-        let t2r = Mutex::new(BTreeMap::new());
+        // Seed a persisted thread mapping pointing to newer finished run C on the same thread.
+        let mut initial_t2r = BTreeMap::new();
+        initial_t2r.insert(
+            ("C-REC".to_string(), "1700000000.000100".to_string()),
+            persisted_finished_c,
+        );
+        let t2r = Mutex::new(initial_t2r);
         let cstate = Mutex::new(ChannelRunState::default());
 
         recover_slack_mappings(&client, &t2r, &r2t, &cstate)
@@ -2663,7 +2742,7 @@ mod tests {
                 .await
                 .get(&("C-REC".to_string(), "1700000000.000100".to_string())),
             Some(&newer_b),
-            "thread recovery must also prefer newer active run B"
+            "thread recovery must replace persisted newer finished run C with active run B"
         );
         server.abort();
     }
