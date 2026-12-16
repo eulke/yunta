@@ -207,6 +207,7 @@ impl FactoryWorkspaceView {
             let daemon_changed = this.last_daemon_id != daemon_id;
             if daemon_changed {
                 this.last_daemon_id = daemon_id;
+                this.disarm_destructive();
                 this.last_start_workflow.clear();
                 this.last_start_request.clear();
                 this.last_settings_yaml.clear();

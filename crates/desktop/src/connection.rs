@@ -1019,6 +1019,14 @@ struct WorktreeScanState {
     pending_rescan: bool,
 }
 
+struct SwitchGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn fetch_all_runs_pages(
     transport: &dyn DesktopTransport,
 ) -> Result<(Vec<RunView>, bool), ProtocolError> {
@@ -1040,7 +1048,11 @@ async fn fetch_all_runs_pages(
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
         all_runs.extend(page.items);
         match page.next_cursor {
-            Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
+            Some(next) if !next.is_empty() => {
+                if cursor.as_deref() == Some(next.as_str()) {
+                    // Repeated cursor means enumeration stopped prematurely; do not reconcile.
+                    return Ok((all_runs, false));
+                }
                 cursor = Some(next);
             }
             _ => return Ok((all_runs, true)),
@@ -1056,6 +1068,7 @@ pub struct DaemonConnection {
     runtime: tokio::runtime::Handle,
     store: Entity<DesktopStore>,
     epoch: Arc<AtomicU64>,
+    active_switches: Arc<std::sync::atomic::AtomicUsize>,
     refresh_seq: Arc<AtomicU64>,
     preflight_seq: Arc<AtomicU64>,
     migration_plan_seq: Arc<AtomicU64>,
@@ -1082,6 +1095,7 @@ impl DaemonConnection {
             runtime,
             store,
             epoch: Arc::new(AtomicU64::new(initial_gen)),
+            active_switches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refresh_seq: Arc::new(AtomicU64::new(0)),
             preflight_seq: Arc::new(AtomicU64::new(0)),
             migration_plan_seq: Arc::new(AtomicU64::new(0)),
@@ -1301,12 +1315,13 @@ impl DaemonConnection {
         preserved_notice: Option<StatusNotice>,
         cx: &mut Context<Self>,
     ) {
-        {
+        let base_mutation_seq = {
             let s = self.store.read(cx);
             if s.active_daemon.is_preview || s.active_daemon.is_unconfigured() {
                 return;
             }
-        }
+            s.run_mutation_seq
+        };
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -1527,7 +1542,8 @@ impl DaemonConnection {
                         }
                         s.apply_projects_list(projects);
                         apply_role_operational_state(s, role);
-                        let closed = s.apply_runs_snapshot_reconciling(runs, runs_exhaustive);
+                        let closed =
+                            s.apply_runs_snapshot_from(runs, runs_exhaustive, base_mutation_seq);
                         s.status_notice = handoff_notice
                             .filter(|(g, _)| *g == req_epoch)
                             .map(|(_, message)| StatusNotice {
@@ -1865,7 +1881,12 @@ impl DaemonConnection {
     /// per-session generation tracking and pending-rescan coalescing so live voice bursts never
     /// saturate the blocking pool and newer requests are never silently dropped.
     pub fn refresh_worktree_files(&self, cx: &mut Context<Self>) {
-        let (session_id, root) = {
+        let session_id = self.store.read(cx).active_session_id.clone();
+        self.refresh_worktree_files_for_session(session_id, cx);
+    }
+
+    fn refresh_worktree_files_for_session(&self, session_id: String, cx: &mut Context<Self>) {
+        let root = {
             let s = self.store.read(cx);
             if s.active_daemon.is_preview
                 || s.active_daemon.is_remote
@@ -1873,10 +1894,10 @@ impl DaemonConnection {
             {
                 return;
             }
-            let Some(root) = s.worktree_for_session(&s.active_session_id) else {
+            let Some(root) = s.worktree_for_session(&session_id) else {
                 return;
             };
-            (s.active_session_id.clone(), root)
+            root
         };
         let req_seq = match self.worktree_scans.lock() {
             Ok(mut scans) => {
@@ -1933,8 +1954,10 @@ impl DaemonConnection {
                 }
                 if should_rescan {
                     cx.update(|cx: &mut App| {
-                        // best-effort: coalesce queued worktree refresh after in-flight scan ends.
-                        let _ = entity.update(cx, |conn, cx| conn.refresh_worktree_files(cx));
+                        // best-effort: coalesce queued worktree refresh for the originating session.
+                        let _ = entity.update(cx, |conn, cx| {
+                            conn.refresh_worktree_files_for_session(sid_key, cx);
+                        });
                     });
                 }
             }
@@ -2109,6 +2132,18 @@ impl DaemonConnection {
     }
 
     fn reject_if_read_only(&self, action: &str, cx: &mut Context<Self>) -> bool {
+        if self.active_switches.load(Ordering::Acquire) > 0
+            || self.transport.current_generation() != self.epoch.load(Ordering::Acquire)
+        {
+            self.store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message: format!("Daemon switch in progress; retry `{action}` once connected."),
+                    is_error: true,
+                });
+                cx.notify();
+            });
+            return true;
+        }
         if self.store.read(cx).is_read_only() {
             self.store.update(cx, |s, cx| {
                 s.status_notice = Some(StatusNotice {
@@ -2364,6 +2399,7 @@ impl DaemonConnection {
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
+        let switches_ref = Arc::clone(&self.active_switches);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let expected_gen = transport.current_generation();
         let store = self.store.clone();
@@ -2371,7 +2407,8 @@ impl DaemonConnection {
             let epoch_check = Arc::clone(&epoch_ref);
             let res = runtime
                 .spawn(async move {
-                    if epoch_check.load(Ordering::Acquire) != req_epoch
+                    if switches_ref.load(Ordering::Acquire) > 0
+                        || epoch_check.load(Ordering::Acquire) != req_epoch
                         || transport.current_generation() != expected_gen
                     {
                         return Err(daemon_switched_err("before lifecycle action"));
@@ -2566,20 +2603,34 @@ impl DaemonConnection {
         draft_key: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.add_decision_note_with_raw_draft(params, draft_key, None, cx);
+    }
+
+    /// Attaches a note with the submitting composer's exact raw draft text so a split pane
+    /// submitting its own text can never discard a newer draft written in another pane.
+    pub fn add_decision_note_with_raw_draft(
+        &self,
+        params: DecisionNoteParams,
+        draft_key: Option<String>,
+        raw_draft: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.reject_if_read_only("decision.note", cx) {
             return;
         }
-        let submitted_raw_draft = draft_key
-            .as_ref()
-            .and_then(|key| {
-                self.store
-                    .read(cx)
-                    .sessions
-                    .get(params.run_id.as_str())
-                    .and_then(|se| se.note_drafts.get(key))
-                    .cloned()
-            })
-            .unwrap_or_else(|| params.text.clone());
+        let submitted_raw_draft = raw_draft.unwrap_or_else(|| {
+            draft_key
+                .as_ref()
+                .and_then(|key| {
+                    self.store
+                        .read(cx)
+                        .sessions
+                        .get(params.run_id.as_str())
+                        .and_then(|se| se.note_drafts.get(key))
+                        .cloned()
+                })
+                .unwrap_or_else(|| params.text.clone())
+        });
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 if let Some(dec) = s.loaded_decisions.get_mut(&params.decision_id) {
@@ -3664,6 +3715,8 @@ impl DaemonConnection {
             s.context_menu_run = None;
             cx.notify();
         });
+        self.active_switches.fetch_add(1, Ordering::AcqRel);
+        let switch_guard = SwitchGuard(Arc::clone(&self.active_switches));
         let transport = Arc::clone(&self.transport);
         let transport_check = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -3675,6 +3728,7 @@ impl DaemonConnection {
         let store = self.store.clone();
 
         cx.spawn(async move |entity, cx| {
+            let _guard = switch_guard;
             let res = runtime
                 .spawn(async move { transport.switch_target(&target_id).await })
                 .await;
@@ -3823,6 +3877,8 @@ impl DaemonConnection {
             s.context_menu_run = None;
             cx.notify();
         });
+        self.active_switches.fetch_add(1, Ordering::AcqRel);
+        let switch_guard = SwitchGuard(Arc::clone(&self.active_switches));
         let transport = Arc::clone(&self.transport);
         let transport_check = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -3834,6 +3890,7 @@ impl DaemonConnection {
         let store = self.store.clone();
 
         cx.spawn(async move |entity, cx| {
+            let _guard = switch_guard;
             let res = runtime
                 .spawn(async move { transport.register_and_switch_target(target).await })
                 .await;
@@ -3920,6 +3977,7 @@ impl DaemonConnection {
 
     /// Opens a local file with an explicit originating worktree preference for nested-repo
     /// disambiguation when launching a terminal editor from tear-off or review panes.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn open_local_file_in_worktree(
         &self,
         path: PathBuf,
@@ -3942,8 +4000,6 @@ impl DaemonConnection {
             #[cfg(unix)]
             Terminal(TerminalLaunchRequest, String),
         }
-        #[cfg(not(unix))]
-        let _ = preferred_worktree;
         #[cfg(unix)]
         let candidate_worktrees: Vec<PathBuf> = {
             let s = self.store.read(cx);

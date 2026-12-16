@@ -363,13 +363,16 @@ impl TextInput {
                 .and_then(|s| s.rfind('\n'))
                 .map_or(0, |idx| idx + 1);
             // If the selection ends right after a newline (for example selecting `"a\n"` in
-            // `"a\nb"`), exclude the unselected following line from block indentation.
-            let effective_end =
-                if sel.end > sel.start && self.text.as_bytes().get(sel.end - 1) == Some(&b'\n') {
-                    sel.end - 1
-                } else {
-                    sel.end
-                };
+            // `"a\nb"`), exclude the unselected following line from block indentation while
+            // keeping the trailing newline inside the restored selection so repeated `Tab`
+            // presses stay in multiline block-indent mode.
+            let excluded_trailing_newline =
+                sel.end > sel.start && self.text.as_bytes().get(sel.end - 1) == Some(&b'\n');
+            let effective_end = if excluded_trailing_newline {
+                sel.end - 1
+            } else {
+                sel.end
+            };
             let block_end = self
                 .text
                 .get(effective_end..)
@@ -399,7 +402,11 @@ impl TextInput {
                 self.text
                     .replace_range(block_start..block_end, &transformed);
                 self.anchor = block_start;
-                self.cursor = next_end;
+                self.cursor = if excluded_trailing_newline && next_end < self.text.len() {
+                    next_end + 1
+                } else {
+                    next_end
+                };
                 self.marked_range = None;
                 self.preferred_col = None;
                 cx.emit(TextInputEvent::Changed(self.text.clone()));

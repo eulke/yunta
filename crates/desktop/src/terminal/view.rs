@@ -249,6 +249,8 @@ impl TerminalPane {
         self.session_is_editor = false;
         self._pump_task = None;
         self.session = None;
+        // best-effort: restored shell may have exited while stashed.
+        let _ = saved_sess.resize(self.rows, self.cols);
         self.attach_spawn_result(saved_cwd, Ok(saved_sess), false, cx);
         true
     }

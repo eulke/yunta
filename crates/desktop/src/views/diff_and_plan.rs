@@ -353,7 +353,8 @@ impl PlanReviewView {
         if self.store.read(cx).is_read_only() {
             return;
         }
-        let text = self.note_composer_text.trim().to_string();
+        let raw_draft = self.note_composer_text.clone();
+        let text = raw_draft.trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -423,8 +424,9 @@ impl PlanReviewView {
         };
         let draft_key = self.current_passage_key();
         // Draft and inline composer stay intact until `decision.note` succeeds.
-        self.connection
-            .update(cx, |conn, cx| conn.add_decision_note(params, draft_key, cx));
+        self.connection.update(cx, |conn, cx| {
+            conn.add_decision_note_with_raw_draft(params, draft_key, Some(raw_draft), cx);
+        });
         cx.notify();
     }
 

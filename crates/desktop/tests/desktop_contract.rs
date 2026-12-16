@@ -6604,7 +6604,8 @@ fn gpui_text_input_undo_reset_multiline_nav_and_tab_hold(cx: &mut TestAppContext
         inp.handle_tab(true, cx);
         assert_eq!(inp.text(), "abcdef\nxy\n123456");
 
-        // Selecting `"a\n"` in `"a\nb"` must only indent `"a"`, not the unselected `"b"` line.
+        // Selecting `"a\n"` in `"a\nb"` must only indent `"a"`, not the unselected `"b"` line,
+        // and repeated Tab / Shift+Tab must keep indenting/outdenting without erasing text.
         inp.reset_text("a\nb".to_string(), cx);
         inp.move_up(false, cx);
         inp.move_line_start(false, cx);
@@ -6612,6 +6613,12 @@ fn gpui_text_input_undo_reset_multiline_nav_and_tab_hold(cx: &mut TestAppContext
         inp.move_right(true, false, cx);
         inp.handle_tab(false, cx);
         assert_eq!(inp.text(), "  a\nb");
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "    a\nb");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "  a\nb");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "a\nb");
     });
 }
 
@@ -6863,13 +6870,41 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         });
     assert_eq!(tab_line, Some(42));
 
-    // Non-exhaustive paginated snapshot preserves runs on unfetched pages.
+    // Non-exhaustive paginated snapshot preserves runs AND active session focus on unfetched pages.
+    store.switch_session(run_a.as_str());
     let mut r_b_updated = r_b.clone();
     r_b_updated.revision = 5;
     let _ = store.apply_runs_snapshot_reconciling(vec![r_b_updated.clone()], false);
     assert!(
         store.sessions.contains_key(run_a.as_str()),
         "incomplete paginated snapshot must preserve sessions on unfetched pages"
+    );
+    assert_eq!(
+        store.active_session_id,
+        run_a.as_str(),
+        "incomplete paginated snapshot must keep focus on an active run on an unfetched page"
+    );
+
+    // Late full refresh captured before a RunDeleted push must never resurrect the deleted run
+    // or regress a newer local revision.
+    let pre_delete_seq = store.run_mutation_seq;
+    let stale_run_a = make_test_run(run_a.clone(), RunStatus::Running, "ship");
+    let mut stale_run_b = r_b.clone();
+    stale_run_b.revision = 2;
+    let _ = store.apply_run_deleted(&run_a);
+    let _ = store.apply_runs_snapshot_from(vec![stale_run_a, stale_run_b], true, pre_delete_seq);
+    assert!(
+        !store.runs.iter().any(|r| r.id == run_a),
+        "late full refresh must never resurrect a run deleted after refresh began"
+    );
+    assert_eq!(
+        store
+            .runs
+            .iter()
+            .find(|r| r.id == run_b)
+            .map(|r| r.revision),
+        Some(5),
+        "late full refresh must never regress a newer local run revision"
     );
 
     // Exhaustive authoritative resync snapshot missing run_a cleans up its session and voice stream.
