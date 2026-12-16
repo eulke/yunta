@@ -39,7 +39,7 @@ pub fn project_run_view(
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
     let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
-    let mut tasks_map: BTreeMap<String, TaskView> = BTreeMap::new();
+    let mut tasks_map: BTreeMap<(Option<NodePath>, String), TaskView> = BTreeMap::new();
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
     let mut pr_view: Option<PullRequestView> = None;
@@ -62,7 +62,7 @@ pub fn project_run_view(
                 ..
             } => {
                 if let Some(id) = task {
-                    session_tasks.insert(session.clone(), id.to_string());
+                    session_tasks.insert(session.clone(), (node.parent(), id.to_string()));
                 }
                 sessions_map.insert(
                     session.clone(),
@@ -158,11 +158,16 @@ pub fn project_run_view(
                     f.settled = true;
                 }
             }
-            EventBody::TaskStarted { task, .. } => {
+            EventBody::TaskStarted { node, task, .. } => {
+                let scope = node.parent();
+                let display_id = match &scope {
+                    Some(cp) => format!("{}/{task}", cp.as_str()),
+                    None => task.to_string(),
+                };
                 tasks_map.insert(
-                    task.to_string(),
+                    (scope, task.to_string()),
                     TaskView {
-                        id: task.to_string(),
+                        id: display_id,
                         title: task.to_string(),
                         status: "running".to_string(),
                         commit: None,
@@ -171,15 +176,21 @@ pub fn project_run_view(
                 );
             }
             EventBody::TaskClosed {
+                node,
                 task,
                 passed,
                 commit,
                 ..
             } => {
+                let scope = node.parent();
+                let display_id = match &scope {
+                    Some(cp) => format!("{}/{task}", cp.as_str()),
+                    None => task.to_string(),
+                };
                 let entry = tasks_map
-                    .entry(task.to_string())
+                    .entry((scope, task.to_string()))
                     .or_insert_with(|| TaskView {
-                        id: task.to_string(),
+                        id: display_id,
                         title: task.to_string(),
                         status: "closed".to_string(),
                         commit: None,
@@ -288,11 +299,11 @@ pub fn project_run_view(
     for session in sessions_map.values_mut() {
         session.parked = state.parked_sessions.contains_key(&session.id);
     }
-    for task in tasks_map
-        .values_mut()
-        .filter(|task| task.status == "running")
+    for (task_key, task) in tasks_map
+        .iter_mut()
+        .filter(|(_, task)| task.status == "running")
     {
-        let linked = |s: &&SessionView| session_tasks.get(&s.id) == Some(&task.id);
+        let linked = |s: &&SessionView| session_tasks.get(&s.id) == Some(task_key);
         if sessions_map.values().filter(linked).any(|s| s.parked) {
             task.status = "waiting".into();
         } else if !state.open_decisions.is_empty()
@@ -453,7 +464,7 @@ pub fn project_decision_view<B: BlobStore>(
     let mut session_commits: BTreeMap<SessionId, String> = BTreeMap::new();
     let mut sessions_by_node_visit: BTreeMap<(NodePath, u32), (SessionId, String, String)> =
         BTreeMap::new();
-    let mut started_tasks: BTreeSet<TaskId> = BTreeSet::new();
+    let mut started_tasks_history: Vec<(u64, NodePath, TaskId)> = Vec::new();
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
@@ -580,8 +591,8 @@ pub fn project_decision_view<B: BlobStore>(
                     }
                 }
             }
-            EventBody::TaskStarted { task, .. } => {
-                started_tasks.insert(task.clone());
+            EventBody::TaskStarted { node, task, .. } => {
+                started_tasks_history.push((ev.seq.get(), node.clone(), task.clone()));
             }
             EventBody::FindingPosted {
                 id,
@@ -808,6 +819,25 @@ pub fn project_decision_view<B: BlobStore>(
             })
     });
 
+    let mut deliverers_by_digest: BTreeMap<Digest, DocumentDelivererView> = BTreeMap::new();
+    for (seq, doc_node, doc_visit, _doc_out, _doc_kind, digest, doc_session) in
+        &accepted_docs_history
+    {
+        if *seq > target_opened_seq {
+            continue;
+        }
+        let info = sessions_by_node_visit.get(&(doc_node.clone(), *doc_visit));
+        deliverers_by_digest
+            .entry(digest.clone())
+            .or_insert_with(|| DocumentDelivererView {
+                node: doc_node.clone(),
+                visit: *doc_visit,
+                session_id: doc_session.clone().or_else(|| info.map(|x| x.0.clone())),
+                runner: info.map(|x| x.1.clone()),
+                model: info.map(|x| x.2.clone()),
+            });
+    }
+
     for (seq, doc_node, doc_visit, doc_out, doc_kind, digest, doc_session) in &accepted_docs_history
     {
         if *seq < invocation_start_seq || *seq > target_opened_seq {
@@ -889,6 +919,26 @@ pub fn project_decision_view<B: BlobStore>(
         latest_spec_digest = explicit_spec_digest;
         spec_writer_node = explicit_spec_writer;
     }
+    // Keep deliverer attribution synchronized with the exact selected plan/spec digest.
+    if let Some(pd) = &latest_plan_digest {
+        if let Some(deliv) = deliverers_by_digest.get(pd) {
+            document_deliverers.insert("tasks".to_string(), deliv.clone());
+        }
+    }
+    if let Some(sd) = &latest_spec_digest {
+        if let Some(deliv) = deliverers_by_digest.get(sd) {
+            document_deliverers.insert("spec".to_string(), deliv.clone());
+        }
+    }
+    let started_tasks: BTreeSet<TaskId> = started_tasks_history
+        .into_iter()
+        .filter(|(seq, task_node, _)| {
+            *seq >= invocation_start_seq
+                && *seq <= target_opened_seq
+                && task_node.parent() == call_parent
+        })
+        .map(|(_, _, tid)| tid)
+        .collect();
 
     let plan: Option<TasksDocument> = latest_plan_digest.as_ref().and_then(|d| {
         blobs

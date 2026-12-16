@@ -401,11 +401,11 @@ pub fn check_workflow(
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
-        check_known_names(id, node, &workflow, config, ctx, &mut diags);
+        check_known_names(id, node, &workflow, &checked_stub, config, ctx, &mut diags);
         check_gate_rules(id, node, &workflow, &checked_stub, ctx, &mut diags);
         check_failure_routed(id, node, &workflow, &mut diags);
     }
-    check_workflow_outputs(&workflow, &type_env, ctx, &mut diags);
+    check_workflow_outputs(&workflow, &checked_stub, &type_env, &mut diags);
 
     // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
     let structural_stub = CheckedWorkflow {
@@ -518,8 +518,8 @@ pub fn check_workflow(
 
 fn check_workflow_outputs(
     workflow: &Workflow,
+    checked: &CheckedWorkflow,
     type_env: &WorkflowTypeEnv<'_>,
-    ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     for (out_name, (span, target_ref)) in &workflow.outputs {
@@ -545,9 +545,7 @@ fn check_workflow_outputs(
                         .ok()
                         .zip(OutputName::parse(out_s).ok())
                         .is_some_and(|(nid, on)| {
-                            workflow.nodes.get(&nid).is_some_and(|n| {
-                                resolve_node_outputs(n, &ctx.called_workflows).contains_key(&on)
-                            })
+                            checked.declared_outputs_for(&nid).contains_key(&on)
                         })
                 });
                 if !valid {
@@ -737,6 +735,26 @@ pub fn resolve_node_outputs(
     let mut visited = BTreeSet::new();
     let empty_by_path = BTreeMap::new();
     resolve_node_outputs_for_path(node, None, called_workflows, &empty_by_path, &mut visited)
+}
+
+/// Resolves declared outputs of `node` using per-call-path rehydrated workflows in `ctx`
+/// (falling back to name-keyed `ctx.called_workflows`), guarding against static cycles.
+pub fn resolve_node_outputs_in_context(
+    node: &Node,
+    call_path: Option<&NodePath>,
+    ctx: &CheckContext,
+) -> IndexMap<OutputName, OutputType> {
+    let mut visited: BTreeSet<String> = ctx.call_stack.iter().cloned().collect();
+    if let Some(cur) = &ctx.current_workflow {
+        visited.insert(cur.clone());
+    }
+    resolve_node_outputs_for_path(
+        node,
+        call_path,
+        &ctx.called_workflows,
+        &ctx.called_workflows_by_path,
+        &mut visited,
+    )
 }
 
 fn resolve_node_outputs_for_path(
@@ -1185,6 +1203,7 @@ fn check_known_names(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
+    checked: &CheckedWorkflow,
     config: &Config,
     ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
@@ -1553,11 +1572,8 @@ fn check_known_names(
                         output,
                         ..
                     } => {
-                        let valid = workflow.nodes.get(snode).and_then(|n| {
-                            resolve_node_outputs(n, &ctx.called_workflows)
-                                .get(output)
-                                .copied()
-                        }) == Some(OutputType::Document(DocumentKind::Spec));
+                        let valid = checked.declared_outputs_for(snode).get(output).copied()
+                            == Some(OutputType::Document(DocumentKind::Spec));
                         if !valid {
                             diags.push(CheckDiagnostic {
                                 rule: CheckRule::ReadsResolve,
@@ -1618,11 +1634,8 @@ fn check_known_names(
                         output,
                         ..
                     }) => {
-                        let valid = workflow.nodes.get(&pnode).and_then(|n| {
-                            resolve_node_outputs(n, &ctx.called_workflows)
-                                .get(&output)
-                                .copied()
-                        }) == Some(OutputType::Document(DocumentKind::Tasks));
+                        let valid = checked.declared_outputs_for(&pnode).get(&output).copied()
+                            == Some(OutputType::Document(DocumentKind::Tasks));
                         if !valid {
                             diags.push(CheckDiagnostic {
                                 rule: CheckRule::ReadsResolve,
@@ -1890,7 +1903,7 @@ fn check_gate_rules(
     node: &Node,
     workflow: &Workflow,
     checked: &CheckedWorkflow,
-    ctx: &CheckContext,
+    _ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let NodeKind::Gate(g) = &node.kind else {
@@ -1955,8 +1968,9 @@ fn check_gate_rules(
 
     // `recommender-matches`
     if let Some((span, rec_id)) = &g.recommended_by {
-        if let Some(rec_node) = workflow.nodes.get(rec_id) {
-            let has_rec_output = resolve_node_outputs(rec_node, &ctx.called_workflows)
+        if workflow.nodes.contains_key(rec_id) {
+            let has_rec_output = checked
+                .declared_outputs_for(rec_id)
                 .values()
                 .any(|ty| *ty == OutputType::Document(DocumentKind::Recommendation));
             let is_earlier = checked.ancestors(id).contains(rec_id);

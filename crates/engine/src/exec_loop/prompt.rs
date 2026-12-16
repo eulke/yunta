@@ -1015,9 +1015,7 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     let explicit_spec = spec_ref.is_some();
 
     let mut matched_plan: Option<(yunta_domain::id::Digest, TasksDocument)> = None;
-    let mut fallback_plan: Option<(yunta_domain::id::Digest, TasksDocument)> = None;
     let mut matched_spec: Option<(yunta_domain::id::Digest, SpecDocument)> = None;
-    let mut fallback_spec: Option<(yunta_domain::id::Digest, SpecDocument)> = None;
 
     // Only previously accepted documents (`CallEntered.input_documents`) can satisfy
     // `inputs.*` plan/spec references; raw unaccepted run inputs never bypass document acceptance.
@@ -1047,49 +1045,81 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         }
     }
 
+    // Track accepted plans/specs per producer `(node, output)` and evict any bindings on
+    // `CallEntered` so a re-entered call that omits an optional export cannot return visit 1's plan/spec.
+    let mut plans_by_producer: Vec<(
+        (NodePath, yunta_domain::id::OutputName),
+        (yunta_domain::id::Digest, TasksDocument),
+    )> = Vec::new();
+    let mut specs_by_producer: Vec<(
+        (NodePath, yunta_domain::id::OutputName),
+        (yunta_domain::id::Digest, SpecDocument),
+    )> = Vec::new();
     for ev in scoped_events {
-        if let EventBody::DocumentAccepted {
-            node,
-            output,
-            doc_kind,
-            digest,
-            ..
-        } = &ev.body
-        {
-            // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
-            // so private unexported child documents never leak into root lookups.
-            if node.parent().as_ref() != call_prefix {
-                continue;
+        match &ev.body {
+            EventBody::CallEntered {
+                node: call_node, ..
+            } => {
+                plans_by_producer
+                    .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
+                specs_by_producer
+                    .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
             }
-            match doc_kind {
-                DocumentKind::Tasks => {
-                    if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                            if let Some((ref ref_node, ref ref_out)) = target_node_out {
-                                if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_plan = Some((digest.clone(), p.clone()));
-                                }
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind,
+                digest,
+                ..
+            } => {
+                // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
+                // so private unexported child documents never leak into root lookups.
+                if node.parent().as_ref() != call_prefix {
+                    continue;
+                }
+                match doc_kind {
+                    DocumentKind::Tasks => {
+                        if let Ok(bytes) = engine.blobs().get(digest) {
+                            if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                                let key = (node.clone(), output.clone());
+                                plans_by_producer.retain(|(k, _)| k != &key);
+                                plans_by_producer.push((key, (digest.clone(), p)));
                             }
-                            fallback_plan = Some((digest.clone(), p));
                         }
                     }
-                }
-                DocumentKind::Spec => {
-                    if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                            if let Some((ref ref_node, ref ref_out)) = target_spec_out {
-                                if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_spec = Some((digest.clone(), s.clone()));
-                                }
+                    DocumentKind::Spec => {
+                        if let Ok(bytes) = engine.blobs().get(digest) {
+                            if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                                let key = (node.clone(), output.clone());
+                                specs_by_producer.retain(|(k, _)| k != &key);
+                                specs_by_producer.push((key, (digest.clone(), s)));
                             }
-                            fallback_spec = Some((digest.clone(), s));
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
+
+    if let Some((ref ref_node, ref ref_out)) = target_node_out {
+        matched_plan = plans_by_producer
+            .iter()
+            .rev()
+            .find(|((n, o), _)| n.as_str() == ref_node && o.as_str() == ref_out)
+            .map(|(_, v)| v.clone());
+    }
+    let mut fallback_plan = plans_by_producer.last().map(|(_, v)| v.clone());
+
+    if let Some((ref ref_node, ref ref_out)) = target_spec_out {
+        matched_spec = specs_by_producer
+            .iter()
+            .rev()
+            .find(|((n, o), _)| n.as_str() == ref_node && o.as_str() == ref_out)
+            .map(|(_, v)| v.clone());
+    }
+    let mut fallback_spec = specs_by_producer.last().map(|(_, v)| v.clone());
 
     // For implicit lookups inside a sub-workflow (e.g., spec-writer validation), fall back to
     // a verified document input passed into this call frame if no local document was produced.
@@ -1980,11 +2010,18 @@ pub(crate) fn collect_carried_notes(
         yunta_domain::id::DecisionId,
         Vec<yunta_domain::event::DecisionOption>,
     > = BTreeMap::new();
+    let mut dec_nodes: BTreeMap<yunta_domain::id::DecisionId, NodePath> = BTreeMap::new();
 
     for ev in events {
         match &ev.body {
-            EventBody::DecisionOpened { decision, menu, .. } => {
+            EventBody::DecisionOpened {
+                decision,
+                node: dec_node,
+                menu,
+                ..
+            } => {
                 dec_menus.insert(decision.clone(), menu.clone());
+                dec_nodes.insert(decision.clone(), dec_node.clone());
             }
             EventBody::DecisionNoted {
                 decision,
@@ -2012,7 +2049,11 @@ pub(crate) fn collect_carried_notes(
                     .get(decision)
                     .and_then(|m| m.iter().find(|o| &o.id == option))
                     .and_then(|o| o.to.as_ref());
-                if to_node == Some(node) || (to_node.is_none() && task_id.is_some()) {
+                let same_frame = dec_nodes
+                    .get(decision)
+                    .is_some_and(|dn| dn.parent() == node.parent());
+                if same_frame && (to_node == Some(node) || (to_node.is_none() && task_id.is_some()))
+                {
                     routed_decisions.push(decision.clone());
                 }
             }

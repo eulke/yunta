@@ -4343,7 +4343,7 @@ impl Engine {
                 &mut no_gates,
                 &cfg,
                 adoption.effective_level,
-                &adoption_ctx.called_workflows,
+                &adoption_ctx,
             )?;
         }
         let mut gated_untrusted = false;
@@ -5905,7 +5905,7 @@ impl Engine {
                 &mut effective_gates,
                 &cfg,
                 st.effective_level,
-                &check_ctx.called_workflows,
+                &check_ctx,
             )?;
             Some(st.effective_level.as_u8())
         } else {
@@ -8002,24 +8002,49 @@ impl Engine {
                 .join(crate::exec_loop::short_run_id(run_id)),
         );
         raw_paths.insert(wt_root.join(format!("run-{run_id}")));
-        // Include suspended tasks from every plan, even after routing back to planning.
-        // Derive exact paths from the log instead of sweeping directories by prefix.
+        // Include suspended tasks from every plan (both document-bound and input-bound child calls),
+        // even after routing back to planning. Derive exact paths from the log instead of sweeping.
         if let Ok(events) = self.events_for_run(run_id) {
-            let mut plan = 0;
+            let mut global_plan_seq = 0u64;
+            let mut doc_plan_seq_by_scope: BTreeMap<Option<NodePath>, u64> = BTreeMap::new();
+            let mut call_seq_by_scope: BTreeMap<NodePath, u64> = BTreeMap::new();
             for event in events {
+                let seq = event.seq.get();
                 match event.body {
+                    EventBody::CallEntered { node, .. } => {
+                        call_seq_by_scope.insert(node, seq);
+                    }
                     EventBody::DocumentAccepted {
+                        node,
                         doc_kind: yunta_domain::document::DocumentKind::Tasks,
                         ..
-                    } => plan = event.seq.get(),
+                    } => {
+                        global_plan_seq = seq;
+                        doc_plan_seq_by_scope.insert(node.parent(), seq);
+                    }
                     EventBody::TaskStarted {
                         node,
                         task,
                         isolated: true,
                         ..
                     } => {
-                        let label = crate::exec_loop::tasks::task_tree_label(plan, &node, &task);
-                        raw_paths.insert(self.workspace.task_tree_path(run_id.as_str(), &label));
+                        let scope = node.parent();
+                        let mut plan_seqs = BTreeSet::new();
+                        plan_seqs.insert(global_plan_seq);
+                        if let Some(&s) = doc_plan_seq_by_scope.get(&scope) {
+                            plan_seqs.insert(s);
+                        }
+                        if let Some(cp) = &scope {
+                            if let Some(&s) = call_seq_by_scope.get(cp) {
+                                plan_seqs.insert(s);
+                            }
+                        }
+                        for pseq in plan_seqs {
+                            let label =
+                                crate::exec_loop::tasks::task_tree_label(pseq, &node, &task);
+                            raw_paths
+                                .insert(self.workspace.task_tree_path(run_id.as_str(), &label));
+                        }
                     }
                     _ => {}
                 }
@@ -11461,7 +11486,7 @@ impl Engine {
                         &mut dummy_gates,
                         config,
                         AdoptionLevel::from_u8(lvl),
-                        &ctx.called_workflows,
+                        &ctx,
                     )
                     .map_err(|e| format!("parent workflow adoption level invalid: {}", e.fix))?;
                 }
@@ -11680,6 +11705,9 @@ impl Engine {
                                 ..
                             } = &ev.body
                             {
+                                // Evict obsolete descendant call paths when an ancestor call re-enters.
+                                latest_call_blobs
+                                    .retain(|p, _| p.strip_prefix(call_path).is_none());
                                 latest_call_blobs.insert(
                                     call_path.clone(),
                                     (sub_name.clone(), sub_digest.clone()),
@@ -11794,18 +11822,22 @@ impl Engine {
                             crate::exec_loop::collect_accepted_contested_criteria(&events);
                         let multi_plan = active_plans.plans.len() > 1;
                         for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
+                            let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
                             for task in &entry.plan.tasks {
                                 // Enforce criteria for every closed task (or all tasks if a
                                 // synthetic historical parent event log had no `TaskClosed`).
-                                if !entry.closed_task_ids.is_empty()
-                                    && !entry.closed_task_ids.contains(task.id.as_str())
-                                {
-                                    continue;
-                                }
-                                let spec = entry
-                                    .task_specs
-                                    .get(task.id.as_str())
-                                    .or(entry.default_spec.as_ref());
+                                let bindings: Vec<crate::exec_loop::judge::ClosedTaskSpecBinding> =
+                                    if entry.closed_task_bindings.is_empty() {
+                                        vec![
+                                            crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback,
+                                        ]
+                                    } else if let Some(b) =
+                                        entry.closed_task_bindings.get(task.id.as_str())
+                                    {
+                                        b.iter().cloned().collect()
+                                    } else {
+                                        continue;
+                                    };
                                 for (idx, crit) in task.criteria.iter().enumerate() {
                                     if let yunta_domain::document::TaskCriterion::Run {
                                         run,
@@ -11817,7 +11849,11 @@ impl Engine {
                                         let contested_ok =
                                             !crate::exec_loop::is_non_contestable_criterion(
                                                 &crit_id, *guard,
-                                            ) && accepted_contested.contains(&crit_id);
+                                            ) && accepted_contested.is_accepted_for_plan(
+                                                Some(&entry.plan_digest),
+                                                entry.scope.as_ref(),
+                                                &crit_id,
+                                            );
                                         if !contested_ok && !cfg.commands.contains_key(run) {
                                             evidence_errors.push(format!(
                                                 "task criterion `{crit_id}` references missing command `{run}`"
@@ -11825,29 +11861,60 @@ impl Engine {
                                         }
                                     }
                                 }
-                                for mut spec_item in
-                                    crate::exec_loop::closing::task_check_specs(task, &cfg, spec)
-                                {
-                                    if !crate::exec_loop::is_non_contestable_criterion(
-                                        &spec_item.id,
-                                        spec_item.is_guard,
-                                    ) && accepted_contested.contains(&spec_item.id)
-                                    {
-                                        continue;
+                                let multi_binding = bindings.len() > 1;
+                                for (bind_idx, binding) in bindings.iter().enumerate() {
+                                    let spec = match binding {
+                                        crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(
+                                            sd,
+                                        ) => sd.as_ref().and_then(|d| active_plans.spec_docs.get(d)),
+                                        crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => {
+                                            entry.default_spec.as_ref()
+                                        }
+                                    };
+                                    for mut spec_item in crate::exec_loop::closing::task_check_specs(
+                                        task, &cfg, spec,
+                                    ) {
+                                        let raw_id = spec_item.id.clone();
+                                        if !crate::exec_loop::is_non_contestable_criterion(
+                                            &raw_id,
+                                            spec_item.is_guard,
+                                        ) && accepted_contested.is_accepted_for_plan(
+                                            Some(&entry.plan_digest),
+                                            entry.scope.as_ref(),
+                                            &raw_id,
+                                        ) {
+                                            continue;
+                                        }
+                                        let scoped_id = if multi_plan {
+                                            let prefix = entry.scope.as_ref().map_or_else(
+                                                || format!("plan-{}", plan_idx + 1),
+                                                |s| s.as_str().to_string(),
+                                            );
+                                            if multi_binding && raw_id.starts_with("spec:") {
+                                                format!("{prefix}/spec-{}/{}", bind_idx + 1, raw_id)
+                                            } else {
+                                                format!("{prefix}/{raw_id}")
+                                            }
+                                        } else if multi_binding && raw_id.starts_with("spec:") {
+                                            format!("spec-{}/{}", bind_idx + 1, raw_id)
+                                        } else {
+                                            raw_id
+                                        };
+                                        if !seen_spec_check_ids.insert(scoped_id.clone()) {
+                                            continue;
+                                        }
+                                        spec_item.id = scoped_id;
+                                        specs.push(spec_item);
                                     }
-                                    if multi_plan {
-                                        let prefix = entry.scope.as_ref().map_or_else(
-                                            || format!("plan-{}", plan_idx + 1),
-                                            |s| s.as_str().to_string(),
-                                        );
-                                        spec_item.id = format!("{prefix}/{}", spec_item.id);
-                                    }
-                                    specs.push(spec_item);
                                 }
                                 for (id, needle, in_glob, _) in
                                     crate::exec_loop::closing::task_gone_specs(task)
                                 {
-                                    if accepted_contested.contains(&id) {
+                                    if accepted_contested.is_accepted_for_plan(
+                                        Some(&entry.plan_digest),
+                                        entry.scope.as_ref(),
+                                        &id,
+                                    ) {
                                         continue;
                                     }
                                     let gone_id = if multi_plan {
@@ -14694,7 +14761,7 @@ impl Engine {
                         &mut dummy_gates,
                         config,
                         AdoptionLevel::from_u8(lvl),
-                        &ctx.called_workflows,
+                        &ctx,
                     )
                     .ok()?;
                 }
@@ -14770,8 +14837,8 @@ impl Engine {
         self.workflow_for_run(run_id)
     }
 
-    /// Loads an immutable `prompt_file` template recorded in `CallEntered.prompt_files` for
-    /// `call_path` so resumed sub-workflow sessions never read mutated or deleted disk files.
+    /// Loads an immutable `prompt_file` template recorded in the latest `CallEntered.prompt_files`
+    /// for `call_path` so resumed sub-workflow sessions never read mutated, deleted, or prior-visit files.
     pub(crate) fn call_prompt_file_blob(
         &self,
         run_id: &RunId,
@@ -14779,13 +14846,17 @@ impl Engine {
         rel: &str,
     ) -> Option<String> {
         let events = self.events_for_run(run_id).ok()?;
-        let digest = events.iter().rev().find_map(|ev| match &ev.body {
-            EventBody::CallEntered {
-                node, prompt_files, ..
-            } if node == call_path => prompt_files.get(rel).cloned(),
-            _ => None,
+        let latest = events.iter().rev().find(|ev| {
+            matches!(
+                &ev.body,
+                EventBody::CallEntered { node, .. } if node == call_path
+            )
         })?;
-        let bytes = self.blobs.get(&digest).ok()?;
+        let EventBody::CallEntered { prompt_files, .. } = &latest.body else {
+            return None;
+        };
+        let digest = prompt_files.get(rel)?;
+        let bytes = self.blobs.get(digest).ok()?;
         String::from_utf8(bytes).ok()
     }
 
@@ -14828,6 +14899,11 @@ impl Engine {
                             } else {
                                 (Some(known_prompts), prompt_contents)
                             };
+                            // Evict obsolete descendant call paths when an ancestor call re-enters.
+                            ctx.called_workflows_by_path
+                                .retain(|p, _| p.strip_prefix(call_node).is_none());
+                            ctx.called_workflow_prompts_by_path
+                                .retain(|p, _| p.strip_prefix(call_node).is_none());
                             ctx.called_workflow_prompts_by_path
                                 .insert(call_node.clone(), prompt_meta.clone());
                             ctx.called_workflows_by_path
@@ -14879,13 +14955,16 @@ impl Engine {
         if let Ok(events) = self.events_for_run(run_id) {
             self.rehydrate_entered_calls(&events, &mut ctx);
         }
+        ctx.call_depth = frame.call_depth;
+        ctx.call_path_prefix = Some(call_path.clone());
+        ctx.runner_overrides = root_state.runner_overrides.clone();
         if let Some(lvl) = root_state.effective_level {
             enforce_adoption_level_on_workflow(
                 &mut wf,
                 &mut dummy_gates,
                 &root_state.config,
                 AdoptionLevel::from_u8(lvl),
-                &ctx.called_workflows,
+                &ctx,
             )
             .ok()?;
         }
@@ -14912,9 +14991,6 @@ impl Engine {
             ctx.known_prompt_files = None;
             ctx.prompt_file_contents.clear();
         }
-        ctx.call_depth = frame.call_depth;
-        ctx.call_path_prefix = Some(call_path.clone());
-        ctx.runner_overrides = root_state.runner_overrides.clone();
         if let Some(root_wf) = &root_state.workflow {
             ctx.call_stack.push(root_wf.as_str().to_string());
         }
@@ -15187,19 +15263,45 @@ impl Engine {
             CheckProfile::Standard,
             allow_person,
         );
+        callee_ctx.call_depth = next_depth;
+        callee_ctx.call_stack = active_stack;
+        callee_ctx.call_path_prefix = Some(full_call_path.clone());
+        callee_ctx.runner_overrides = root_state.runner_overrides.clone();
         if let Some(lvl) = root_state.effective_level {
             enforce_adoption_level_on_workflow(
                 &mut callee_wf,
                 &mut callee_given_gates,
                 &root_state.config,
                 AdoptionLevel::from_u8(lvl),
-                &callee_ctx.called_workflows,
+                &callee_ctx,
             )?;
         }
-        callee_ctx.call_depth = next_depth;
-        callee_ctx.call_stack = active_stack;
-        callee_ctx.call_path_prefix = Some(full_call_path.clone());
-        callee_ctx.runner_overrides = root_state.runner_overrides.clone();
+        // Require every referenced `prompt_file` in the called workflow to have been captured
+        // into immutable blobs (never silently dropping oversized templates above the check cap).
+        for (nid, node) in &callee_wf.nodes {
+            let pf = match &node.kind {
+                NodeKind::Agent(a) => match &a.prompt {
+                    Some((_, yunta_domain::workflow::PromptSource::File(rel))) => Some(rel),
+                    _ => None,
+                },
+                NodeKind::Tasks(t) => match &t.prompt {
+                    Some((_, yunta_domain::workflow::PromptSource::File(rel))) => Some(rel),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(rel) = pf {
+                if !callee_ctx.prompt_file_contents.contains_key(rel) {
+                    return Err(ProtocolError::refused(
+                        "prompt_file_uncapturable",
+                        format!(
+                            "called workflow `{}` node `{nid}` references prompt file `{rel}` that could not be captured into immutable replay storage (missing, unreadable, or exceeds size limit)",
+                            call_node.workflow
+                        ),
+                    ));
+                }
+            }
+        }
         check_workflow(callee_wf, &root_state.config, &callee_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
@@ -16060,7 +16162,7 @@ fn enforce_adoption_level_on_workflow(
     given_gates: &mut BTreeMap<yunta_domain::id::GateId, OptionId>,
     cfg: &Config,
     level: AdoptionLevel,
-    called_workflows: &BTreeMap<String, Workflow>,
+    ctx: &yunta_domain::check::CheckContext,
 ) -> Result<(), ProtocolError> {
     use yunta_domain::config::AskPolicy;
     use yunta_domain::workflow::{PermissionsMode, ReadKind, ScopeSpec};
@@ -16122,7 +16224,11 @@ fn enforce_adoption_level_on_workflow(
             .nodes
             .iter()
             .flat_map(|(nid, node)| {
-                yunta_domain::check::resolve_node_outputs(node, called_workflows)
+                let child_path = match &ctx.call_path_prefix {
+                    Some(prefix) => prefix.join(nid),
+                    None => NodePath::from_node(nid),
+                };
+                yunta_domain::check::resolve_node_outputs_in_context(node, Some(&child_path), ctx)
                     .into_iter()
                     .filter(|(_, ty)| {
                         *ty == yunta_domain::workflow::OutputType::Document(

@@ -740,6 +740,8 @@ pub async fn execute_run_tasks(
                                                 &tasks_to_verify,
                                                 accepted_spec.as_ref(),
                                                 &accepted_contested,
+                                                Some(&plan_digest),
+                                                node.parent().as_ref(),
                                             )
                                             .await
                                             {
@@ -1326,7 +1328,11 @@ async fn run_single_plan_task(
         let rt = engine.runtime_handle();
         for (idx, crit) in task.criteria.iter().enumerate() {
             let crit_id = format!("task:{}:c{}", task.id, idx + 1);
-            if accepted_contested.contains(&crit_id) {
+            if accepted_contested.is_accepted_for_plan(
+                Some(plan_digest),
+                node.parent().as_ref(),
+                &crit_id,
+            ) {
                 continue;
             }
             let cmd = match crit {
@@ -1568,20 +1574,22 @@ async fn verify_integrated_tasks_hold(
     run_tree: &Path,
     tasks_to_verify: &[TaskItem],
     accepted_spec: Option<&SpecDocument>,
-    accepted_contested: &BTreeSet<String>,
+    accepted_contested: &crate::exec_loop::AcceptedContests,
+    plan_digest: Option<&yunta_domain::id::Digest>,
+    scope: Option<&NodePath>,
 ) -> Result<IntegrationJudgment, ProtocolError> {
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
     for task in tasks_to_verify {
         for spec in task_check_specs(task, &state.config, accepted_spec) {
             if is_non_contestable_criterion(&spec.id, spec.is_guard)
-                || !accepted_contested.contains(&spec.id)
+                || !accepted_contested.is_accepted_for_plan(plan_digest, scope, &spec.id)
             {
                 specs.push(spec);
             }
         }
         for g in task_gone_specs(task) {
-            if !accepted_contested.contains(&g.0) {
+            if !accepted_contested.is_accepted_for_plan(plan_digest, scope, &g.0) {
                 gone_checks.push(g);
             }
         }
