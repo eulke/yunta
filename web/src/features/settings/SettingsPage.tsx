@@ -1261,7 +1261,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
   useProjectSwitchGuard(
     hasUnsavedDraft && scope === "project",
-    "You have unsaved project configuration edits that will be discarded if you switch projects.",
+    "Switching projects discards your unsaved project configuration edits.",
   );
   const [pendingScopeSwitch, setPendingScopeSwitch] = useState<SettingsScope | null>(null);
   const [promoteConfirm, setPromoteConfirm] = useState<{

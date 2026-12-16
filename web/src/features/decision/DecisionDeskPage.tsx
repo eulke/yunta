@@ -186,7 +186,9 @@ export function DecisionDeskPage({
   const visitedReviewableRef = useRef<Set<string>>(new Set());
   const syncedPlacesRef = useRef<Set<string>>(new Set());
   const terminalFailedPlacesRef = useRef<Set<string>>(new Set());
-  const placeRetriesRef = useRef<Map<string, { attempts: number; nextRetryAt: number }>>(new Map());
+  const placeRetriesRef = useRef<
+    Map<string, { retriesFailed: number; nextRetryAt: number | null }>
+  >(new Map());
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
   const prevConnRef = useRef(connectionState);
@@ -244,13 +246,21 @@ export function DecisionDeskPage({
       }, delayMs);
     };
     const scheduleTransientRetry = (syncKey: string) => {
-      const prior = placeRetriesRef.current.get(syncKey)?.attempts ?? 0;
-      const nextAttempts = prior + 1;
-      const nextRetryAt = Date.now() + OPENED_PLACE_RETRY_BASE_MS * 2 ** prior;
-      placeRetriesRef.current.set(syncKey, { attempts: nextAttempts, nextRetryAt });
-      if (nextAttempts < MAX_OPENED_PLACE_RETRIES) {
-        scheduleTimerAt(nextRetryAt);
+      const priorFailures = placeRetriesRef.current.get(syncKey)?.retriesFailed ?? 0;
+      if (priorFailures >= MAX_OPENED_PLACE_RETRIES) {
+        // Exhausted all 3 retries (2s, 4s, 8s); wait for WebSocket reconnect to reset backoff.
+        placeRetriesRef.current.set(syncKey, {
+          retriesFailed: priorFailures + 1,
+          nextRetryAt: null,
+        });
+        return;
       }
+      const nextRetryAt = Date.now() + OPENED_PLACE_RETRY_BASE_MS * 2 ** priorFailures;
+      placeRetriesRef.current.set(syncKey, {
+        retriesFailed: priorFailures + 1,
+        nextRetryAt,
+      });
+      scheduleTimerAt(nextRetryAt);
     };
     let earliestPendingRetryAt: number | null = null;
     const now = Date.now();
@@ -266,7 +276,7 @@ export function DecisionDeskPage({
       }
       const retryState = placeRetriesRef.current.get(syncKey);
       if (retryState) {
-        if (retryState.attempts >= MAX_OPENED_PLACE_RETRIES) {
+        if (retryState.nextRetryAt === null) {
           continue;
         }
         if (now < retryState.nextRetryAt) {

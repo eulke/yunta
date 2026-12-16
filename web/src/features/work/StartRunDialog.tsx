@@ -99,22 +99,28 @@ export function StartRunDialog({
     }
   }, [open, resetStartRun, resetInitProject]);
 
+  const mutationBusy = startRun.isPending || initProjectMutation.isPending;
+
   const closeAndOpenSettings = (scope: "project" | "person") => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/settings/$scope", params: { scope } });
   };
 
   const closeAndOpenDaemon = () => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/daemon" });
   };
 
   const closeAndOpenProviders = () => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/providers" });
   };
 
   const closeAndOpenWorkflow = (workflowName: string, exists: boolean) => {
+    if (mutationBusy) return;
     onOpenChange(false);
     if (exists) {
       if (workflowName.includes("/")) {
@@ -151,6 +157,7 @@ export function StartRunDialog({
   };
 
   const closeAndOpenPacks = () => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/packs" });
   };
@@ -240,8 +247,6 @@ export function StartRunDialog({
         return null;
     }
   };
-
-  const mutationBusy = startRun.isPending || initProjectMutation.isPending;
 
   return (
     <ModalDialog
@@ -673,7 +678,12 @@ function ProjectSetupCard({
             <Button variant="primary" size="sm" disabled={initPending} onClick={onInitProject}>
               {initPending ? "Initializing…" : "Initialize project config"}
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={initPending}
+              onClick={() => onOpenSettings("project")}
+            >
               Open Project Settings
             </Button>
           </div>

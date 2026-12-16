@@ -264,7 +264,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
 
   const qualityOption = useMemo<EChartsOption>(() => {
     const items: Array<{ label: string; value: number; color: string }> = [];
-    if (hasFinishedRuns && cleanPctVal !== null) {
+    if (cleanPctVal !== null) {
       items.push({
         label: "Clean delivery %",
         value: cleanPctVal,
@@ -332,7 +332,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
         },
       ],
     };
-  }, [data, tokens, hasFinishedRuns, cleanPctVal]);
+  }, [data, tokens, cleanPctVal]);
 
   const harnessOption = useMemo<EChartsOption>(() => {
     const categories = ["Confined runs", "Untrusted gated", "Policy refusals", "Engine faults"];
@@ -453,6 +453,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
 
   const hasRecordedQuality =
     hasFinishedRuns ||
+    cleanPct !== null ||
     (data.quality?.total_reroutes ?? 0) > 0 ||
     (data.quality?.open_findings ?? 0) > 0 ||
     (data.quality?.quarantined_flaky_tests ?? 0) > 0 ||
@@ -617,56 +618,67 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
           ) : null}
           {/* Clickable Outcome SummaryStrip with explicit denominator */}
-          <section aria-label="Outcome summary" className="space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <p className="text-title3 text-ink-primary">
-                <span className="tabular-nums">{data.outcomes.total}</span>{" "}
-                {data.outcomes.total === 1 ? "run" : "runs"} in the last {data.days} days.{" "}
-                <span className="tabular-nums">{data.outcomes.delivered}</span> delivered.
+          {data.outcomesAvailable ? (
+            <section aria-label="Outcome summary" className="space-y-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <p className="text-title3 text-ink-primary">
+                  <span className="tabular-nums">{data.outcomes.total}</span>{" "}
+                  {data.outcomes.total === 1 ? "run" : "runs"} in the last {data.days} days.{" "}
+                  <span className="tabular-nums">{data.outcomes.delivered}</span> delivered.
+                </p>
+                <span className="font-mono text-caption text-ink-muted tabular-nums">
+                  n = {data.outcomes.total} {data.outcomes.total === 1 ? "run" : "runs"}
+                  {selectedProject ? ` · ${selectedProject}` : ""}
+                </span>
+              </div>
+
+              <div
+                className="flex h-2.5 w-full overflow-hidden rounded-full bg-surface-subtle"
+                role="presentation"
+              >
+                {data.outcomes.total > 0
+                  ? outcomeSegments.map((seg) =>
+                      seg.count > 0 ? (
+                        <button
+                          key={seg.key}
+                          type="button"
+                          aria-label={`${seg.count} ${seg.label} runs`}
+                          style={{ width: `${(seg.count / data.outcomes.total) * 100}%` }}
+                          onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
+                          className={`${seg.colorClass} h-full transition-opacity hover:opacity-85 cursor-pointer`}
+                        />
+                      ) : null,
+                    )
+                  : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-label">
+                {outcomeSegments.map((seg) => (
+                  <button
+                    key={seg.key}
+                    type="button"
+                    onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
+                    className="inline-flex items-center gap-1.5 text-ink-body hover:text-tone-accent-fg cursor-pointer"
+                  >
+                    <span className={`h-2 w-2 rounded-full ${seg.colorClass}`} aria-hidden="true" />
+                    <span className="font-mono tabular-nums font-medium text-ink-primary">
+                      {seg.count}
+                    </span>
+                    <span className="text-ink-muted">{seg.label}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <section aria-label="Outcome summary" className="space-y-1">
+              <p className="text-title3 text-ink-primary">Run counts unavailable</p>
+              <p className="text-caption text-ink-muted">
+                Flow counts are unavailable or suppressed by policy for the last {data.days} days
+                {selectedProject ? ` (${selectedProject})` : ""}. Available summary quadrants remain
+                visible below.
               </p>
-              <span className="font-mono text-caption text-ink-muted tabular-nums">
-                n = {data.outcomes.total} {data.outcomes.total === 1 ? "run" : "runs"}
-                {selectedProject ? ` · ${selectedProject}` : ""}
-              </span>
-            </div>
-
-            <div
-              className="flex h-2.5 w-full overflow-hidden rounded-full bg-surface-subtle"
-              role="presentation"
-            >
-              {data.outcomes.total > 0
-                ? outcomeSegments.map((seg) =>
-                    seg.count > 0 ? (
-                      <button
-                        key={seg.key}
-                        type="button"
-                        aria-label={`${seg.count} ${seg.label} runs`}
-                        style={{ width: `${(seg.count / data.outcomes.total) * 100}%` }}
-                        onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
-                        className={`${seg.colorClass} h-full transition-opacity hover:opacity-85 cursor-pointer`}
-                      />
-                    ) : null,
-                  )
-                : null}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-label">
-              {outcomeSegments.map((seg) => (
-                <button
-                  key={seg.key}
-                  type="button"
-                  onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
-                  className="inline-flex items-center gap-1.5 text-ink-body hover:text-tone-accent-fg cursor-pointer"
-                >
-                  <span className={`h-2 w-2 rounded-full ${seg.colorClass}`} aria-hidden="true" />
-                  <span className="font-mono tabular-nums font-medium text-ink-primary">
-                    {seg.count}
-                  </span>
-                  <span className="text-ink-muted">{seg.label}</span>
-                </button>
-              ))}
-            </div>
-          </section>
+            </section>
+          )}
 
           {/* 4 Editorial Quadrants separated by 1px hairlines */}
           <div className="grid grid-cols-1 gap-x-10 gap-y-8 border-t border-border-subtle pt-6 lg:grid-cols-2">
@@ -676,18 +688,24 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 Flow
               </p>
               <h2 className="text-title3 text-ink-primary">
-                {hasFinishedRuns ? (
-                  <>
-                    Median run duration{" "}
-                    <span className="tabular-nums">
-                      {data.flow ? formatDurationMs(data.flow.median_duration_ms) : "—"}
-                    </span>
-                  </>
+                {!data.outcomesAvailable ? (
+                  <span>Flow telemetry unavailable</span>
                 ) : (
-                  <span>No finished runs yet</span>
-                )}{" "}
-                · <span className="tabular-nums">{data.outcomes.delivered}</span> of{" "}
-                <span className="tabular-nums">{data.outcomes.total}</span> delivered
+                  <>
+                    {hasFinishedRuns ? (
+                      <>
+                        Median run duration{" "}
+                        <span className="tabular-nums">
+                          {data.flow ? formatDurationMs(data.flow.median_duration_ms) : "—"}
+                        </span>
+                      </>
+                    ) : (
+                      <span>No finished runs yet</span>
+                    )}{" "}
+                    · <span className="tabular-nums">{data.outcomes.delivered}</span> of{" "}
+                    <span className="tabular-nums">{data.outcomes.total}</span> delivered
+                  </>
+                )}
               </h2>
 
               {tableView ? (
@@ -775,8 +793,14 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 />
               )}
               <p className="text-caption text-ink-muted">
-                Clean rate over finished runs (n ={" "}
-                <span className="font-mono tabular-nums">{data.outcomes.finished}</span>)
+                {data.outcomesAvailable ? (
+                  <>
+                    Clean rate over finished runs (n ={" "}
+                    <span className="font-mono tabular-nums">{data.outcomes.finished}</span>)
+                  </>
+                ) : (
+                  <span>Summary rate reported without run-count breakdown</span>
+                )}
               </p>
             </section>
 

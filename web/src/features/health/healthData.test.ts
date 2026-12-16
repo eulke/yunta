@@ -161,7 +161,28 @@ describe("buildHealthData arithmetic invariants", () => {
     });
     expect(data.outcomes.total).toBe(5);
     expect(data.outcomes.delivered).toBe(3);
+    expect(data.outcomesAvailable).toBe(true);
     expect(data.byRepo).toEqual([]);
+
+    const qualityOnly = buildHealthData({
+      summary: {
+        quality_rework: {
+          clean_delivery_rate_bps: 9250,
+          total_reroutes: 2,
+          open_findings: 1,
+          quarantined_flaky_tests: 0,
+        },
+      },
+      runs: [],
+      runsAvailable: false,
+      flakyTests: [],
+      range: "30d",
+      repo: null,
+      nowMs,
+    });
+    expect(qualityOnly.outcomesAvailable).toBe(false);
+    expect(qualityOnly.quality?.open_findings).toBe(1);
+    expect(computeCleanDeliveryPct(qualityOnly)).toBe(92.5);
   });
 
   it("reports zero runs (never all-time summary) when all runs fall outside the selected range and excludes stopped from finished", () => {

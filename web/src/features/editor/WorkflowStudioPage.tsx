@@ -372,7 +372,7 @@ export function WorkflowStudioPage({
     checkResult?.ok === true &&
     daemonCheckMatched &&
     daemonCheck.result.ok;
-  // Inline `workflow.check` submits YAML source without a disk path, so external prompt/file refs are verified on save.
+  // Inline `workflow.check` submits YAML source without a disk path, so external prompt/file refs are not checked inline or on save.
   const hasUncheckedFileRefs = useMemo(
     () =>
       Boolean(
@@ -1161,12 +1161,14 @@ export function WorkflowStudioPage({
             conflictPlace !== null && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace);
           const originMatchesDestination =
             originPlace !== null && encodeSavePlace(originPlace) === encodeSavePlace(savePlace);
-          const expected: ExpectedRevision =
-            conflictMatchesDestination && conflictSha
+          // When conflict matches the target destination, honor confirmed absence (`conflictSha === null`) rather than looping on stale origin revision.
+          const expected: ExpectedRevision = conflictMatchesDestination
+            ? conflictSha
               ? { kind: "revision", sha256: conflictSha }
-              : originMatchesDestination && revision
-                ? { kind: "revision", sha256: revision }
-                : { kind: "absent" };
+              : { kind: "absent" }
+            : originMatchesDestination && revision
+              ? { kind: "revision", sha256: revision }
+              : { kind: "absent" };
           performSave(expected);
         }}
       >
@@ -1176,8 +1178,10 @@ export function WorkflowStudioPage({
         <p className="font-mono text-caption text-ink-muted">
           Target destination: {encodeSavePlace(savePlace)} · Disk revision:{" "}
           {conflictPlace && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace)
-            ? (conflictSha ?? "unknown")
-            : (revision ?? "absent")}
+            ? (conflictSha ?? "absent")
+            : originPlace && encodeSavePlace(originPlace) === encodeSavePlace(savePlace)
+              ? (revision ?? "absent")
+              : "absent"}
         </p>
       </ConfirmModal>
     </div>

@@ -47,6 +47,7 @@ export interface HealthDerivedData {
   selectedRepo: string | null;
   availableRepos: string[];
   outcomes: OutcomeCounts;
+  outcomesAvailable: boolean;
   byRepo: RepoDeliveryBreakdown[];
   dailySeries: Array<{
     day: string;
@@ -276,6 +277,7 @@ export function buildHealthData(args: {
     ? args.flakyTests.filter((t) => t.project_id === selectedRepo)
     : [...args.flakyTests];
 
+  const outcomesAvailable = usingRunFilter || Boolean(args.summary?.flow);
   // Preserve populated summary quadrants whenever runs exist in the window OR run details are unavailable.
   const includeSummaryQuadrants = outcomes.total > 0 || !runsAvailable;
   return {
@@ -284,6 +286,7 @@ export function buildHealthData(args: {
     selectedRepo,
     availableRepos,
     outcomes,
+    outcomesAvailable,
     byRepo,
     dailySeries,
     flow: includeSummaryQuadrants ? (args.summary?.flow ?? null) : null,
@@ -296,14 +299,17 @@ export function buildHealthData(args: {
 }
 
 export function computeCleanDeliveryPct(data: HealthDerivedData): number | null {
-  if (data.outcomes.finished <= 0) {
-    return null;
-  }
   if (data.usingRunFilter) {
+    if (data.outcomes.finished <= 0) {
+      return null;
+    }
     return Math.min(100, (data.outcomes.delivered / data.outcomes.finished) * 100);
   }
-  if (data.quality) {
+  if (data.quality && (data.outcomes.finished > 0 || !data.outcomesAvailable)) {
     return Math.min(100, data.quality.clean_delivery_rate_bps / 100);
+  }
+  if (data.outcomes.finished <= 0) {
+    return null;
   }
   return Math.min(100, (data.outcomes.delivered / data.outcomes.finished) * 100);
 }
