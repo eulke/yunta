@@ -929,6 +929,22 @@ commands:
     assert_eq!(paused.repair_count, 0);
     assert!(paused.rejudgment_receipt.is_some());
     assert_eq!(engine.list_runs().unwrap().len(), before);
+    // A bad deadline or missing command must not silently remove the guard on resume.
+    for invalid in [
+        format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
+        config.replace("guards: [junit-guard]", "guards: [missing]"),
+    ] {
+        std::fs::write(&config_path, invalid).unwrap();
+        engine.merge_queue_resume(&paused.item_id).unwrap();
+        let retry = engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.state, MergeQueueItemState::Paused);
+        assert_eq!(retry.repair_count, 0);
+        assert_eq!(engine.list_runs().unwrap().len(), before);
+    }
     std::fs::write(config_path, config).unwrap();
     engine.merge_queue_resume(&paused.item_id).unwrap();
     let repaired = engine

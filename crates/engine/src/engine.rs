@@ -3495,7 +3495,10 @@ impl Engine {
     /// Returns a shared [`Arc<Config>`] clamped by any active organization policy ceilings,
     /// avoiding redundant deep clones on the hot path when no policy override is active.
     pub fn load_config_arc(&self) -> Arc<Config> {
-        let (cfg_arc, _) = self.load_raw_config_with_rev_arc();
+        self.config_with_policy(self.load_config_report().effective)
+    }
+
+    fn config_with_policy(&self, cfg_arc: Arc<Config>) -> Arc<Config> {
         if let Some(pol) = self.active_policy() {
             let mut clamped = (*cfg_arc).clone();
             apply_policy_to_config(&mut clamped, &pol);
@@ -7743,7 +7746,14 @@ impl Engine {
         item: &yunta_domain::merge_queue::MergeQueueItem,
         synced_sha: &str,
     ) -> QueueJudgment {
-        let cfg = self.load_config();
+        // Never turn a discarded configuration layer into an empty set of checks.
+        let report = self.load_config_report();
+        if !report.invalid_layers().is_empty() {
+            return QueueJudgment::Unavailable(
+                "Invalid configuration. Run `yunta doctor` before resuming the queue item".into(),
+            );
+        }
+        let cfg = self.config_with_policy(report.effective);
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
         for guard_name in &cfg.guards {
@@ -7760,6 +7770,10 @@ impl Engine {
                     repeatable: def.repeatable,
                     environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                 });
+            } else {
+                return QueueJudgment::Unavailable(format!(
+                    "Missing command for guard {guard_name}"
+                ));
             }
         }
 
@@ -7772,8 +7786,12 @@ impl Engine {
                             let (cmd, cmd_spec) = if let Some((_, s)) = &c.script {
                                 (Some(s.clone()), None)
                             } else if let Some((_, name)) = &c.run {
-                                let def = cfg.commands.get(name);
-                                (def.map(|d| d.cmd.clone()), def)
+                                let Some(def) = cfg.commands.get(name) else {
+                                    return QueueJudgment::Unavailable(format!(
+                                        "Missing command {name} for invariant {inv_id}"
+                                    ));
+                                };
+                                (Some(def.cmd.clone()), Some(def))
                             } else {
                                 (None, None)
                             };
@@ -7806,19 +7824,33 @@ impl Engine {
                     crate::exec_loop::collect_accepted_contested_criteria(&events);
                 let (plan, spec) = crate::exec_loop::prompt::latest_plan_and_spec(self, &events);
                 if let Some(tasks_doc) = plan {
+                    let required = |id: &str, guard: bool| {
+                        crate::exec_loop::is_non_contestable_criterion(id, guard)
+                            || !accepted_contested.contains(id)
+                    };
                     for task in &tasks_doc.tasks {
-                        for spec_item in
-                            crate::exec_loop::closing::task_check_specs(task, &cfg, spec.as_ref())
-                        {
-                            if !crate::exec_loop::is_non_contestable_criterion(
-                                &spec_item.id,
-                                spec_item.is_guard,
-                            ) && accepted_contested.contains(&spec_item.id)
-                            {
+                        // The target configuration can drop a command that the
+                        // parent run used. Its check is still required here.
+                        for (idx, criterion) in task.criteria.iter().enumerate() {
+                            let yunta_domain::document::TaskCriterion::Run { run, guard, .. } =
+                                criterion
+                            else {
                                 continue;
+                            };
+                            if !cfg.commands.contains_key(run) {
+                                let id = format!("task:{}:c{}", task.id, idx + 1);
+                                if required(&id, *guard) {
+                                    return QueueJudgment::Unavailable(format!(
+                                        "Missing command {run} for {id}"
+                                    ));
+                                }
                             }
-                            specs.push(spec_item);
                         }
+                        specs.extend(
+                            crate::exec_loop::closing::task_check_specs(task, &cfg, spec.as_ref())
+                                .into_iter()
+                                .filter(|check| required(&check.id, check.is_guard)),
+                        );
                         for (id, needle, in_glob, _) in
                             crate::exec_loop::closing::task_gone_specs(task)
                         {
@@ -7839,10 +7871,13 @@ impl Engine {
         }
 
         let git = self.workspace.git();
-        let checkout_ref = match git.rev_parse(&self.project_root, synced_sha) {
+        // A full hash alone satisfies rev-parse even if the object is absent.
+        // Verify its type on each lookup, including after fetching the branch.
+        let resolve_commit =
+            |rev: &str| git.rev_parse(&self.project_root, &format!("{rev}^{{commit}}"));
+        let checkout_ref = match resolve_commit(synced_sha) {
             Ok(sha) => Ok(sha),
-            Err(err) if synced_sha.starts_with("sync-pr") => git
-                .rev_parse(&self.project_root, &item.branch_name)
+            Err(err) if synced_sha.starts_with("sync-pr") => resolve_commit(&item.branch_name)
                 .map_err(|branch_err| {
                     format!("{err}; branch `{}`: {branch_err}", item.branch_name)
                 }),
@@ -7861,8 +7896,7 @@ impl Engine {
                         &item.branch_name,
                         &remote_auth,
                     );
-                    git.rev_parse(&self.project_root, synced_sha)
-                        .map_err(|e| e.to_string())
+                    resolve_commit(synced_sha).map_err(|e| e.to_string())
                 } else {
                     Err(err.to_string())
                 }
@@ -11051,6 +11085,50 @@ nodes:
         )
         .unwrap();
         (tmp, engine, forge)
+    }
+
+    /// A queue item with no checks still needs a real commit, even when the
+    /// forge supplies a full object ID that Git accepts without a lookup.
+    /// Reached by: crates/workspace/src/git.rs
+    #[tokio::test]
+    async fn queue_requires_the_exact_synced_commit_even_without_checks() {
+        let (dir, engine, _) = open_test_engine();
+        let git = engine.workspace.git();
+        let repo = engine.project_root();
+        let remote = dir.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        git.run(&remote, &["init", "-b", "main"]).unwrap();
+        git.run(&remote, &["commit", "--allow-empty", "-m", "synced"])
+            .unwrap();
+        let synced = git.rev_parse(&remote, "HEAD").unwrap();
+        let item = engine
+            .merge_queue_enqueue(&yunta_protocol::methods::MergeQueueEnqueueParams {
+                project_id: None,
+                pr_number: 1,
+                run_id: RunId::example(),
+                branch_name: "main".into(),
+                target_branch: "main".into(),
+                pr_head_sha: git.rev_parse(repo, "HEAD").unwrap(),
+            })
+            .unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &synced).await,
+            QueueJudgment::Unavailable(_)
+        ));
+
+        git.run(repo, &["remote", "add", "origin", remote.to_str().unwrap()])
+            .unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &synced).await,
+            QueueJudgment::Passed
+        ));
+        assert_eq!(git.rev_parse(repo, "FETCH_HEAD").unwrap(), synced);
+        assert!(matches!(
+            engine
+                .evaluate_merge_queue_rejudgment(&item, &"f".repeat(synced.len()))
+                .await,
+            QueueJudgment::Unavailable(_)
+        ));
     }
 
     #[test]
