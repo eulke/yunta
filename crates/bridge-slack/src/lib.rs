@@ -238,6 +238,14 @@ struct SlackRunRecord {
     updated_seq: u64,
 }
 
+impl SlackRunRecord {
+    fn owns_thread(&self, channel: &str, thread_ts: &str) -> bool {
+        self.channel == channel
+            && (self.primary_thread_ts.as_deref() == Some(thread_ts)
+                || self.extra_thread_ts.contains(thread_ts))
+    }
+}
+
 /// Single canonical bounded table owning both per-run Slack correlation (`runs`, capped at
 /// `MAX_SLACK_CACHE_ENTRIES`) and its derived inbound index (`thread_index`).
 ///
@@ -430,8 +438,10 @@ impl SlackCorrelationTable {
         );
         let mut recorded_thread = false;
         if let Some(ts) = incoming_clean {
-            self.bind_thread(channel, ts, run_id.clone());
-            recorded_thread = true;
+            if merged.owns_thread(&channel, &ts) {
+                self.bind_thread(channel, ts, run_id.clone());
+                recorded_thread = true;
+            }
         }
         if let Some(ref primary_ts) = merged.primary_thread_ts {
             let key = (merged.channel.clone(), primary_ts.clone());
@@ -464,14 +474,20 @@ impl SlackCorrelationTable {
     }
 
     fn restore_persisted_records(&mut self, records: Vec<PersistedSlackRunRecord>) {
-        let live_ids: BTreeSet<RunId> = records
-            .iter()
-            .filter(|r| r.live)
-            .map(|r| r.run_id.clone())
-            .collect();
+        // Partition live records ahead of finished records so an oversized file can never evict a
+        // live record in favor of a finished record.
+        let (live_records, finished_records): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|r| r.live);
+        let live_ids: BTreeSet<RunId> = live_records.iter().map(|r| r.run_id.clone()).collect();
         let empty_terminal = BTreeSet::new();
-        for rec in records {
+        for rec in live_records.into_iter().chain(finished_records) {
             if rec.channel.trim().is_empty() {
+                continue;
+            }
+            if !rec.live
+                && !self.runs.contains_key(&rec.run_id)
+                && self.runs.len() >= MAX_SLACK_CACHE_ENTRIES
+            {
                 continue;
             }
             let primary = (!rec.thread_ts.trim().is_empty()).then_some(rec.thread_ts);
@@ -1023,7 +1039,24 @@ async fn recover_slack_mappings(
         }
         let mut to_check = BTreeSet::new();
         for (ch, ts, run_id, is_active) in &discovered {
+            // Check collisions across BOTH the primary timestamp and every retained secondary
+            // root owned by `run_id` in `ch` so finished collisions on secondary roots are
+            // revalidated too.
+            let mut candidate_roots: BTreeSet<&str> = BTreeSet::new();
             if let Some(ref thread_ts) = ts {
+                candidate_roots.insert(thread_ts.as_str());
+            }
+            if let Some(cached) = table.get_run(run_id) {
+                if cached.channel == *ch {
+                    if let Some(ref primary) = cached.primary_thread_ts {
+                        candidate_roots.insert(primary.as_str());
+                    }
+                    for extra in &cached.extra_thread_ts {
+                        candidate_roots.insert(extra.as_str());
+                    }
+                }
+            }
+            for thread_ts in candidate_roots {
                 if let Some(existing) = table.get_thread(ch, thread_ts) {
                     let needs_revalidation = if *is_active {
                         existing > run_id
@@ -1083,8 +1116,19 @@ async fn recover_slack_mappings(
     // Clear stale pre-snapshot provisional `live` flags for runs absent from the complete
     // `all: false` snapshot, while preserving `live = true` on concurrent post-snapshot runs.
     table.clear_stale_pre_snapshot_live(started_seq, &nonterminal_ids);
-    // Re-merge any matching-channel cached root timestamps recorded concurrently during `run.get`.
-    for (ch, ts, run_id, _) in &mut discovered {
+    // Re-merge any matching-channel cached root timestamps recorded concurrently during `run.get`,
+    // and reconcile snapshot liveness against post-snapshot concurrent lifecycle transitions
+    // (`updated_seq > started_seq` resume or terminal completion) before computing priority.
+    for (ch, ts, run_id, is_active) in &mut discovered {
+        if cstate.terminal_runs.contains(run_id) {
+            *is_active = false;
+        } else if !*is_active
+            && table
+                .get_run(run_id)
+                .is_some_and(|r| r.live && r.updated_seq > started_seq)
+        {
+            *is_active = true;
+        }
         if ts.is_none() {
             if let Some(cached) = table.get_run(run_id) {
                 if cached.slack_origin && cached.channel == *ch {
@@ -1104,15 +1148,19 @@ async fn recover_slack_mappings(
         .collect();
     inactive_runs.extend(confirmed_inactive_threads);
     for (ch, ts, run_id, is_active) in discovered {
+        let is_now_terminal = cstate.terminal_runs.contains(&run_id);
         let merged = table.upsert_run(
             run_id.clone(),
             ch.clone(),
             ts,
             true,
-            Some(is_active),
+            Some(is_active && !is_now_terminal),
             &protected_runs,
             &cstate.terminal_runs,
         );
+        if is_now_terminal {
+            continue;
+        }
         for thread_ts in merged
             .primary_thread_ts
             .iter()
@@ -1121,7 +1169,11 @@ async fn recover_slack_mappings(
             if is_active {
                 let should_update = match table.get_thread(&ch, thread_ts) {
                     None => true,
-                    Some(existing) => existing < &run_id || inactive_runs.contains(existing),
+                    Some(existing) => {
+                        existing < &run_id
+                            || inactive_runs.contains(existing)
+                            || cstate.terminal_runs.contains(existing)
+                    }
                 };
                 if should_update {
                     table.bind_thread(ch.clone(), thread_ts.clone(), run_id.clone());
@@ -1131,6 +1183,7 @@ async fn recover_slack_mappings(
                     None => true,
                     Some(existing) => {
                         confirmed_terminal_threads.contains(existing)
+                            || cstate.terminal_runs.contains(existing)
                             || (inactive_runs.contains(existing) && existing < &run_id)
                     }
                 };
@@ -3893,6 +3946,306 @@ mod tests {
             conc_table.get_thread("C-AAA", "1700000000.000002"),
             Some(&concurrent_slash),
             "concurrent live slash secondary root must survive full-cache recovery"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slack_table_revalidates_secondary_roots_preserves_concurrent_resume_bounds_index_and_skips_finished_overflow(
+    ) {
+        let active_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH1").unwrap();
+        let stopped_then_resumed_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH2").unwrap();
+        let finished_on_secondary_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH3").unwrap();
+        let make_run_json = |id: &RunId, status: RunStatus, fp: &str| {
+            serde_json::to_value(RunView {
+                id: id.clone(),
+                revision: 2,
+                workflow: "fix".into(),
+                status,
+                stop_reason: None,
+                outcome: None,
+                request: None,
+                base_sha: "abc1234".into(),
+                head_commit: "def5678".into(),
+                branch: None,
+                route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+                tasks: Vec::new(),
+                decisions: Vec::new(),
+                findings: Vec::new(),
+                sessions: Vec::new(),
+                usage: yunta_protocol::views::UsageView {
+                    tokens: Default::default(),
+                    weighted_tokens: 0,
+                    cap: 0,
+                    cache_hit_rate: 0.0,
+                },
+                trees: Vec::new(),
+                delivery: Vec::new(),
+                pull_request: None,
+                receipt: None,
+                worker_recovery: None,
+                work_item_fingerprint: Some(fp.into()),
+                project: None,
+            })
+            .unwrap()
+        };
+        let run_a_json = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-SEC:1700000000.000100",
+        );
+        // `run.list` snapshot observes B as Stopped before B concurrently resumes.
+        let run_b_stopped_json = make_run_json(
+            &stopped_then_resumed_b,
+            RunStatus::Stopped,
+            "slack:C-SEC:1700000000.000100",
+        );
+        let run_c_finished_json = make_run_json(
+            &finished_on_secondary_c,
+            RunStatus::Finished,
+            "slack:C-SEC:1700000000.000200",
+        );
+        let run_c_str = finished_on_secondary_c.to_string();
+
+        let list_entered = Arc::new(tokio::sync::Notify::new());
+        let list_release = Arc::new(tokio::sync::Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post({
+                let list_entered = Arc::clone(&list_entered);
+                let list_release = Arc::clone(&list_release);
+                move |Json(body): Json<Value>| {
+                    let run_a_json = run_a_json.clone();
+                    let run_b_stopped_json = run_b_stopped_json.clone();
+                    let run_c_finished_json = run_c_finished_json.clone();
+                    let run_c_str = run_c_str.clone();
+                    let list_entered = Arc::clone(&list_entered);
+                    let list_release = Arc::clone(&list_release);
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => {
+                                list_entered.notify_one();
+                                list_release.notified().await;
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [run_a_json, run_b_stopped_json],
+                                            "next_cursor": null
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                            "run.get" => {
+                                let req_id = body
+                                    .get("params")
+                                    .and_then(|p| p.get("run_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if req_id == run_c_str {
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": run_c_finished_json
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        format!("unexpected run.get {req_id}"),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+
+        // 1 & 2. Seed active A with primary `1700000000.000100` AND secondary `1700000000.000200`,
+        // with newer finished C currently colliding on A's secondary root `1700000000.000200`.
+        // While `run.list` is paused (having observed B as Stopped), B resumes concurrently and
+        // binds `1700000000.000100` with `live = true` (`updated_seq > started_seq`).
+        let mut initial = SlackCorrelationTable::default();
+        initial.record_posted_root(
+            active_a.clone(),
+            "C-SEC".into(),
+            Some("1700000000.000100".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        initial.record_posted_root(
+            active_a.clone(),
+            "C-SEC".into(),
+            Some("1700000000.000200".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        initial.record_posted_root(
+            finished_on_secondary_c.clone(),
+            "C-SEC".into(),
+            Some("1700000000.000200".into()),
+            true,
+            Some(false),
+            &BTreeSet::new(),
+        );
+        let correlations = Arc::new(Mutex::new(initial));
+        let cstate = Arc::new(Mutex::new(ChannelRunState::default()));
+
+        let rec_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let correlations = Arc::clone(&correlations);
+            let cstate = Arc::clone(&cstate);
+            async move { recover_slack_mappings(&client, &correlations, &cstate).await }
+        });
+        list_entered.notified().await;
+        // Concurrent post-snapshot resume of B on primary thread `1700000000.000100`:
+        correlations.lock().await.record_posted_root(
+            stopped_then_resumed_b.clone(),
+            "C-SEC".into(),
+            Some("1700000000.000100".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        list_release.notify_one();
+        rec_task.await.unwrap().unwrap();
+
+        {
+            let guard = correlations.lock().await;
+            assert_eq!(
+                guard.get_thread("C-SEC", "1700000000.000200"),
+                Some(&active_a),
+                "recovery must revalidate finished collisions on secondary roots and restore active A"
+            );
+            assert_eq!(
+                guard.get_thread("C-SEC", "1700000000.000100"),
+                Some(&stopped_then_resumed_b),
+                "recovery must not overwrite concurrently resumed newer run B with older active A"
+            );
+            assert!(
+                guard
+                    .get_run(&stopped_then_resumed_b)
+                    .is_some_and(|r| r.live),
+                "concurrently resumed run B must keep live = true after recovery"
+            );
+        }
+
+        // 3. Derived `thread_index` must bind ONLY roots retained by the run record (capped at
+        // `1 + MAX_EXTRA_THREAD_ROOTS_PER_RUN`), never leaving orphaned excess keys on eviction.
+        let mut bounded = SlackCorrelationTable::default();
+        for idx in 0..(MAX_EXTRA_THREAD_ROOTS_PER_RUN + 3) {
+            bounded.record_posted_root(
+                active_a.clone(),
+                "C-CAP".into(),
+                Some(format!("1700000000.00010{idx}")),
+                true,
+                Some(true),
+                &BTreeSet::new(),
+            );
+        }
+        assert_eq!(
+            bounded.thread_index.len(),
+            1 + MAX_EXTRA_THREAD_ROOTS_PER_RUN,
+            "excess roots beyond MAX_EXTRA_THREAD_ROOTS_PER_RUN must not be indexed"
+        );
+        bounded.remove_run(&active_a);
+        assert!(
+            bounded.thread_index.is_empty(),
+            "evicting a run must remove every thread_index entry it created"
+        );
+
+        // 4. Oversized restoration (4,096 live records followed by 1 finished record) must skip
+        // the trailing finished record and never evict any live record.
+        const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let mut oversized = Vec::with_capacity(MAX_SLACK_CACHE_ENTRIES + 1);
+        let first_live = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G7000").unwrap();
+        oversized.push(PersistedSlackRunRecord {
+            channel: "C-AAA".into(),
+            thread_ts: "1700000000.000000".into(),
+            extra_thread_ts: Vec::new(),
+            run_id: first_live.clone(),
+            slack_origin: true,
+            live: true,
+        });
+        for idx in 1..MAX_SLACK_CACHE_ENTRIES {
+            let d2 = CROCKFORD[(idx >> 10) & 31] as char;
+            let d1 = CROCKFORD[(idx >> 5) & 31] as char;
+            let d0 = CROCKFORD[idx & 31] as char;
+            let rid = RunId::parse(format!("01ARZ3NDEKTSV4RRFFQ69G7{d2}{d1}{d0}")).unwrap();
+            oversized.push(PersistedSlackRunRecord {
+                channel: "C-LIVE".into(),
+                thread_ts: format!("1700000000.{idx:06}"),
+                extra_thread_ts: Vec::new(),
+                run_id: rid,
+                slack_origin: true,
+                live: true,
+            });
+        }
+        let trailing_finished = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G8ZZZ").unwrap();
+        oversized.push(PersistedSlackRunRecord {
+            channel: "C-FIN".into(),
+            thread_ts: "1700000000.999999".into(),
+            extra_thread_ts: Vec::new(),
+            run_id: trailing_finished.clone(),
+            slack_origin: true,
+            live: false,
+        });
+        let mut restored = SlackCorrelationTable::default();
+        restored.restore_persisted_records(oversized);
+        assert_eq!(restored.runs.len(), MAX_SLACK_CACHE_ENTRIES);
+        assert!(
+            restored.get_run(&first_live).is_some(),
+            "oversized restore must never evict a live record in favor of a trailing finished record"
+        );
+        assert!(
+            restored.get_run(&trailing_finished).is_none(),
+            "trailing finished record must be skipped when all capacity holds live runs"
         );
         server.abort();
     }
