@@ -2776,34 +2776,28 @@ nodes:
     engine
         .note_decision(&note, Actor::person("alice", Surface::Cli))
         .unwrap();
-    let source_seq = engine.fold_run_state(&cancelled.id).unwrap().open_decisions
-        [&note.decision_id]
-        .opened_at_seq;
-    yunta_store::traits::EventStore::append(
-        engine.store_arc().as_ref(),
-        &yunta_domain::event::Event {
-            run: cancelled.id.clone(),
-            seq: engine
-                .events_for_run(&cancelled.id)
-                .unwrap()
-                .last()
-                .unwrap()
-                .seq
-                .next(),
-            at: Timestamp::from_millis(FIXED_NOW_MS + SECS_PER_MINUTE * MS_PER_SEC),
-            actor: Actor::engine(),
-            body: EventBody::DeadlineReached {
-                source_seq,
-                deadline_kind: yunta_domain::event::DeadlineKind::DecisionExpiry,
-            },
-        },
-    )
-    .unwrap();
+    let due = FIXED_NOW_MS + SECS_PER_MINUTE * MS_PER_SEC;
+    let filter = std::collections::BTreeSet::from([cancelled.id.clone()]);
+    assert_eq!(
+        engine
+            .tick_expired_decisions_at(due, Some(&filter))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .tick_expired_decisions_at(due, Some(&filter))
+            .await
+            .unwrap(),
+        0
+    );
     note.text.clear();
     engine
         .note_decision(&note, Actor::person("alice", Surface::Cli))
         .unwrap();
     let replayed = engine.fold_run_state(&cancelled.id).unwrap();
+    assert!(replayed.open_decisions[&note.decision_id].expiry_spent);
     assert!(replayed.open_decisions[&note.decision_id].notes.is_empty());
     assert!(!replayed.expired_decisions.contains(&note.decision_id));
 

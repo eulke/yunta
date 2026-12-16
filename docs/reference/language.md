@@ -27,7 +27,7 @@ A false `when` skips its branch. If Yunta cannot evaluate the condition after it
 
 An option with `requires` is available only when the expression evaluates to true. If a route skips the approval it depends on, a choice from an earlier visit cannot satisfy that requirement. If requirements and route limits leave no available option, Yunta offers to stop the run. Check the gate conditions and inputs before starting again.
 
-An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling. Gates can restrict who can resolve them with `approvers` (`gate_approver_denied`) and set a deadline with `expires`. At the deadline, Yunta selects `on_expiry` only when the option is still offered and the gate has no outstanding notes. If all running slots are occupied, the gate stays open until a later check can apply the answer.
+An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling. Gates can restrict who can resolve them with `approvers` (`gate_approver_denied`) and set a deadline with `expires`. At the deadline, Yunta selects `on_expiry` only when the option is still offered and the gate has no outstanding notes. An outstanding note cancels the automatic answer for that deadline, even if the author later retracts the note. If all running slots are occupied, the gate stays open until a later check can apply the answer.
 
 ## Unsupported configuration and workflow features (fail-closed)
 

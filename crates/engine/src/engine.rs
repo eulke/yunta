@@ -7853,7 +7853,6 @@ impl Engine {
             };
             if !matches!(state.status, RunStatus::Waiting | RunStatus::Running)
                 || state.has_unknown_event
-                || !open.notes.is_empty()
                 || !(state.expired_decisions.contains(&open.decision)
                     || state.deadlines.contains_key(&open.opened_at_seq))
             {
