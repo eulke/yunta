@@ -431,6 +431,7 @@ pub fn project_decision_view<B: BlobStore>(
     let mut session_tasks = BTreeMap::new();
     let mut scope_requests = BTreeMap::new();
     let mut contests = BTreeMap::new();
+    let mut target_contest_digests: Option<(Option<Digest>, Option<Digest>)> = None;
     let mut target_kind: Option<DecisionKind> = None;
     let mut target_node: Option<NodePath> = None;
     let mut target_opened_seq: u64 = u64::MAX;
@@ -464,6 +465,7 @@ pub fn project_decision_view<B: BlobStore>(
     let mut session_commits: BTreeMap<SessionId, String> = BTreeMap::new();
     let mut sessions_by_node_visit: BTreeMap<(NodePath, u32), (SessionId, String, String)> =
         BTreeMap::new();
+    let mut sessions_by_id: BTreeMap<SessionId, (NodePath, u32, String, String)> = BTreeMap::new();
     let mut started_tasks_history: Vec<(u64, NodePath, TaskId)> = Vec::new();
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
@@ -508,12 +510,19 @@ pub fn project_decision_view<B: BlobStore>(
                     (node.clone(), *visit),
                     (session.clone(), provider.to_string(), model.clone()),
                 );
+                sessions_by_id.insert(
+                    session.clone(),
+                    (node.clone(), *visit, provider.to_string(), model.clone()),
+                );
             }
             EventBody::SessionModelResolved { session, model } => {
                 for (sid, _, m) in sessions_by_node_visit.values_mut() {
                     if sid == session {
                         *m = model.clone();
                     }
+                }
+                if let Some((_, _, _, m)) = sessions_by_id.get_mut(session) {
+                    *m = model.clone();
                 }
                 for deliverer in document_deliverers.values_mut() {
                     if deliverer.session_id.as_ref() == Some(session) {
@@ -629,9 +638,13 @@ pub fn project_decision_view<B: BlobStore>(
                 criterion,
                 reason,
                 node,
-                ..
+                plan_digest,
+                spec_digest,
             } => {
                 contests.insert((node, decision.as_ref()), (task, criterion, reason));
+                if decision.as_ref() == Some(decision_id) {
+                    target_contest_digests = Some((plan_digest.clone(), spec_digest.clone()));
+                }
             }
             EventBody::DecisionOpened {
                 decision,
@@ -828,10 +841,27 @@ pub fn project_decision_view<B: BlobStore>(
         })
     };
 
+    let deliverer_for_session = |sid: &SessionId| -> Option<DocumentDelivererView> {
+        sessions_by_id
+            .get(sid)
+            .map(|(n, v, r, m)| DocumentDelivererView {
+                node: n.clone(),
+                visit: *v,
+                session_id: Some(sid.clone()),
+                runner: Some(r.clone()),
+                model: Some(m.clone()),
+            })
+    };
+
     let build_deliverer = |doc_node: &NodePath,
                            doc_visit: u32,
                            doc_session: Option<&SessionId>|
      -> DocumentDelivererView {
+        if let Some(sid) = doc_session {
+            if let Some(view) = deliverer_for_session(sid) {
+                return view;
+            }
+        }
         let info = sessions_by_node_visit.get(&(doc_node.clone(), doc_visit));
         DocumentDelivererView {
             node: doc_node.clone(),
@@ -853,8 +883,8 @@ pub fn project_decision_view<B: BlobStore>(
         {
             return build_deliverer(doc_node, doc_visit, doc_session);
         }
-        // Re-exported from a `call` node: attribute to the latest non-evicted session-bearing
-        // producer inside this call's own subtree rather than any unrelated sibling producer.
+        // Fallback for older re-exports written without propagated `session`: trace inside this
+        // call's own subtree rather than any unrelated sibling producer.
         if let Some((_, p, v, _, _, _, ds)) =
             accepted_docs_history
                 .iter()
@@ -872,18 +902,24 @@ pub fn project_decision_view<B: BlobStore>(
         build_deliverer(doc_node, doc_visit, doc_session)
     };
 
-    let resolve_input_deliverer = |digest: &Digest| -> Option<DocumentDelivererView> {
-        accepted_docs_history
-            .iter()
-            .rev()
-            .find(|(s, p, v, _, _, d, ds)| {
-                *s < invocation_start_seq
-                    && d == digest
-                    && !is_evicted(*s, p)
-                    && (ds.is_some() || sessions_by_node_visit.contains_key(&(p.clone(), *v)))
-            })
-            .map(|(_, p, v, _, _, _, ds)| build_deliverer(p, *v, ds.as_ref()))
-    };
+    let resolve_input_deliverer =
+        |doc_ref: &yunta_domain::event::CallInputDocument| -> Option<DocumentDelivererView> {
+            if let Some(sid) = &doc_ref.source_session {
+                if let Some(view) = deliverer_for_session(sid) {
+                    return Some(view);
+                }
+            }
+            accepted_docs_history
+                .iter()
+                .rev()
+                .find(|(s, p, v, _, _, d, ds)| {
+                    *s < invocation_start_seq
+                        && d == &doc_ref.digest
+                        && !is_evicted(*s, p)
+                        && (ds.is_some() || sessions_by_node_visit.contains_key(&(p.clone(), *v)))
+                })
+                .map(|(_, p, v, _, _, _, ds)| build_deliverer(p, *v, ds.as_ref()))
+        };
 
     let mut latest_plan_deliverer: Option<DocumentDelivererView> = None;
     let mut explicit_plan_deliverer: Option<DocumentDelivererView> = None;
@@ -938,11 +974,11 @@ pub fn project_decision_view<B: BlobStore>(
                 match doc_ref.doc_kind {
                     DocumentKind::Tasks if explicit_plan_digest.is_none() => {
                         explicit_plan_digest = Some(doc_ref.digest.clone());
-                        explicit_plan_deliverer = resolve_input_deliverer(&doc_ref.digest);
+                        explicit_plan_deliverer = resolve_input_deliverer(doc_ref);
                     }
                     DocumentKind::Spec if explicit_spec_digest.is_none() => {
                         explicit_spec_digest = Some(doc_ref.digest.clone());
-                        explicit_spec_deliverer = resolve_input_deliverer(&doc_ref.digest);
+                        explicit_spec_deliverer = resolve_input_deliverer(doc_ref);
                     }
                     _ => {}
                 }
@@ -954,7 +990,7 @@ pub fn project_decision_view<B: BlobStore>(
                 .find(|d| d.doc_kind == DocumentKind::Tasks)
             {
                 latest_plan_digest = Some(doc_ref.digest.clone());
-                latest_plan_deliverer = resolve_input_deliverer(&doc_ref.digest);
+                latest_plan_deliverer = resolve_input_deliverer(doc_ref);
             }
         }
         if explicit_spec_digest.is_none() && latest_spec_digest.is_none() {
@@ -963,7 +999,7 @@ pub fn project_decision_view<B: BlobStore>(
                 .find(|d| d.doc_kind == DocumentKind::Spec)
             {
                 latest_spec_digest = Some(doc_ref.digest.clone());
-                latest_spec_deliverer = resolve_input_deliverer(&doc_ref.digest);
+                latest_spec_deliverer = resolve_input_deliverer(doc_ref);
             }
         }
     }
@@ -976,6 +1012,59 @@ pub fn project_decision_view<B: BlobStore>(
         latest_spec_digest = explicit_spec_digest;
         spec_writer_node = explicit_spec_writer;
         latest_spec_deliverer = explicit_spec_deliverer;
+    }
+    // Contest decisions bind explicitly to the contested task's recorded plan and spec digests
+    // so reviewing a contest never shows unrelated evidence from another sibling plan/spec.
+    if kind == DecisionKind::Contest {
+        if let Some((contest_plan, contest_spec)) = target_contest_digests {
+            let resolve_digest_deliverer = |target_d: &Digest| -> Option<DocumentDelivererView> {
+                if let Some((seq, p, v, _, _, _, ds)) =
+                    accepted_docs_history
+                        .iter()
+                        .rev()
+                        .find(|(s, p, _, _, _, d, _)| {
+                            *s >= invocation_start_seq
+                                && *s <= target_opened_seq
+                                && p.parent() == call_parent
+                                && d == target_d
+                                && !is_evicted(*s, p)
+                        })
+                {
+                    return Some(resolve_lineage_deliverer(
+                        *seq,
+                        p,
+                        *v,
+                        ds.as_ref(),
+                        target_d,
+                    ));
+                }
+                if let Some((_, _, _, input_docs)) = active_call_entry {
+                    if let Some(doc_ref) = input_docs.values().find(|d| &d.digest == target_d) {
+                        return resolve_input_deliverer(doc_ref);
+                    }
+                }
+                accepted_docs_history
+                    .iter()
+                    .rev()
+                    .find(|(s, p, _, _, _, d, _)| {
+                        *s <= target_opened_seq && d == target_d && !is_evicted(*s, p)
+                    })
+                    .map(|(seq, p, v, _, _, _, ds)| {
+                        resolve_lineage_deliverer(*seq, p, *v, ds.as_ref(), target_d)
+                    })
+            };
+            if contest_plan.is_some() || contest_spec.is_some() {
+                latest_plan_digest = contest_plan;
+                prev_round_plan_digest = None;
+                latest_plan_deliverer = latest_plan_digest
+                    .as_ref()
+                    .and_then(&resolve_digest_deliverer);
+                latest_spec_digest = contest_spec;
+                latest_spec_deliverer = latest_spec_digest
+                    .as_ref()
+                    .and_then(&resolve_digest_deliverer);
+            }
+        }
     }
     // Keep deliverer attribution synchronized with the exact selected plan/spec lineage.
     if let Some(deliv) = latest_plan_deliverer {
@@ -1102,13 +1191,47 @@ pub fn project_decision_view<B: BlobStore>(
         BTreeMap::new()
     };
 
+    let call_has_session = |target_call: &NodePath| -> bool {
+        let mut stack = vec![target_call.clone()];
+        let mut visited = BTreeSet::new();
+        while let Some(cp) = stack.pop() {
+            if !visited.insert(cp.clone()) {
+                continue;
+            }
+            let Some((_, _, wf_digest, _)) = call_entries
+                .iter()
+                .rev()
+                .find(|(seq, cn, _, _)| *seq <= target_opened_seq && cn == &cp)
+            else {
+                // Unentered call: assume it may host sessions rather than hiding routing prematurely.
+                return true;
+            };
+            let Some(sub_wf) = blobs
+                .get(wf_digest)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok())
+            else {
+                return false;
+            };
+            for (nid, n) in &sub_wf.nodes {
+                match n.kind {
+                    NodeKind::Agent(_) | NodeKind::Tasks(_) => return true,
+                    NodeKind::Call(_) => stack.push(cp.join(nid)),
+                    _ => {}
+                }
+            }
+        }
+        false
+    };
+
     let mut menu_entries = Vec::new();
     for opt in &raw_menu {
         let routing: Vec<_> = if let Some(wf) = effective_workflow {
             raw_notes
                 .keys()
                 .map(|k| {
-                    route_note_for_option(
+                    let mut dest = route_note_for_option(
                         &k.part,
                         k.passage,
                         opt.to.as_ref(),
@@ -1116,7 +1239,23 @@ pub fn project_decision_view<B: BlobStore>(
                         plan.as_ref(),
                         spec_writer_node.as_ref(),
                         &unstarted_tasks,
-                    )
+                    );
+                    if dest.target_kind == "node" {
+                        if let Some(ref target_str) = dest.target_name {
+                            if let Ok(target_path) = NodePath::parse(target_str) {
+                                if wf
+                                    .nodes
+                                    .get(&target_path.leaf())
+                                    .is_some_and(|n| matches!(n.kind, NodeKind::Call(_)))
+                                    && !call_has_session(&target_path)
+                                {
+                                    dest.target_kind = "no_session".to_string();
+                                    dest.target_name = None;
+                                }
+                            }
+                        }
+                    }
+                    dest
                 })
                 .collect()
         } else {

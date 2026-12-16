@@ -8056,7 +8056,9 @@ impl Engine {
                     }
                     EventBody::DocumentAccepted {
                         node,
-                        doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                        doc_kind:
+                            yunta_domain::document::DocumentKind::Tasks
+                            | yunta_domain::document::DocumentKind::Spec,
                         ..
                     } => {
                         global_plan_seq = seq;
@@ -11864,20 +11866,7 @@ impl Engine {
                         let accepted_contested =
                             crate::exec_loop::collect_accepted_contested_criteria(&events);
                         let multi_plan = active_plans.plans.len() > 1;
-                        let mut scope_counts: BTreeMap<Option<NodePath>, usize> = BTreeMap::new();
-                        for entry in &active_plans.plans {
-                            *scope_counts.entry(entry.scope.clone()).or_insert(0) += 1;
-                        }
                         for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
-                            let plan_prefix = match &entry.scope {
-                                None => format!("plan-{}", plan_idx + 1),
-                                Some(s)
-                                    if scope_counts.get(&entry.scope).copied().unwrap_or(0) > 1 =>
-                                {
-                                    format!("{}/plan-{}", s.as_str(), plan_idx + 1)
-                                }
-                                Some(s) => s.as_str().to_string(),
-                            };
                             let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
                             for task in &entry.plan.tasks {
                                 // Enforce criteria for every closed task (or all tasks if a
@@ -11947,21 +11936,15 @@ impl Engine {
                                         ) {
                                             continue;
                                         }
-                                        let scoped_id = if multi_plan {
-                                            if multi_binding && raw_id.starts_with("spec:") {
-                                                format!(
-                                                    "{plan_prefix}/spec-{}/{}",
-                                                    bind_idx + 1,
-                                                    raw_id
-                                                )
-                                            } else {
-                                                format!("{plan_prefix}/{raw_id}")
-                                            }
-                                        } else if multi_binding && raw_id.starts_with("spec:") {
-                                            format!("spec-{}/{}", bind_idx + 1, raw_id)
-                                        } else {
-                                            raw_id
-                                        };
+                                        let scoped_id =
+                                            crate::exec_loop::judge::scoped_plan_criterion_id(
+                                                multi_plan,
+                                                entry.scope.as_ref(),
+                                                plan_idx,
+                                                multi_binding,
+                                                bind_idx,
+                                                &raw_id,
+                                            );
                                         if !seen_spec_check_ids.insert(scoped_id.clone()) {
                                             continue;
                                         }
@@ -11980,11 +11963,14 @@ impl Engine {
                                     ) {
                                         continue;
                                     }
-                                    let gone_id = if multi_plan {
-                                        format!("{plan_prefix}/{id}")
-                                    } else {
-                                        id
-                                    };
+                                    let gone_id = crate::exec_loop::judge::scoped_plan_criterion_id(
+                                        multi_plan,
+                                        entry.scope.as_ref(),
+                                        plan_idx,
+                                        false,
+                                        0,
+                                        &id,
+                                    );
                                     gone_checks.push((gone_id, needle, in_glob));
                                 }
                             }
@@ -15144,6 +15130,7 @@ impl Engine {
             self.workflows
                 .get_with_path_scoped(call_node.workflow.as_str(), None, allow_person)?;
 
+        let run_events = self.events_for_run(run_id).unwrap_or_default();
         let active_nodes = yunta_domain::scheduler::active_walk_nodes(active_state, active_checked);
         let parent_frame = full_call_path
             .parent()
@@ -15184,11 +15171,35 @@ impl Engine {
                                         {
                                             if let Ok(bytes) = self.blobs.get(digest) {
                                                 if let Ok(raw_doc) = String::from_utf8(bytes) {
+                                                    let full_src_node =
+                                                        match full_call_path.parent() {
+                                                            Some(cp) => cp.join(&nid),
+                                                            None => NodePath::from_node(&nid),
+                                                        };
+                                                    let source_session = run_events
+                                                        .iter()
+                                                        .rev()
+                                                        .find_map(|ev| match &ev.body {
+                                                            EventBody::DocumentAccepted {
+                                                                node,
+                                                                output,
+                                                                digest: d,
+                                                                session,
+                                                                ..
+                                                            } if node == &full_src_node
+                                                                && output == &out
+                                                                && d == digest =>
+                                                            {
+                                                                session.clone()
+                                                            }
+                                                            _ => None,
+                                                        });
                                                     input_documents.insert(
                                                         in_name.as_str().to_string(),
                                                         yunta_domain::event::CallInputDocument {
                                                             doc_kind: expected_dk,
                                                             digest: digest.clone(),
+                                                            source_session,
                                                         },
                                                     );
                                                     resolved_from_doc_blob = Some(raw_doc);
@@ -15482,6 +15493,7 @@ impl Engine {
         let active_nodes = yunta_domain::scheduler::active_walk_nodes(child_state, child_checked);
         let mut outputs: BTreeMap<OutputName, serde_json::Value> = BTreeMap::new();
         let mut batch: Vec<(Actor, EventBody)> = Vec::new();
+        let run_events = self.events_for_run(run_id).unwrap_or_default();
         let obj_limit =
             DEFAULT_MAX_OBJECT_BYTES.max(effective_object_size_limit(&child_state.config));
 
@@ -15515,6 +15527,28 @@ impl Engine {
                                     if let (Some(digest), Some(doc_kind)) =
                                         (ns.documents.get(&child_out), declared_doc_kind)
                                     {
+                                        let full_child_node = call_path.join(&nid);
+                                        let source_session =
+                                            run_events.iter().rev().find_map(|ev| {
+                                                if ev.seq.get() <= frame.entered_seq {
+                                                    return None;
+                                                }
+                                                match &ev.body {
+                                                    EventBody::DocumentAccepted {
+                                                        node,
+                                                        output,
+                                                        digest: d,
+                                                        session,
+                                                        ..
+                                                    } if node == &full_child_node
+                                                        && output == &child_out
+                                                        && d == digest =>
+                                                    {
+                                                        session.clone()
+                                                    }
+                                                    _ => None,
+                                                }
+                                            });
                                         batch.push((
                                             Actor::engine(),
                                             EventBody::DocumentAccepted {
@@ -15523,7 +15557,7 @@ impl Engine {
                                                 output: out_name.clone(),
                                                 doc_kind,
                                                 digest: digest.clone(),
-                                                session: None,
+                                                session: source_session,
                                             },
                                         ));
                                     }
@@ -15574,7 +15608,7 @@ impl Engine {
                                         output: out_name.clone(),
                                         doc_kind,
                                         digest: doc_ref.digest.clone(),
-                                        session: None,
+                                        session: doc_ref.source_session.clone(),
                                     },
                                 ));
                                 outputs.insert(

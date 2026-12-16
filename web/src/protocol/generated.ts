@@ -188,6 +188,7 @@ export type ByteSize = number;
 export type CallInputDocument = {
   digest: Digest;
   doc_kind: DocumentKind;
+  source_session?: SessionId | null | undefined;
 };
 
 export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk";

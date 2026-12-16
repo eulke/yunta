@@ -145,7 +145,7 @@ pub async fn execute_run_tasks(
                     return Ok(false);
                 }
             };
-            let carried_notes = collect_carried_notes(engine, events, &node, None);
+            let carried_notes = collect_carried_notes(engine, events, state, checked, &node, None);
             let context_sections = resolve_context_reads(
                 engine,
                 run_id,
@@ -323,10 +323,12 @@ pub async fn execute_run_tasks(
             }
         }
         TaskPlanSource::Ref(plan_ref) => {
+            let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
             let (maybe_plan, maybe_spec) = latest_plan_and_spec_with_digests(
                 engine,
                 events,
                 node.parent().as_ref(),
+                Some(&active_nodes),
                 Some(plan_ref),
                 tasks_node.spec.as_ref().map(|(_, r)| r),
             );
@@ -433,17 +435,77 @@ pub async fn execute_run_tasks(
                     })
                     .unwrap_or(0)
             };
+            let latest_spec_seq = if let Some(ref sd) = spec_digest {
+                match tasks_node.spec.as_ref().map(|(_, r)| r) {
+                    Some(yunta_domain::workflow::ReadKind::Input { .. }) => {
+                        scoped_events.first().map_or(0, |e| e.seq.get())
+                    }
+                    Some(yunta_domain::workflow::ReadKind::NodeOutput {
+                        node: sn,
+                        output: so,
+                        ..
+                    }) => {
+                        let expected_node = match node.parent() {
+                            Some(prefix) => format!("{}/{sn}", prefix.as_str()),
+                            None => sn.to_string(),
+                        };
+                        scoped_events
+                            .iter()
+                            .rev()
+                            .find_map(|e| match &e.body {
+                                EventBody::DocumentAccepted {
+                                    node: doc_node,
+                                    output: doc_out,
+                                    doc_kind: DocumentKind::Spec,
+                                    digest,
+                                    ..
+                                } if doc_node.as_str() == expected_node
+                                    && doc_out == so
+                                    && digest == sd =>
+                                {
+                                    Some(e.seq.get())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(0)
+                    }
+                    _ => scoped_events
+                        .iter()
+                        .rev()
+                        .find_map(|e| match &e.body {
+                            EventBody::DocumentAccepted {
+                                doc_kind: DocumentKind::Spec,
+                                digest,
+                                ..
+                            } if digest == sd => Some(e.seq.get()),
+                            _ => None,
+                        })
+                        .unwrap_or(0),
+                }
+            } else {
+                0
+            };
+            let binding_seq = latest_plan_seq.max(latest_spec_seq);
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
-                if ev.seq.get() > latest_plan_seq {
+                if ev.seq.get() > binding_seq {
                     if let EventBody::TaskClosed {
                         node: tnode,
                         task,
                         passed: true,
+                        plan_digest: closed_plan,
+                        spec_digest: closed_spec,
                         ..
                     } = &ev.body
                     {
-                        if tnode == &node {
+                        let plan_ok = closed_plan.as_ref().is_none_or(|d| d == &plan_digest);
+                        let spec_ok = match (&spec_digest, closed_spec) {
+                            (Some(expected), Some(actual)) => expected == actual,
+                            (None, None) => true,
+                            (Some(_), None) if closed_plan.is_none() => true,
+                            _ => false,
+                        };
+                        if tnode == &node && plan_ok && spec_ok {
                             closed_ids.insert(task.to_string());
                         }
                     }
@@ -476,10 +538,10 @@ pub async fn execute_run_tasks(
                 }
                 let plan_events = events
                     .iter()
-                    .position(|e| e.seq.get() > latest_plan_seq)
+                    .position(|e| e.seq.get() > binding_seq)
                     .and_then(|start| events.get(start..))
                     .unwrap_or_default();
-                let label = |task: &TaskItem| task_tree_label(latest_plan_seq, &node, &task.id);
+                let label = |task: &TaskItem| task_tree_label(binding_seq, &node, &task.id);
                 // Tree ownership survives a provider restart, independently of a native handle.
                 // A run without isolation metadata may have a manually restored checkout.
                 // Validate it against the recorded base just like a parked task.
@@ -495,7 +557,7 @@ pub async fn execute_run_tasks(
                     } = &event.body
                     {
                         if *n == node {
-                            let label = task_tree_label(latest_plan_seq, &node, task);
+                            let label = task_tree_label(binding_seq, &node, task);
                             if *isolated
                                 || engine
                                     .workspace()
@@ -868,7 +930,16 @@ pub async fn execute_run_tasks(
                                                 }
                                                 sess.inv.base_commit = prev_head.clone();
                                                 sess.inv.repairing_integration = true;
-                                                sess.inv.closed_task_guards = closed_tasks.clone();
+                                                sess.inv.closed_task_guards = closed_tasks
+                                                    .iter()
+                                                    .map(|t| super::session::ClosedTaskGuard {
+                                                        task: t.clone(),
+                                                        plan_digest: Some(plan_digest.clone()),
+                                                        spec_digest: spec_digest.clone(),
+                                                        spec: accepted_spec.clone(),
+                                                        scope: node.parent(),
+                                                    })
+                                                    .collect();
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
                                                     repair_prompt.push_str(&format!(
@@ -1440,7 +1511,8 @@ async fn run_single_plan_task(
         .get(&node.leaf())
         .and_then(|n| n.common.timeout)
         .map(|d| Duration::from_secs(d.0.max(1)));
-    let carried_notes = collect_carried_notes(engine, &fresh_events, node, Some(&task.id));
+    let carried_notes =
+        collect_carried_notes(engine, &fresh_events, state, checked, node, Some(&task.id));
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -1501,7 +1573,16 @@ async fn run_single_plan_task(
             load_person_config,
             max_weighted_tokens: tasks_node.max_weighted_tokens,
             spec_protected_files,
-            closed_task_guards: local_guards,
+            closed_task_guards: local_guards
+                .into_iter()
+                .map(|t| super::session::ClosedTaskGuard {
+                    task: t,
+                    plan_digest: Some(plan_digest.clone()),
+                    spec_digest: spec_digest.cloned(),
+                    spec: accepted_spec.cloned(),
+                    scope: node.parent(),
+                })
+                .collect(),
             approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
             run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
             keep_open_for_integration: isolated_tree,

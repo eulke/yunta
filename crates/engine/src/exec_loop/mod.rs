@@ -89,7 +89,15 @@ impl AcceptedContests {
         scope: Option<&yunta_domain::id::NodePath>,
         crit_id: &str,
     ) -> bool {
+        let is_task = crit_id.starts_with("task:");
         let is_spec = crit_id.starts_with("spec:");
+        if !is_task && !is_spec {
+            // Node-level criteria (e.g. `sub/worker:c1`) are scoped strictly to their
+            // owning workflow frame and invocation, never bound to a parent plan digest.
+            return self.entries.iter().any(|(s, d, sd, c)| {
+                c == crit_id && d.is_none() && sd.is_none() && s.as_ref() == scope
+            });
+        }
         let spec_matches = |recorded_spec: Option<&yunta_domain::id::Digest>,
                             recorded_scope: Option<&yunta_domain::id::NodePath>|
          -> bool {
@@ -144,6 +152,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
         (
             Option<yunta_domain::id::Digest>,
             Option<yunta_domain::id::Digest>,
+            String,
         ),
     > = BTreeMap::new();
     let mut open: BTreeMap<
@@ -152,6 +161,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
             Option<yunta_domain::id::NodePath>,
             Option<yunta_domain::id::Digest>,
             Option<yunta_domain::id::Digest>,
+            Option<String>,
         ),
     > = BTreeMap::new();
     let mut tasks_by_producer: BTreeMap<
@@ -192,7 +202,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         .as_ref()
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
-                open.retain(|_, (scope, _, _)| {
+                open.retain(|_, (scope, _, _, _)| {
                     scope
                         .as_ref()
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
@@ -210,12 +220,17 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         _ => {}
                     }
                 }
-                entries.retain(|(scope, pd, _, _)| {
+                entries.retain(|(scope, pd, _, crit)| {
                     let in_reentered = scope
                         .as_ref()
                         .is_some_and(|s| s == call_node || s.strip_prefix(call_node).is_some());
                     if !in_reentered {
                         return true;
+                    }
+                    // Node-level waivers never survive call re-entry because the called
+                    // workflow definition or its criteria may change between visits.
+                    if !(crit.starts_with("task:") || crit.starts_with("spec:")) {
+                        return false;
                     }
                     pd.as_ref().is_some_and(|d| {
                         tasks_by_producer.values().any(|ad| ad == d)
@@ -225,11 +240,15 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
             }
             EventBody::CriterionContested {
                 decision: Some(dec_id),
+                criterion,
                 plan_digest,
                 spec_digest,
                 ..
             } => {
-                contest_bindings.insert(dec_id.clone(), (plan_digest.clone(), spec_digest.clone()));
+                contest_bindings.insert(
+                    dec_id.clone(),
+                    (plan_digest.clone(), spec_digest.clone(), criterion.clone()),
+                );
             }
             EventBody::DocumentAccepted {
                 node,
@@ -245,13 +264,31 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 if !is_reexport {
                     if let Some(old) = prev {
                         if old != *digest && !tasks_by_producer.values().any(|d| d == &old) {
-                            entries.retain(|(_, pd, _, _)| pd.as_ref() != Some(&old));
-                            open.retain(|_, (_, pd, _)| pd.as_ref() != Some(&old));
+                            entries.retain(|(_, pd, _, crit)| {
+                                !((crit.starts_with("task:") || crit.starts_with("spec:"))
+                                    && pd.as_ref() == Some(&old))
+                            });
+                            open.retain(|_, (_, pd, _, crit)| {
+                                !(crit.as_deref().is_none_or(|c| {
+                                    c.starts_with("task:") || c.starts_with("spec:")
+                                }) && pd.as_ref() == Some(&old))
+                            });
                         }
                     }
-                    // Also invalidate any pre-plan (digest-less) waivers/open contests in the same scope.
-                    entries.retain(|(s, pd, _, _)| !(s == &scope && pd.is_none()));
-                    open.retain(|_, (s, pd, _)| !(s == &scope && pd.is_none()));
+                    // Also invalidate any pre-plan (digest-less) task/spec waivers and open
+                    // contests in the same scope without disturbing unrelated node-criterion waivers.
+                    entries.retain(|(s, pd, _, crit)| {
+                        !((crit.starts_with("task:") || crit.starts_with("spec:"))
+                            && s == &scope
+                            && pd.is_none())
+                    });
+                    open.retain(|_, (s, pd, _, crit)| {
+                        !(crit
+                            .as_deref()
+                            .is_none_or(|c| c.starts_with("task:") || c.starts_with("spec:"))
+                            && s == &scope
+                            && pd.is_none())
+                    });
                 }
             }
             EventBody::DocumentAccepted {
@@ -271,13 +308,20 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                             entries.retain(|(_, _, sd, crit)| {
                                 !(crit.starts_with("spec:") && sd.as_ref() == Some(&old))
                             });
-                            open.retain(|_, (_, _, sd)| sd.as_ref() != Some(&old));
+                            open.retain(|_, (_, _, sd, crit)| {
+                                !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
+                                    && sd.as_ref() == Some(&old))
+                            });
                         }
                     }
                     entries.retain(|(s, _, sd, crit)| {
                         !(crit.starts_with("spec:") && s == &scope && sd.is_none())
                     });
-                    open.retain(|_, (s, _, sd)| !(s == &scope && sd.is_none()));
+                    open.retain(|_, (s, _, sd, crit)| {
+                        !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
+                            && s == &scope
+                            && sd.is_none())
+                    });
                 }
             }
             EventBody::DecisionOpened {
@@ -287,13 +331,30 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 ..
             } => {
                 let scope = node.parent();
-                let (recorded_plan, recorded_spec) =
-                    contest_bindings.remove(decision).unwrap_or((None, None));
-                let plan_digest =
-                    recorded_plan.or_else(|| latest_plan_by_scope.get(&scope).cloned());
-                let spec_digest =
-                    recorded_spec.or_else(|| latest_spec_by_scope.get(&scope).cloned());
-                open.insert(decision.clone(), (scope, plan_digest, spec_digest));
+                if let Some((recorded_plan, recorded_spec, crit)) =
+                    contest_bindings.remove(decision)
+                {
+                    let is_task = crit.starts_with("task:");
+                    let is_spec = crit.starts_with("spec:");
+                    let plan_digest = if is_task || is_spec {
+                        recorded_plan.or_else(|| latest_plan_by_scope.get(&scope).cloned())
+                    } else {
+                        None
+                    };
+                    let spec_digest = if is_spec {
+                        recorded_spec.or_else(|| latest_spec_by_scope.get(&scope).cloned())
+                    } else {
+                        None
+                    };
+                    open.insert(
+                        decision.clone(),
+                        (scope, plan_digest, spec_digest, Some(crit)),
+                    );
+                } else {
+                    let plan_digest = latest_plan_by_scope.get(&scope).cloned();
+                    let spec_digest = latest_spec_by_scope.get(&scope).cloned();
+                    open.insert(decision.clone(), (scope, plan_digest, spec_digest, None));
+                }
             }
             _ => {}
         }
@@ -302,8 +363,16 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
             decision,
         } = &ev.body
         {
-            if let Some((scope, pd, sd)) = open.remove(decision) {
-                entries.insert((scope, pd, sd, crit.clone()));
+            if let Some((scope, pd, sd, _)) = open.remove(decision) {
+                let is_task = crit.starts_with("task:");
+                let is_spec = crit.starts_with("spec:");
+                if !is_task && !is_spec {
+                    entries.insert((scope, None, None, crit.clone()));
+                } else if is_task {
+                    entries.insert((scope, pd, None, crit.clone()));
+                } else {
+                    entries.insert((scope, pd, sd, crit.clone()));
+                }
             } else if !(crit.starts_with("task:") || crit.starts_with("spec:")) {
                 entries.insert((None, None, None, crit.clone()));
             }
@@ -882,5 +951,214 @@ mod tests {
         assert!(accepted.is_accepted_for_plan(Some(&d1), Some(&s1), None, "spec:edit:t1"));
         assert!(!accepted.is_accepted_for_plan(Some(&d1), Some(&s2), None, "spec:edit:t1"));
         assert!(!accepted.is_accepted_for_plan(Some(&d1), None, None, "spec:edit:t1"));
+    }
+
+    #[test]
+    fn open_task_contests_survive_spec_updates_and_node_waivers_clear_on_call_reentry() {
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor: Actor::engine(),
+            body,
+        };
+        let plan_d = Digest::of_bytes(b"plan-shared");
+        let spec_1 = Digest::of_bytes(b"spec-one");
+        let spec_2 = Digest::of_bytes(b"spec-two");
+        let call_node = NodePath::parse("sub").unwrap();
+        let dec_task = DecisionId::from_parts(1_750_000_000_000, 10);
+        let dec_node = DecisionId::from_parts(1_750_000_000_000, 11);
+
+        let mut events = vec![
+            event(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_d.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-writer").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_1.clone(),
+                    session: None,
+                },
+            ),
+            // Open a task contest while a parallel spec producer updates S1 -> S2.
+            event(
+                3,
+                EventBody::CriterionContested {
+                    decision: Some(dec_task.clone()),
+                    node: NodePath::parse("impl").unwrap(),
+                    task: None,
+                    criterion: "task:edit:c1".into(),
+                    reason: "task contest".into(),
+                    plan_digest: Some(plan_d.clone()),
+                    spec_digest: None,
+                },
+            ),
+            event(
+                4,
+                EventBody::DecisionOpened {
+                    decision: dec_task.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: NodePath::parse("impl").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            event(
+                5,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-writer").unwrap(),
+                    visit: 2,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_2.clone(),
+                    session: None,
+                },
+            ),
+            event(
+                6,
+                EventBody::ContestResolved {
+                    decision: dec_task,
+                    accepted_criterion: Some("task:edit:c1".into()),
+                },
+            ),
+            // Enter `sub` with `plan_d` as input and accept a node criterion waiver `sub/worker:c1`.
+            event(
+                7,
+                EventBody::CallEntered {
+                    node: call_node.clone(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child-first"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::from([(
+                        "plan".into(),
+                        yunta_domain::event::CallInputDocument {
+                            doc_kind: DocumentKind::Tasks,
+                            digest: plan_d.clone(),
+                            source_session: None,
+                        },
+                    )]),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            event(
+                8,
+                EventBody::CriterionContested {
+                    decision: Some(dec_node.clone()),
+                    node: NodePath::parse("sub/worker").unwrap(),
+                    task: None,
+                    criterion: "sub/worker:c1".into(),
+                    reason: "node waiver".into(),
+                    plan_digest: Some(plan_d.clone()),
+                    spec_digest: None,
+                },
+            ),
+            event(
+                9,
+                EventBody::DecisionOpened {
+                    decision: dec_node.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: NodePath::parse("sub/worker").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            event(
+                10,
+                EventBody::ContestResolved {
+                    decision: dec_node,
+                    accepted_criterion: Some("sub/worker:c1".into()),
+                },
+            ),
+            // A parallel Tasks acceptance inside `sub` must not evict `sub/worker:c1`.
+            event(
+                11,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("sub/planner").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: Digest::of_bytes(b"child-plan"),
+                    session: None,
+                },
+            ),
+        ];
+
+        let before_reentry = collect_accepted_contested_criteria(&events);
+        assert!(before_reentry.is_accepted_for_plan(
+            Some(&plan_d),
+            Some(&spec_2),
+            None,
+            "task:edit:c1"
+        ));
+        assert!(before_reentry.is_accepted_for_plan(
+            Some(&plan_d),
+            None,
+            Some(&call_node),
+            "sub/worker:c1"
+        ));
+
+        // Re-entering `sub` (even with the same parent plan `plan_d`) MUST evict `sub/worker:c1`.
+        events.push(event(
+            12,
+            EventBody::CallEntered {
+                node: call_node.clone(),
+                visit: 2,
+                workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                workflow_digest: Digest::of_bytes(b"child-revised"),
+                call_depth: 1,
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                input_documents: BTreeMap::from([(
+                    "plan".into(),
+                    yunta_domain::event::CallInputDocument {
+                        doc_kind: DocumentKind::Tasks,
+                        digest: plan_d.clone(),
+                        source_session: None,
+                    },
+                )]),
+                prompt_files: BTreeMap::new(),
+            },
+        ));
+        let after_reentry = collect_accepted_contested_criteria(&events);
+        assert!(!after_reentry.is_accepted_for_plan(
+            Some(&plan_d),
+            None,
+            Some(&call_node),
+            "sub/worker:c1"
+        ));
+        // Root plan task waiver remains unaffected.
+        assert!(after_reentry.is_accepted_for_plan(
+            Some(&plan_d),
+            Some(&spec_2),
+            None,
+            "task:edit:c1"
+        ));
     }
 }

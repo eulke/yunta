@@ -574,6 +574,9 @@ pub struct TaskRepair {
 pub struct CallInputDocument {
     pub doc_kind: DocumentKind,
     pub digest: Digest,
+    /// Originating session that submitted this accepted document, preserved across forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session: Option<SessionId>,
 }
 
 /// Closed set of run event bodies stored in the append-only log.

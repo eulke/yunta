@@ -536,15 +536,13 @@ pub(crate) async fn evaluate_closing_judgment(
     let bound_spec_digest = submitted_spec_digest.or_else(|| inv.accepted_spec_digest.clone());
 
     if writes_tree {
-        for closed_task in &inv.closed_task_guards {
-            for mut spec in
-                task_check_specs(closed_task, &inv.state.config, inv.accepted_spec.as_ref())
-            {
+        for guard in &inv.closed_task_guards {
+            for mut spec in task_check_specs(&guard.task, &inv.state.config, guard.spec.as_ref()) {
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                     && accepted_contested.is_accepted_for_plan(
-                        bound_plan_digest.as_ref(),
-                        bound_spec_digest.as_ref(),
-                        contest_scope.as_ref(),
+                        guard.plan_digest.as_ref(),
+                        guard.spec_digest.as_ref(),
+                        guard.scope.as_ref(),
                         &spec.id,
                     )
                 {
@@ -553,11 +551,11 @@ pub(crate) async fn evaluate_closing_judgment(
                 spec.is_guard = true;
                 specs.push(spec);
             }
-            for g in task_gone_specs(closed_task) {
+            for g in task_gone_specs(&guard.task) {
                 if !accepted_contested.is_accepted_for_plan(
-                    bound_plan_digest.as_ref(),
+                    guard.plan_digest.as_ref(),
                     None,
-                    contest_scope.as_ref(),
+                    guard.scope.as_ref(),
                     &g.0,
                 ) {
                     guard_gone_checks.push(g);
@@ -1488,7 +1486,7 @@ pub(crate) async fn run_live_check(
     plan_digest: Option<&yunta_domain::id::Digest>,
     accepted_spec: Option<&SpecDocument>,
     spec_digest: Option<&yunta_domain::id::Digest>,
-    closed_task_guards: &[TaskItem],
+    closed_task_guards: &[super::session::ClosedTaskGuard],
     spec_protected_files: &[PathBuf],
     node_criteria: &[NodeCriterion],
     approved_judge_paths: &BTreeSet<String>,
@@ -1551,13 +1549,13 @@ pub(crate) async fn run_live_check(
         }
     }
     if writes_tree {
-        for closed_task in closed_task_guards {
-            for mut spec in task_check_specs(closed_task, config, accepted_spec) {
+        for guard in closed_task_guards {
+            for mut spec in task_check_specs(&guard.task, config, guard.spec.as_ref()) {
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                     && accepted_contested.is_accepted_for_plan(
-                        plan_digest,
-                        spec_digest,
-                        contest_scope.as_ref(),
+                        guard.plan_digest.as_ref(),
+                        guard.spec_digest.as_ref(),
+                        guard.scope.as_ref(),
                         &spec.id,
                     )
                 {
@@ -1566,11 +1564,11 @@ pub(crate) async fn run_live_check(
                 spec.is_guard = true;
                 specs.push(spec);
             }
-            for g in task_gone_specs(closed_task) {
+            for g in task_gone_specs(&guard.task) {
                 if !accepted_contested.is_accepted_for_plan(
-                    plan_digest,
+                    guard.plan_digest.as_ref(),
                     None,
-                    contest_scope.as_ref(),
+                    guard.scope.as_ref(),
                     &g.0,
                 ) {
                     gone_checks.push(g);

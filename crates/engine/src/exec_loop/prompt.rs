@@ -945,20 +945,29 @@ pub(crate) fn latest_plan_and_spec_for_refs(
     engine: &Engine,
     events: &[Event],
     call_prefix: Option<&NodePath>,
+    active_nodes: Option<&BTreeSet<yunta_domain::id::NodeId>>,
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    let (plan, spec) =
-        latest_plan_and_spec_with_digests(engine, events, call_prefix, plan_ref, spec_ref);
+    let (plan, spec) = latest_plan_and_spec_with_digests(
+        engine,
+        events,
+        call_prefix,
+        active_nodes,
+        plan_ref,
+        spec_ref,
+    );
     (plan.map(|(_, p)| p), spec.map(|(_, s)| s))
 }
 
 /// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests) strictly
-/// within the requesting workflow frame (`call_prefix`) and verified accepted-document provenance.
+/// within the requesting workflow frame (`call_prefix`), current walk (`active_nodes`), and
+/// verified accepted-document provenance.
 pub(crate) fn latest_plan_and_spec_with_digests(
     engine: &Engine,
     events: &[Event],
     call_prefix: Option<&NodePath>,
+    active_nodes: Option<&BTreeSet<yunta_domain::id::NodeId>>,
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> (
@@ -1075,8 +1084,11 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                 ..
             } => {
                 // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
-                // so private unexported child documents never leak into root lookups.
+                // and ignore producers excluded from the current walk after a gate branch change.
                 if node.parent().as_ref() != call_prefix {
+                    continue;
+                }
+                if active_nodes.is_some_and(|active| !active.contains(&node.leaf())) {
                     continue;
                 }
                 match doc_kind {
@@ -1182,6 +1194,7 @@ pub(crate) async fn resolve_context_reads(
         return String::new();
     }
     let env = value_env_for_task(state, checked, None, current_task);
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
     let inline_budget =
         usize::try_from(state.config.limits.inline_context.0).unwrap_or(DEFAULT_INLINE_LIMIT_BYTES);
     let mut out = String::new();
@@ -1251,6 +1264,9 @@ pub(crate) async fn resolve_context_reads(
                 (format!("Files matching `{glob}`"), combined)
             }
             ReadKind::NodeOutput { node, output, .. } => {
+                if !active_nodes.contains(node) {
+                    continue;
+                }
                 let path = NodePath::from_node(node);
                 let Some(ns) = state.nodes.get(&path) else {
                     continue;
@@ -1987,12 +2003,22 @@ pub(crate) fn collect_resolved_parked_context(
 pub(crate) fn collect_carried_notes(
     engine: &Engine,
     events: &[Event],
+    state: &RunState,
+    checked: &CheckedWorkflow,
     node: &NodePath,
     task_id: Option<&TaskId>,
 ) -> Vec<CarriedNoteInfo> {
-    let events = events_for_active_invocation(events, node);
-    let (plan, spec) =
-        latest_plan_and_spec_for_refs(engine, events, node.parent().as_ref(), None, None);
+    let full_events = events;
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
+    let events = events_for_active_invocation(full_events, node);
+    let (plan, spec) = latest_plan_and_spec_for_refs(
+        engine,
+        events,
+        node.parent().as_ref(),
+        Some(&active_nodes),
+        None,
+        None,
+    );
     let mut proof_files = BTreeMap::new();
     if let Some(s) = &spec {
         for ts in s.tasks.values() {
@@ -2007,14 +2033,42 @@ pub(crate) fn collect_carried_notes(
         BTreeMap<NoteKey, yunta_domain::id::Digest>,
     > = BTreeMap::new();
     let mut answered: BTreeSet<NoteKey> = BTreeSet::new();
-    let mut routed_decisions: Vec<yunta_domain::id::DecisionId> = Vec::new();
+    let mut routed_decisions: Vec<(yunta_domain::id::DecisionId, bool)> = Vec::new();
     let mut dec_menus: BTreeMap<
         yunta_domain::id::DecisionId,
         Vec<yunta_domain::event::DecisionOption>,
     > = BTreeMap::new();
     let mut dec_nodes: BTreeMap<yunta_domain::id::DecisionId, NodePath> = BTreeMap::new();
 
-    for ev in events {
+    // Determine the active-invocation start sequence for this node and for every ancestor call
+    // so parent review notes routed `to: <call>` carry cleanly into the re-entered child session.
+    let invocation_start_seq = events.first().map_or(0, |e| e.seq.get());
+    let mut ancestor_windows: Vec<(NodePath, u64, u64)> = Vec::new();
+    let mut cur_anc = node.parent();
+    while let Some(anc) = cur_anc {
+        let entered_idx = full_events.iter().enumerate().rev().find_map(|(i, ev)| {
+            matches!(&ev.body, EventBody::CallEntered { node: cn, .. } if cn == &anc).then_some(i)
+        });
+        if let Some(eidx) = entered_idx {
+            let entered_seq = full_events[eidx].seq.get();
+            let parent_start_seq = match anc.parent() {
+                Some(gp) => full_events[..eidx]
+                    .iter()
+                    .rev()
+                    .find_map(|ev| {
+                        matches!(&ev.body, EventBody::CallEntered { node: cn, .. } if cn == &gp)
+                            .then_some(ev.seq.get())
+                    })
+                    .unwrap_or(0),
+                None => 0,
+            };
+            ancestor_windows.push((anc.clone(), parent_start_seq, entered_seq));
+        }
+        cur_anc = anc.parent();
+    }
+
+    for ev in full_events {
+        let ev_seq = ev.seq.get();
         match &ev.body {
             EventBody::DecisionOpened {
                 decision,
@@ -2051,12 +2105,19 @@ pub(crate) fn collect_carried_notes(
                     .get(decision)
                     .and_then(|m| m.iter().find(|o| &o.id == option))
                     .and_then(|o| o.to.as_ref());
-                let same_frame = dec_nodes
-                    .get(decision)
-                    .is_some_and(|dn| dn.parent() == node.parent());
-                if same_frame && (to_node == Some(node) || (to_node.is_none() && task_id.is_some()))
+                let dec_parent = dec_nodes.get(decision).and_then(NodePath::parent);
+                if ev_seq >= invocation_start_seq
+                    && dec_parent == node.parent()
+                    && (to_node == Some(node) || (to_node.is_none() && task_id.is_some()))
                 {
-                    routed_decisions.push(decision.clone());
+                    routed_decisions.push((decision.clone(), false));
+                } else if ancestor_windows.iter().any(|(anc, start_seq, end_seq)| {
+                    ev_seq >= *start_seq
+                        && ev_seq < *end_seq
+                        && dec_parent == anc.parent()
+                        && to_node == Some(anc)
+                }) {
+                    routed_decisions.push((decision.clone(), true));
                 }
             }
             EventBody::NoteAnswered { note, .. } => {
@@ -2066,10 +2127,40 @@ pub(crate) fn collect_carried_notes(
         }
     }
 
+    let node_outputs = checked.declared_outputs_for(&node.leaf());
+    let node_produces_tasks = node_outputs.values().any(|t| {
+        matches!(
+            t,
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks)
+        )
+    });
+    let node_produces_spec = node_outputs.values().any(|t| {
+        matches!(
+            t,
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Spec)
+        )
+    });
+    let wf_has_tasks_producer = checked.workflow.nodes.keys().any(|nid| {
+        checked.declared_outputs_for(nid).values().any(|t| {
+            matches!(
+                t,
+                yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks)
+            )
+        })
+    });
+    let wf_has_spec_producer = checked.workflow.nodes.keys().any(|nid| {
+        checked.declared_outputs_for(nid).values().any(|t| {
+            matches!(
+                t,
+                yunta_domain::workflow::OutputType::Document(DocumentKind::Spec)
+            )
+        })
+    });
+
     let mut out = Vec::new();
     let mut idx = 0usize;
-    for dec_id in routed_decisions {
-        let diff_files = decision_diff_files(&dec_id, events, engine.blobs().as_ref());
+    for (dec_id, via_ancestor_call) in routed_decisions {
+        let diff_files = decision_diff_files(&dec_id, full_events, engine.blobs().as_ref());
         if let Some(notes) = notes_by_dec.get(&dec_id) {
             for (key, digest) in notes {
                 if answered.contains(key) {
@@ -2078,6 +2169,30 @@ pub(crate) fn collect_carried_notes(
                 if let Some(tid) = task_id {
                     let part_task = crate::notes::task_of_part(&key.part, plan.as_ref());
                     if part_task.as_ref() != Some(tid) {
+                        continue;
+                    }
+                } else if via_ancestor_call {
+                    let mut unwrapped = &key.part;
+                    while let yunta_domain::document::Part::QualifiedShown { inner, .. } = unwrapped
+                    {
+                        unwrapped = inner;
+                    }
+                    let is_proof_part = matches!(
+                        unwrapped,
+                        yunta_domain::document::Part::ProofFile { .. }
+                            | yunta_domain::document::Part::Proof { .. }
+                    );
+                    let is_plan_part = matches!(
+                        unwrapped,
+                        yunta_domain::document::Part::Plan
+                            | yunta_domain::document::Part::Task { .. }
+                            | yunta_domain::document::Part::Change { .. }
+                            | yunta_domain::document::Part::Shape { .. }
+                    );
+                    if is_proof_part && wf_has_spec_producer && !node_produces_spec {
+                        continue;
+                    }
+                    if is_plan_part && wf_has_tasks_producer && !node_produces_tasks {
                         continue;
                     }
                 }

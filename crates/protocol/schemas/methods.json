@@ -11931,6 +11931,17 @@
               },
               "doc_kind": {
                 "$ref": "#/$defs/DocumentKind"
+              },
+              "source_session": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Originating session that submitted this accepted document, preserved across forwarding."
               }
             },
             "required": [
@@ -33460,6 +33471,17 @@
               },
               "doc_kind": {
                 "$ref": "#/$defs/DocumentKind"
+              },
+              "source_session": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Originating session that submitted this accepted document, preserved across forwarding."
               }
             },
             "required": [

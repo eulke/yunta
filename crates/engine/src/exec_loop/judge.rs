@@ -302,7 +302,7 @@ pub async fn execute_run_command(
                 None,
             )
             .await;
-            let bindings = collect_command_read_bindings(state, &cnode.context);
+            let bindings = collect_command_read_bindings(state, checked, &cnode.context);
             (sections, bindings)
         } else {
             (String::new(), Vec::new())
@@ -1774,11 +1774,16 @@ pub async fn execute_open_pull_request(
 
 fn collect_command_read_bindings(
     state: &RunState,
+    checked: &CheckedWorkflow,
     reads: &[yunta_domain::workflow::ReadSpec],
 ) -> Vec<ReadBinding> {
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
     let mut out = Vec::new();
     for spec in reads {
         if let ReadKind::NodeOutput { node, output, .. } = &spec.kind {
+            if !active_nodes.contains(node) {
+                continue;
+            }
             let path = NodePath::from_node(node);
             if let Some(ns) = state.nodes.get(&path) {
                 let src_visit = ns.last_finished_visit.unwrap_or_else(|| ns.visits.max(1));
@@ -2580,6 +2585,33 @@ type ScopedGoneSpec = (
     String,
 );
 
+/// Formats an unambiguous delivery/queue criterion identifier using `#` namespaces that
+/// can never collide with legal `NodePath` identifiers (`[a-z0-9_-]` separated by `/`).
+pub(crate) fn scoped_plan_criterion_id(
+    multi_plan: bool,
+    scope: Option<&NodePath>,
+    plan_idx: usize,
+    multi_binding: bool,
+    bind_idx: usize,
+    raw_id: &str,
+) -> String {
+    let plan_prefix = match scope {
+        None => format!("#plan-{}", plan_idx + 1),
+        Some(s) => format!("{}#plan-{}", s.as_str(), plan_idx + 1),
+    };
+    if multi_plan {
+        if multi_binding && raw_id.starts_with("spec:") {
+            format!("{plan_prefix}#spec-{}/{raw_id}", bind_idx + 1)
+        } else {
+            format!("{plan_prefix}/{raw_id}")
+        }
+    } else if multi_binding && raw_id.starts_with("spec:") {
+        format!("#spec-{}/{raw_id}", bind_idx + 1)
+    } else {
+        raw_id.to_string()
+    }
+}
+
 fn collect_delivery_checks(
     engine: &Engine,
     state: &RunState,
@@ -2694,18 +2726,7 @@ fn collect_delivery_checks(
     //    producers, preserving distinct per-closure spec bindings and plan digest scope.
     let active = collect_active_plans_and_closed_tasks(engine, events);
     let multi_plan = active.plans.len() > 1;
-    let mut scope_counts: BTreeMap<Option<NodePath>, usize> = BTreeMap::new();
-    for entry in &active.plans {
-        *scope_counts.entry(entry.scope.clone()).or_insert(0) += 1;
-    }
     for (plan_idx, entry) in active.plans.iter().enumerate() {
-        let plan_prefix = match &entry.scope {
-            None => format!("plan-{}", plan_idx + 1),
-            Some(s) if scope_counts.get(&entry.scope).copied().unwrap_or(0) > 1 => {
-                format!("{}/plan-{}", s.as_str(), plan_idx + 1)
-            }
-            Some(s) => s.as_str().to_string(),
-        };
         let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
         for task in &entry.plan.tasks {
             let Some(closures) = entry.closed_task_bindings.get(task.id.as_str()) else {
@@ -2725,17 +2746,14 @@ fn collect_delivery_checks(
                 };
                 for mut cs in task_check_specs(task, &state.config, spec) {
                     let raw_id = cs.id.clone();
-                    let scoped_id = if multi_plan {
-                        if multi_binding && raw_id.starts_with("spec:") {
-                            format!("{plan_prefix}/spec-{}/{}", bind_idx + 1, raw_id)
-                        } else {
-                            format!("{plan_prefix}/{raw_id}")
-                        }
-                    } else if multi_binding && raw_id.starts_with("spec:") {
-                        format!("spec-{}/{}", bind_idx + 1, raw_id)
-                    } else {
-                        raw_id.clone()
-                    };
+                    let scoped_id = scoped_plan_criterion_id(
+                        multi_plan,
+                        entry.scope.as_ref(),
+                        plan_idx,
+                        multi_binding,
+                        bind_idx,
+                        &raw_id,
+                    );
                     if !seen_spec_check_ids.insert(scoped_id.clone()) {
                         continue;
                     }
@@ -2750,11 +2768,14 @@ fn collect_delivery_checks(
                 }
             }
             for (raw_id, needle, in_glob, _proves) in task_gone_specs(task) {
-                let gone_id = if multi_plan {
-                    format!("{plan_prefix}/{raw_id}")
-                } else {
-                    raw_id.clone()
-                };
+                let gone_id = scoped_plan_criterion_id(
+                    multi_plan,
+                    entry.scope.as_ref(),
+                    plan_idx,
+                    false,
+                    0,
+                    &raw_id,
+                );
                 gone.push((
                     Some(entry.plan_digest.clone()),
                     entry.scope.clone(),
@@ -2802,6 +2823,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
     events: &[Event],
 ) -> ActivePlansSummary {
     let mut plans_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
+    let mut specs_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
     let mut plan_order: Vec<(Option<NodePath>, Digest)> = Vec::new();
     let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
     let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
@@ -2824,6 +2846,8 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 // Re-entering a call evicts prior plans produced inside or exported on `call_node`
                 // and prunes any closed tasks whose plan is no longer referenced by any producer.
                 plans_by_producer
+                    .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
+                specs_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
                 latest_plan_by_scope.retain(|scope, _| {
                     scope
@@ -2953,12 +2977,29 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
             },
             EventBody::DocumentAccepted {
                 node,
+                output,
                 doc_kind: DocumentKind::Spec,
                 digest,
                 ..
             } => match engine.blobs().get(digest) {
                 Ok(bytes) => match serde_json::from_slice::<SpecDocument>(&bytes) {
                     Ok(doc) => {
+                        let key = (node.clone(), output.clone());
+                        let old_spec = specs_by_producer.insert(key, digest.clone());
+                        if let Some(prev) = old_spec {
+                            if prev != *digest && !specs_by_producer.values().any(|d| d == &prev) {
+                                // Evict obsolete closures bound to the replaced spec digest so
+                                // revised spec criteria are re-executed and enforced cleanly.
+                                for task_map in closed_bindings_by_plan.values_mut() {
+                                    for bindings in task_map.values_mut() {
+                                        bindings.remove(&ClosedTaskSpecBinding::Exact(Some(
+                                            prev.clone(),
+                                        )));
+                                    }
+                                    task_map.retain(|_, b| !b.is_empty());
+                                }
+                            }
+                        }
                         spec_docs.insert(digest.clone(), doc.clone());
                         latest_spec_by_scope.insert(node.parent(), (digest.clone(), doc));
                     }

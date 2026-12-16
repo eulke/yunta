@@ -218,12 +218,14 @@ pub async fn execute_run_agent(
     let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
-    let carried_notes = collect_carried_notes(engine, events, &node, None);
+    let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
+    let carried_notes = collect_carried_notes(engine, events, state, checked, &node, None);
     let (accepted_plan_entry, accepted_spec_entry) =
         crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
             engine,
             events,
             node.parent().as_ref(),
+            Some(&active_nodes),
             None,
             None,
         );
@@ -265,11 +267,7 @@ pub async fn execute_run_agent(
             secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let closed_task_guards = collect_closed_tasks_from_events(
-        events,
-        accepted_plan_digest.as_ref(),
-        accepted_plan.as_ref(),
-    );
+    let closed_task_guards = collect_closed_task_guards(engine, events);
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);
@@ -491,6 +489,17 @@ pub async fn execute_run_agent(
     }
 }
 
+/// Closed task guard paired with the exact plan, spec, and workflow scope it was closed under
+/// so downstream writer closing/live checks preserve per-closure spec tests and contest isolation.
+#[derive(Clone)]
+pub(crate) struct ClosedTaskGuard {
+    pub(crate) task: TaskItem,
+    pub(crate) plan_digest: Option<Digest>,
+    pub(crate) spec_digest: Option<Digest>,
+    pub(crate) spec: Option<SpecDocument>,
+    pub(crate) scope: Option<NodePath>,
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionInvocation {
     pub(crate) run_id: RunId,
@@ -527,7 +536,7 @@ pub(crate) struct SessionInvocation {
     pub(crate) load_person_config: bool,
     pub(crate) max_weighted_tokens: Option<u64>,
     pub(crate) spec_protected_files: Vec<PathBuf>,
-    pub(crate) closed_task_guards: Vec<TaskItem>,
+    pub(crate) closed_task_guards: Vec<ClosedTaskGuard>,
     /// Exact judge paths permitted for writes during this session (empty for non-task agent nodes).
     pub(crate) approved_judge_paths: BTreeSet<String>,
     /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
@@ -551,51 +560,36 @@ pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::A
         .map_or(yunta_domain::event::ActorKind::Engine, |ev| ev.actor.kind)
 }
 
-fn collect_closed_tasks_from_events(
-    events: &[Event],
-    plan_digest: Option<&yunta_domain::id::Digest>,
-    plan: Option<&TasksDocument>,
-) -> Vec<TaskItem> {
-    let Some(plan) = plan else {
-        return Vec::new();
-    };
-    let mut closed_ids: BTreeSet<String> = BTreeSet::new();
-    let mut latest_tasks_digest: Option<&yunta_domain::id::Digest> = None;
-    for ev in events {
-        match &ev.body {
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Tasks,
-                digest,
-                ..
-            } => {
-                // Re-exporting the exact same plan digest from a `call` node preserves closed tasks.
-                if plan_digest.is_none() && latest_tasks_digest != Some(digest) {
-                    closed_ids.clear();
-                    latest_tasks_digest = Some(digest);
-                }
-            }
-            EventBody::TaskClosed {
-                task,
-                passed: true,
-                plan_digest: closed_plan,
-                ..
-            } => {
-                let matches_plan = match (plan_digest, closed_plan) {
-                    (Some(expected), Some(actual)) => expected == actual,
-                    (Some(_), None) | (None, _) => true,
+fn collect_closed_task_guards(engine: &Engine, events: &[Event]) -> Vec<ClosedTaskGuard> {
+    let active = crate::exec_loop::judge::collect_active_plans_and_closed_tasks(engine, events);
+    let mut guards = Vec::new();
+    for entry in active.plans {
+        for task in &entry.plan.tasks {
+            let Some(closures) = entry.closed_task_bindings.get(task.id.as_str()) else {
+                continue;
+            };
+            for binding in closures {
+                let (spec, spec_digest) = match binding {
+                    crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(sd) => (
+                        sd.as_ref().and_then(|d| active.spec_docs.get(d).cloned()),
+                        sd.clone(),
+                    ),
+                    crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
+                        entry.default_spec.clone(),
+                        entry.default_spec_digest.clone(),
+                    ),
                 };
-                if matches_plan {
-                    closed_ids.insert(task.to_string());
-                }
+                guards.push(ClosedTaskGuard {
+                    task: task.clone(),
+                    plan_digest: Some(entry.plan_digest.clone()),
+                    spec_digest,
+                    spec,
+                    scope: entry.scope.clone(),
+                });
             }
-            _ => {}
         }
     }
-    plan.tasks
-        .iter()
-        .filter(|t| closed_ids.contains(t.id.as_str()))
-        .cloned()
-        .collect()
+    guards
 }
 
 /// Live confined task session kept open across cherry-pick and integration judgment so
@@ -1739,6 +1733,7 @@ pub(crate) async fn run_confined_session(
                         extra_scope,
                         plan_self_tasks,
                         submitted_plan_digest,
+                        submitted_spec,
                         submitted_spec_digest,
                     ) = st_c
                         .lock()
@@ -1747,11 +1742,13 @@ pub(crate) async fn run_confined_session(
                                 g.granted_extra_scope.clone(),
                                 g.accepted_tasks.clone(),
                                 g.accepted_tasks_digest.clone(),
+                                g.accepted_spec.clone(),
                                 g.accepted_spec_digest.clone(),
                             )
                         })
                         .unwrap_or_default();
                     let effective_plan_digest = submitted_plan_digest.or(plan_digest_c);
+                    let effective_spec = submitted_spec.or(spec_c);
                     let effective_spec_digest = submitted_spec_digest.or(spec_digest_c);
                     let full_scope = effective_session_scope(
                         plan_self_chk,
@@ -1773,7 +1770,7 @@ pub(crate) async fn run_confined_session(
                         task_c.as_ref(),
                         plan_self_tasks.as_ref(),
                         effective_plan_digest.as_ref(),
-                        spec_c.as_ref(),
+                        effective_spec.as_ref(),
                         effective_spec_digest.as_ref(),
                         &closed_guards_c,
                         &spec_prot_c,
