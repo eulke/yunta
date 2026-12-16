@@ -6021,3 +6021,199 @@ nodes:
     assert_eq!(err.code, yunta_protocol::error::ErrorCode::Unavailable);
     assert_eq!(err.rule.as_deref(), Some("missing_call_workflow"));
 }
+
+#[tokio::test]
+async fn adoption_level_1_honors_configured_call_depth_above_default_and_policy_bounds_diamond_calls(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    // Part 1: Trusted `limits.call_depth: 5` with `adoption.level: 1` (GuardedUnproven) and a
+    // 5-level chain forwarding a `tasks` document under custom output name `plan-doc`.
+    // Adoption Level 1 MUST infer the Tasks document type across all 5 hops and strip the
+    // pre-given gate answer instead of auto-approving `review`.
+    let cfg = r#"version: 1
+adoption:
+  level: 1
+limits:
+  call_depth: 5
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let l5 = r#"version: 1
+description: Level 5 leaf planner
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  plan-doc: nodes.make-plan.tasks
+nodes:
+  make-plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "plan"
+    outputs:
+      tasks: tasks
+"#;
+    let mk_hop = |next: &str| {
+        format!(
+            r#"version: 1
+description: Hop forwarding plan-doc
+defaults:
+  on_failure: {{ "*": ask }}
+outputs:
+  plan-doc: nodes.hop.plan-doc
+nodes:
+  hop:
+    kind: call
+    workflow: {next}
+"#
+        )
+    };
+    let root_five = r#"version: 1
+description: Root gate showing 5-hop forwarded tasks doc under custom output name
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hop:
+    kind: call
+    workflow: l1
+  review:
+    kind: gate
+    ask: when_needed
+    after: [hop]
+    shows: [nodes.hop.plan-doc]
+    options:
+      - { id: approve, label: Approve }
+"#;
+
+    // Part 2: 6-level diamond call DAG (2 calls per level -> 64 paths if unmemoized) exceeding
+    // `limits.call_depth: 5` under active `OrgPolicy` must fail fast with `call_depth_exceeded`.
+    let mk_diamond = |next: &str| {
+        format!(
+            r#"version: 1
+description: Diamond hop
+defaults:
+  on_failure: {{ "*": ask }}
+nodes:
+  left:
+    kind: call
+    workflow: {next}
+  right:
+    kind: call
+    after: [left]
+    workflow: {next}
+"#
+        )
+    };
+    let d_leaf = r#"version: 1
+description: Diamond leaf
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  done:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "done"
+    outputs:
+      note: text
+"#;
+
+    let l4 = mk_hop("l5");
+    let l3 = mk_hop("l4");
+    let l2 = mk_hop("l3");
+    let l1 = mk_hop("l2");
+    let d5 = mk_diamond("d-leaf");
+    let d4 = mk_diamond("d5");
+    let d3 = mk_diamond("d4");
+    let d2 = mk_diamond("d3");
+    let d1 = mk_diamond("d2");
+    let d_root = mk_diamond("d1");
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("l5", l5),
+            ("l4", &l4),
+            ("l3", &l3),
+            ("l2", &l2),
+            ("l1", &l1),
+            ("root-five", root_five),
+            ("d-leaf", d_leaf),
+            ("d5", &d5),
+            ("d4", &d4),
+            ("d3", &d3),
+            ("d2", &d2),
+            ("d1", &d1),
+            ("d-root", &d_root),
+        ],
+    );
+    // Raise `limits.call_depth` to 5 in the trusted person layer (repo config can only shrink ceilings).
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nlimits:\n  call_depth: 5\n",
+    )
+    .unwrap();
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let mut pol = OrgPolicy::default();
+    pol.providers_allow = vec!["claude".into()];
+    disp.engine().set_active_policy(Some(pol));
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Part 1: Pre-given `review: approve` MUST be stripped at Adoption Level 1 across 5 hops!
+    let mut gates = BTreeMap::new();
+    gates.insert(
+        yunta_domain::id::GateId::parse("review").unwrap(),
+        OptionId::parse("approve").unwrap(),
+    );
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-five".into(),
+            gates,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        paused.status,
+        RunStatus::Waiting,
+        "Adoption Level 1 must infer forwarded Tasks document across 5 hops (limits.call_depth=5) and require human confirmation"
+    );
+    assert!(
+        paused
+            .decisions
+            .iter()
+            .any(|d| d.open && d.node.as_str() == "review"),
+        "review gate must remain open despite pre-given answer"
+    );
+
+    // Part 2: Policy traversal on the 6-level diamond DAG must bound depth before expanding.
+    let err = rpc_err(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "d-root".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Invalid);
+    assert_eq!(err.rule.as_deref(), Some("call_depth_exceeded"));
+}

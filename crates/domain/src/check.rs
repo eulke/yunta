@@ -756,19 +756,19 @@ pub fn resolve_node_outputs(
 }
 
 /// Resolves declared outputs of `node` using per-call-path rehydrated workflows in `ctx`
-/// (falling back to name-keyed `ctx.called_workflows`), guarding against static cycles.
+/// (falling back to name-keyed `ctx.called_workflows`), guarding against static cycles and
+/// honoring the effective configured `max_call_depth`.
 pub fn resolve_node_outputs_in_context(
     node: &Node,
     call_path: Option<&NodePath>,
     ctx: &CheckContext,
+    max_call_depth: u32,
 ) -> IndexMap<OutputName, OutputType> {
     let mut visited: BTreeSet<String> = ctx.call_stack.iter().cloned().collect();
     if let Some(cur) = &ctx.current_workflow {
         visited.insert(cur.clone());
     }
-    let remaining_depth = crate::config::LimitsConfig::default()
-        .call_depth
-        .saturating_sub(ctx.call_depth);
+    let remaining_depth = max_call_depth.saturating_sub(ctx.call_depth);
     let memo = std::cell::RefCell::new(BTreeMap::new());
     resolve_node_outputs_for_path(
         node,

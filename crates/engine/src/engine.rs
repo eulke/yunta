@@ -5384,27 +5384,45 @@ impl Engine {
                     });
                 }
 
-                // Walk root and all transitively called sub-workflows by invocation path,
-                // applying hierarchical runner overrides at each call path so provider
-                // availability, missing runners, commands, and policy see effective runners.
+                // Walk root and all transitively called sub-workflows bounded by `limits.call_depth`,
+                // applying hierarchical runner overrides where present and deduplicating identical
+                // `(target, depth)` states when no path-specific override targets the subtree.
                 let mut reachable_wfs: Vec<Workflow> = Vec::new();
                 {
-                    let mut q: VecDeque<(Option<NodePath>, Workflow, Vec<String>)> =
-                        VecDeque::from([(None, wf.clone(), vec![req.workflow.clone()])]);
-                    let mut seen_paths: BTreeSet<(Option<NodePath>, String)> =
-                        BTreeSet::from([(None, req.workflow.clone())]);
-                    while let Some((cur_prefix, cur, stack)) = q.pop_front() {
+                    let has_path_override = |path: &NodePath| -> bool {
+                        let prefix = format!("{}/", path.as_str());
+                        req.runners.keys().any(|k| {
+                            let t = k.trim();
+                            t != "*"
+                                && t != "default"
+                                && (t == path.as_str() || t.starts_with(&prefix))
+                        })
+                    };
+                    let mut q: VecDeque<(Option<NodePath>, Workflow, Vec<String>, u32)> =
+                        VecDeque::from([(None, wf.clone(), vec![req.workflow.clone()], 0)]);
+                    let mut seen_states: BTreeSet<(Option<NodePath>, String, u32)> =
+                        BTreeSet::from([(None, req.workflow.clone(), 0)]);
+                    while let Some((cur_prefix, cur, stack, cur_depth)) = q.pop_front() {
                         for (nid, node) in &cur.nodes {
                             if let NodeKind::Call(c) = &node.kind {
                                 let target = c.workflow.as_str().to_string();
                                 if stack.contains(&target) {
                                     continue;
                                 }
+                                let next_depth = cur_depth.saturating_add(1);
+                                if next_depth > cfg.limits.call_depth {
+                                    continue;
+                                }
                                 let child_path = match &cur_prefix {
                                     Some(p) => p.join(nid),
                                     None => NodePath::from_node(nid),
                                 };
-                                if seen_paths.insert((Some(child_path.clone()), target.clone())) {
+                                let state_key = if has_path_override(&child_path) {
+                                    (Some(child_path.clone()), target.clone(), next_depth)
+                                } else {
+                                    (None, target.clone(), next_depth)
+                                };
+                                if seen_states.insert(state_key) {
                                     if let Ok((_, mut sub_wf)) =
                                         self.workflows.get_scoped(&target, None, allow_person)
                                     {
@@ -5420,7 +5438,12 @@ impl Engine {
                                         );
                                         let mut next_stack = stack.clone();
                                         next_stack.push(target);
-                                        q.push_back((Some(child_path), sub_wf, next_stack));
+                                        q.push_back((
+                                            Some(child_path),
+                                            sub_wf,
+                                            next_stack,
+                                            next_depth,
+                                        ));
                                     }
                                 }
                             }
@@ -16484,26 +16507,63 @@ fn validate_policy_for_run_with_recorded(
         }
     }
 
-    // Collect all transitively reachable workflows (`NodeKind::Call`) per call path, applying
-    // hierarchical runner overrides so provider, model, network ceiling, and denied-host
-    // policies apply uniformly to every effective sub-workflow invocation.
+    // Collect all transitively reachable workflows (`NodeKind::Call`), enforcing
+    // `cfg.limits.call_depth` before enqueueing descendants and deduplicating `(target, depth)`
+    // states whenever no path-specific override or recorded call targets that subtree.
     let mut reachable_wfs: Vec<Workflow> = Vec::new();
     {
-        let mut wf_queue: std::collections::VecDeque<(Option<NodePath>, Workflow, Vec<String>)> =
-            std::collections::VecDeque::from([(root_call_prefix.cloned(), wf.clone(), Vec::new())]);
-        let mut visited_paths: BTreeSet<(Option<NodePath>, String)> = BTreeSet::new();
-        while let Some((cur_prefix, cur_wf, stack)) = wf_queue.pop_front() {
+        let start_depth = root_call_prefix.map_or(0u32, |p| {
+            u32::try_from(p.as_str().split('/').count()).unwrap_or(u32::MAX)
+        });
+        let has_path_specific_state = |path: &NodePath| -> bool {
+            let prefix = format!("{}/", path.as_str());
+            recorded_calls_by_path
+                .keys()
+                .any(|p| p == path || p.strip_prefix(path).is_some())
+                || runner_overrides.keys().any(|k| {
+                    let t = k.trim();
+                    t != "*" && t != "default" && (t == path.as_str() || t.starts_with(&prefix))
+                })
+        };
+        let mut wf_queue: std::collections::VecDeque<(
+            Option<NodePath>,
+            Workflow,
+            Vec<String>,
+            u32,
+        )> = std::collections::VecDeque::from([(
+            root_call_prefix.cloned(),
+            wf.clone(),
+            Vec::new(),
+            start_depth,
+        )]);
+        let mut visited_states: BTreeSet<(Option<NodePath>, String, u32)> = BTreeSet::new();
+        while let Some((cur_prefix, cur_wf, stack, cur_depth)) = wf_queue.pop_front() {
             for (nid, node) in &cur_wf.nodes {
                 if let NodeKind::Call(c) = &node.kind {
                     let target = c.workflow.as_str().to_string();
                     if stack.contains(&target) {
                         continue;
                     }
+                    let next_depth = cur_depth.saturating_add(1);
+                    if next_depth > cfg.limits.call_depth {
+                        return Err(ProtocolError::invalid(
+                            "call_depth_exceeded",
+                            format!(
+                                "workflow `call` depth {next_depth} exceeds `limits.call_depth` ({})",
+                                cfg.limits.call_depth
+                            ),
+                        ));
+                    }
                     let child_path = match &cur_prefix {
                         Some(p) => p.join(nid),
                         None => NodePath::from_node(nid),
                     };
-                    if visited_paths.insert((Some(child_path.clone()), target.clone())) {
+                    let state_key = if has_path_specific_state(&child_path) {
+                        (Some(child_path.clone()), target.clone(), next_depth)
+                    } else {
+                        (None, target.clone(), next_depth)
+                    };
+                    if visited_states.insert(state_key) {
                         let mut sub_wf = if let Some(rec_wf) =
                             recorded_calls_by_path.get(&child_path)
                         {
@@ -16516,17 +16576,17 @@ fn validate_policy_for_run_with_recorded(
                             rec_wf.clone()
                         } else {
                             workflows
-                                    .get_with_path_scoped(&target, None, allow_person)
-                                    .map_err(|err| {
-                                        ProtocolError::refused(
-                                            "policy_unresolved_call",
-                                            format!(
-                                                "cannot evaluate organization policy for called workflow `{target}`: {}",
-                                                err.fix
-                                            ),
-                                        )
-                                    })?
-                                    .1
+                                .get_with_path_scoped(&target, None, allow_person)
+                                .map_err(|err| {
+                                    ProtocolError::refused(
+                                        "policy_unresolved_call",
+                                        format!(
+                                            "cannot evaluate organization policy for called workflow `{target}`: {}",
+                                            err.fix
+                                        ),
+                                    )
+                                })?
+                                .1
                         };
                         if !runner_overrides.is_empty() {
                             let mut dummy_gates = BTreeMap::new();
@@ -16541,7 +16601,7 @@ fn validate_policy_for_run_with_recorded(
                         }
                         let mut next_stack = stack.clone();
                         next_stack.push(target);
-                        wf_queue.push_back((Some(child_path), sub_wf, next_stack));
+                        wf_queue.push_back((Some(child_path), sub_wf, next_stack, next_depth));
                     }
                 }
             }
@@ -16912,14 +16972,19 @@ fn enforce_adoption_level_on_workflow(
                     Some(prefix) => prefix.join(nid),
                     None => NodePath::from_node(nid),
                 };
-                yunta_domain::check::resolve_node_outputs_in_context(node, Some(&child_path), ctx)
-                    .into_iter()
-                    .filter(|(_, ty)| {
-                        *ty == yunta_domain::workflow::OutputType::Document(
-                            yunta_domain::document::DocumentKind::Tasks,
-                        )
-                    })
-                    .map(move |(out, _)| (nid.clone(), out))
+                yunta_domain::check::resolve_node_outputs_in_context(
+                    node,
+                    Some(&child_path),
+                    ctx,
+                    cfg.limits.call_depth,
+                )
+                .into_iter()
+                .filter(|(_, ty)| {
+                    *ty == yunta_domain::workflow::OutputType::Document(
+                        yunta_domain::document::DocumentKind::Tasks,
+                    )
+                })
+                .map(move |(out, _)| (nid.clone(), out))
             })
             .collect();
         let task_doc_inputs: BTreeSet<yunta_domain::id::InputName> = wf
