@@ -275,10 +275,12 @@ export function WorkflowStudioPage({
         setOverwriteConfirmOpen(false);
         if (requestedPlace) {
           setSavePlace(requestedPlace);
+        } else if (loadedPlace) {
+          setSavePlace(loadedPlace);
         }
       }
     }
-  }, [search.place, requestedPlace]);
+  }, [search.place, requestedPlace, loadedPlace]);
 
   useEffect(() => {
     return () => {
@@ -399,19 +401,21 @@ export function WorkflowStudioPage({
       // Allow authoring a brand-new workflow before any version is loaded, after switching to a
       // missing ?place=, or when an authoritative refetch confirms the loaded workflow disappeared.
       if (isNewWorkflowNotFound(sourceQuery.error)) {
+        const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
+        const authoritativeNotFound =
+          loadedKey !== null &&
+          isWorkflowNotFoundError(sourceQuery.error, workflowName) &&
+          settled.errorSeq > settled.dataSeq;
+        const resolvedOrigin = authoritativeNotFound ? (originPlace ?? loadedPlace) : null;
         const defaultPlace: WorkflowPlace =
           requestedPlace ??
+          resolvedOrigin ??
           (activeProject ? { kind: "other_project", project: activeProject } : { kind: "project" });
         const targetPrefix = `${workflowName}:${encodeSavePlace(defaultPlace)}:`;
         const targetNewKey = `${targetPrefix}new`;
         const switchedToMissingPlace =
           requestedPlace !== undefined && loadedKey !== null && !loadedKey.startsWith(targetPrefix);
-        const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
-        const loadedDisappeared =
-          loadedKey !== null &&
-          loadedKey !== targetNewKey &&
-          isWorkflowNotFoundError(sourceQuery.error, workflowName) &&
-          settled.errorSeq > settled.dataSeq;
+        const loadedDisappeared = authoritativeNotFound && loadedKey !== targetNewKey;
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
           const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
           if (hasLocalEdits) {
@@ -472,10 +476,9 @@ export function WorkflowStudioPage({
       }
       const nextPlace = sourceQuery.data.place;
       const routeSwitchedPlace =
-        requestedPlace !== undefined &&
-        encodeSavePlace(requestedPlace) === placeTag &&
         loadedPlace !== null &&
-        encodeSavePlace(loadedPlace) !== placeTag;
+        encodeSavePlace(loadedPlace) !== placeTag &&
+        (requestedPlace === undefined || encodeSavePlace(requestedPlace) === placeTag);
       setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(sourceQuery.data.source);
@@ -1441,7 +1444,9 @@ export function WorkflowStudioPage({
         <div className="shrink-0 px-4 py-2">
           <ErrorBanner error={saveError} />
         </div>
-      ) : inlineSourceFetchError ? (
+      ) : null}
+
+      {inlineSourceFetchError ? (
         <div className="shrink-0 px-4 py-2">
           <ErrorBanner error={inlineSourceFetchError} onRetry={() => void sourceQuery.refetch()} />
         </div>

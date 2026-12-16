@@ -2069,6 +2069,183 @@ describe("WorkflowStudioPage", () => {
       expect(projectGetCount).toBeGreaterThan(getsBeforeSave);
     });
     expect(qc.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeUndefined();
+    fireEvent.click(screen.getByRole("tab", { name: /^yaml$/i }));
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("Custom workflow");
+    });
+    expect(document.body.textContent).not.toContain("description: Project");
+  });
+
+  it("restores destination on unqualified dirty round-trip, preserves personal origin on disappearance, and renders refresh errors alongside save errors", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let mode: "unqualified_project" | "personal_only" = "unqualified_project";
+    let personalDeleted = false;
+    let failRefresh = false;
+    const savedPayloads: Array<{ place?: unknown; expected?: unknown }> = [];
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (failRefresh) {
+          throw new YuntaRpcError({
+            code: "internal",
+            rule: "daemon_unavailable",
+            fix: "Background refresh failed.",
+          });
+        }
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (mode === "unqualified_project") {
+          if (place?.kind === "person") {
+            throw new YuntaRpcError({
+              code: "not_found",
+              rule: "not_found",
+              data: { entity: "workflow", id: "fragua" },
+              fix: "verify `workflow` identifier `fragua` exists",
+            });
+          }
+          return {
+            name: "fragua",
+            place: { kind: "project" },
+            revision: "rev-proj-1",
+            source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        if (personalDeleted) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "person" },
+          revision: "rev-person-1",
+          source: "version: 1\ndescription: Personal\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        if (failRefresh) {
+          throw new YuntaRpcError({
+            code: "invalid",
+            rule: "save_failed",
+            fix: "Non-conflict save failure.",
+          });
+        }
+        const p = (params ?? {}) as { place?: unknown; expected?: unknown };
+        savedPayloads.push({ place: p.place, expected: p.expected });
+        return { name: "fragua", place: p.place, revision: "rev-saved" } as never;
+      }
+      return {} as never;
+    });
+
+    // 1. Unqualified dirty round-trip: /editor/fragua (project) -> ?place=person (missing) -> /editor/fragua.
+    const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v1 = renderStudio("fragua", {}, qc1);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "step-a" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+
+    await act(async () => {
+      await v1.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "person" },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+
+    // Return to unqualified /editor/fragua -> must restore savePlace to project and submit rev-proj-1.
+    await act(async () => {
+      await v1.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: {},
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(1);
+    });
+    expect(savedPayloads[0]?.place).toEqual({ kind: "project" });
+    expect(savedPayloads[0]?.expected).toEqual({ kind: "revision", sha256: "rev-proj-1" });
+
+    // Non-conflict save error + failed refresh must display BOTH errors with Retry intact.
+    failRefresh = true;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/non-conflict save failure/i)).toBeTruthy();
+    });
+    await act(async () => {
+      await qc1.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/background refresh failed/i)).toBeTruthy();
+    });
+    expect(screen.getByText(/non-conflict save failure/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /retry/i })).toBeTruthy();
+    v1.unmount();
+
+    // 2. Unqualified personal workflow disappearing on refresh preserves personal origin for Overwrite.
+    failRefresh = false;
+    mode = "personal_only";
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", {}, qc2);
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "keep-person" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+
+    personalDeleted = true;
+    await act(async () => {
+      await qc2.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByText(/target destination: person · disk revision: absent/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /overwrite file/i }));
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(2);
+    });
+    expect(savedPayloads[1]?.place).toEqual({ kind: "person" });
+    expect(savedPayloads[1]?.expected).toEqual({ kind: "absent" });
   });
 
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {
