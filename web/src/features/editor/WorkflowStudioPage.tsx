@@ -91,6 +91,26 @@ nodes:
       - { id: approve, label: Approve }
 `;
 
+function isWorkflowNotFoundError(err: unknown, workflowName: string): boolean {
+  if (!err || typeof err !== "object") return false;
+  const candidate = err as { code?: unknown; data?: unknown };
+  if (candidate.code !== "not_found") return false;
+  if (!candidate.data || typeof candidate.data !== "object") return false;
+  const data = candidate.data as { entity?: unknown; id?: unknown };
+  return data.entity === "workflow" && data.id === workflowName;
+}
+
+function isNewWorkflowNotFound(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const candidate = err as { code?: unknown; data?: unknown };
+  if (candidate.code !== "not_found") return false;
+  if (candidate.data && typeof candidate.data === "object") {
+    const entity = (candidate.data as { entity?: unknown }).entity;
+    if (entity !== undefined && entity !== "workflow") return false;
+  }
+  return true;
+}
+
 function encodeSavePlace(place: WorkflowPlace): string {
   if (place.kind === "other_project") return `other:${place.project}`;
   return place.kind;
@@ -196,6 +216,8 @@ export function WorkflowStudioPage({
   const [conflictSha, setConflictSha] = useState<string | null>(null);
   const [conflictPlace, setConflictPlace] = useState<WorkflowPlace | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
+  const [reloadingConflict, setReloadingConflict] = useState(false);
+  const [reloadError, setReloadError] = useState<unknown>(null);
   const conflictFloorSeqRef = useRef<number>(0);
   const conflictBaselineUpdateCountRef = useRef<number>(0);
   const conflictBaselineErrorCountRef = useRef<number>(0);
@@ -253,7 +275,7 @@ export function WorkflowStudioPage({
         settled.dataSeq > conflictFloorSeqRef.current;
       const hasFreshNotFound =
         sourceQuery.isError &&
-        (sourceQuery.error as { code?: string } | null)?.code === "not_found" &&
+        isWorkflowNotFoundError(sourceQuery.error, workflowName) &&
         sourceErrorCount > conflictBaselineErrorCountRef.current &&
         settled.errorSeq > conflictFloorSeqRef.current;
 
@@ -275,6 +297,14 @@ export function WorkflowStudioPage({
         if (conflictPlace === null || encodeSavePlace(conflictPlace) === placeTag) {
           setConflictSha(sourceQuery.data.revision);
           setConflictPlace(sourceQuery.data.place);
+        } else if (
+          !requestedPlace &&
+          conflictPlace.kind === "project" &&
+          sourceQuery.data.place.kind === "person"
+        ) {
+          // Unqualified resolution checks the project layer before the personal layer;
+          // falling through to the personal layer proves the project copy is absent.
+          setConflictSha(null);
         }
         return;
       }
@@ -310,8 +340,7 @@ export function WorkflowStudioPage({
       setLoadedKey(key);
     } else if (sourceQuery.isError && loadedKey === null && !isPackWorkflow) {
       // Allow authoring a brand-new workflow only before any version has been loaded or saved.
-      const err = sourceQuery.error as { code?: string };
-      if (err?.code === "not_found") {
+      if (isNewWorkflowNotFound(sourceQuery.error)) {
         const defaultPlace: WorkflowPlace =
           requestedPlace ??
           (activeProject ? { kind: "other_project", project: activeProject } : { kind: "project" });
@@ -595,6 +624,7 @@ export function WorkflowStudioPage({
       return;
     }
     setSaveNotice(null);
+    setReloadError(null);
     const samePlace =
       originPlace !== null && encodeSavePlace(originPlace) === encodeSavePlace(savePlace);
     const expected: ExpectedRevision =
@@ -682,6 +712,33 @@ export function WorkflowStudioPage({
     );
   };
 
+  const handleConflictReload = async () => {
+    setReloadingConflict(true);
+    setReloadError(null);
+    try {
+      const res = await sourceQuery.refetch();
+      if (res.isSuccess && res.data) {
+        const nextPlace = res.data.place;
+        const placeTag = encodeSavePlace(nextPlace);
+        setHistory({ yaml: res.data.source, undo: [], redo: [] });
+        lastEditSourceRef.current = null;
+        setLoadedSource(res.data.source);
+        setRevision(res.data.revision);
+        setOriginPlace(nextPlace);
+        setSavePlace(nextPlace);
+        setLoadedKey(`${workflowName}:${placeTag}:${res.data.revision}`);
+        setConflictActive(false);
+        setConflictSha(null);
+        setConflictPlace(null);
+        setOverwriteConfirmOpen(false);
+      } else if (res.error) {
+        setReloadError(res.error);
+      }
+    } finally {
+      setReloadingConflict(false);
+    }
+  };
+
   if (maintenanceReason) {
     return (
       <main className="mx-auto w-full max-w-5xl px-4 py-8">
@@ -701,7 +758,7 @@ export function WorkflowStudioPage({
   const sourceFetchFailed =
     sourceQuery.isError &&
     !yamlText &&
-    (isPackWorkflow || (sourceQuery.error as { code?: string })?.code !== "not_found");
+    (isPackWorkflow || !isNewWorkflowNotFound(sourceQuery.error));
   if (sourceFetchFailed) {
     return (
       <main className="mx-auto w-full max-w-5xl px-4 py-8 space-y-4">
@@ -1048,31 +1105,34 @@ export function WorkflowStudioPage({
       {conflictActive ? (
         <div
           role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-tone-warning-border bg-tone-warning-bg/55 px-4 py-2 text-caption text-tone-warning-fg"
+          className="flex shrink-0 flex-col gap-2 border-b border-tone-warning-border bg-tone-warning-bg/55 px-4 py-2 text-caption text-tone-warning-fg"
         >
-          <span>
-            Workflow changed on disk (rev {conflictSha ? conflictSha.slice(0, 10) : "absent"}). Your
-            YAML edits are preserved.
-          </span>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                setConflictActive(false);
-                setConflictSha(null);
-                setConflictPlace(null);
-                setLoadedKey(null);
-                void sourceQuery.refetch();
-              }}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>Reload</span>
-            </Button>
-            <Button variant="primary" size="sm" onClick={() => setOverwriteConfirmOpen(true)}>
-              Overwrite with my YAML…
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Workflow changed on disk (rev {conflictSha ? conflictSha.slice(0, 10) : "absent"}).
+              Your YAML edits are preserved.
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={reloadingConflict || mutations.saveWorkflow.isPending}
+                onClick={() => void handleConflictReload()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{reloadingConflict ? "Reloading…" : "Reload"}</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={reloadingConflict || mutations.saveWorkflow.isPending}
+                onClick={() => setOverwriteConfirmOpen(true)}
+              >
+                Overwrite with my YAML…
+              </Button>
+            </div>
           </div>
+          {reloadError ? <ErrorBanner error={reloadError} /> : null}
         </div>
       ) : mutations.saveWorkflow.isError ? (
         <div className="shrink-0 px-4 py-2">

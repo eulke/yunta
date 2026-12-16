@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -8,7 +8,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type DomainWasmEngine,
   setDomainWasmEngineForTest,
@@ -26,6 +26,17 @@ if (typeof globalThis.ResizeObserver === "undefined") {
     disconnect() {}
   };
 }
+
+// Run TanStack Query observer notifications on the microtask queue so `act` flushes them deterministically.
+beforeAll(() => {
+  notifyManager.setScheduler(queueMicrotask);
+});
+
+afterAll(() => {
+  notifyManager.setScheduler((cb) => {
+    setTimeout(cb, 0);
+  });
+});
 
 afterEach(() => {
   cleanup();
@@ -954,11 +965,11 @@ describe("WorkflowStudioPage", () => {
     expect(savedPayloads[1]?.source).toContain("description: Project A");
   });
 
-  it("invalidates an open revision-conflict Overwrite modal when an explicit refresh reports not_found", async () => {
+  it("invalidates an open revision-conflict Overwrite modal on workflow not_found while ignoring project not_found", async () => {
     setDomainWasmEngineForTest(makeFakeEngine());
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
 
-    let deletedOnDisk = false;
+    let mode: "ok" | "project_missing" | "workflow_missing" = "ok";
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "project.list") return { items: [] } as never;
@@ -966,11 +977,20 @@ describe("WorkflowStudioPage", () => {
       if (method === "config.get") return SAMPLE_CONFIG as never;
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get") {
-        if (deletedOnDisk) {
+        if (mode === "project_missing") {
           throw new YuntaRpcError({
             code: "not_found",
-            rule: "workflow_not_found",
-            fix: "Workflow file is absent.",
+            rule: "not_found",
+            data: { entity: "project", id: "beta" },
+            fix: "verify `project` identifier `beta` exists",
+          });
+        }
+        if (mode === "workflow_missing") {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
           });
         }
         return {
@@ -1015,8 +1035,19 @@ describe("WorkflowStudioPage", () => {
     );
     expect(screen.getByText(/disk revision: rev-disk-B/i)).toBeTruthy();
 
-    // Now the file is deleted on disk and the explicit-place source query refreshes with not_found.
-    deletedOnDisk = true;
+    // Missing project error must NOT be misclassified as workflow deletion.
+    mode = "project_missing";
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/disk revision: rev-disk-B/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // Authoritative workflow not_found invalidates the modal to absent.
+    mode = "workflow_missing";
     await act(async () => {
       await qc.refetchQueries({ queryKey: ["workflowSource"] });
       await Promise.resolve();
@@ -1031,6 +1062,161 @@ describe("WorkflowStudioPage", () => {
     expect(
       (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+
+  it("invalidates an unqualified project revision conflict when deletion falls back to a personal copy", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let projectDeleted = false;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (projectDeleted) {
+          return {
+            name: "fragua",
+            place: { kind: "person" },
+            revision: "rev-person-fallback",
+            source: "version: 1\ndescription: Personal fallback\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Project copy\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-proj-B" },
+          fix: "Workflow changed on disk.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Unqualified route (no ?place=).
+    renderStudio("fragua", {}, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-proj-B/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+
+    // Deleting the project file causes unqualified workflow.get to fall through to the personal copy.
+    projectDeleted = true;
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/underlying state changed while this confirmation was open/i),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText(/disk revision: absent/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("keeps conflict active and preserves edits when Reload fails instead of hydrating stale cache", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let failReload = false;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (failReload) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "Workflow file is missing on disk.",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Initial\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-proj-B" },
+          fix: "Workflow changed on disk.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    // Make a local edit via Add node so we can verify edits are NOT discarded on failed Reload.
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "verify" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+    expect(screen.getByText("unsaved")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-proj-B/i)).toBeTruthy();
+    });
+
+    // Now Reload fails because the file was deleted on disk.
+    failReload = true;
+    fireEvent.click(screen.getByRole("button", { name: /^reload$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/workflow file is missing on disk/i)).toBeTruthy();
+    });
+    // Conflict banner remains active (updated to rev absent), Save stays disabled, and local edit stays unsaved.
+    expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    expect(screen.getByText("unsaved")).toBeTruthy();
+    expect((screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 
   it("reads live query update count on deferred deletion conflict so pre-conflict refetches do not overwrite absent", async () => {
