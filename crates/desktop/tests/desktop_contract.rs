@@ -6885,16 +6885,32 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         "incomplete paginated snapshot must keep focus on an active run on an unfetched page"
     );
 
-    // Late full refresh captured before a RunDeleted push must never resurrect the deleted run
-    // or regress a newer local revision.
+    // Exhaustive authoritative resync snapshot missing run_a (without prior local RunDeleted)
+    // cleans up its session and voice stream cleanly.
+    store.voice_streams.insert(
+        run_a.clone(),
+        vec![yunta_desktop::workspace::VoiceEntry::steer(
+            1,
+            "queued steer",
+        )],
+    );
+    let _closed = store.apply_runs_snapshot(vec![r_b_updated.clone()]);
+    assert!(!store.sessions.contains_key(run_a.as_str()));
+    assert!(!store.voice_streams.contains_key(&run_a));
+
+    // Independently verify a late full refresh captured before a RunDeleted push never resurrects
+    // the deleted run or regresses a newer local revision.
+    let run_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCX").unwrap();
+    let r_c = make_test_run(run_c.clone(), RunStatus::Running, "ship");
+    store.apply_run_update(r_c.clone());
+    assert!(store.runs.iter().any(|r| r.id == run_c));
     let pre_delete_seq = store.run_mutation_seq;
-    let stale_run_a = make_test_run(run_a.clone(), RunStatus::Running, "ship");
     let mut stale_run_b = r_b.clone();
     stale_run_b.revision = 2;
-    let _ = store.apply_run_deleted(&run_a);
-    let _ = store.apply_runs_snapshot_from(vec![stale_run_a, stale_run_b], true, pre_delete_seq);
+    let _ = store.apply_run_deleted(&run_c);
+    let _ = store.apply_runs_snapshot_from(vec![r_c, stale_run_b], true, pre_delete_seq);
     assert!(
-        !store.runs.iter().any(|r| r.id == run_a),
+        !store.runs.iter().any(|r| r.id == run_c),
         "late full refresh must never resurrect a run deleted after refresh began"
     );
     assert_eq!(
@@ -6906,18 +6922,6 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         Some(5),
         "late full refresh must never regress a newer local run revision"
     );
-
-    // Exhaustive authoritative resync snapshot missing run_a cleans up its session and voice stream.
-    store.voice_streams.insert(
-        run_a.clone(),
-        vec![yunta_desktop::workspace::VoiceEntry::steer(
-            1,
-            "queued steer",
-        )],
-    );
-    let _closed = store.apply_runs_snapshot(vec![r_b_updated.clone()]);
-    assert!(!store.sessions.contains_key(run_a.as_str()));
-    assert!(!store.voice_streams.contains_key(&run_a));
 
     // Late failed steer rollback and late existing-run update for deleted run_a must NOT resurrect it.
     store.rollback_optimistic_steer(&run_a, 1, "queued steer");

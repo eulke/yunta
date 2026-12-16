@@ -210,6 +210,22 @@ pub trait DesktopTransport: Send + Sync {
         })
     }
 
+    /// Invokes a protocol RPC strictly against `expected_gen`, failing immediately with
+    /// `daemon_switched` if a target switch occurred before selecting the transport target.
+    fn invoke_for_generation<'a>(
+        &'a self,
+        expected_gen: u64,
+        method: Method,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+        Box::pin(async move {
+            if self.current_generation() != expected_gen {
+                return Err(daemon_switched_err("before target dispatch"));
+            }
+            self.invoke(method, params).await
+        })
+    }
+
     /// Updates the preferred local `project_root` advertised during Unix daemon handshakes.
     fn set_project_root(&self, _root: Option<PathBuf>) {}
 
@@ -746,6 +762,104 @@ async fn wait_for_gen_change(rx: &mut tokio::sync::watch::Receiver<u64>, expecte
     let _ = rx.wait_for(|&g| g != expected_gen).await;
 }
 
+impl TargetDesktopTransport {
+    async fn invoke_with_snapshot(
+        &self,
+        expected_gen: u64,
+        target: DaemonTarget,
+        method: Method,
+        params: Value,
+    ) -> Result<Value, ProtocolError> {
+        match target {
+            DaemonTarget::Unconfigured => Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("server_not_configured"),
+                "No remote Yunta server configured; enter a server URL or launch with --server <url> or --preview.",
+            )),
+            DaemonTarget::OfflinePreview => Ok(json!({ "items": [], "next_cursor": null })),
+            #[cfg(unix)]
+            DaemonTarget::LocalSocket {
+                path, auto_start, ..
+            } => {
+                let client = self
+                    .unix_connection(expected_gen, &path, auto_start)
+                    .await
+                    .map_err(|e| *e)?;
+                match client.call_raw(method.name(), params.clone()).await {
+                    Ok(val) => Ok(val),
+                    Err(err)
+                        if self.generation.load(Ordering::Acquire) == expected_gen
+                            && yunta_client::socket::should_retry_on_reconnect(method, &err) =>
+                    {
+                        {
+                            let mut slot = self.unix_client.lock().await;
+                            if slot.as_ref().is_some_and(|(g, _, _, _)| *g == expected_gen) {
+                                *slot = None;
+                            }
+                        }
+                        let fresh = self
+                            .unix_connection(expected_gen, &path, auto_start)
+                            .await
+                            .map_err(|e| *e)?;
+                        fresh.call_raw(method.name(), params).await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            DaemonTarget::RemoteHttp {
+                endpoint, token, ..
+            } => {
+                if method == Method::PackList
+                    && params.get("global").and_then(Value::as_bool) == Some(true)
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_pack_forbidden"),
+                        "global personal workflow packs are not available on remote servers",
+                    ));
+                }
+                if self.generation.load(Ordering::Acquire) != expected_gen {
+                    return Err(daemon_switched_err("before remote request"));
+                }
+                // Prefer the multiplexed WSS client so RPCs and push share one session.
+                // Only fall back to HTTP `/rpc` when establishing the WebSocket fails
+                // (before transmitting any RPC) so server errors and non-idempotent
+                // mutations are never swallowed or re-executed.
+                match self.wss_connection(expected_gen, &endpoint, &token).await {
+                    Ok(ws) => return ws.call_raw(method.name(), params).await,
+                    Err(connect_err) => {
+                        if self.generation.load(Ordering::Acquire) != expected_gen {
+                            return Err(*connect_err);
+                        }
+                    }
+                }
+                if self.generation.load(Ordering::Acquire) != expected_gen {
+                    return Err(daemon_switched_err("before HTTP fallback"));
+                }
+                let http = self
+                    .http_connection(expected_gen, &endpoint, &token)
+                    .await
+                    .map_err(|e| *e)?;
+                let res = http.call_raw(method.name(), params).await;
+                if let Err(ref err) = res {
+                    if err.code == ErrorCode::Unavailable
+                        && err.rule.as_deref() != Some("migration_required")
+                        && self.generation.load(Ordering::Acquire) == expected_gen
+                    {
+                        let mut slot = self.http_client.lock().await;
+                        if slot.as_ref().is_some_and(|(g, _, existing)| {
+                            *g == expected_gen && Arc::ptr_eq(existing, &http)
+                        }) {
+                            *slot = None;
+                        }
+                    }
+                }
+                res
+            }
+        }
+    }
+}
+
 impl DesktopTransport for TargetDesktopTransport {
     fn invoke<'a>(
         &'a self,
@@ -754,95 +868,24 @@ impl DesktopTransport for TargetDesktopTransport {
     ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move {
             let (expected_gen, target) = self.active_snapshot();
-            match target {
-                DaemonTarget::Unconfigured => Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("server_not_configured"),
-                    "No remote Yunta server configured; enter a server URL or launch with --server <url> or --preview.",
-                )),
-                DaemonTarget::OfflinePreview => Ok(json!({ "items": [], "next_cursor": null })),
-                #[cfg(unix)]
-                DaemonTarget::LocalSocket {
-                    path, auto_start, ..
-                } => {
-                    let client = self
-                        .unix_connection(expected_gen, &path, auto_start)
-                        .await
-                        .map_err(|e| *e)?;
-                    match client.call_raw(method.name(), params.clone()).await {
-                        Ok(val) => Ok(val),
-                        Err(err)
-                            if self.generation.load(Ordering::Acquire) == expected_gen
-                                && yunta_client::socket::should_retry_on_reconnect(
-                                    method, &err,
-                                ) =>
-                        {
-                            {
-                                let mut slot = self.unix_client.lock().await;
-                                if slot.as_ref().is_some_and(|(g, _, _, _)| *g == expected_gen) {
-                                    *slot = None;
-                                }
-                            }
-                            let fresh = self
-                                .unix_connection(expected_gen, &path, auto_start)
-                                .await
-                                .map_err(|e| *e)?;
-                            fresh.call_raw(method.name(), params).await
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                DaemonTarget::RemoteHttp {
-                    endpoint, token, ..
-                } => {
-                    if method == Method::PackList
-                        && params.get("global").and_then(Value::as_bool) == Some(true)
-                    {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("remote_person_pack_forbidden"),
-                            "global personal workflow packs are not available on remote servers",
-                        ));
-                    }
-                    if self.generation.load(Ordering::Acquire) != expected_gen {
-                        return Err(daemon_switched_err("before remote request"));
-                    }
-                    // Prefer the multiplexed WSS client so RPCs and push share one session.
-                    // Only fall back to HTTP `/rpc` when establishing the WebSocket fails
-                    // (before transmitting any RPC) so server errors and non-idempotent
-                    // mutations are never swallowed or re-executed.
-                    match self.wss_connection(expected_gen, &endpoint, &token).await {
-                        Ok(ws) => return ws.call_raw(method.name(), params).await,
-                        Err(connect_err) => {
-                            if self.generation.load(Ordering::Acquire) != expected_gen {
-                                return Err(*connect_err);
-                            }
-                        }
-                    }
-                    if self.generation.load(Ordering::Acquire) != expected_gen {
-                        return Err(daemon_switched_err("before HTTP fallback"));
-                    }
-                    let http = self
-                        .http_connection(expected_gen, &endpoint, &token)
-                        .await
-                        .map_err(|e| *e)?;
-                    let res = http.call_raw(method.name(), params).await;
-                    if let Err(ref err) = res {
-                        if err.code == ErrorCode::Unavailable
-                            && err.rule.as_deref() != Some("migration_required")
-                            && self.generation.load(Ordering::Acquire) == expected_gen
-                        {
-                            let mut slot = self.http_client.lock().await;
-                            if slot.as_ref().is_some_and(|(g, _, existing)| {
-                                *g == expected_gen && Arc::ptr_eq(existing, &http)
-                            }) {
-                                *slot = None;
-                            }
-                        }
-                    }
-                    res
-                }
+            self.invoke_with_snapshot(expected_gen, target, method, params)
+                .await
+        })
+    }
+
+    fn invoke_for_generation<'a>(
+        &'a self,
+        expected_gen: u64,
+        method: Method,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+        Box::pin(async move {
+            let (cur_gen, target) = self.active_snapshot();
+            if cur_gen != expected_gen {
+                return Err(daemon_switched_err("before target dispatch"));
             }
+            self.invoke_with_snapshot(expected_gen, target, method, params)
+                .await
         })
     }
 
@@ -1032,6 +1075,7 @@ async fn fetch_all_runs_pages(
 ) -> Result<(Vec<RunView>, bool), ProtocolError> {
     let mut all_runs: Vec<RunView> = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
     for _ in 0..MAX_RUN_LIST_PAGES {
         let val = transport
             .invoke(
@@ -1049,8 +1093,8 @@ async fn fetch_all_runs_pages(
         all_runs.extend(page.items);
         match page.next_cursor {
             Some(next) if !next.is_empty() => {
-                if cursor.as_deref() == Some(next.as_str()) {
-                    // Repeated cursor means enumeration stopped prematurely; do not reconcile.
+                if !seen_cursors.insert(next.clone()) {
+                    // Repeated or cyclic cursor means enumeration stopped prematurely; do not reconcile.
                     return Ok((all_runs, false));
                 }
                 cursor = Some(next);
@@ -1194,18 +1238,10 @@ impl DaemonConnection {
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let cur_epoch = epoch_ref.load(Ordering::Acquire);
-                        if let Ok((runs, exhaustive)) =
-                            fetch_all_runs_pages(transport.as_ref()).await
-                        {
-                            if epoch_ref.load(Ordering::Acquire) == cur_epoch {
-                                // best-effort: UI receiver drops on window shutdown.
-                                let _ = tx_ui.send(PumpUpdate::RunsSnapshot {
-                                    epoch: cur_epoch,
-                                    runs,
-                                    exhaustive,
-                                });
-                            }
-                        }
+                        // Route lag recovery through the UI's fenced `refresh_all` path so
+                        // `base_mutation_seq` protects concurrent local deletes/starts.
+                        // best-effort: UI receiver drops on window shutdown.
+                        let _ = tx_ui.send(PumpUpdate::ResyncNeeded { epoch: cur_epoch });
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1257,14 +1293,8 @@ impl DaemonConnection {
                                 refresh_worktree = true;
                                 s.apply_run_update(*run);
                             }
-                            PumpUpdate::RunsSnapshot {
-                                epoch,
-                                runs,
-                                exhaustive,
-                            } if epoch == active_epoch => {
-                                refresh_worktree = true;
-                                closed_tearoffs =
-                                    s.apply_runs_snapshot_reconciling(runs, exhaustive);
+                            PumpUpdate::ResyncNeeded { epoch } if epoch == active_epoch => {
+                                resync_all = true;
                             }
                             _ => return,
                         }
@@ -1830,6 +1860,21 @@ impl DaemonConnection {
                     decs.push((run_id.clone(), decision_id.clone()));
                 }
             }
+            if let Some(TabKind::PlanReview {
+                run_id,
+                decision_id,
+            }) = s
+                .active_session()
+                .and_then(|sess| sess.split_right_tab.as_ref())
+                .map(|t| &t.kind)
+            {
+                if (!s.loaded_decisions.contains_key(decision_id)
+                    || s.stale_decisions.contains(decision_id))
+                    && !decs.iter().any(|(_, id)| id == decision_id)
+                {
+                    decs.push((run_id.clone(), decision_id.clone()));
+                }
+            }
             for torn in s.torn_off_tabs.values() {
                 if let TabKind::PlanReview {
                     ref run_id,
@@ -2131,7 +2176,7 @@ impl DaemonConnection {
         .detach();
     }
 
-    fn reject_if_read_only(&self, action: &str, cx: &mut Context<Self>) -> bool {
+    fn reject_if_switching(&self, action: &str, cx: &mut Context<Self>) -> bool {
         if self.active_switches.load(Ordering::Acquire) > 0
             || self.transport.current_generation() != self.epoch.load(Ordering::Acquire)
         {
@@ -2142,6 +2187,13 @@ impl DaemonConnection {
                 });
                 cx.notify();
             });
+            return true;
+        }
+        false
+    }
+
+    fn reject_if_read_only(&self, action: &str, cx: &mut Context<Self>) -> bool {
+        if self.reject_if_switching(action, cx) {
             return true;
         }
         if self.store.read(cx).is_read_only() {
@@ -2158,6 +2210,9 @@ impl DaemonConnection {
     }
 
     fn require_admin(&self, action: &str, cx: &mut Context<Self>) -> bool {
+        if self.reject_if_switching(action, cx) {
+            return false;
+        }
         if self.store.read(cx).is_admin() {
             return true;
         }
@@ -2409,11 +2464,12 @@ impl DaemonConnection {
                 .spawn(async move {
                     if switches_ref.load(Ordering::Acquire) > 0
                         || epoch_check.load(Ordering::Acquire) != req_epoch
-                        || transport.current_generation() != expected_gen
                     {
                         return Err(daemon_switched_err("before lifecycle action"));
                     }
-                    transport.invoke(method, params).await
+                    transport
+                        .invoke_for_generation(expected_gen, method, params)
+                        .await
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -2534,6 +2590,7 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         let opt_clone = option.clone();
         let dec_id_clone = decision_id.clone();
@@ -2543,7 +2600,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::DecisionResolve,
                             json!(DecisionResolveParams {
                                 run_id,
@@ -2674,14 +2732,19 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
+        let req_inval_seq = self
+            .store
+            .read(cx)
+            .decision_invalidation_seq(&params.decision_id);
         let store = self.store.clone();
         let run_id_for_draft = params.run_id.clone();
         let dec_id_for_draft = params.decision_id.clone();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     let val = transport
-                        .invoke(Method::DecisionNote, json!(params))
+                        .invoke_for_generation(expected_gen, Method::DecisionNote, json!(params))
                         .await?;
                     serde_json::from_value::<DecisionView>(val).map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
@@ -2692,6 +2755,7 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
+                let mut needs_reload = false;
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(updated_dec)) => {
@@ -2705,7 +2769,15 @@ impl DaemonConnection {
                                 });
                             } else {
                                 if s.runs.iter().any(|r| r.id == updated_dec.run) {
-                                    s.apply_decision_loaded(updated_dec);
+                                    if s.decision_invalidation_seq(&dec_id_for_draft)
+                                        > req_inval_seq
+                                    {
+                                        // A newer push invalidated this decision mid-flight; do not
+                                        // clear staleness with an older note response.
+                                        needs_reload = true;
+                                    } else {
+                                        s.apply_decision_loaded(updated_dec);
+                                    }
                                 }
                                 if let Some(ref key) = draft_key {
                                     let matches_current = s
@@ -2742,6 +2814,12 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if needs_reload {
+                    // best-effort: hydrate the newer decision revision after mid-flight push.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.load_decision(run_id_for_draft, dec_id_for_draft, cx);
+                    });
+                }
             });
         })
         .detach();
@@ -3160,12 +3238,14 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     let val = transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::ProjectInit,
                             json!(ProjectInitParams {
                                 force,
@@ -3436,13 +3516,15 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let plan_seq_ref = Arc::clone(&self.migration_plan_seq);
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     let val = transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::MigrationApply,
                             json!(MigrationApplyParams {
                                 ids,
@@ -4526,13 +4608,15 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         let saved_copy = source.clone();
         cx.spawn(async move |entity, cx| {
             let res: Result<Result<Option<String>, ProtocolError>, _> = runtime
                 .spawn(async move {
                     transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::ConfigSave,
                             json!(ConfigSaveParams {
                                 scope: scope.api_scope().to_string(),
@@ -5074,10 +5158,15 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
             let res = runtime
-                .spawn(async move { transport.invoke(method, params).await })
+                .spawn(async move {
+                    transport
+                        .invoke_for_generation(expected_gen, method, params)
+                        .await
+                })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
@@ -5170,12 +5259,17 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(method, json!(InitiativeIdParams { id }))
+                        .invoke_for_generation(
+                            expected_gen,
+                            method,
+                            json!(InitiativeIdParams { id }),
+                        )
                         .await
                 })
                 .await;
@@ -5464,9 +5558,7 @@ enum PumpUpdate {
         epoch: u64,
         run: Box<RunView>,
     },
-    RunsSnapshot {
+    ResyncNeeded {
         epoch: u64,
-        runs: Vec<RunView>,
-        exhaustive: bool,
     },
 }
