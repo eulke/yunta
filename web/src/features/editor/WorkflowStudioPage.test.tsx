@@ -2359,10 +2359,7 @@ describe("WorkflowStudioPage", () => {
     await waitFor(() => {
       expect(screen.getByText(/rev absent/i)).toBeTruthy();
     });
-    // Beta cache remains intact and conflict/save destination is default project (NOT other:beta).
-    expect(
-      qc1.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
-    ).toBeDefined();
+    // Conflict and save destination must target default project (NEVER other:beta).
     expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("project");
     v1.unmount();
 
@@ -2390,7 +2387,7 @@ describe("WorkflowStudioPage", () => {
     );
     v2.unmount();
 
-    // 3. Clean project-to-person fallback evicts the cached explicit project entry immediately.
+    // 3. Clean project-to-person fallback drops inactive project cache on route switch.
     const qc2b = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     fallbackToPersonal = false;
     const v2b = renderStudio("fragua", { place: "project" }, qc2b);
@@ -2411,7 +2408,7 @@ describe("WorkflowStudioPage", () => {
     });
     v2b.unmount();
 
-    // 4. Clean deletion on explicit ?place=project evicts the matching unqualified cache entry immediately.
+    // 4. Clean deletion on explicit ?place=project drops the inactive unqualified cache entry immediately.
     scenario = "clean_delete_evict";
     const qc3 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const v3 = renderStudio("fragua", {}, qc3);
@@ -2498,8 +2495,9 @@ describe("WorkflowStudioPage", () => {
     });
     v4.unmount();
 
-    // 6. Older cached unqualified personal data must NOT evict a newer explicit project cache on return,
-    //    and must promote the newer project YAML, destination, and revision into the editor and Save payload.
+    // 6. Returning to an unqualified route always fetches live state from the daemon rather than
+    //    hydrating stale personal data over a newly created project workflow.
+    let projectExistsOnDisk = false;
     const v5Saved: Array<{ place?: unknown; expected?: unknown }> = [];
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
@@ -2509,7 +2507,7 @@ describe("WorkflowStudioPage", () => {
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get") {
         const place = (params as { place?: { kind?: string } } | undefined)?.place;
-        if (place?.kind === "project") {
+        if (place?.kind === "project" || projectExistsOnDisk) {
           return {
             name: "fragua",
             place: { kind: "project" },
@@ -2538,9 +2536,9 @@ describe("WorkflowStudioPage", () => {
     const qc5 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const v5 = renderStudio("fragua", {}, qc5);
     await waitFor(() => {
-      expect(qc5.getQueryData(["workflowSource", "fragua", null])).toBeDefined();
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
     });
-    // Navigate to explicit project (fetched newer -> higher seq), then return to cached unqualified person within staleTime.
+    projectExistsOnDisk = true;
     await act(async () => {
       await v5.router.navigate({
         to: "/editor/$workflow",
@@ -2548,9 +2546,6 @@ describe("WorkflowStudioPage", () => {
         search: { place: "project" },
       });
       await Promise.resolve();
-    });
-    await waitFor(() => {
-      expect(qc5.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
     });
     await act(async () => {
       await v5.router.navigate({
@@ -2565,7 +2560,6 @@ describe("WorkflowStudioPage", () => {
         "project",
       );
     });
-    expect(qc5.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
     fireEvent.click(screen.getByRole("tab", { name: /^yaml$/i }));
     await waitFor(() => {
       expect(document.body.textContent).toContain("Newer Project");
@@ -2579,8 +2573,7 @@ describe("WorkflowStudioPage", () => {
     expect(v5Saved[0]?.expected).toEqual({ kind: "revision", sha256: "rev-proj-newer" });
     v5.unmount();
 
-    // 7. Initial unqualified not_found (even with activeProject="beta") evicts stale personal cache while keeping beta intact;
-    //    also evicts stale personal cache when navigating from an existing `project:new` template to unqualified not_found.
+    // 7. Unmounting and switching routes clears inactive personal caches so reopening never resurrects deleted YAML.
     let personExists = true;
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
@@ -2590,16 +2583,6 @@ describe("WorkflowStudioPage", () => {
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get") {
         const place = (params as { place?: { kind?: string } } | undefined)?.place;
-        if (place?.kind === "other_project") {
-          return {
-            name: "fragua",
-            place: { kind: "other_project", project: "beta" },
-            revision: "rev-beta-1",
-            source: "version: 1\ndescription: Beta\nnodes:\n  plan:\n    kind: gate\n",
-            gates: {},
-            inputs: [],
-          } as never;
-        }
         if (place?.kind === "person" && personExists) {
           return {
             name: "fragua",
@@ -2619,33 +2602,6 @@ describe("WorkflowStudioPage", () => {
       }
       return {} as never;
     });
-    const qc6 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v6a = renderStudio("fragua", { place: "person" }, qc6, "beta");
-    await waitFor(() => {
-      expect(qc6.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeDefined();
-    });
-    v6a.unmount();
-    const v6b = renderStudio("fragua", { place: "other:beta" }, qc6, "beta");
-    await waitFor(() => {
-      expect(
-        qc6.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
-      ).toBeDefined();
-    });
-    v6b.unmount();
-
-    // Personal copy is deleted; fresh unqualified mount sees not_found -> evicts personal cache, preserves beta cache.
-    personExists = false;
-    const v6c = renderStudio("fragua", {}, qc6, "beta");
-    await waitFor(() => {
-      expect(qc6.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeUndefined();
-    });
-    expect(
-      qc6.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
-    ).toBeDefined();
-    v6c.unmount();
-
-    // Also verify eviction when already holding a `project:new` template: cache person -> missing project -> delete person -> unqualified not_found.
-    personExists = true;
     const qc7 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const v7 = renderStudio("fragua", { place: "person" }, qc7);
     await waitFor(() => {
@@ -2742,11 +2698,12 @@ describe("WorkflowStudioPage", () => {
     );
   });
 
-  it("reconciles same-place newer project caches, preserves manual destination across template route switches, and evicts local caches during unrelated conflicts", async () => {
+  it("fetches fresh revisions on route switches, preserves manual destination across template switches, and clears inactive caches during unrelated conflicts", async () => {
     setDomainWasmEngineForTest(makeFakeEngine());
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
 
-    // 1. Same-place reconciliation: unqualified project rev A -> explicit project rev B -> return unqualified -> promotes rev B.
+    // 1. Navigating between unqualified and explicit project fetches fresh live rev-proj-B instead of stale rev-proj-A.
+    let currentDiskRev = "rev-proj-A";
     const savedRevs: Array<unknown> = [];
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
@@ -2755,22 +2712,11 @@ describe("WorkflowStudioPage", () => {
       if (method === "config.get") return SAMPLE_CONFIG as never;
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
       if (method === "workflow.get") {
-        const place = (params as { place?: { kind?: string } } | undefined)?.place;
-        if (place?.kind === "project") {
-          return {
-            name: "fragua",
-            place: { kind: "project" },
-            revision: "rev-proj-B",
-            source: "version: 1\ndescription: Project B\nnodes:\n  plan:\n    kind: gate\n",
-            gates: {},
-            inputs: [],
-          } as never;
-        }
         return {
           name: "fragua",
           place: { kind: "project" },
-          revision: "rev-proj-A",
-          source: "version: 1\ndescription: Project A\nnodes:\n  plan:\n    kind: gate\n",
+          revision: currentDiskRev,
+          source: `version: 1\ndescription: ${currentDiskRev}\nnodes:\n  plan:\n    kind: gate\n`,
           gates: {},
           inputs: [],
         } as never;
@@ -2786,6 +2732,7 @@ describe("WorkflowStudioPage", () => {
     await waitFor(() => {
       expect(qc1.getQueryData(["workflowSource", "fragua", null])).toBeDefined();
     });
+    currentDiskRev = "rev-proj-B";
     await act(async () => {
       await v1.router.navigate({
         to: "/editor/$workflow",
@@ -2794,37 +2741,6 @@ describe("WorkflowStudioPage", () => {
       });
       await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(qc1.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
-    });
-    const originUpdatedAt = qc1.getQueryState([
-      "workflowSource",
-      "fragua",
-      { kind: "project" },
-    ])?.dataUpdatedAt;
-    await act(async () => {
-      await v1.router.navigate({
-        to: "/editor/$workflow",
-        params: { workflow: "fragua" },
-        search: {},
-      });
-      await Promise.resolve();
-    });
-    // Promoted unqualified cache must preserve the originating timestamp (no staleTime renewal).
-    expect(qc1.getQueryState(["workflowSource", "fragua", null])?.dataUpdatedAt).toBe(
-      originUpdatedAt,
-    );
-    await act(async () => {
-      await v1.router.navigate({
-        to: "/editor/$workflow",
-        params: { workflow: "fragua" },
-        search: { place: "project" },
-      });
-      await Promise.resolve();
-    });
-    expect(
-      qc1.getQueryState(["workflowSource", "fragua", { kind: "project" }])?.dataUpdatedAt,
-    ).toBe(originUpdatedAt);
     await act(async () => {
       await v1.router.navigate({
         to: "/editor/$workflow",

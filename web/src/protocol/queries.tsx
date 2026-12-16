@@ -53,7 +53,6 @@ import type {
   WorkflowCheckParams,
   WorkflowPlace,
   WorkflowSaveParams,
-  WorkflowSourceView,
   WorkspacePreviewParams,
 } from "./generated";
 import { type WsConnectionState, YuntaWsStream } from "./ws";
@@ -919,21 +918,6 @@ export function getWorkflowSourceSettledSeq(queryKey: readonly unknown[]): {
   return workflowSourceSettledSeq.get(JSON.stringify(queryKey)) ?? { dataSeq: 0, errorSeq: 0 };
 }
 
-/** Records a newer data sequence when Studio writes fresh authoritative data directly into cache. */
-export function recordWorkflowSourceCacheWrite(
-  queryKey: readonly unknown[],
-  exactSeq?: number,
-): number {
-  const seq = exactSeq ?? ++workflowSourceFetchSeq;
-  const keyId = JSON.stringify(queryKey);
-  const prev = workflowSourceSettledSeq.get(keyId);
-  workflowSourceSettledSeq.set(keyId, {
-    dataSeq: Math.max(prev?.dataSeq ?? 0, seq),
-    errorSeq: prev?.errorSeq ?? 0,
-  });
-  return seq;
-}
-
 export function useWorkflowSource(name: string, place?: WorkflowPlace | null, enabled = true) {
   const queryKey = queryKeys.workflowSource(name, place);
   const keyId = JSON.stringify(queryKey);
@@ -963,7 +947,10 @@ export function useWorkflowSource(name: string, place?: WorkflowPlace | null, en
       }
     },
     enabled: enabled && name.length > 0,
-    staleTime: 10_000,
+    // Always fetch authoritative live workflow YAML on mount and route switches so Studio never
+    // hydrates stale or deleted revisions across explicit and unqualified routes.
+    staleTime: 0,
+    refetchOnMount: "always",
   });
 }
 
@@ -1130,6 +1117,7 @@ export function useWorkflowMutations() {
       mutationFn: (params: WorkflowSaveParams) => yuntaClient.call("workflow.save", params),
       onSuccess: (_, vars) => {
         void qc.invalidateQueries({ queryKey: queryKeys.workflows });
+        qc.removeQueries({ queryKey: ["workflowSource", vars.name], type: "inactive" });
         void qc.invalidateQueries({ queryKey: queryKeys.workflowSource(vars.name, vars.place) });
         void qc.invalidateQueries({ queryKey: queryKeys.workflowSource(vars.name, null) });
         void qc.invalidateQueries({ queryKey: ["workflowGraph"] });
@@ -1139,29 +1127,18 @@ export function useWorkflowMutations() {
           return;
         }
         // Runs at the mutation level even after the initiating Studio instance unmounts:
-        // - If no observer exists, remove the deleted cache entry immediately.
-        // - If the initiating instance unmounted and a remounted observer exists, reset & refetch
-        //   so the remounted view cannot keep displaying the deleted revision.
-        // - If the initiating instance is still mounted, mark stale without refetching to avoid
-        //   racing with its active conflict modal.
-        const reconcileDeletedKey = (key: readonly unknown[]) => {
-          const query = qc.getQueryCache().find({ queryKey: key, exact: true });
-          if (!query || query.getObserversCount() === 0) {
-            qc.removeQueries({ queryKey: key, exact: true });
-          } else if (!mountedRef.current) {
-            void qc.resetQueries({ queryKey: key, exact: true });
-          } else {
-            void qc.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
-          }
-        };
-        reconcileDeletedKey(queryKeys.workflowSource(vars.name, vars.place));
-        const unqualifiedKey = queryKeys.workflowSource(vars.name, null);
-        const cachedUnqualified = qc.getQueryData<WorkflowSourceView>(unqualifiedKey);
-        if (
-          cachedUnqualified &&
-          JSON.stringify(cachedUnqualified.place) === JSON.stringify(vars.place)
-        ) {
-          reconcileDeletedKey(unqualifiedKey);
+        // remove all inactive caches for this workflow, reset active observers if the initiating
+        // instance unmounted, or mark active observers stale without refetching while mounted.
+        const workflowPrefix = ["workflowSource", vars.name] as const;
+        qc.removeQueries({ queryKey: workflowPrefix, type: "inactive" });
+        if (!mountedRef.current) {
+          void qc.resetQueries({ queryKey: workflowPrefix, type: "active" });
+        } else {
+          void qc.invalidateQueries({
+            queryKey: workflowPrefix,
+            type: "active",
+            refetchType: "none",
+          });
         }
       },
     }),
