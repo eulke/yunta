@@ -15163,8 +15163,13 @@ mod tests {
         }
     }
 
+    /// A plan approved before a command edit keeps its checks through delivery and queue sync.
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
     #[tokio::test]
     async fn engine_runs_gate_notes_external_pr_sync_and_receipt_verification() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
@@ -15189,9 +15194,12 @@ mod tests {
             true,
         )
         .unwrap();
-        engine.set_provider_factory(
-            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
-        );
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfillWithPlanGuard {
+                command: "grep -q base README.md".into(),
+            },
+            TestProviderTrace::new(),
+        ));
 
         let wf_yaml = r#"
 version: 1
@@ -15222,7 +15230,7 @@ nodes:
     after: [approve]
     permissions: edit
     scope: tree
-    script: "printf 'updated\n' > README.md"
+    script: "printf 'updated base\n' > README.md"
   open-pr:
     kind: pull_request
     after: [apply]
@@ -15407,6 +15415,10 @@ nodes:
             })
             .unwrap();
         let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter()
+                .any(|check| check.name == "task:implement-change:c1")
+        )));
         let tasks = events
             .iter()
             .find_map(|event| match &event.body {
@@ -15418,6 +15430,25 @@ nodes:
                 _ => None,
             })
             .unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
+            QueueJudgment::Passed
+        ));
+        git.run(&proj, &["checkout", "-b", "synced"]).unwrap();
+        std::fs::write(proj.join("README.md"), "updated\n").unwrap();
+        git.run(&proj, &["commit", "-am", "Change the checked text"])
+            .unwrap();
+        let changed = git.rev_parse(&proj, "HEAD").unwrap();
+        let result = engine
+            .evaluate_merge_queue_rejudgment(&item, &changed)
+            .await;
+        match result {
+            QueueJudgment::Failed(reason) => {
+                assert!(reason.contains("task:implement-change:c1"), "{reason}")
+            }
+            QueueJudgment::Passed => panic!("sync removed the approved text"),
+            QueueJudgment::Unavailable(reason) => panic!("{reason}"),
+        }
         engine.blobs.delete(tasks).unwrap();
         assert!(matches!(
             engine.evaluate_merge_queue_rejudgment(&item, &sha).await,

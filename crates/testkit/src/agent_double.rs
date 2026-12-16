@@ -44,6 +44,8 @@ const TEST_OUTPUT_TOKENS: u64 = 60;
 pub enum ProtocolTestMode {
     /// Fulfill declared outputs and carried notes via the real `RunToolServer` socket.
     AutoFulfill,
+    /// Supply a guard whose verdict can change with the candidate checkout.
+    AutoFulfillWithPlanGuard { command: String },
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
     /// concrete resolved model when an auto-model session opens (`spec.model.is_none()`).
     AutoFulfillWithResolvedModel { model: String },
@@ -355,7 +357,11 @@ impl ProviderRuntime for ProtocolTestProvider {
                     } else {
                         &initial_prompt
                     };
-                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt).await {
+                    let guard = match &mode {
+                        ProtocolTestMode::AutoFulfillWithPlanGuard { command } => command.as_str(),
+                        _ => "true",
+                    };
+                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt, guard).await {
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx
                             .send(SessionEvent::Notice {
@@ -427,7 +433,7 @@ async fn ask_questions_via_socket(spec: &SessionSpec) -> Result<(), String> {
         .await
         .map_err(|e| format!("flush initialized notification: {e}"))?;
 
-    let payload = build_output_value("questions", &spec.tree, &BTreeMap::new());
+    let payload = build_output_value("questions", &spec.tree, &BTreeMap::new(), "true");
     let _resp = rpc_roundtrip(
         &mut reader,
         &mut wr,
@@ -448,7 +454,7 @@ async fn ask_questions_via_socket(_spec: &SessionSpec) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), String> {
+async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str, guard: &str) -> Result<(), String> {
     let Some(sock) = &spec.mcp_socket else {
         return Ok(());
     };
@@ -518,7 +524,7 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), Stri
         let outputs = parse_declared_outputs(prompt);
         let gate_menus = parse_gate_menus(prompt);
         for (name, ty) in outputs {
-            let value = build_output_value(&ty, &spec.tree, &gate_menus);
+            let value = build_output_value(&ty, &spec.tree, &gate_menus, guard);
             let _resp = rpc_roundtrip(
                 &mut reader,
                 &mut wr,
@@ -541,7 +547,11 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), Stri
 }
 
 #[cfg(not(unix))]
-async fn fulfill_via_socket(_spec: &SessionSpec, _prompt: &str) -> Result<(), String> {
+async fn fulfill_via_socket(
+    _spec: &SessionSpec,
+    _prompt: &str,
+    _guard: &str,
+) -> Result<(), String> {
     Ok(())
 }
 
@@ -645,7 +655,12 @@ fn parse_gate_menus(prompt: &str) -> BTreeMap<String, Vec<String>> {
     menus
 }
 
-fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<String>>) -> Value {
+fn build_output_value(
+    ty: &str,
+    tree: &Path,
+    gate_menus: &BTreeMap<String, Vec<String>>,
+    guard: &str,
+) -> Value {
     match ty {
         "tasks" => {
             let task_id = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
@@ -664,7 +679,7 @@ fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<S
                     title: "Apply requested change".to_string(),
                     scope: vec!["**".to_string()],
                     criteria: vec![TaskCriterion::Cmd {
-                        cmd: "true".to_string(),
+                        cmd: guard.to_string(),
                         proves: "Baseline guard remains green".to_string(),
                         proof: Vec::new(),
                         guard: true,

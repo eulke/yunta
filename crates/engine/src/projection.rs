@@ -622,25 +622,10 @@ pub fn project_decision_view<B: BlobStore>(
         } if decision == decision_id => Some((node, *decision_kind)),
         _ => None,
     });
-    let sources: Vec<_> = target
-        .and_then(|(path, _)| {
-            workflow?
-                .nodes
-                .get(&yunta_domain::id::NodeId::parse(path.as_str()).ok()?)
-        })
-        .and_then(|n| match &n.kind {
-            NodeKind::Gate(g) => Some(&g.shows),
-            _ => None,
-        })
-        .into_iter()
-        .flatten()
-        .filter_map(|r| match &r.kind {
-            yunta_domain::workflow::ReadKind::NodeOutput { node, output, .. } => {
-                Some((node.as_str(), output.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
+    let sources = target
+        .zip(workflow)
+        .map(|((path, _), workflow)| crate::exec_loop::gate_outputs(workflow, path))
+        .unwrap_or_default();
     let until_decision = events
         .iter()
         .position(|e| {

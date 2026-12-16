@@ -99,6 +99,27 @@ pub(crate) fn published_documents(events: &[Event]) -> BTreeMap<u64, usize> {
     selected
 }
 
+/// Projection and delivery identify a gate's declared outputs by both producer and name.
+pub(crate) fn gate_outputs<'a>(
+    workflow: &'a yunta_domain::workflow::Workflow,
+    path: &yunta_domain::id::NodePath,
+) -> Vec<(&'a str, &'a str)> {
+    use yunta_domain::workflow::{NodeKind, ReadKind};
+    let gate = yunta_domain::id::NodeId::parse(path.as_str())
+        .ok()
+        .and_then(|id| workflow.nodes.get(&id));
+    let Some(NodeKind::Gate(gate)) = gate.map(|node| &node.kind) else {
+        return Vec::new();
+    };
+    gate.shows
+        .iter()
+        .filter_map(|read| match &read.kind {
+            ReadKind::NodeOutput { node, output, .. } => Some((node.as_str(), output.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Criterion names are local to the executing node and the documents it uses.
 /// Base exemptions do not release candidate checks or delivery obligations.
 #[derive(Default)]
