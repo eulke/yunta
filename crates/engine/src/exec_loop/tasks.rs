@@ -1754,6 +1754,38 @@ fn task_contract(
     let plan = serde_json::from_slice(&verified(plan_digest)?)
         .map_err(|_| format!("Invalid tasks document {plan_digest}"))?;
 
+    // The input is frozen with the run. A missing optional value cannot
+    // select an unrelated output or acquire its publication sequence.
+    if let Some((_, ReadKind::Input { name, optional })) = &tasks.spec {
+        let declaration = checked
+            .workflow
+            .inputs
+            .get(name)
+            .ok_or_else(|| format!("Missing proof input declaration for {name}"))?;
+        let value = state
+            .inputs
+            .get(name.as_str())
+            .or(declaration.default.as_ref());
+        let spec = match value {
+            None if *optional && !declaration.required => None,
+            None => return Err(format!("Missing proof input {name} for {path}")),
+            Some(raw) => {
+                let document: SpecDocument = serde_json::from_str(raw)
+                    .map_err(|_| format!("Invalid proof input {name} for {path}"))?;
+                crate::tools::validate::validate_spec_against_plan(&document, &plan).map_err(
+                    |error| format!("Invalid proof input {name} for {path}: {}", error.why),
+                )?;
+                Some(document)
+            }
+        };
+        return Ok(TaskContract {
+            plan,
+            spec,
+            sequence: plan_seq,
+            spec_sequence: 0,
+        });
+    }
+
     // Optional proofs bind at entry to the assignment. Its own edits can
     // change run.changed before a retry, delivery, or queue judgment.
     let starts_here =
@@ -2159,7 +2191,7 @@ async fn verify_integrated_tasks_hold(
                 is_guard: true,
                 is_compile_fast_fail: g.as_str().contains("check")
                     || g.as_str().contains("compile"),
-                has_proof_files: false,
+                requires_base_proof: false,
                 report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
                 flake_sensitive: def.flake_sensitive,
                 repeatable: def.repeatable,
@@ -2596,6 +2628,69 @@ nodes:
         assert_eq!(contracts[0].0, worker);
         assert_eq!(contracts[0].1.plan, plan);
         assert_eq!(contracts[0].1.spec.as_ref(), Some(&spec));
+
+        // An input selects only the frozen value, even with a published proof from another source.
+        let from_input = source
+            .replace(
+                "version: 1",
+                "version: 1\ninputs:\n  proofs: {type: spec, required: false}",
+            )
+            .replace("spec: nodes.proofs.checks?", "spec: inputs.proofs?");
+        let input_workflow = |src: &str| {
+            let workflow = yunta_domain::workflow::parse_workflow(src).unwrap();
+            check_workflow(workflow, &cfg, &CheckContext::default()).unwrap()
+        };
+        let mut input_checked = input_workflow(&from_input);
+        let omitted = task_contract(&engine, &state, &events, &input_checked, &worker).unwrap();
+        assert!(omitted.spec.is_none());
+        assert!(
+            delivery_tasks(&engine, &state, &events, &input_checked, &cfg)
+                .unwrap()
+                .specs
+                .iter()
+                .all(|c| !c.id.starts_with("spec:"))
+        );
+        let required = input_workflow(&from_input.replace("inputs.proofs?", "inputs.proofs"));
+        assert!(task_contract(&engine, &state, &events, &required, &worker).is_err());
+        let mut supplied = state.clone();
+        supplied
+            .inputs
+            .insert("proofs".into(), serde_json::to_string(&spec).unwrap());
+        assert_eq!(
+            task_contract(&engine, &supplied, &events, &input_checked, &worker)
+                .unwrap()
+                .spec
+                .as_ref(),
+            Some(&spec)
+        );
+        assert!(
+            delivery_tasks(&engine, &supplied, &events, &input_checked, &cfg)
+                .unwrap()
+                .specs
+                .iter()
+                .any(|c| c.id.starts_with("spec:"))
+        );
+        let name = yunta_domain::id::InputName::parse("proofs").unwrap();
+        input_checked
+            .workflow
+            .inputs
+            .get_mut(&name)
+            .unwrap()
+            .default = Some(serde_json::to_string(&spec).unwrap());
+        assert_eq!(
+            task_contract(&engine, &state, &events, &input_checked, &worker)
+                .unwrap()
+                .spec
+                .as_ref(),
+            Some(&spec)
+        );
+        let mut invalid = spec.clone();
+        invalid.tasks.values_mut().next().unwrap().files[0].path = "../outside".into();
+        for bad in ["bad".to_string(), serde_json::to_string(&invalid).unwrap()] {
+            supplied.inputs.insert("proofs".into(), bad);
+            assert!(task_contract(&engine, &supplied, &events, &input_checked, &worker).is_err());
+        }
+
         let next = state.last_seq + 1;
         let inherited = |bound| {
             unchanged_assignments(

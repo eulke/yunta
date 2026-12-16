@@ -2498,7 +2498,7 @@ fn collect_delivery_checks(
                         command,
                         is_guard: true,
                         is_compile_fast_fail: false,
-                        has_proof_files: false,
+                        requires_base_proof: false,
                         report_junit: cmd_spec.is_some_and(|d| {
                             d.report == yunta_domain::config::CommandReportFormat::JunitXml
                         }),
@@ -2522,7 +2522,7 @@ fn collect_delivery_checks(
                 is_guard: true,
                 is_compile_fast_fail: guard_name.as_str().contains("check")
                     || guard_name.as_str().contains("compile"),
-                has_proof_files: false,
+                requires_base_proof: false,
                 report_junit: cmd_def.report == yunta_domain::config::CommandReportFormat::JunitXml,
                 flake_sensitive: cmd_def.flake_sensitive,
                 repeatable: cmd_def.repeatable,
@@ -2796,7 +2796,7 @@ mod tests {
             .to_string(),
             is_guard: true,
             is_compile_fast_fail: false,
-            has_proof_files: false,
+            requires_base_proof: false,
             report_junit: true,
             flake_sensitive: true,
             repeatable: true,

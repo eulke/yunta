@@ -40,7 +40,10 @@ pub struct CheckSpec {
     pub command: String,
     pub is_guard: bool,
     pub is_compile_fast_fail: bool,
-    pub has_proof_files: bool,
+    /// The proof phase requires a failing check on the base. Specification
+    /// tests can use files already present there. Keep the serialized key stable.
+    #[serde(rename = "has_proof_files")]
+    pub requires_base_proof: bool,
     #[serde(default)]
     pub report_junit: bool,
     #[serde(default)]
@@ -142,16 +145,16 @@ where
     let mut skip_reason: Option<&str> = None;
 
     for (check_idx, spec) in ordered.into_iter().enumerate() {
-        if phase == JudgmentPhase::Proof && !spec.has_proof_files {
+        if phase == JudgmentPhase::Proof && !spec.requires_base_proof {
             verdicts.push(CheckVerdict {
                 id: spec.id.clone(),
                 proves: spec.proves.clone(),
                 is_guard: spec.is_guard,
                 status: CheckStatus::Skipped,
                 exit_code: None,
-                cause: Some("no proof files declared".to_string()),
+                cause: Some("base proof not required".to_string()),
                 duration_ms: 0,
-                distilled_output: "skipped: no proof files declared".to_string(),
+                distilled_output: "skipped: base proof not required".to_string(),
                 full_output: String::new(),
                 report_xml: None,
                 infra_retries: 0,
@@ -505,7 +508,7 @@ mod tests {
         let spec = CheckSpec {
             id: "proof".into(),
             command: "yunta-absent-executable".into(),
-            has_proof_files: true,
+            requires_base_proof: true,
             repeatable: true,
             ..CheckSpec::default()
         };
@@ -516,7 +519,7 @@ mod tests {
                 CheckSpec {
                     id: "later".into(),
                     command: "exit 1".into(),
-                    has_proof_files: true,
+                    requires_base_proof: true,
                     ..CheckSpec::default()
                 },
             ],
@@ -548,7 +551,7 @@ mod tests {
             command: r#"echo '<testsuite/>' > "$YUNTA_REPORT" && mkfifo pipe && exec cat pipe"#
                 .into(),
             report_junit: true,
-            has_proof_files: true,
+            requires_base_proof: true,
             repeatable: true,
             ..CheckSpec::default()
         };
@@ -664,7 +667,7 @@ mod tests {
             let spec = CheckSpec {
                 id: "proof".into(),
                 report_junit: true,
-                has_proof_files: true,
+                requires_base_proof: true,
                 command: format!(r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit {code}"#),
                 ..CheckSpec::default()
             };
@@ -697,7 +700,7 @@ mod tests {
                 command: "echo should-not-run && exit 0".into(),
                 is_guard: false,
                 is_compile_fast_fail: false,
-                has_proof_files: false,
+                requires_base_proof: false,
                 ..CheckSpec::default()
             },
             CheckSpec {
@@ -706,7 +709,7 @@ mod tests {
                 command: "echo compile error >&2 && exit 1".into(),
                 is_guard: true,
                 is_compile_fast_fail: true,
-                has_proof_files: false,
+                requires_base_proof: false,
                 ..CheckSpec::default()
             },
         ];

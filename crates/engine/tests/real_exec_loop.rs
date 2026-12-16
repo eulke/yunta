@@ -2154,6 +2154,8 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let wf_real_parallel = r#"
 version: 1
 description: Planner plus parallel tasks wave with proof phase
+inputs:
+  proofs: {type: spec, required: false}
 defaults:
   runner: builder
   on_failure: { "*": ask }
@@ -2167,6 +2169,7 @@ nodes:
     kind: tasks
     after: [plan]
     plan: nodes.plan.tasks
+    spec: inputs.proofs?
     concurrency: 2
     prompt: Implement the assigned task.
 "#;
@@ -2193,6 +2196,16 @@ nodes:
         .start_run(
             &RunRequest {
                 workflow: "real-parallel".into(),
+                inputs: BTreeMap::from([(
+                    "proofs".into(),
+                    json!({
+                        "tasks": {"t1": {"files": [], "tests": [{
+                            "cmd": "grep -qx done-a src/a.txt",
+                            "proves": "the edit changes the existing file"
+                        }]}}
+                    })
+                    .to_string(),
+                )]),
                 ..Default::default()
             },
             Actor::person("alice", Surface::Cli),
@@ -2212,8 +2225,12 @@ nodes:
         .filter(|r| r.phase == yunta_domain::event::CriterionPhase::Proof)
         .collect();
     assert!(
-        proof_judgments.len() >= 2,
-        "expected Proof-phase verdicts for both tasks, got: {proof_judgments:#?}"
+        ["task:t1:c1", "task:t2:c1", "spec:t1:t1"]
+            .iter()
+            .all(|name| proof_judgments
+                .iter()
+                .any(|r| r.name == *name && r.red_on_base)),
+        "expected both task proofs and the supplied test, got: {proof_judgments:#?}"
     );
     assert!(
         proof_judgments

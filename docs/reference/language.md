@@ -64,6 +64,8 @@ After a budget or infrastructure interruption, a task with a saved edit on the s
 
 The run detail and `yunta status --json` show completed session totals separately from reported usage in progress. Reasoning counts toward output once. Providers may omit the reasoning breakdown. Prompt bytes measure text sent by Yunta, excluding the provider's own context. Tool counts measure reported activity. Older sessions can lack these details.
 
+With a published task plan, `spec: inputs.proofs?` uses the run's `spec` input or its declared default. Omitting the optional input leaves the plan's own criteria in force. An unrelated proof output cannot replace it. Yunta checks supplied proofs against the plan and each task scope before writing files. Use a separate planner for supplied proofs so the scope is known before editing. A specification test must fail on the base, even when it needs no additional files.
+
 A task receives its assignment, direct dependencies and applicable shared contracts. The `task` tool returns proof paths, contestable checks and notes. Pass `include_contract: true` to request the assignment again. Session accounting attributes prompt bytes to repository instructions, knowledge, plan, assignment and explicit context where available. Formatting, instructions and follow-up turns also contribute to the total.
 
 For a base proof, list only files that implement the check. When the check is already available on the base, use `proof: []`. Copying the deliverable would also copy the behavior under test. In a contest, `approve_base` waives only the base demonstration for the named criterion. Its candidate check and all other criteria remain required. `approve` accepts the contested criterion itself.

@@ -11155,7 +11155,7 @@ impl Engine {
                     command: def.cmd.clone(),
                     is_guard: true,
                     is_compile_fast_fail: false,
-                    has_proof_files: false,
+                    requires_base_proof: false,
                     report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
                     flake_sensitive: def.flake_sensitive,
                     repeatable: def.repeatable,
@@ -11240,7 +11240,7 @@ impl Engine {
                                         command,
                                         is_guard: true,
                                         is_compile_fast_fail: false,
-                                        has_proof_files: false,
+                                        requires_base_proof: false,
                                         report_junit: cmd_spec.is_some_and(|d| {
                                             d.report
                                                 == yunta_domain::config::CommandReportFormat::JunitXml

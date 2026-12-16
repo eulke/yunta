@@ -1070,7 +1070,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         self.rt.accepted_spec.as_ref(),
                     )
                 })
-                .any(|spec| spec.id == criterion && !spec.is_guard && spec.has_proof_files);
+                .any(|spec| spec.id == criterion && !spec.is_guard && spec.requires_base_proof);
             let allowed: Vec<_> = tasks
                 .iter()
                 .flat_map(|task| self.contestable_ids(task))

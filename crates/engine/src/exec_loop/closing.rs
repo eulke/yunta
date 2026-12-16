@@ -505,7 +505,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 command: cmd.clone(),
                 is_guard: false,
                 is_compile_fast_fail: false,
-                has_proof_files: false,
+                requires_base_proof: false,
                 ..CheckSpec::default()
             }),
             NodeCriterion::Run { run, proves, .. } => {
@@ -516,7 +516,7 @@ pub(crate) async fn evaluate_closing_judgment(
                         command: def.cmd.clone(),
                         is_guard: false,
                         is_compile_fast_fail: false,
-                        has_proof_files: false,
+                        requires_base_proof: false,
                         report_junit: def.report
                             == yunta_domain::config::CommandReportFormat::JunitXml,
                         flake_sensitive: def.flake_sensitive,
@@ -546,7 +546,7 @@ pub(crate) async fn evaluate_closing_judgment(
                     is_guard: true,
                     is_compile_fast_fail: g.as_str().contains("check")
                         || g.as_str().contains("compile"),
-                    has_proof_files: false,
+                    requires_base_proof: false,
                     report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
                     flake_sensitive: def.flake_sensitive,
                     repeatable: def.repeatable,
@@ -558,8 +558,8 @@ pub(crate) async fn evaluate_closing_judgment(
     }
 
     // 4a. Run `proof` phase (`JudgmentPhase::Proof`) for task criteria before closing:
-    //     non-guard criteria with `proof` files must give `red` on `base` + only those proof files,
-    //     while `proof: []` and `gone` criteria record `Skipped` explicitly.
+    //     specification tests and criteria with proof files must fail on the base.
+    //     Task criteria with an empty proof list and absence checks record a skip.
     if !proof_checks.is_empty() || !gone_checks.is_empty() {
         let proof_step = StepId::derive(
             &inv.node,
@@ -607,7 +607,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 });
                 continue;
             }
-            if proof_files.is_empty() {
+            if !spec.requires_base_proof {
                 proof_results.push(CriterionJudgment {
                     name: spec.id,
                     verdict: CriterionVerdict::Skipped {
@@ -1477,7 +1477,7 @@ pub(crate) async fn run_live_check(
                 command: cmd.clone(),
                 is_guard: false,
                 is_compile_fast_fail: false,
-                has_proof_files: false,
+                requires_base_proof: false,
                 ..CheckSpec::default()
             }),
             NodeCriterion::Run { run, proves, .. } => {
@@ -1488,7 +1488,7 @@ pub(crate) async fn run_live_check(
                         command: def.cmd.clone(),
                         is_guard: false,
                         is_compile_fast_fail: false,
-                        has_proof_files: false,
+                        requires_base_proof: false,
                         report_junit: def.report
                             == yunta_domain::config::CommandReportFormat::JunitXml,
                         flake_sensitive: def.flake_sensitive,
@@ -1520,7 +1520,7 @@ pub(crate) async fn run_live_check(
                     is_guard: true,
                     is_compile_fast_fail: g.as_str().contains("check")
                         || g.as_str().contains("compile"),
-                    has_proof_files: false,
+                    requires_base_proof: false,
                     report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
                     flake_sensitive: def.flake_sensitive,
                     repeatable: def.repeatable,
@@ -1710,7 +1710,7 @@ pub(crate) fn task_check_specs(
                 command: cmd.clone(),
                 is_guard: *guard,
                 is_compile_fast_fail: false,
-                has_proof_files: !proof.is_empty(),
+                requires_base_proof: !proof.is_empty(),
                 ..CheckSpec::default()
             }),
             TaskCriterion::Run {
@@ -1727,7 +1727,7 @@ pub(crate) fn task_check_specs(
                         command: def.cmd.clone(),
                         is_guard: *guard,
                         is_compile_fast_fail: false,
-                        has_proof_files: !proof.is_empty(),
+                        requires_base_proof: !proof.is_empty(),
                         report_junit: def.report
                             == yunta_domain::config::CommandReportFormat::JunitXml,
                         flake_sensitive: def.flake_sensitive,
@@ -1749,7 +1749,7 @@ pub(crate) fn task_check_specs(
                     command: t.cmd.clone(),
                     is_guard: false,
                     is_compile_fast_fail: false,
-                    has_proof_files: !tspec.files.is_empty(),
+                    requires_base_proof: true,
                     ..CheckSpec::default()
                 });
             }
@@ -1813,7 +1813,7 @@ fn task_proof_specs(
                     command: cmd.clone(),
                     is_guard: false,
                     is_compile_fast_fail: false,
-                    has_proof_files: !proof.is_empty(),
+                    requires_base_proof: !proof.is_empty(),
                     ..CheckSpec::default()
                 },
                 proof.clone(),
@@ -1833,7 +1833,7 @@ fn task_proof_specs(
                             command: def.cmd.clone(),
                             is_guard: false,
                             is_compile_fast_fail: false,
-                            has_proof_files: !proof.is_empty(),
+                            requires_base_proof: !proof.is_empty(),
                             report_junit: def.report
                                 == yunta_domain::config::CommandReportFormat::JunitXml,
                             flake_sensitive: def.flake_sensitive,
@@ -1859,7 +1859,7 @@ fn task_proof_specs(
                         command: t.cmd.clone(),
                         is_guard: false,
                         is_compile_fast_fail: false,
-                        has_proof_files: !files.is_empty(),
+                        requires_base_proof: true,
                         ..CheckSpec::default()
                     },
                     files.clone(),
