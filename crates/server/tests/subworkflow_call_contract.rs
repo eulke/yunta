@@ -6113,19 +6113,9 @@ nodes:
 "#
         )
     };
-    let d_leaf = r#"version: 1
-description: Diamond leaf
-defaults:
-  on_failure: { "*": ask }
-nodes:
-  done:
-    kind: agent
-    runner: coder
-    permissions: read
-    prompt: "done"
-    outputs:
-      note: text
-"#;
+    // Depth-6 leaf is intentionally invalid YAML: bounded policy traversal, preflight, and
+    // check-context discovery MUST stop at `limits.call_depth: 5` without loading depth 6.
+    let d_leaf = "version: [\n:::invalid-yaml-beyond-call-depth:::\n";
 
     let l4 = mk_hop("l5");
     let l3 = mk_hop("l4");
@@ -6170,10 +6160,28 @@ nodes:
     );
     let mut pol = OrgPolicy::default();
     pol.providers_allow = vec!["claude".into()];
-    disp.engine().set_active_policy(Some(pol));
+    disp.engine().set_active_policy(Some(pol.clone()));
     let admin = AuthContext::local_admin("alice".into());
 
-    // Part 1: Pre-given `review: approve` MUST be stripped at Adoption Level 1 across 5 hops!
+    // Promote `project/root-five` in storage so effective adoption level is genuinely 1 (not default 0).
+    let promoted = disp
+        .engine()
+        .adoption_promote(
+            &yunta_protocol::methods::AdoptionPromoteParams {
+                project_id: Some("default".into()),
+                pack_ref: "project/root-five".into(),
+                target_level: 1,
+            },
+            Some(&pol),
+        )
+        .unwrap();
+    assert_eq!(
+        promoted.effective_level.as_u8(),
+        1,
+        "effective adoption level for project/root-five must be 1 after promotion"
+    );
+
+    // Part 1: Pre-given `review: approve` MUST be stripped at effective Adoption Level 1 across 5 hops!
     let mut gates = BTreeMap::new();
     gates.insert(
         yunta_domain::id::GateId::parse("review").unwrap(),
@@ -6202,6 +6210,18 @@ nodes:
             .any(|d| d.open && d.node.as_str() == "review"),
         "review gate must remain open despite pre-given answer"
     );
+    let root_events = disp.engine().events_for_run(&paused.id).unwrap();
+    let recorded_level = root_events.iter().find_map(|ev| match &ev.body {
+        yunta_domain::event::EventBody::RunCreated {
+            effective_level, ..
+        } => *effective_level,
+        _ => None,
+    });
+    assert_eq!(
+        recorded_level,
+        Some(1),
+        "RunCreated must record effective Adoption Level 1 (not Level 0)"
+    );
 
     // Part 2: Policy traversal on the 6-level diamond DAG must bound depth before expanding.
     let err = rpc_err(
@@ -6216,4 +6236,38 @@ nodes:
     .await;
     assert_eq!(err.code, yunta_protocol::error::ErrorCode::Invalid);
     assert_eq!(err.rule.as_deref(), Some("call_depth_exceeded"));
+
+    // Part 3: Preflight (including `build_check_context_for_workflow` discovery and `check_workflow`)
+    // must bound discovery at `limits.call_depth: 5` and never load depth-6 `d-leaf`.
+    disp.engine().set_active_policy(None);
+    let preflight: yunta_protocol::views::PreflightReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.preflight",
+        json!(RunRequest {
+            workflow: "d-root".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(
+        !preflight.ok,
+        "6-level diamond preflight must fail depth check"
+    );
+    assert!(
+        preflight
+            .issues
+            .iter()
+            .any(|i| i.message.contains("call_depth")),
+        "preflight must report call_depth diagnostic, got: {:?}",
+        preflight.issues
+    );
+    assert!(
+        !preflight
+            .issues
+            .iter()
+            .any(|i| i.message.contains("failed to parse") || i.message.contains("d-leaf")),
+        "preflight must NOT load depth-6 workflow `d-leaf`, got: {:?}",
+        preflight.issues
+    );
 }

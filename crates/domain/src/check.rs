@@ -236,8 +236,69 @@ pub fn check_workflow(
     config: &Config,
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
+    let output_memo = std::cell::RefCell::new(BTreeMap::new());
+    let checked_memo = std::cell::RefCell::new(BTreeMap::new());
+    let (res, _reachable, _hit_cycle) =
+        check_workflow_inner(workflow, config, ctx, &output_memo, &checked_memo);
+    res
+}
+
+#[derive(Clone)]
+struct CachedCallCheck {
+    diags: Vec<CheckDiagnostic>,
+    reachable: BTreeSet<String>,
+}
+
+type CheckedCallMemo = BTreeMap<(Option<NodePath>, String, u32), CachedCallCheck>;
+
+fn has_path_specific_called_workflow(
+    child_path: &NodePath,
+    called_workflows_by_path: &BTreeMap<NodePath, Workflow>,
+) -> bool {
+    if called_workflows_by_path.is_empty() {
+        return false;
+    }
+    let sub_prefix = format!("{}/", child_path.as_str());
+    called_workflows_by_path
+        .keys()
+        .any(|p| p == child_path || p.as_str().starts_with(&sub_prefix))
+}
+
+fn has_path_specific_call_context(child_path: &NodePath, ctx: &CheckContext) -> bool {
+    if has_path_specific_called_workflow(child_path, &ctx.called_workflows_by_path) {
+        return true;
+    }
+    let sub_prefix = format!("{}/", child_path.as_str());
+    if ctx
+        .called_workflow_prompts_by_path
+        .keys()
+        .any(|p| p == child_path || p.as_str().starts_with(&sub_prefix))
+    {
+        return true;
+    }
+    ctx.runner_overrides.keys().any(|k| {
+        let trimmed = k.trim();
+        trimmed != "*"
+            && trimmed != "default"
+            && (trimmed == child_path.as_str() || trimmed.starts_with(&sub_prefix))
+    })
+}
+
+fn check_workflow_inner(
+    workflow: Workflow,
+    config: &Config,
+    ctx: &CheckContext,
+    output_memo: &std::cell::RefCell<OutputInferenceMemo>,
+    checked_memo: &std::cell::RefCell<CheckedCallMemo>,
+) -> (
+    Result<CheckedWorkflow, Vec<CheckDiagnostic>>,
+    BTreeSet<String>,
+    bool,
+) {
     let mut diags = Vec::new();
     let mut invariants = Vec::new();
+    let mut subtree_reachable = BTreeSet::new();
+    let mut hit_any_cycle = false;
 
     // 1. Validate invariants and build forward edges.
     for (id, node) in &workflow.nodes {
@@ -361,8 +422,6 @@ pub fn check_workflow(
         base_visited.insert(cur.clone());
     }
     let remaining_depth = config.limits.call_depth.saturating_sub(ctx.call_depth);
-    let output_memo: std::cell::RefCell<OutputInferenceMemo> =
-        std::cell::RefCell::new(BTreeMap::new());
     let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         if matches!(node.kind, NodeKind::Call(_)) {
@@ -370,6 +429,8 @@ pub fn check_workflow(
                 Some(prefix) => prefix.join(id),
                 None => NodePath::from_node(id),
             };
+            let mut local_reachable = BTreeSet::new();
+            let mut local_hit_cycle = false;
             call_outputs.insert(
                 id.clone(),
                 resolve_node_outputs_for_path(
@@ -379,7 +440,9 @@ pub fn check_workflow(
                     &ctx.called_workflows_by_path,
                     &mut base_visited.clone(),
                     remaining_depth,
-                    &output_memo,
+                    output_memo,
+                    &mut local_reachable,
+                    &mut local_hit_cycle,
                 ),
             );
         }
@@ -403,12 +466,24 @@ pub fn check_workflow(
         ctx.call_path_prefix.as_ref(),
         base_visited,
         remaining_depth,
-        &output_memo,
+        output_memo,
     );
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
-        check_known_names(id, node, &workflow, &checked_stub, config, ctx, &mut diags);
+        check_known_names(
+            id,
+            node,
+            &workflow,
+            &checked_stub,
+            config,
+            ctx,
+            output_memo,
+            checked_memo,
+            &mut subtree_reachable,
+            &mut hit_any_cycle,
+            &mut diags,
+        );
         check_gate_rules(id, node, &workflow, &checked_stub, ctx, &mut diags);
         check_failure_routed(id, node, &workflow, ctx, &mut diags);
     }
@@ -516,11 +591,12 @@ pub fn check_workflow(
         });
     }
 
-    if diags.is_empty() {
+    let res = if diags.is_empty() {
         Ok(checked_stub)
     } else {
         Err(diags)
-    }
+    };
+    (res, subtree_reachable, hit_any_cycle)
 }
 
 fn check_workflow_outputs(
@@ -733,7 +809,13 @@ fn topo_sort(
     Ok(order)
 }
 
-type OutputInferenceMemo = BTreeMap<(Option<NodePath>, String), IndexMap<OutputName, OutputType>>;
+#[derive(Clone)]
+struct CachedOutputInference {
+    outputs: IndexMap<OutputName, OutputType>,
+    reachable: BTreeSet<String>,
+}
+
+type OutputInferenceMemo = BTreeMap<(Option<NodePath>, String, u32), CachedOutputInference>;
 
 /// Resolves declared outputs of `node`, inferring `NodeKind::Call` outputs from preloaded
 /// called workflows while guarding against static cycles via `visited`.
@@ -744,6 +826,8 @@ pub fn resolve_node_outputs(
     let mut visited = BTreeSet::new();
     let empty_by_path = BTreeMap::new();
     let memo = std::cell::RefCell::new(BTreeMap::new());
+    let mut reachable = BTreeSet::new();
+    let mut hit_cycle = false;
     resolve_node_outputs_for_path(
         node,
         None,
@@ -752,6 +836,8 @@ pub fn resolve_node_outputs(
         &mut visited,
         crate::config::LimitsConfig::default().call_depth,
         &memo,
+        &mut reachable,
+        &mut hit_cycle,
     )
 }
 
@@ -770,6 +856,8 @@ pub fn resolve_node_outputs_in_context(
     }
     let remaining_depth = max_call_depth.saturating_sub(ctx.call_depth);
     let memo = std::cell::RefCell::new(BTreeMap::new());
+    let mut reachable = BTreeSet::new();
+    let mut hit_cycle = false;
     resolve_node_outputs_for_path(
         node,
         call_path,
@@ -778,9 +866,12 @@ pub fn resolve_node_outputs_in_context(
         &mut visited,
         remaining_depth,
         &memo,
+        &mut reachable,
+        &mut hit_cycle,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_node_outputs_for_path(
     node: &Node,
     call_path: Option<&NodePath>,
@@ -789,6 +880,8 @@ fn resolve_node_outputs_for_path(
     visited: &mut BTreeSet<String>,
     remaining_depth: u32,
     memo: &std::cell::RefCell<OutputInferenceMemo>,
+    reachable: &mut BTreeSet<String>,
+    hit_cycle: &mut bool,
 ) -> IndexMap<OutputName, OutputType> {
     match &node.kind {
         NodeKind::Call(c) => {
@@ -796,14 +889,25 @@ fn resolve_node_outputs_for_path(
                 return IndexMap::new();
             }
             let wf_name = c.workflow.as_str().to_string();
-            let cache_key = (call_path.cloned(), wf_name.clone());
-            if let Some(cached) = memo.borrow().get(&cache_key).cloned() {
-                return cached;
+            reachable.insert(wf_name.clone());
+            if visited.contains(&wf_name) {
+                *hit_cycle = true;
+                return IndexMap::new();
+            }
+            let path_key = call_path
+                .filter(|cp| has_path_specific_called_workflow(cp, called_workflows_by_path))
+                .cloned();
+            let cache_key = (path_key, wf_name.clone(), remaining_depth);
+            if let Some(cached) = memo.borrow().get(&cache_key) {
+                if visited.is_disjoint(&cached.reachable) {
+                    reachable.extend(cached.reachable.iter().cloned());
+                    return cached.outputs.clone();
+                }
             }
             let mut out = IndexMap::new();
-            if !visited.insert(wf_name.clone()) {
-                return out;
-            }
+            let mut local_reachable = BTreeSet::from([wf_name.clone()]);
+            let mut local_hit_cycle = false;
+            visited.insert(wf_name.clone());
             let callee = call_path
                 .and_then(|cp| called_workflows_by_path.get(cp))
                 .or_else(|| called_workflows.get(&wf_name));
@@ -819,12 +923,25 @@ fn resolve_node_outputs_for_path(
                         visited,
                         next_depth,
                         memo,
+                        &mut local_reachable,
+                        &mut local_hit_cycle,
                     );
                     out.insert(out_name.clone(), ty);
                 }
             }
             visited.remove(&wf_name);
-            memo.borrow_mut().insert(cache_key, out.clone());
+            reachable.extend(local_reachable.iter().cloned());
+            if local_hit_cycle {
+                *hit_cycle = true;
+            } else {
+                memo.borrow_mut().insert(
+                    cache_key,
+                    CachedOutputInference {
+                        outputs: out.clone(),
+                        reachable: local_reachable,
+                    },
+                );
+            }
             out
         }
         _ => node.declared_outputs(),
@@ -841,6 +958,8 @@ fn infer_workflow_output_type(
     visited: &mut BTreeSet<String>,
     remaining_depth: u32,
     memo: &std::cell::RefCell<OutputInferenceMemo>,
+    reachable: &mut BTreeSet<String>,
+    hit_cycle: &mut bool,
 ) -> OutputType {
     let trimmed = target_ref.trim().trim_end_matches('?');
     let is_plain_ref = trimmed
@@ -862,6 +981,8 @@ fn infer_workflow_output_type(
                             visited,
                             remaining_depth,
                             memo,
+                            reachable,
+                            hit_cycle,
                         );
                         if let Some(ty) = child_outs.get(&on).copied() {
                             return ty;
@@ -894,7 +1015,12 @@ fn infer_workflow_output_type(
             remaining_depth,
             memo,
         );
-        if let Ok(expr_ty) = type_check_expr(&expr, &type_env) {
+        let typed = type_check_expr(&expr, &type_env);
+        reachable.extend(type_env.reachable.borrow().iter().cloned());
+        if type_env.hit_cycle.get() {
+            *hit_cycle = true;
+        }
+        if let Ok(expr_ty) = typed {
             return match expr_ty.unwrap_optional() {
                 ExprType::Bool => OutputType::Bool,
                 ExprType::Int => OutputType::Int,
@@ -917,6 +1043,8 @@ struct WorkflowTypeEnv<'a> {
     visited: std::cell::RefCell<BTreeSet<String>>,
     remaining_depth: u32,
     memo: &'a std::cell::RefCell<OutputInferenceMemo>,
+    reachable: std::cell::RefCell<BTreeSet<String>>,
+    hit_cycle: std::cell::Cell<bool>,
     in_tasks_node: bool,
 }
 
@@ -938,6 +1066,8 @@ impl<'a> WorkflowTypeEnv<'a> {
             visited: std::cell::RefCell::new(visited),
             remaining_depth,
             memo,
+            reachable: std::cell::RefCell::new(BTreeSet::new()),
+            hit_cycle: std::cell::Cell::new(false),
             in_tasks_node: false,
         }
     }
@@ -951,6 +1081,8 @@ impl<'a> WorkflowTypeEnv<'a> {
             visited: std::cell::RefCell::new(self.visited.borrow().clone()),
             remaining_depth: self.remaining_depth,
             memo: self.memo,
+            reachable: std::cell::RefCell::new(BTreeSet::new()),
+            hit_cycle: std::cell::Cell::new(false),
             in_tasks_node: true,
         }
     }
@@ -988,6 +1120,8 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
                     None => NodePath::from_node(&id),
                 };
                 let mut local_visited = self.visited.borrow().clone();
+                let mut local_reachable = BTreeSet::new();
+                let mut local_hit_cycle = false;
                 let outputs = resolve_node_outputs_for_path(
                     node,
                     Some(&child_path),
@@ -996,7 +1130,13 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
                     &mut local_visited,
                     self.remaining_depth,
                     self.memo,
+                    &mut local_reachable,
+                    &mut local_hit_cycle,
                 );
+                self.reachable.borrow_mut().extend(local_reachable);
+                if local_hit_cycle {
+                    self.hit_cycle.set(true);
+                }
                 let ty = outputs.get(&out_name)?;
                 Some(match ty {
                     OutputType::Text => ExprType::Text,
@@ -1256,6 +1396,7 @@ fn check_writers_have_scope(id: &NodeId, node: &Node, diags: &mut Vec<CheckDiagn
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_known_names(
     id: &NodeId,
     node: &Node,
@@ -1263,6 +1404,10 @@ fn check_known_names(
     checked: &CheckedWorkflow,
     config: &Config,
     ctx: &CheckContext,
+    output_memo: &std::cell::RefCell<OutputInferenceMemo>,
+    checked_memo: &std::cell::RefCell<CheckedCallMemo>,
+    subtree_reachable: &mut BTreeSet<String>,
+    hit_any_cycle: &mut bool,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let check_runner =
@@ -1730,6 +1875,7 @@ fn check_known_names(
         }
         NodeKind::Call(c) => {
             let target = c.workflow.as_str();
+            subtree_reachable.insert(target.to_string());
             if (ctx.known_workflows_authoritative || !ctx.known_workflows.is_empty())
                 && !ctx.known_workflows.contains(target)
             {
@@ -1749,6 +1895,7 @@ fn check_known_names(
                 }
             }
             if active_stack.iter().any(|w| w == target) {
+                *hit_any_cycle = true;
                 let mut chain = active_stack.clone();
                 chain.push(target.to_string());
                 diags.push(CheckDiagnostic {
@@ -1879,6 +2026,36 @@ fn check_known_names(
                     }
                 }
 
+                let cache_path_key = if has_path_specific_call_context(&child_path, ctx) {
+                    Some(child_path.clone())
+                } else {
+                    None
+                };
+                let cache_key = (cache_path_key, target.to_string(), next_depth);
+                let cached_hit = checked_memo.borrow().get(&cache_key).and_then(|cached| {
+                    if active_stack.iter().all(|w| !cached.reachable.contains(w)) {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cached) = cached_hit {
+                    subtree_reachable.extend(cached.reachable);
+                    for cd in cached.diags {
+                        diags.push(CheckDiagnostic {
+                            rule: cd.rule,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "in called workflow `{target}` (via `{id}`): {}",
+                                cd.message
+                            ),
+                            fix: cd.fix,
+                        });
+                    }
+                    return;
+                }
+
                 let (child_known_prompts, child_prompt_contents) = ctx
                     .called_workflow_prompts_by_path
                     .get(&child_path)
@@ -1935,19 +2112,41 @@ fn check_known_names(
                     called_workflows_by_path: ctx.called_workflows_by_path.clone(),
                     called_workflow_prompts_by_path: ctx.called_workflow_prompts_by_path.clone(),
                 };
-                if let Err(child_diags) = check_workflow(effective_callee, config, &child_ctx) {
-                    for cd in child_diags {
-                        diags.push(CheckDiagnostic {
-                            rule: cd.rule,
-                            span: node.common.span,
-                            node: Some(id.clone()),
-                            message: format!(
-                                "in called workflow `{target}` (via `{id}`): {}",
-                                cd.message
-                            ),
-                            fix: cd.fix,
-                        });
-                    }
+                let (child_res, mut child_reachable, child_hit_cycle) = check_workflow_inner(
+                    effective_callee,
+                    config,
+                    &child_ctx,
+                    output_memo,
+                    checked_memo,
+                );
+                child_reachable.insert(target.to_string());
+                subtree_reachable.extend(child_reachable.iter().cloned());
+                let child_diags = match child_res {
+                    Ok(_) => Vec::new(),
+                    Err(ds) => ds,
+                };
+                if child_hit_cycle {
+                    *hit_any_cycle = true;
+                } else {
+                    checked_memo.borrow_mut().insert(
+                        cache_key,
+                        CachedCallCheck {
+                            diags: child_diags.clone(),
+                            reachable: child_reachable,
+                        },
+                    );
+                }
+                for cd in child_diags {
+                    diags.push(CheckDiagnostic {
+                        rule: cd.rule,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!(
+                            "in called workflow `{target}` (via `{id}`): {}",
+                            cd.message
+                        ),
+                        fix: cd.fix,
+                    });
                 }
             }
         }
@@ -3939,6 +4138,150 @@ nodes:
         assert!(
             err.iter().any(|d| d.message.contains("call_depth")),
             "expected call_depth diagnostic, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_workflow_memoizes_wide_diamond_dags_and_preserves_cycle_detection() {
+        use std::fmt::Write as _;
+
+        // 4-level diamond DAG with 40 calls per level (40^4 = 2.56M distinct call paths if unmemoized).
+        let width = 40usize;
+        let leaf_yaml = "version: 1\ndescription: Leaf\ndefaults:\n  runner: r\n  on_failure: { \"*\": ask }\noutputs:\n  note: nodes.w.note\nnodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n      note: text\n";
+        let mk_diamond = |next_wf: &str| {
+            let mut nodes = String::new();
+            for i in 0..width {
+                let _ = writeln!(nodes, "  c-{i}:\n    kind: call\n    workflow: {next_wf}");
+            }
+            format!(
+                "version: 1\ndescription: Diamond\ndefaults:\n  on_failure: {{ \"*\": ask }}\noutputs:\n  note: nodes.c-0.note\nnodes:\n{nodes}"
+            )
+        };
+        let mut ctx = CheckContext::default();
+        ctx.called_workflows.insert(
+            "d4".into(),
+            crate::workflow::parse_workflow(leaf_yaml).unwrap(),
+        );
+        ctx.called_workflows.insert(
+            "d3".into(),
+            crate::workflow::parse_workflow(&mk_diamond("d4")).unwrap(),
+        );
+        ctx.called_workflows.insert(
+            "d2".into(),
+            crate::workflow::parse_workflow(&mk_diamond("d3")).unwrap(),
+        );
+        ctx.called_workflows.insert(
+            "d1".into(),
+            crate::workflow::parse_workflow(&mk_diamond("d2")).unwrap(),
+        );
+        let root_wf = crate::workflow::parse_workflow(&mk_diamond("d1")).unwrap();
+        let mut cfg = Config::default();
+        cfg.runners.insert(
+            crate::id::RunnerName::parse("r").unwrap(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: Some("claude-sonnet-4-6".into()),
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        cfg.limits.call_depth = 4;
+        let checked = check_workflow(root_wf, &cfg, &ctx)
+            .expect("4-level 40-wide diamond DAG must validate quickly via memoization");
+        assert_eq!(
+            checked
+                .call_outputs
+                .get(&NodeId::parse("c-0").unwrap())
+                .and_then(|m| m.get(&OutputName::parse("note").unwrap())),
+            Some(&OutputType::Text)
+        );
+
+        // Soundness: caching an acyclic visit `root -> a -> shared -> b` MUST NOT mask a cycle
+        // when a later sibling visits `root -> b -> shared -> b`!
+        let mut cycle_ctx = CheckContext::default();
+        cycle_ctx.current_workflow = Some("root".into());
+        cycle_ctx.called_workflows.insert(
+            "a".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: A\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  s:\n    kind: call\n    workflow: shared\n",
+            )
+            .unwrap(),
+        );
+        cycle_ctx.called_workflows.insert(
+            "shared".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: Shared\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  to-b:\n    kind: call\n    workflow: b\n",
+            )
+            .unwrap(),
+        );
+        cycle_ctx.called_workflows.insert(
+            "b".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: B\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  back:\n    kind: call\n    workflow: shared\n",
+            )
+            .unwrap(),
+        );
+        let cycle_root = crate::workflow::parse_workflow(
+            "version: 1\ndescription: Root\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  first:\n    kind: call\n    workflow: a\n  second:\n    kind: call\n    workflow: b\n",
+        )
+        .unwrap();
+        let diags = check_workflow(cycle_root, &cfg, &cycle_ctx)
+            .expect_err("memoization must still detect cycle through shared callee on second arm");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.rule == CheckRule::ForwardAcyclic && d.message.contains("cycle")),
+            "expected cycle diagnostic, got: {diags:?}"
+        );
+
+        // Even when the first arm caches `shared` cleanly without hitting a cycle (because `shared -> b`
+        // hits the depth cap at depth 3 when `limits.call_depth == 3`), the second arm (`root -> b -> mid -> shared -> b`)
+        // MUST miss the cache because `b` is in `shared`'s reachable set and report a cycle!
+        let mut depth_cycle_ctx = CheckContext::default();
+        depth_cycle_ctx.current_workflow = Some("root".into());
+        depth_cycle_ctx.called_workflows.insert(
+            "a".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: A\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  m:\n    kind: call\n    workflow: mid\n",
+            )
+            .unwrap(),
+        );
+        depth_cycle_ctx.called_workflows.insert(
+            "b".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: B\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  m:\n    kind: call\n    workflow: mid\n",
+            )
+            .unwrap(),
+        );
+        depth_cycle_ctx.called_workflows.insert(
+            "mid".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: Mid\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  s:\n    kind: call\n    workflow: shared\n",
+            )
+            .unwrap(),
+        );
+        depth_cycle_ctx.called_workflows.insert(
+            "shared".into(),
+            crate::workflow::parse_workflow(
+                "version: 1\ndescription: Shared\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  to-b:\n    kind: call\n    workflow: b\n",
+            )
+            .unwrap(),
+        );
+        let depth_cycle_root = crate::workflow::parse_workflow(
+            "version: 1\ndescription: Root\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  first:\n    kind: call\n    workflow: a\n  second:\n    kind: call\n    workflow: b\n",
+        )
+        .unwrap();
+        cfg.limits.call_depth = 3;
+        let depth_diags = check_workflow(depth_cycle_root, &cfg, &depth_cycle_ctx).expect_err(
+            "depth-capped cached `shared` must still detect cycle on second arm reaching `b`",
+        );
+        assert!(
+            depth_diags.iter().any(|d| {
+                d.node.as_ref().map(NodeId::as_str) == Some("second")
+                    && d.rule == CheckRule::ForwardAcyclic
+                    && d.message.contains("cycle")
+            }),
+            "expected ForwardAcyclic cycle diagnostic on `second`, got: {depth_diags:?}"
         );
     }
 }

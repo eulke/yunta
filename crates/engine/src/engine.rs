@@ -3955,6 +3955,8 @@ impl Engine {
         is_resume: bool,
         allow_person: bool,
         policy: Option<&OrgPolicy>,
+        start_depth: u32,
+        max_call_depth: u32,
     ) -> Result<(), ProtocolError> {
         self.enforce_workflow_pack_policy_with_recorded(
             root_wf_path,
@@ -3965,6 +3967,8 @@ impl Engine {
             allow_person,
             policy,
             &BTreeMap::new(),
+            start_depth,
+            max_call_depth,
         )
     }
 
@@ -3979,6 +3983,8 @@ impl Engine {
         allow_person: bool,
         policy: Option<&OrgPolicy>,
         recorded_calls: &BTreeMap<String, (Workflow, Option<String>, Option<Digest>)>,
+        start_depth: u32,
+        max_call_depth: u32,
     ) -> Result<(), ProtocolError> {
         let Some(org) = policy else {
             return Ok(());
@@ -4181,14 +4187,23 @@ impl Engine {
             }
         }
 
-        let mut wf_queue: std::collections::VecDeque<Workflow> =
-            std::collections::VecDeque::from([root_wf.clone()]);
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        while let Some(cur_wf) = wf_queue.pop_front() {
+        let mut wf_queue: std::collections::VecDeque<(Workflow, u32)> =
+            std::collections::VecDeque::from([(root_wf.clone(), start_depth)]);
+        let mut visited: BTreeSet<(String, u32)> = BTreeSet::new();
+        while let Some((cur_wf, cur_depth)) = wf_queue.pop_front() {
             for node in cur_wf.nodes.values() {
                 if let NodeKind::Call(c) = &node.kind {
+                    let next_depth = cur_depth.saturating_add(1);
+                    if next_depth > max_call_depth {
+                        return Err(ProtocolError::invalid(
+                            "call_depth_exceeded",
+                            format!(
+                                "workflow `call` depth {next_depth} exceeds `limits.call_depth` ({max_call_depth})"
+                            ),
+                        ));
+                    }
                     let target = c.workflow.as_str().to_string();
-                    if visited.insert(target.clone()) {
+                    if visited.insert((target.clone(), next_depth)) {
                         if let Some((rec_wf, rec_origin, rec_digest)) = recorded_calls.get(&target)
                         {
                             if let Some(orig) = rec_origin.as_deref() {
@@ -4207,7 +4222,7 @@ impl Engine {
                                     ),
                                 ));
                             }
-                            wf_queue.push_back(rec_wf.clone());
+                            wf_queue.push_back((rec_wf.clone(), next_depth));
                             continue;
                         }
                         let (_, sub_wf, sub_path) = self
@@ -4223,7 +4238,7 @@ impl Engine {
                                 )
                             })?;
                         check_path(&sub_path)?;
-                        wf_queue.push_back(sub_wf);
+                        wf_queue.push_back((sub_wf, next_depth));
                     }
                 }
             }
@@ -4319,6 +4334,8 @@ impl Engine {
                 false,
                 allow_person,
                 Some(org),
+                0,
+                cfg.limits.call_depth,
             )?;
             validate_policy_for_run(
                 &wf,
@@ -4355,6 +4372,7 @@ impl Engine {
                 Some(&wf_path),
                 CheckProfile::Standard,
                 allow_person,
+                cfg.limits.call_depth,
             );
             enforce_adoption_level_on_workflow(
                 &mut wf,
@@ -4452,11 +4470,13 @@ impl Engine {
                 }
             }
             None => {
-                let check_ctx = self.workflows.build_check_context_scoped(
+                let check_ctx = self.workflows.build_check_context_for_workflow(
                     &wf,
+                    Some(wf_name_raw),
                     Some(&wf_path),
                     CheckProfile::Standard,
                     allow_person,
+                    cfg.limits.call_depth,
                 );
                 let mut checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
                     let msg = diags
@@ -5469,6 +5489,8 @@ impl Engine {
                                 false,
                                 allow_person,
                                 Some(pol),
+                                0,
+                                cfg.limits.call_depth,
                             )
                         })
                         .and_then(|()| {
@@ -5623,6 +5645,7 @@ impl Engine {
                     Some(&wf_path),
                     CheckProfile::Standard,
                     allow_person,
+                    cfg.limits.call_depth,
                 );
                 check_ctx.runner_overrides = req.runners.clone();
                 if let Err(diags) = check_workflow(wf.clone(), &cfg, &check_ctx) {
@@ -5899,6 +5922,8 @@ impl Engine {
                 false,
                 allow_person,
                 Some(pol),
+                0,
+                cfg.limits.call_depth,
             )?;
             validate_policy_for_run_with_recorded(
                 &wf,
@@ -5929,6 +5954,7 @@ impl Engine {
             Some(&wf_path),
             CheckProfile::Standard,
             allow_person,
+            cfg.limits.call_depth,
         );
         check_ctx.runner_overrides = req.runners.clone();
         let frozen_effective_level = if cfg.adoption_level.is_some()
@@ -8477,8 +8503,9 @@ impl Engine {
             Workflow,
             Option<String>,
             Option<Digest>,
+            u32,
         )> = Vec::new();
-        let mut seen_provenance: BTreeSet<(String, Digest, Option<String>, Option<Digest>)> =
+        let mut seen_provenance: BTreeSet<(String, Digest, Option<String>, Option<Digest>, u32)> =
             BTreeSet::new();
         for ev in &events {
             if let EventBody::CallEntered {
@@ -8487,6 +8514,7 @@ impl Engine {
                 workflow_digest: sub_digest,
                 workflow_pack,
                 workflow_pack_digest,
+                call_depth,
                 ..
             } = &ev.body
             {
@@ -8508,6 +8536,7 @@ impl Engine {
                     sub_digest.clone(),
                     workflow_pack.clone(),
                     workflow_pack_digest.clone(),
+                    *call_depth,
                 );
                 if seen_provenance.insert(prov_key) {
                     recorded_provenance.push((
@@ -8516,6 +8545,7 @@ impl Engine {
                         sub_wf.clone(),
                         workflow_pack.clone(),
                         workflow_pack_digest.clone(),
+                        *call_depth,
                     ));
                 }
                 recorded_call_packs.insert(
@@ -8608,10 +8638,14 @@ impl Engine {
             allow_person,
             Some(org),
             &recorded_call_packs,
+            0,
+            state.config.limits.call_depth,
         )?;
         // Verify every distinct historical `CallEntered` provenance tuple independently so a
         // later invocation of the same workflow name can never overwrite an earlier pack check.
-        for (sub_name, _, sub_wf, workflow_pack, workflow_pack_digest) in &recorded_provenance {
+        for (sub_name, _, sub_wf, workflow_pack, workflow_pack_digest, sub_depth) in
+            &recorded_provenance
+        {
             if workflow_pack.is_none() && sub_name.as_str().contains('/') {
                 let rule = if org.packs_require_signature {
                     "packs_require_signature"
@@ -8635,6 +8669,8 @@ impl Engine {
                 allow_person,
                 Some(org),
                 &recorded_call_packs,
+                *sub_depth,
+                state.config.limits.call_depth,
             )?;
         }
         validate_policy_for_run_with_recorded(
@@ -8702,6 +8738,8 @@ impl Engine {
                 allow_person,
                 Some(org),
                 &recorded_call_packs,
+                frame.call_depth,
+                state.config.limits.call_depth,
             )?;
             validate_policy_for_run_with_recorded(
                 &sub_wf,
@@ -11798,10 +11836,11 @@ impl Engine {
                     wf_path.as_deref(),
                     CheckProfile::Standard,
                     !self.is_remote_mode(),
+                    config.limits.call_depth,
                 );
                 // Rehydrate recorded call blobs over mutable disk files and ignore stale disk
                 // prompt metadata when the on-disk root workflow differs from the verified blob.
-                self.rehydrate_entered_calls(&events, &mut ctx)?;
+                self.rehydrate_entered_calls(&events, config.limits.call_depth, &mut ctx)?;
                 ctx.runner_overrides = runner_overrides.clone();
                 if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
@@ -15058,8 +15097,10 @@ impl Engine {
                     wf_path.as_deref(),
                     CheckProfile::Standard,
                     !self.is_remote_mode(),
+                    config.limits.call_depth,
                 );
-                self.rehydrate_entered_calls(&events_copy, &mut ctx).ok()?;
+                self.rehydrate_entered_calls(&events_copy, config.limits.call_depth, &mut ctx)
+                    .ok()?;
                 ctx.runner_overrides = runner_overrides.clone();
                 if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
@@ -15392,16 +15433,20 @@ impl Engine {
     fn rehydrate_entered_calls(
         &self,
         events: &[Event],
+        max_call_depth: u32,
         ctx: &mut yunta_domain::check::CheckContext,
     ) -> Result<(), String> {
-        let mut surviving: BTreeMap<NodePath, (WorkflowName, Digest, BTreeMap<String, Digest>)> =
-            BTreeMap::new();
+        let mut surviving: BTreeMap<
+            NodePath,
+            (WorkflowName, Digest, BTreeMap<String, Digest>, u32),
+        > = BTreeMap::new();
         for ev in events {
             if let EventBody::CallEntered {
                 node: call_node,
                 workflow: sub_name,
                 workflow_digest: sub_digest,
                 prompt_files,
+                call_depth,
                 ..
             } = &ev.body
             {
@@ -15409,12 +15454,17 @@ impl Engine {
                 surviving.retain(|p, _| p.strip_prefix(call_node).is_none());
                 surviving.insert(
                     call_node.clone(),
-                    (sub_name.clone(), sub_digest.clone(), prompt_files.clone()),
+                    (
+                        sub_name.clone(),
+                        sub_digest.clone(),
+                        prompt_files.clone(),
+                        *call_depth,
+                    ),
                 );
             }
         }
-        let mut restored_wfs: Vec<Workflow> = Vec::new();
-        for (call_node, (sub_name, sub_digest, prompt_files)) in surviving {
+        let mut restored_wfs: Vec<(Workflow, u32)> = Vec::new();
+        for (call_node, (sub_name, sub_digest, prompt_files, call_depth)) in surviving {
             let sub_bytes = self.blobs.get(&sub_digest).map_err(|err| {
                 format!(
                     "missing recorded workflow blob `{}` for `{sub_name}` at `{call_node}`: {err}",
@@ -15477,14 +15527,19 @@ impl Engine {
                     .insert(name.clone(), prompt_meta);
                 ctx.called_workflows.insert(name, sub_wf.clone());
             }
-            restored_wfs.push(sub_wf);
+            restored_wfs.push((sub_wf, call_depth));
         }
         if !restored_wfs.is_empty() {
             // Traverse restored call definitions to discover still-valid unentered leaf
             // dependencies when an intermediate workflow disappeared from disk after entry.
-            let seed_refs: Vec<&Workflow> = restored_wfs.iter().collect();
-            self.workflows
-                .discover_called_workflows_into(&seed_refs, !self.is_remote_mode(), ctx);
+            let seed_refs: Vec<(&Workflow, u32)> =
+                restored_wfs.iter().map(|(w, d)| (w, *d)).collect();
+            self.workflows.discover_called_workflows_into(
+                &seed_refs,
+                max_call_depth,
+                !self.is_remote_mode(),
+                ctx,
+            );
         }
         Ok(())
     }
@@ -15546,14 +15601,17 @@ impl Engine {
             enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
         }
         let wf_path = self.call_workflow_path(run_id, call_path);
-        let mut ctx = self.workflows.build_check_context_for_workflow(
+        let mut ctx = self.workflows.build_check_context_for_workflow_at_depth(
             &wf,
             Some(frame.workflow.as_str()),
             wf_path.as_deref(),
             CheckProfile::Standard,
             !self.is_remote_mode(),
+            frame.call_depth,
+            root_state.config.limits.call_depth,
         );
-        self.rehydrate_entered_calls(events, &mut ctx).ok()?;
+        self.rehydrate_entered_calls(events, root_state.config.limits.call_depth, &mut ctx)
+            .ok()?;
         ctx.call_depth = frame.call_depth;
         ctx.call_path_prefix = Some(call_path.clone());
         ctx.runner_overrides = root_state.runner_overrides.clone();
@@ -15900,6 +15958,8 @@ impl Engine {
                 false,
                 allow_person,
                 Some(pol),
+                next_depth,
+                root_state.config.limits.call_depth,
             )?;
             validate_policy_for_run_with_recorded(
                 &callee_wf,
@@ -15915,12 +15975,14 @@ impl Engine {
             )?;
             enforce_ask_floor(&mut callee_wf, &mut callee_given_gates, pol);
         }
-        let mut callee_ctx = self.workflows.build_check_context_for_workflow(
+        let mut callee_ctx = self.workflows.build_check_context_for_workflow_at_depth(
             &callee_wf,
             Some(call_node.workflow.as_str()),
             Some(&callee_path),
             CheckProfile::Standard,
             allow_person,
+            next_depth,
+            root_state.config.limits.call_depth,
         );
         callee_ctx.call_depth = next_depth;
         callee_ctx.call_stack = active_stack;

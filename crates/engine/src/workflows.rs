@@ -641,11 +641,18 @@ impl WorkflowStore {
         profile: yunta_domain::check::CheckProfile,
         allow_person: bool,
     ) -> CheckContext {
-        self.build_check_context_for_workflow(wf, None, workflow_path, profile, allow_person)
+        self.build_check_context_for_workflow(
+            wf,
+            None,
+            workflow_path,
+            profile,
+            allow_person,
+            yunta_domain::config::LimitsConfig::default().call_depth,
+        )
     }
 
     /// Variant of [`Self::build_check_context_scoped`] that records `workflow_name` (or infers it
-    /// from `workflow_path`) and preloads all transitively called sub-workflows for static checking.
+    /// from `workflow_path`) and preloads transitively called sub-workflows up to `max_call_depth`.
     pub fn build_check_context_for_workflow(
         &self,
         wf: &Workflow,
@@ -653,6 +660,31 @@ impl WorkflowStore {
         workflow_path: Option<&Path>,
         profile: yunta_domain::check::CheckProfile,
         allow_person: bool,
+        max_call_depth: u32,
+    ) -> CheckContext {
+        self.build_check_context_for_workflow_at_depth(
+            wf,
+            workflow_name,
+            workflow_path,
+            profile,
+            allow_person,
+            0,
+            max_call_depth,
+        )
+    }
+
+    /// Variant of [`Self::build_check_context_for_workflow`] starting at `start_depth` for nested
+    /// call rehydration or execution, bounding transitive discovery by `max_call_depth`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_check_context_for_workflow_at_depth(
+        &self,
+        wf: &Workflow,
+        workflow_name: Option<&str>,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+        start_depth: u32,
+        max_call_depth: u32,
     ) -> CheckContext {
         let mut has_call = false;
         for node in wf.nodes.values() {
@@ -684,7 +716,7 @@ impl WorkflowStore {
             known_workflows_authoritative: has_call,
             known_prompt_files,
             prompt_file_contents,
-            call_depth: 0,
+            call_depth: start_depth,
             current_workflow,
             call_stack: Vec::new(),
             called_workflows: BTreeMap::new(),
@@ -696,7 +728,12 @@ impl WorkflowStore {
             called_workflow_prompts_by_path: BTreeMap::new(),
         };
         if has_call {
-            self.discover_called_workflows_into(&[wf], allow_person, &mut ctx);
+            self.discover_called_workflows_into(
+                &[(wf, start_depth)],
+                max_call_depth,
+                allow_person,
+                &mut ctx,
+            );
         }
         ctx
     }
@@ -754,10 +791,11 @@ impl WorkflowStore {
     }
 
     /// Breadth-first discovers unentered transitive `kind: call` targets from `seed_wfs` into
-    /// `ctx`, skipping workflows already populated on disk or recorded during replay.
+    /// `ctx` up to `max_call_depth`, skipping workflows already populated or exceeding the depth cap.
     pub(crate) fn discover_called_workflows_into(
         &self,
-        seed_wfs: &[&Workflow],
+        seed_wfs: &[(&Workflow, u32)],
+        max_call_depth: u32,
         allow_person: bool,
         ctx: &mut CheckContext,
     ) {
@@ -765,28 +803,62 @@ impl WorkflowStore {
             self.collect_known_workflows_into(allow_person, &mut ctx.known_workflows);
             ctx.known_workflows_authoritative = true;
         }
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        let mut queued: BTreeSet<String> = BTreeSet::new();
-        for wf in seed_wfs {
+        let mut queue: std::collections::VecDeque<(String, u32)> =
+            std::collections::VecDeque::new();
+        let mut best_depth: BTreeMap<String, u32> = BTreeMap::new();
+        let enqueue = |target: String,
+                       next_depth: u32,
+                       queue: &mut std::collections::VecDeque<(String, u32)>,
+                       best_depth: &mut BTreeMap<String, u32>| {
+            if next_depth > max_call_depth {
+                return;
+            }
+            if best_depth
+                .get(&target)
+                .is_some_and(|&seen_depth| seen_depth <= next_depth)
+            {
+                return;
+            }
+            best_depth.insert(target.clone(), next_depth);
+            queue.push_back((target, next_depth));
+        };
+        for &(wf, seed_depth) in seed_wfs {
+            let next_depth = seed_depth.saturating_add(1);
+            if next_depth > max_call_depth {
+                continue;
+            }
             for node in wf.nodes.values() {
                 if let NodeKind::Call(c) = &node.kind {
-                    let target = c.workflow.as_str().to_string();
-                    if queued.insert(target.clone()) {
-                        queue.push_back(target);
-                    }
+                    enqueue(
+                        c.workflow.as_str().to_string(),
+                        next_depth,
+                        &mut queue,
+                        &mut best_depth,
+                    );
                 }
             }
         }
-        while let Some(target) = queue.pop_front() {
+        while let Some((target, depth)) = queue.pop_front() {
+            if best_depth
+                .get(&target)
+                .is_some_and(|&seen_depth| seen_depth < depth)
+            {
+                continue;
+            }
             if !ctx.known_workflows.contains(&target) {
                 continue;
             }
+            let next_depth = depth.saturating_add(1);
             if let Some(existing) = ctx.called_workflows.get(&target) {
-                for node in existing.nodes.values() {
-                    if let NodeKind::Call(c) = &node.kind {
-                        let next_target = c.workflow.as_str().to_string();
-                        if queued.insert(next_target.clone()) {
-                            queue.push_back(next_target);
+                if next_depth <= max_call_depth {
+                    for node in existing.nodes.values() {
+                        if let NodeKind::Call(c) = &node.kind {
+                            enqueue(
+                                c.workflow.as_str().to_string(),
+                                next_depth,
+                                &mut queue,
+                                &mut best_depth,
+                            );
                         }
                     }
                 }
@@ -797,11 +869,15 @@ impl WorkflowStore {
             }
             match self.get_with_path_scoped(&target, None, allow_person) {
                 Ok((_, sub_wf, sub_path)) => {
-                    for node in sub_wf.nodes.values() {
-                        if let NodeKind::Call(c) = &node.kind {
-                            let next_target = c.workflow.as_str().to_string();
-                            if queued.insert(next_target.clone()) {
-                                queue.push_back(next_target);
+                    if next_depth <= max_call_depth {
+                        for node in sub_wf.nodes.values() {
+                            if let NodeKind::Call(c) = &node.kind {
+                                enqueue(
+                                    c.workflow.as_str().to_string(),
+                                    next_depth,
+                                    &mut queue,
+                                    &mut best_depth,
+                                );
                             }
                         }
                     }
@@ -1178,6 +1254,7 @@ impl WorkflowStore {
             workflow_path,
             profile,
             allow_person,
+            config.limits.call_depth,
         );
         match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {

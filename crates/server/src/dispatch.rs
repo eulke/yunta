@@ -6670,11 +6670,12 @@ impl Dispatcher {
             .get_scoped(workflow_name, None, allow_person)
             .ok()?;
 
-        let mut wf_queue = VecDeque::from([root_wf]);
-        let mut visited_wfs: BTreeSet<String> = BTreeSet::from([workflow_name.to_string()]);
+        let mut wf_queue = VecDeque::from([(root_wf, 0u32)]);
+        let mut best_depth: BTreeMap<String, u32> =
+            BTreeMap::from([(workflow_name.to_string(), 0)]);
         let mut runner_queue: VecDeque<String> = VecDeque::new();
 
-        while let Some(wf) = wf_queue.pop_front() {
+        while let Some((wf, depth)) = wf_queue.pop_front() {
             let default_runner = wf
                 .defaults
                 .runner
@@ -6709,13 +6710,22 @@ impl Dispatcher {
                         }
                     }
                     NodeKind::Call(call) => {
+                        let next_depth = depth.saturating_add(1);
+                        if next_depth > cfg.limits.call_depth {
+                            continue;
+                        }
                         let target = call.workflow.as_str().to_string();
-                        if visited_wfs.insert(target.clone()) {
-                            if let Ok((_, sub_wf)) =
-                                engine.workflows().get_scoped(&target, None, allow_person)
-                            {
-                                wf_queue.push_back(sub_wf);
-                            }
+                        if best_depth
+                            .get(&target)
+                            .is_some_and(|&seen_depth| seen_depth <= next_depth)
+                        {
+                            continue;
+                        }
+                        best_depth.insert(target.clone(), next_depth);
+                        if let Ok((_, sub_wf)) =
+                            engine.workflows().get_scoped(&target, None, allow_person)
+                        {
+                            wf_queue.push_back((sub_wf, next_depth));
                         }
                     }
                     NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
