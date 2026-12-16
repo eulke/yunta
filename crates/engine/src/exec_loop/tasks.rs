@@ -27,8 +27,8 @@ use crate::exec_loop::closing::{
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
     collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    latest_plan_and_spec_for_refs, load_and_render_prompt, load_node_skills, resolve_context_reads,
-    resolve_runner_chain, ResolvedRunner,
+    latest_plan_and_spec_with_digests, load_and_render_prompt, load_node_skills,
+    resolve_context_reads, resolve_runner_chain, ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
@@ -265,12 +265,14 @@ pub async fn execute_run_tasks(
                                     ..
                                 } if ev_node == &node => {
                                     engine.blobs().get(digest).ok().and_then(|bytes| {
-                                        serde_json::from_slice::<TasksDocument>(&bytes).ok()
+                                        serde_json::from_slice::<TasksDocument>(&bytes)
+                                            .ok()
+                                            .map(|doc| (digest.clone(), doc))
                                     })
                                 }
                                 _ => None,
                             });
-                        if let Some(plan) = accepted_self_plan {
+                        if let Some((self_plan_digest, plan)) = accepted_self_plan {
                             for t in &plan.tasks {
                                 engine.append_next_event(
                                     run_id,
@@ -280,6 +282,8 @@ pub async fn execute_run_tasks(
                                         task: t.id.clone(),
                                         passed: true,
                                         commit: commit_for_close.clone(),
+                                        plan_digest: Some(self_plan_digest.clone()),
+                                        spec_digest: None,
                                     },
                                 )?;
                             }
@@ -317,14 +321,14 @@ pub async fn execute_run_tasks(
             }
         }
         TaskPlanSource::Ref(plan_ref) => {
-            let (maybe_plan, accepted_spec) = latest_plan_and_spec_for_refs(
+            let (maybe_plan, maybe_spec) = latest_plan_and_spec_with_digests(
                 engine,
                 events,
                 node.parent().as_ref(),
                 Some(plan_ref),
                 tasks_node.spec.as_ref().map(|(_, r)| r),
             );
-            let Some(plan) = maybe_plan else {
+            let Some((plan_digest, plan)) = maybe_plan else {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -342,6 +346,36 @@ pub async fn execute_run_tasks(
                     },
                 )?;
                 return Ok(false);
+            };
+            let spec_required = tasks_node.spec.as_ref().is_some_and(|(_, r)| {
+                !matches!(
+                    r,
+                    yunta_domain::workflow::ReadKind::NodeOutput { optional: true, .. }
+                        | yunta_domain::workflow::ReadKind::Input { optional: true, .. }
+                )
+            });
+            if spec_required && maybe_spec.is_none() {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node: node.clone(),
+                        visit,
+                        failure: Failure::Document {
+                            output: OutputName::parse("spec")
+                                .unwrap_or_else(|_| OutputName::example()),
+                            problems: vec![format!(
+                                "required `spec` document for tasks node `{node}` did not resolve to an accepted spec"
+                            )],
+                        },
+                        retry_at: None,
+                    },
+                )?;
+                return Ok(false);
+            }
+            let (spec_digest, accepted_spec) = match maybe_spec {
+                Some((sd, s)) => (Some(sd), Some(s)),
+                None => (None, None),
             };
 
             // Seed already-closed tasks from the current plan so retries continue from the
@@ -485,7 +519,9 @@ pub async fn execute_run_tasks(
                                 visit,
                                 task,
                                 &plan,
+                                &plan_digest,
                                 accepted_spec.as_ref(),
+                                spec_digest.as_ref(),
                                 &run_tree,
                                 &current_head,
                                 &current_head,
@@ -590,7 +626,9 @@ pub async fn execute_run_tasks(
                                     visit,
                                     task,
                                     &plan,
+                                    &plan_digest,
                                     accepted_spec.as_ref(),
+                                    spec_digest.as_ref(),
                                     task_tree,
                                     saved_base(task).unwrap_or(&current_head),
                                     &current_head,
@@ -961,6 +999,8 @@ pub async fn execute_run_tasks(
                                             task: task.id.clone(),
                                             passed: true,
                                             commit: Some(integrated.clone()),
+                                            plan_digest: Some(plan_digest.clone()),
+                                            spec_digest: spec_digest.clone(),
                                         },
                                     ) {
                                         early_return = Some(rollback_integration(
@@ -1229,7 +1269,9 @@ async fn run_single_plan_task(
     visit: u32,
     task: &TaskItem,
     plan: &TasksDocument,
+    plan_digest: &yunta_domain::id::Digest,
     accepted_spec: Option<&SpecDocument>,
+    spec_digest: Option<&yunta_domain::id::Digest>,
     tree: &Path,
     base_commit: &str,
     integration_head: &str,
@@ -1492,6 +1534,8 @@ async fn run_single_plan_task(
                         task: task.id.clone(),
                         passed: true,
                         commit: Some(final_sha.clone()),
+                        plan_digest: Some(plan_digest.clone()),
+                        spec_digest: spec_digest.cloned(),
                     },
                 )?;
                 return Ok(TaskRunResult::Closed {

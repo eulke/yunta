@@ -66,24 +66,50 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
 }
 
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`.
+/// Preserves accepted deviations across same-digest plan re-exports and sibling sub-workflow
+/// plans, clearing only when a producer replaces its own prior plan or spec with a new digest.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut open = BTreeSet::new();
+    let mut tasks_by_producer: BTreeMap<
+        (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
+        yunta_domain::id::Digest,
+    > = BTreeMap::new();
+    let mut specs_by_producer: BTreeMap<
+        (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
+        yunta_domain::id::Digest,
+    > = BTreeMap::new();
     for ev in events {
         match &ev.body {
             EventBody::DocumentAccepted {
+                node,
+                output,
                 doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                digest,
                 ..
             } => {
-                out.clear();
-                open.clear();
+                let prev = tasks_by_producer.insert((node.clone(), output.clone()), digest.clone());
+                if let Some(old) = prev {
+                    if old != *digest && !tasks_by_producer.values().any(|d| d == &old) {
+                        out.clear();
+                        open.clear();
+                    }
+                }
             }
             EventBody::DocumentAccepted {
+                node,
+                output,
                 doc_kind: yunta_domain::document::DocumentKind::Spec,
+                digest,
                 ..
             } => {
-                out.retain(|id: &String| !id.starts_with("spec:"));
-                open.clear();
+                let prev = specs_by_producer.insert((node.clone(), output.clone()), digest.clone());
+                if let Some(old) = prev {
+                    if old != *digest && !specs_by_producer.values().any(|d| d == &old) {
+                        out.retain(|id: &String| !id.starts_with("spec:"));
+                        open.clear();
+                    }
+                }
             }
             EventBody::DecisionOpened {
                 decision,

@@ -608,6 +608,7 @@ export type EventBody = {
   inputs?: Record<string, string> | undefined;
   kind: "call_entered";
   node: NodePath;
+  prompt_files?: Record<string, Digest> | undefined;
   visit: number;
   workflow: WorkflowName;
   workflow_digest: Digest;
@@ -703,6 +704,8 @@ export type EventBody = {
   kind: "task_closed";
   node: NodePath;
   passed: boolean;
+  plan_digest?: Digest | null | undefined;
+  spec_digest?: Digest | null | undefined;
   task: TaskId;
 } | {
   criterion: string;

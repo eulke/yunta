@@ -428,7 +428,15 @@ pub fn project_decision_view<B: BlobStore>(
     let mut resolved_option: Option<OptionId> = None;
     let mut resolved_text: Option<String> = None;
 
-    let mut accepted_docs_history: Vec<(u64, NodePath, DocumentKind, Digest)> = Vec::new();
+    let mut accepted_docs_history: Vec<(
+        u64,
+        NodePath,
+        u32,
+        yunta_domain::id::OutputName,
+        DocumentKind,
+        Digest,
+        Option<SessionId>,
+    )> = Vec::new();
     let mut call_entries: Vec<(
         u64,
         NodePath,
@@ -542,18 +550,15 @@ pub fn project_decision_view<B: BlobStore>(
                 digest,
                 session,
             } => {
-                accepted_docs_history.push((ev.seq.get(), node.clone(), *doc_kind, digest.clone()));
-                let info = sessions_by_node_visit.get(&(node.clone(), *visit));
-                document_deliverers.insert(
-                    output.to_string(),
-                    DocumentDelivererView {
-                        node: node.clone(),
-                        visit: *visit,
-                        session_id: session.clone().or_else(|| info.map(|x| x.0.clone())),
-                        runner: info.map(|x| x.1.clone()),
-                        model: info.map(|x| x.2.clone()),
-                    },
-                );
+                accepted_docs_history.push((
+                    ev.seq.get(),
+                    node.clone(),
+                    *visit,
+                    output.clone(),
+                    *doc_kind,
+                    digest.clone(),
+                    session.clone(),
+                ));
             }
             EventBody::CriteriaJudged { task, results, .. } => {
                 for r in results {
@@ -752,39 +757,91 @@ pub fn project_decision_view<B: BlobStore>(
         .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
     let effective_workflow = owned_call_workflow.as_ref().or(workflow);
 
+    let gate_node_def = effective_workflow
+        .and_then(|w| w.nodes.get(&node.leaf()))
+        .and_then(|n| match &n.kind {
+            NodeKind::Gate(g) => Some(g),
+            _ => None,
+        });
+
     let mut latest_plan_digest: Option<Digest> = None;
     let mut prev_round_plan_digest: Option<Digest> = None;
     let mut latest_spec_digest: Option<Digest> = None;
     let mut spec_writer_node: Option<NodePath> = None;
     let mut latest_recommendation_digest: Option<Digest> = None;
+    let mut explicit_plan_digest: Option<Digest> = None;
+    let mut explicit_prev_plan_digest: Option<Digest> = None;
+    let mut explicit_spec_digest: Option<Digest> = None;
+    let mut explicit_spec_writer: Option<NodePath> = None;
 
-    let expected_rec_node: Option<NodePath> = effective_workflow
-        .and_then(|w| w.nodes.get(&node.leaf()))
-        .and_then(|n| match &n.kind {
-            NodeKind::Gate(g) => g
-                .recommended_by
-                .as_ref()
-                .map(|(_, rec_id)| match &call_parent {
-                    Some(cp) => cp.join(rec_id),
-                    None => NodePath::from_node(rec_id),
-                }),
-            _ => None,
-        });
+    let mut shown_node_outputs: BTreeSet<(NodePath, yunta_domain::id::OutputName)> =
+        BTreeSet::new();
+    let mut shown_input_names: Vec<String> = Vec::new();
+    if let Some(gate) = gate_node_def {
+        for r in &gate.shows {
+            match &r.kind {
+                yunta_domain::workflow::ReadKind::NodeOutput {
+                    node: src_nid,
+                    output: src_out,
+                    ..
+                } => {
+                    let full_src = match &call_parent {
+                        Some(cp) => cp.join(src_nid),
+                        None => NodePath::from_node(src_nid),
+                    };
+                    shown_node_outputs.insert((full_src, src_out.clone()));
+                }
+                yunta_domain::workflow::ReadKind::Input { name, .. } => {
+                    shown_input_names.push(name.as_str().to_string());
+                }
+                _ => {}
+            }
+        }
+    }
 
-    for (seq, doc_node, doc_kind, digest) in &accepted_docs_history {
+    let expected_rec_node: Option<NodePath> = gate_node_def.and_then(|g| {
+        g.recommended_by
+            .as_ref()
+            .map(|(_, rec_id)| match &call_parent {
+                Some(cp) => cp.join(rec_id),
+                None => NodePath::from_node(rec_id),
+            })
+    });
+
+    for (seq, doc_node, doc_visit, doc_out, doc_kind, digest, doc_session) in &accepted_docs_history
+    {
         if *seq < invocation_start_seq || *seq > target_opened_seq {
             continue;
         }
         if doc_node.parent() != call_parent {
             continue;
         }
+        let info = sessions_by_node_visit.get(&(doc_node.clone(), *doc_visit));
+        document_deliverers.insert(
+            doc_out.to_string(),
+            DocumentDelivererView {
+                node: doc_node.clone(),
+                visit: *doc_visit,
+                session_id: doc_session.clone().or_else(|| info.map(|x| x.0.clone())),
+                runner: info.map(|x| x.1.clone()),
+                model: info.map(|x| x.2.clone()),
+            },
+        );
+        let is_explicit_show = shown_node_outputs.contains(&(doc_node.clone(), doc_out.clone()));
         match doc_kind {
             DocumentKind::Tasks => {
                 prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
+                if is_explicit_show {
+                    explicit_prev_plan_digest = explicit_plan_digest.replace(digest.clone());
+                }
             }
             DocumentKind::Spec => {
                 latest_spec_digest = Some(digest.clone());
                 spec_writer_node = Some(doc_node.clone());
+                if is_explicit_show {
+                    explicit_spec_digest = Some(digest.clone());
+                    explicit_spec_writer = Some(doc_node.clone());
+                }
             }
             DocumentKind::Recommendation => {
                 let matches_recommender = expected_rec_node
@@ -798,18 +855,39 @@ pub fn project_decision_view<B: BlobStore>(
         }
     }
     if let Some((_, _, _, input_docs)) = active_call_entry {
-        if latest_plan_digest.is_none() {
+        for in_name in &shown_input_names {
+            if let Some(doc_ref) = input_docs.get(in_name) {
+                match doc_ref.doc_kind {
+                    DocumentKind::Tasks if explicit_plan_digest.is_none() => {
+                        explicit_plan_digest = Some(doc_ref.digest.clone());
+                    }
+                    DocumentKind::Spec if explicit_spec_digest.is_none() => {
+                        explicit_spec_digest = Some(doc_ref.digest.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if explicit_plan_digest.is_none() && latest_plan_digest.is_none() {
             latest_plan_digest = input_docs
                 .values()
                 .find(|d| d.doc_kind == DocumentKind::Tasks)
                 .map(|d| d.digest.clone());
         }
-        if latest_spec_digest.is_none() {
+        if explicit_spec_digest.is_none() && latest_spec_digest.is_none() {
             latest_spec_digest = input_docs
                 .values()
                 .find(|d| d.doc_kind == DocumentKind::Spec)
                 .map(|d| d.digest.clone());
         }
+    }
+    if explicit_plan_digest.is_some() {
+        latest_plan_digest = explicit_plan_digest;
+        prev_round_plan_digest = explicit_prev_plan_digest;
+    }
+    if explicit_spec_digest.is_some() {
+        latest_spec_digest = explicit_spec_digest;
+        spec_writer_node = explicit_spec_writer;
     }
 
     let plan: Option<TasksDocument> = latest_plan_digest.as_ref().and_then(|d| {
@@ -880,12 +958,6 @@ pub fn project_decision_view<B: BlobStore>(
         .cloned()
         .unwrap_or_default();
 
-    let gate_node_def = effective_workflow
-        .and_then(|w| w.nodes.get(&node.leaf()))
-        .and_then(|n| match &n.kind {
-            NodeKind::Gate(g) => Some(g),
-            _ => None,
-        });
     let leaf_str = node.leaf();
     let downstream_next_nodes: Vec<NodePath> = effective_workflow
         .map(|w| {

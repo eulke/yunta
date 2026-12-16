@@ -4331,11 +4331,19 @@ impl Engine {
         }
         {
             let mut no_gates = BTreeMap::new();
+            let adoption_ctx = self.workflows.build_check_context_for_workflow(
+                &wf,
+                Some(wf_name_raw),
+                Some(&wf_path),
+                CheckProfile::Standard,
+                allow_person,
+            );
             enforce_adoption_level_on_workflow(
                 &mut wf,
                 &mut no_gates,
                 &cfg,
                 adoption.effective_level,
+                &adoption_ctx.called_workflows,
             )?;
         }
         let mut gated_untrusted = false;
@@ -5872,6 +5880,14 @@ impl Engine {
         } else {
             format!("project/{}", req.workflow)
         };
+        let mut check_ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(&req.workflow),
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+        );
+        check_ctx.runner_overrides = req.runners.clone();
         let frozen_effective_level = if cfg.adoption_level.is_some()
             || active_pol
                 .as_ref()
@@ -5889,19 +5905,12 @@ impl Engine {
                 &mut effective_gates,
                 &cfg,
                 st.effective_level,
+                &check_ctx.called_workflows,
             )?;
             Some(st.effective_level.as_u8())
         } else {
             None
         };
-        let mut check_ctx = self.workflows.build_check_context_for_workflow(
-            &wf,
-            Some(&req.workflow),
-            Some(&wf_path),
-            CheckProfile::Standard,
-            allow_person,
-        );
-        check_ctx.runner_overrides = req.runners.clone();
         let mut checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
@@ -11434,15 +11443,6 @@ impl Engine {
                 if let Some(ref pol) = active_pol {
                     enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
                 }
-                if let Some(lvl) = *effective_level {
-                    enforce_adoption_level_on_workflow(
-                        &mut wf,
-                        &mut dummy_gates,
-                        config,
-                        AdoptionLevel::from_u8(lvl),
-                    )
-                    .map_err(|e| format!("parent workflow adoption level invalid: {}", e.fix))?;
-                }
                 let wf_path = self.run_workflow_path(parent_id);
                 let mut ctx = self.workflows.build_check_context_for_workflow(
                     &wf,
@@ -11455,6 +11455,16 @@ impl Engine {
                 // prompt metadata when the on-disk root workflow differs from the verified blob.
                 self.rehydrate_entered_calls(&events, &mut ctx);
                 ctx.runner_overrides = runner_overrides.clone();
+                if let Some(lvl) = *effective_level {
+                    enforce_adoption_level_on_workflow(
+                        &mut wf,
+                        &mut dummy_gates,
+                        config,
+                        AdoptionLevel::from_u8(lvl),
+                        &ctx.called_workflows,
+                    )
+                    .map_err(|e| format!("parent workflow adoption level invalid: {}", e.fix))?;
+                }
                 if wf_path
                     .as_deref()
                     .and_then(|p| std::fs::read(p).ok())
@@ -11657,9 +11667,11 @@ impl Engine {
                         ));
                     }
                     Ok(events) => {
-                        // Also enforce invariants declared by any entered sub-workflow blobs so
-                        // merge-queue rejudgment matches the full set of run delivery invariants.
-                        let mut seen_call_invariants: BTreeSet<String> = BTreeSet::new();
+                        // Also enforce invariants declared by the latest recorded sub-workflow
+                        // blob per call path (keyed by digest so revised invocations never keep
+                        // stale invariants from an earlier visit).
+                        let mut latest_call_blobs: BTreeMap<NodePath, (WorkflowName, Digest)> =
+                            BTreeMap::new();
                         for ev in &events {
                             if let EventBody::CallEntered {
                                 node: call_path,
@@ -11668,163 +11680,132 @@ impl Engine {
                                 ..
                             } = &ev.body
                             {
-                                match self.blobs.get(sub_digest) {
-                                    Err(err) => {
+                                latest_call_blobs.insert(
+                                    call_path.clone(),
+                                    (sub_name.clone(), sub_digest.clone()),
+                                );
+                            }
+                        }
+                        let mut seen_call_invariants: BTreeSet<(NodePath, NodeId, Digest)> =
+                            BTreeSet::new();
+                        for (call_path, (sub_name, sub_digest)) in &latest_call_blobs {
+                            match self.blobs.get(sub_digest) {
+                                Err(err) => {
+                                    evidence_errors.push(format!(
+                                        "missing called workflow blob `{}` for `{sub_name}` at `{call_path}`: {err}",
+                                        sub_digest.as_str()
+                                    ));
+                                }
+                                Ok(bytes) => {
+                                    let actual = Digest::of_bytes(&bytes);
+                                    if actual != *sub_digest {
                                         evidence_errors.push(format!(
-                                            "missing called workflow blob `{}` for `{sub_name}` at `{call_path}`: {err}",
-                                            sub_digest.as_str()
+                                            "called workflow blob digest mismatch for `{sub_name}` at `{call_path}`"
                                         ));
+                                        continue;
                                     }
-                                    Ok(bytes) => {
-                                        let actual = Digest::of_bytes(&bytes);
-                                        if actual != *sub_digest {
-                                            evidence_errors.push(format!(
-                                                "called workflow blob digest mismatch for `{sub_name}` at `{call_path}`"
-                                            ));
+                                    let Ok(src) = String::from_utf8(bytes) else {
+                                        evidence_errors.push(format!(
+                                            "called workflow blob `{sub_name}` at `{call_path}` is not valid UTF-8"
+                                        ));
+                                        continue;
+                                    };
+                                    let Ok(sub_wf) = parse_workflow(&src) else {
+                                        evidence_errors.push(format!(
+                                            "called workflow blob `{sub_name}` at `{call_path}` failed to parse"
+                                        ));
+                                        continue;
+                                    };
+                                    for (inv_id, node) in &sub_wf.nodes {
+                                        if !node.is_invariant() {
                                             continue;
                                         }
-                                        let Ok(src) = String::from_utf8(bytes) else {
-                                            evidence_errors.push(format!(
-                                                "called workflow blob `{sub_name}` at `{call_path}` is not valid UTF-8"
-                                            ));
+                                        if !seen_call_invariants.insert((
+                                            call_path.clone(),
+                                            inv_id.clone(),
+                                            sub_digest.clone(),
+                                        )) {
                                             continue;
-                                        };
-                                        let Ok(sub_wf) = parse_workflow(&src) else {
-                                            evidence_errors.push(format!(
-                                                "called workflow blob `{sub_name}` at `{call_path}` failed to parse"
-                                            ));
-                                            continue;
-                                        };
-                                        for (inv_id, node) in &sub_wf.nodes {
-                                            if !node.is_invariant() {
-                                                continue;
-                                            }
-                                            let check_id = format!(
-                                                "invariant:{}/{inv_id}",
-                                                call_path.as_str()
-                                            );
-                                            if !seen_call_invariants.insert(check_id.clone()) {
-                                                continue;
-                                            }
-                                            if let NodeKind::Command(c) = &node.kind {
-                                                let (cmd, cmd_spec, cmd_name) = if let Some((
-                                                    _,
-                                                    s,
-                                                )) = &c.script
-                                                {
-                                                    (Some(s.clone()), None, None)
-                                                } else if let Some((_, name)) = &c.run {
-                                                    let def = cfg.commands.get(name);
-                                                    if def.is_none() {
-                                                        evidence_errors.push(format!(
-                                                                "called workflow invariant `{}/{inv_id}` references missing command `{name}`",
-                                                                call_path.as_str()
-                                                            ));
-                                                    }
-                                                    (
-                                                        def.map(|d| d.cmd.clone()),
-                                                        def,
-                                                        Some(name.as_str().to_string()),
-                                                    )
-                                                } else {
-                                                    (None, None, None)
-                                                };
-                                                if let Some(command) = cmd {
-                                                    specs.push(yunta_exec::judge::CheckSpec {
-                                                        id: check_id,
-                                                        proves: format!(
-                                                            "called workflow invariant `{}/{inv_id}` holds",
+                                        }
+                                        let check_id =
+                                            format!("invariant:{}/{inv_id}", call_path.as_str());
+                                        if let NodeKind::Command(c) = &node.kind {
+                                            let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) =
+                                                &c.script
+                                            {
+                                                (Some(s.clone()), None, None)
+                                            } else if let Some((_, name)) = &c.run {
+                                                let def = cfg.commands.get(name);
+                                                if def.is_none() {
+                                                    evidence_errors.push(format!(
+                                                            "called workflow invariant `{}/{inv_id}` references missing command `{name}`",
                                                             call_path.as_str()
-                                                        ),
-                                                        command,
-                                                        is_guard: true,
-                                                        is_compile_fast_fail: false,
-                                                        has_proof_files: false,
-                                                        report_junit: cmd_spec.is_some_and(|d| {
-                                                            d.report
-                                                                == yunta_domain::config::CommandReportFormat::JunitXml
-                                                        }),
-                                                        flake_sensitive: cmd_spec
-                                                            .is_some_and(|d| d.flake_sensitive),
-                                                        repeatable: cmd_spec
-                                                            .is_some_and(|d| d.repeatable),
-                                                        environment: c
-                                                            .environment
-                                                            .as_ref()
-                                                            .or_else(|| {
-                                                                cmd_spec.and_then(|d| {
-                                                                    d.environment.as_ref()
-                                                                })
-                                                            })
-                                                            .map(|e| e.as_str().to_string()),
-                                                        command_name: cmd_name,
-                                                    });
+                                                        ));
                                                 }
+                                                (
+                                                    def.map(|d| d.cmd.clone()),
+                                                    def,
+                                                    Some(name.as_str().to_string()),
+                                                )
+                                            } else {
+                                                (None, None, None)
+                                            };
+                                            if let Some(command) = cmd {
+                                                specs.push(yunta_exec::judge::CheckSpec {
+                                                    id: check_id,
+                                                    proves: format!(
+                                                        "called workflow invariant `{}/{inv_id}` holds",
+                                                        call_path.as_str()
+                                                    ),
+                                                    command,
+                                                    is_guard: true,
+                                                    is_compile_fast_fail: false,
+                                                    has_proof_files: false,
+                                                    report_junit: cmd_spec.is_some_and(|d| {
+                                                        d.report
+                                                            == yunta_domain::config::CommandReportFormat::JunitXml
+                                                    }),
+                                                    flake_sensitive: cmd_spec
+                                                        .is_some_and(|d| d.flake_sensitive),
+                                                    repeatable: cmd_spec
+                                                        .is_some_and(|d| d.repeatable),
+                                                    environment: c
+                                                        .environment
+                                                        .as_ref()
+                                                        .or_else(|| {
+                                                            cmd_spec
+                                                                .and_then(|d| d.environment.as_ref())
+                                                        })
+                                                        .map(|e| e.as_str().to_string()),
+                                                    command_name: cmd_name,
+                                                });
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                        let mut verified_plan: Option<yunta_domain::document::TasksDocument> = None;
-                        let mut verified_spec: Option<yunta_domain::document::SpecDocument> = None;
-                        for ev in &events {
-                            if let EventBody::DocumentAccepted {
-                                doc_kind, digest, ..
-                            } = &ev.body
-                            {
-                                match doc_kind {
-                                    yunta_domain::document::DocumentKind::Tasks => {
-                                        match self.blobs.get(digest) {
-                                            Ok(bytes) => {
-                                                match serde_json::from_slice::<
-                                                    yunta_domain::document::TasksDocument,
-                                                >(
-                                                    &bytes
-                                                ) {
-                                                    Ok(doc) => verified_plan = Some(doc),
-                                                    Err(_) => evidence_errors.push(format!(
-                                                        "corrupt parent tasks document blob `{}`",
-                                                        digest.as_str()
-                                                    )),
-                                                }
-                                            }
-                                            Err(_) => evidence_errors.push(format!(
-                                                "missing parent tasks document blob `{}`",
-                                                digest.as_str()
-                                            )),
-                                        }
-                                    }
-                                    yunta_domain::document::DocumentKind::Spec => {
-                                        match self.blobs.get(digest) {
-                                            Ok(bytes) => {
-                                                match serde_json::from_slice::<
-                                                    yunta_domain::document::SpecDocument,
-                                                >(
-                                                    &bytes
-                                                ) {
-                                                    Ok(doc) => verified_spec = Some(doc),
-                                                    Err(_) => evidence_errors.push(format!(
-                                                        "corrupt parent spec document blob `{}`",
-                                                        digest.as_str()
-                                                    )),
-                                                }
-                                            }
-                                            Err(_) => evidence_errors.push(format!(
-                                                "missing parent spec document blob `{}`",
-                                                digest.as_str()
-                                            )),
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+                        let active_plans =
+                            crate::exec_loop::judge::collect_active_plans_and_closed_tasks(
+                                self, &events,
+                            );
+                        evidence_errors.extend(active_plans.evidence_errors);
                         let accepted_contested =
                             crate::exec_loop::collect_accepted_contested_criteria(&events);
-                        let (plan, spec) = (verified_plan, verified_spec);
-                        if let Some(tasks_doc) = plan {
-                            for task in &tasks_doc.tasks {
+                        let multi_plan = active_plans.plans.len() > 1;
+                        for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
+                            for task in &entry.plan.tasks {
+                                // Enforce criteria for every closed task (or all tasks if a
+                                // synthetic historical parent event log had no `TaskClosed`).
+                                if !entry.closed_task_ids.is_empty()
+                                    && !entry.closed_task_ids.contains(task.id.as_str())
+                                {
+                                    continue;
+                                }
+                                let spec = entry
+                                    .task_specs
+                                    .get(task.id.as_str())
+                                    .or(entry.default_spec.as_ref());
                                 for (idx, crit) in task.criteria.iter().enumerate() {
                                     if let yunta_domain::document::TaskCriterion::Run {
                                         run,
@@ -11844,17 +11825,22 @@ impl Engine {
                                         }
                                     }
                                 }
-                                for spec_item in crate::exec_loop::closing::task_check_specs(
-                                    task,
-                                    &cfg,
-                                    spec.as_ref(),
-                                ) {
+                                for mut spec_item in
+                                    crate::exec_loop::closing::task_check_specs(task, &cfg, spec)
+                                {
                                     if !crate::exec_loop::is_non_contestable_criterion(
                                         &spec_item.id,
                                         spec_item.is_guard,
                                     ) && accepted_contested.contains(&spec_item.id)
                                     {
                                         continue;
+                                    }
+                                    if multi_plan {
+                                        let prefix = entry.scope.as_ref().map_or_else(
+                                            || format!("plan-{}", plan_idx + 1),
+                                            |s| s.as_str().to_string(),
+                                        );
+                                        spec_item.id = format!("{prefix}/{}", spec_item.id);
                                     }
                                     specs.push(spec_item);
                                 }
@@ -11864,7 +11850,16 @@ impl Engine {
                                     if accepted_contested.contains(&id) {
                                         continue;
                                     }
-                                    gone_checks.push((id, needle, in_glob));
+                                    let gone_id = if multi_plan {
+                                        let prefix = entry.scope.as_ref().map_or_else(
+                                            || format!("plan-{}", plan_idx + 1),
+                                            |s| s.as_str().to_string(),
+                                        );
+                                        format!("{prefix}/{id}")
+                                    } else {
+                                        id
+                                    };
+                                    gone_checks.push((gone_id, needle, in_glob));
                                 }
                             }
                         }
@@ -12302,10 +12297,13 @@ impl Engine {
             let mut inherited_criteria = Vec::new();
             if let Ok(parent_id) = RunId::parse(&item.run_id) {
                 if let Ok(parent_events) = self.events_for_run(&parent_id) {
-                    let (plan, _) =
-                        crate::exec_loop::prompt::latest_plan_and_spec(self, &parent_events);
-                    if let Some(tasks_doc) = plan {
-                        for task in tasks_doc.tasks {
+                    let active_plans =
+                        crate::exec_loop::judge::collect_active_plans_and_closed_tasks(
+                            self,
+                            &parent_events,
+                        );
+                    for entry in active_plans.plans {
+                        for task in entry.plan.tasks {
                             for crit in task.criteria {
                                 let proves = match crit {
                                     yunta_domain::document::TaskCriterion::Cmd {
@@ -14680,15 +14678,6 @@ impl Engine {
                 if let Some(ref pol) = active_pol {
                     enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
                 }
-                if let Some(lvl) = *effective_level {
-                    enforce_adoption_level_on_workflow(
-                        &mut wf,
-                        &mut dummy_gates,
-                        config,
-                        AdoptionLevel::from_u8(lvl),
-                    )
-                    .ok()?;
-                }
                 let wf_path = self.run_workflow_path(run_id);
                 let mut ctx = self.workflows.build_check_context_for_workflow(
                     &wf,
@@ -14699,6 +14688,16 @@ impl Engine {
                 );
                 self.rehydrate_entered_calls(&events_copy, &mut ctx);
                 ctx.runner_overrides = runner_overrides.clone();
+                if let Some(lvl) = *effective_level {
+                    enforce_adoption_level_on_workflow(
+                        &mut wf,
+                        &mut dummy_gates,
+                        config,
+                        AdoptionLevel::from_u8(lvl),
+                        &ctx.called_workflows,
+                    )
+                    .ok()?;
+                }
                 if wf_path
                     .as_deref()
                     .and_then(|p| std::fs::read(p).ok())
@@ -14771,8 +14770,28 @@ impl Engine {
         self.workflow_for_run(run_id)
     }
 
-    /// Overlays recorded `CallEntered` blobs onto `ctx` with strict precedence over mutable
-    /// on-disk workflow files so replay survives edits or deletion of called workflow files.
+    /// Loads an immutable `prompt_file` template recorded in `CallEntered.prompt_files` for
+    /// `call_path` so resumed sub-workflow sessions never read mutated or deleted disk files.
+    pub(crate) fn call_prompt_file_blob(
+        &self,
+        run_id: &RunId,
+        call_path: &NodePath,
+        rel: &str,
+    ) -> Option<String> {
+        let events = self.events_for_run(run_id).ok()?;
+        let digest = events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::CallEntered {
+                node, prompt_files, ..
+            } if node == call_path => prompt_files.get(rel).cloned(),
+            _ => None,
+        })?;
+        let bytes = self.blobs.get(&digest).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// Overlays recorded `CallEntered` blobs and prompt files onto `ctx` (keyed by exact call
+    /// path as well as workflow name) with strict precedence over mutable on-disk files so
+    /// replay preserves per-invocation definitions and prompt-derived dependencies.
     fn rehydrate_entered_calls(
         &self,
         events: &[Event],
@@ -14780,8 +14799,10 @@ impl Engine {
     ) {
         for ev in events {
             if let EventBody::CallEntered {
+                node: call_node,
                 workflow: sub_name,
                 workflow_digest: sub_digest,
+                prompt_files,
                 ..
             } = &ev.body
             {
@@ -14792,6 +14813,27 @@ impl Engine {
                             ctx.known_workflows.insert(name.clone());
                             ctx.called_workflow_errors.remove(&name);
                             ctx.called_workflow_prompts.remove(&name);
+                            let mut prompt_contents = BTreeMap::new();
+                            let mut known_prompts = BTreeSet::new();
+                            for (rel, d) in prompt_files {
+                                if let Ok(pbytes) = self.blobs.get(d) {
+                                    if let Ok(ptext) = String::from_utf8(pbytes) {
+                                        known_prompts.insert(rel.clone());
+                                        prompt_contents.insert(rel.clone(), ptext);
+                                    }
+                                }
+                            }
+                            let prompt_meta = if known_prompts.is_empty() {
+                                (None, BTreeMap::new())
+                            } else {
+                                (Some(known_prompts), prompt_contents)
+                            };
+                            ctx.called_workflow_prompts_by_path
+                                .insert(call_node.clone(), prompt_meta.clone());
+                            ctx.called_workflows_by_path
+                                .insert(call_node.clone(), sub_wf.clone());
+                            ctx.called_workflow_prompts
+                                .insert(name.clone(), prompt_meta);
                             ctx.called_workflows.insert(name, sub_wf);
                         }
                     }
@@ -14826,15 +14868,6 @@ impl Engine {
         if let Some(ref pol) = active_pol {
             enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
         }
-        if let Some(lvl) = root_state.effective_level {
-            enforce_adoption_level_on_workflow(
-                &mut wf,
-                &mut dummy_gates,
-                &root_state.config,
-                AdoptionLevel::from_u8(lvl),
-            )
-            .ok()?;
-        }
         let wf_path = self.call_workflow_path(run_id, call_path);
         let mut ctx = self.workflows.build_check_context_for_workflow(
             &wf,
@@ -14846,7 +14879,30 @@ impl Engine {
         if let Ok(events) = self.events_for_run(run_id) {
             self.rehydrate_entered_calls(&events, &mut ctx);
         }
-        if wf_path
+        if let Some(lvl) = root_state.effective_level {
+            enforce_adoption_level_on_workflow(
+                &mut wf,
+                &mut dummy_gates,
+                &root_state.config,
+                AdoptionLevel::from_u8(lvl),
+                &ctx.called_workflows,
+            )
+            .ok()?;
+        }
+        if !frame.prompt_files.is_empty() {
+            // Rehydrate prompt contents from immutable entry blobs so prompt-derived
+            // dependency edges survive disk mutations or deletion.
+            let mut known = BTreeSet::new();
+            let mut contents = BTreeMap::new();
+            for (rel, d) in &frame.prompt_files {
+                let pbytes = self.blobs.get(d).ok()?;
+                let ptext = String::from_utf8(pbytes).ok()?;
+                known.insert(rel.clone());
+                contents.insert(rel.clone(), ptext);
+            }
+            ctx.known_prompt_files = Some(known);
+            ctx.prompt_file_contents = contents;
+        } else if wf_path
             .as_deref()
             .and_then(|p| std::fs::read(p).ok())
             .map(|b| Digest::of_bytes(&b))
@@ -15124,15 +15180,6 @@ impl Engine {
             )?;
             enforce_ask_floor(&mut callee_wf, &mut callee_given_gates, pol);
         }
-        if let Some(lvl) = root_state.effective_level {
-            enforce_adoption_level_on_workflow(
-                &mut callee_wf,
-                &mut callee_given_gates,
-                &root_state.config,
-                AdoptionLevel::from_u8(lvl),
-            )?;
-        }
-
         let mut callee_ctx = self.workflows.build_check_context_for_workflow(
             &callee_wf,
             Some(call_node.workflow.as_str()),
@@ -15140,6 +15187,15 @@ impl Engine {
             CheckProfile::Standard,
             allow_person,
         );
+        if let Some(lvl) = root_state.effective_level {
+            enforce_adoption_level_on_workflow(
+                &mut callee_wf,
+                &mut callee_given_gates,
+                &root_state.config,
+                AdoptionLevel::from_u8(lvl),
+                &callee_ctx.called_workflows,
+            )?;
+        }
         callee_ctx.call_depth = next_depth;
         callee_ctx.call_stack = active_stack;
         callee_ctx.call_path_prefix = Some(full_call_path.clone());
@@ -15160,6 +15216,16 @@ impl Engine {
             .put(callee_view.source.as_bytes(), wf_blob_limit)
             .map_err(store_err)?;
         let _pin = self.pin_in_flight_blob(callee_digest.clone());
+        let mut prompt_files: BTreeMap<String, Digest> = BTreeMap::new();
+        let mut _prompt_pins = Vec::new();
+        for (rel, content) in &callee_ctx.prompt_file_contents {
+            let d = self
+                .blobs
+                .put(content.as_bytes(), wf_blob_limit)
+                .map_err(store_err)?;
+            _prompt_pins.push(self.pin_in_flight_blob(d.clone()));
+            prompt_files.insert(rel.clone(), d);
+        }
         let (workflow_pack, workflow_pack_digest) =
             self.classify_workflow_pack_origin(&callee_path);
         if let Ok(mut map) = self.run_call_workflow_paths.lock() {
@@ -15191,6 +15257,7 @@ impl Engine {
                     workflow_pack,
                     workflow_pack_digest,
                     input_documents,
+                    prompt_files,
                 },
             ),
         ];
@@ -15993,6 +16060,7 @@ fn enforce_adoption_level_on_workflow(
     given_gates: &mut BTreeMap<yunta_domain::id::GateId, OptionId>,
     cfg: &Config,
     level: AdoptionLevel,
+    called_workflows: &BTreeMap<String, Workflow>,
 ) -> Result<(), ProtocolError> {
     use yunta_domain::config::AskPolicy;
     use yunta_domain::workflow::{PermissionsMode, ReadKind, ScopeSpec};
@@ -16054,7 +16122,7 @@ fn enforce_adoption_level_on_workflow(
             .nodes
             .iter()
             .flat_map(|(nid, node)| {
-                node.declared_outputs()
+                yunta_domain::check::resolve_node_outputs(node, called_workflows)
                     .into_iter()
                     .filter(|(_, ty)| {
                         *ty == yunta_domain::workflow::OutputType::Document(
@@ -16063,6 +16131,17 @@ fn enforce_adoption_level_on_workflow(
                     })
                     .map(move |(out, _)| (nid.clone(), out))
             })
+            .collect();
+        let task_doc_inputs: BTreeSet<yunta_domain::id::InputName> = wf
+            .inputs
+            .iter()
+            .filter(|(_, def)| {
+                def.kind
+                    == yunta_domain::workflow::InputType::Document(
+                        yunta_domain::document::DocumentKind::Tasks,
+                    )
+            })
+            .map(|(name, _)| name.clone())
             .collect();
         for (nid, node) in &mut wf.nodes {
             if let NodeKind::Gate(gate) = &mut node.kind {
@@ -16077,6 +16156,7 @@ fn enforce_adoption_level_on_workflow(
                         output.as_str() == "tasks"
                             || task_doc_outputs.contains(&(prod.clone(), output.clone()))
                     }
+                    ReadKind::Input { name, .. } => task_doc_inputs.contains(name),
                     _ => false,
                 });
                 if shows_tasks_or_changes {

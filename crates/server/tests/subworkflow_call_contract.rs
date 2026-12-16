@@ -1894,6 +1894,7 @@ nodes:
 description: Consumes computed integer and boolean outputs in typed expressions
 outputs:
   matched: nodes.sub.total == 3 && nodes.sub.is-skip
+  saw-missing: "!present(nodes.sub.maybe?)"
 defaults:
   on_failure: { "*": ask }
 nodes:
@@ -1904,7 +1905,7 @@ nodes:
       pick: skip
   verify-int:
     kind: command
-    when: nodes.sub.total == 3 && nodes.sub.is-skip
+    when: nodes.sub.total == 3 && nodes.sub.is-skip && !present(nodes.sub.maybe?)
     script: "true"
 "#;
 
@@ -1968,6 +1969,7 @@ nodes:
     assert_eq!(ok_run.status, RunStatus::Finished);
     let receipt: Value = rpc_ok(&disp, &admin, "run.receipt", json!({ "run_id": ok_run.id })).await;
     assert_eq!(receipt["workflow_outputs"]["matched"], json!(true));
+    assert_eq!(receipt["workflow_outputs"]["saw-missing"], json!(true));
 }
 
 #[tokio::test]
@@ -2117,5 +2119,207 @@ nodes:
             } if fault_id == "workflow_rehydration"
         )),
         "expected durable EngineFault(workflow_rehydration) stop event"
+    );
+}
+
+#[tokio::test]
+async fn recursive_call_outputs_doc_expressions_and_adoption_level_call_tasks_hold() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = r#"version: 1
+runners:
+  dev:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let self_rec = r#"version: 1
+description: Self-recursive workflow whose output references its own call output
+outputs:
+  val: "(nodes.again.val)"
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  again:
+    kind: call
+    workflow: self-rec
+"#;
+    let mut_a = r#"version: 1
+description: Mutual recursion A with expression output
+outputs:
+  val: "(nodes.to-b.val)"
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  to-b:
+    kind: call
+    workflow: mut-b
+"#;
+    let mut_b = r#"version: 1
+description: Mutual recursion B with expression output
+outputs:
+  val: "(nodes.to-a.val)"
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  to-a:
+    kind: call
+    workflow: mut-a
+"#;
+    let doc_expr_bad = r#"version: 1
+description: Document-typed expression loses provenance and must fail static check
+outputs:
+  bad-plan: "(nodes.planner.tasks)"
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  planner:
+    kind: agent
+    runner: dev
+    outputs:
+      tasks: tasks
+    prompt: "plan"
+"#;
+    let plan_child = r#"version: 1
+description: Child exporting a tasks document under a custom output name
+outputs:
+  plan: nodes.planner.tasks
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  planner:
+    kind: agent
+    runner: dev
+    outputs:
+      tasks: tasks
+    prompt: "plan"
+  review-child:
+    kind: gate
+    after: [planner]
+    shows: [nodes.planner.tasks]
+    ask: when_needed
+    options:
+      - { id: ok, label: "OK" }
+"#;
+    let adoption_parent = r#"version: 1
+description: Root gate showing call-exported tasks under non-tasks output name
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  start-gate:
+    kind: gate
+    ask: always
+    options:
+      - { id: begin, label: "Begin" }
+  sub:
+    kind: call
+    after: [start-gate]
+    workflow: plan-child
+  approve-plan:
+    kind: gate
+    after: [sub]
+    shows: [nodes.sub.plan]
+    ask: when_needed
+    options:
+      - { id: approve, label: "Approve" }
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("self-rec", self_rec),
+            ("mut-a", mut_a),
+            ("mut-b", mut_b),
+            ("doc-expr-bad", doc_expr_bad),
+            ("plan-child", plan_child),
+            ("adoption-parent", adoption_parent),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Self-recursive & mutually recursive workflows with exported outputs return a clean
+    //    static cycle diagnostic instead of recursing indefinitely.
+    let self_chk: WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "self-rec" }),
+    )
+    .await;
+    assert!(!self_chk.ok);
+    assert!(
+        self_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cycle")),
+        "expected cycle diagnostic for self-rec, got: {:?}",
+        self_chk.diagnostics
+    );
+
+    let mut_chk: WorkflowCheckView =
+        rpc_ok(&disp, &admin, "workflow.check", json!({ "name": "mut-a" })).await;
+    assert!(!mut_chk.ok);
+    assert!(
+        mut_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cycle")),
+        "expected cycle diagnostic for mut-a, got: {:?}",
+        mut_chk.diagnostics
+    );
+
+    // 2. Document-valued parenthesized expression must fail static check.
+    let doc_chk: WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "doc-expr-bad" }),
+    )
+    .await;
+    assert!(!doc_chk.ok);
+    assert!(
+        doc_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("provenance")),
+        "expected provenance diagnostic for doc-expr-bad, got: {:?}",
+        doc_chk.diagnostics
+    );
+
+    // 3. Adoption Level 1 raises `ask: always` on `approve-plan` (showing `nodes.sub.plan`
+    //    whose resolved call output type is `Document(Tasks)`), stripping pre-given gate answers.
+    disp.engine().set_active_policy(Some(OrgPolicy {
+        adoption_max_level: 1,
+        ..OrgPolicy::default()
+    }));
+    let mut given = BTreeMap::new();
+    given.insert(
+        yunta_domain::id::GateId::parse("approve-plan").unwrap(),
+        OptionId::parse("approve").unwrap(),
+    );
+    let started: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "adoption-parent".into(),
+            gates: given,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": started.id })).await;
+    let created_gates = events_page.items.iter().find_map(|e| match &e.body {
+        EventBody::RunCreated { given_gates, .. } => Some(given_gates),
+        _ => None,
+    });
+    assert!(
+        created_gates.is_some_and(|g| g.is_empty()),
+        "Adoption Level 1 must strip pre-given answer for gate showing call-exported tasks, got: {created_gates:?}"
     );
 }

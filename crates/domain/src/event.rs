@@ -682,6 +682,10 @@ pub enum EventBody {
         /// Verified accepted documents forwarded into the sub-workflow's document-typed inputs.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         input_documents: BTreeMap<String, CallInputDocument>,
+        /// Content digests of `prompt_file` templates referenced by the called workflow at entry,
+        /// enabling immutable prompt rendering and dependency rehydration across restarts.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        prompt_files: BTreeMap<String, Digest>,
     },
     SessionOpened {
         session: SessionId,
@@ -794,6 +798,12 @@ pub enum EventBody {
         passed: bool,
         #[serde(default)]
         commit: Option<String>,
+        /// Content digest of the accepted `TasksDocument` bound to this task closure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_digest: Option<Digest>,
+        /// Content digest of the accepted `SpecDocument` bound to this task closure, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_digest: Option<Digest>,
     },
     CriterionContested {
         /// Binds the request to its reply even when concurrent tasks interleave events.

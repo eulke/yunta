@@ -941,9 +941,18 @@ pub async fn execute_delivery_judge(
 
     let mut runnable_specs = Vec::new();
     for spec in specs {
-        if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-            && accepted_contested.contains(&spec.id)
-        {
+        // Multi-plan delivery prefixes check IDs (`<scope>/task:...`) while approved contests
+        // are recorded under their bare criterion ID (`task:...` / `spec:...`).
+        let bare_id = spec
+            .id
+            .find("/task:")
+            .or_else(|| spec.id.find("/spec:"))
+            .map(|idx| &spec.id[idx + 1..])
+            .unwrap_or(spec.id.as_str());
+        let contested_ok = !is_non_contestable_criterion(&spec.id, spec.is_guard)
+            && !is_non_contestable_criterion(bare_id, spec.is_guard)
+            && (accepted_contested.contains(&spec.id) || accepted_contested.contains(bare_id));
+        if contested_ok {
             results.push(CriterionJudgment {
                 name: spec.id,
                 verdict: CriterionVerdict::Skipped {
@@ -1695,7 +1704,7 @@ pub async fn execute_open_pull_request(
 
     engine.record_run_pr(run_id, pr.number);
 
-    let wf_digest = state
+    let wf_digest = root_state
         .workflow_digest
         .as_ref()
         .map(ToString::to_string)
@@ -2631,16 +2640,76 @@ fn collect_delivery_checks(
     }
 
     // 3. Criteria from closed tasks across all active accepted `TasksDocument` + `SpecDocument`
-    //    producers. Plans are tracked per producer `(node, output)` and keyed by digest so a
-    //    subsequent sibling call never clears an earlier call's closed tasks, while a genuine
-    //    plan revision by the same producer replaces its prior plan and re-exports deduplicate.
+    //    producers, resolved by exact `TaskClosed.plan_digest` / `spec_digest` bindings.
+    let active = collect_active_plans_and_closed_tasks(engine, events);
+    let multi_plan = active.plans.len() > 1;
+    for (plan_idx, entry) in active.plans.iter().enumerate() {
+        for task in &entry.plan.tasks {
+            if !entry.closed_task_ids.contains(task.id.as_str()) {
+                continue;
+            }
+            let spec = entry
+                .task_specs
+                .get(task.id.as_str())
+                .or(entry.default_spec.as_ref());
+            for mut cs in task_check_specs(task, &state.config, spec) {
+                if multi_plan {
+                    let prefix = entry.scope.as_ref().map_or_else(
+                        || format!("plan-{}", plan_idx + 1),
+                        |s| s.as_str().to_string(),
+                    );
+                    cs.id = format!("{prefix}/{}", cs.id);
+                }
+                specs.push(cs);
+            }
+            for (id, needle, in_glob, _proves) in task_gone_specs(task) {
+                let gone_id = if multi_plan {
+                    let prefix = entry.scope.as_ref().map_or_else(
+                        || format!("plan-{}", plan_idx + 1),
+                        |s| s.as_str().to_string(),
+                    );
+                    format!("{prefix}/{id}")
+                } else {
+                    id
+                };
+                gone.push((gone_id, needle, in_glob));
+            }
+        }
+    }
+
+    (specs, gone)
+}
+
+/// Active accepted plan entry reconstructed from the run event log, carrying its exact bound
+/// closed tasks and per-task spec documents across root and sibling sub-workflow calls.
+pub(crate) struct ActivePlanEntry {
+    pub(crate) scope: Option<NodePath>,
+    pub(crate) plan: TasksDocument,
+    pub(crate) closed_task_ids: BTreeSet<String>,
+    pub(crate) task_specs: BTreeMap<String, SpecDocument>,
+    pub(crate) default_spec: Option<SpecDocument>,
+}
+
+/// Canonical active-plan reconstruction shared by delivery judgment, merge-queue rejudgment,
+/// and merge-repair criteria inheritance.
+pub(crate) struct ActivePlansSummary {
+    pub(crate) plans: Vec<ActivePlanEntry>,
+    pub(crate) evidence_errors: Vec<String>,
+}
+
+pub(crate) fn collect_active_plans_and_closed_tasks(
+    engine: &Engine,
+    events: &[Event],
+) -> ActivePlansSummary {
     let mut plans_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
     let mut plan_order: Vec<(Option<NodePath>, Digest)> = Vec::new();
     let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
+    let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
     let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, Digest> = BTreeMap::new();
     let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, SpecDocument> = BTreeMap::new();
-    let mut latest_spec: Option<SpecDocument> = None;
     let mut closed_tasks_by_plan: BTreeMap<Digest, BTreeSet<String>> = BTreeMap::new();
+    let mut task_spec_by_plan: BTreeMap<(Digest, String), SpecDocument> = BTreeMap::new();
+    let mut evidence_errors: Vec<String> = Vec::new();
 
     for ev in events {
         match &ev.body {
@@ -2649,8 +2718,10 @@ fn collect_delivery_checks(
                 input_documents,
                 ..
             } => {
-                // Re-entering a call resets prior plans/specs produced inside that call subtree.
-                plans_by_producer.retain(|(p, _), _| p.strip_prefix(call_node).is_none());
+                // Re-entering a call evicts prior plans produced inside or exported on `call_node`
+                // and prunes any closed tasks whose plan is no longer referenced by any producer.
+                plans_by_producer
+                    .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
                 latest_plan_by_scope.retain(|scope, _| {
                     scope
                         .as_ref()
@@ -2661,6 +2732,8 @@ fn collect_delivery_checks(
                         .as_ref()
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
+                closed_tasks_by_plan.retain(|d, _| plans_by_producer.values().any(|ad| ad == d));
+                task_spec_by_plan.retain(|(d, _), _| plans_by_producer.values().any(|ad| ad == d));
                 for doc_ref in input_documents.values() {
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
@@ -2678,6 +2751,7 @@ fn collect_delivery_checks(
                         DocumentKind::Spec => {
                             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                                    spec_docs.insert(doc_ref.digest.clone(), doc.clone());
                                     latest_spec_by_scope.insert(Some(call_node.clone()), doc);
                                 }
                             }
@@ -2690,34 +2764,39 @@ fn collect_delivery_checks(
                 node,
                 task,
                 passed: true,
+                plan_digest,
+                spec_digest,
                 ..
             } => {
-                let scope = node.parent();
-                let target_digest = latest_plan_by_scope
-                    .get(&scope)
-                    .filter(|d| {
-                        plan_docs
-                            .get(*d)
-                            .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
-                    })
-                    .cloned()
-                    .or_else(|| {
-                        plan_order
-                            .iter()
-                            .rev()
-                            .map(|(_, d)| d)
-                            .find(|d| {
-                                plan_docs
-                                    .get(*d)
-                                    .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
-                            })
-                            .cloned()
-                    });
+                let target_digest = plan_digest.clone().or_else(|| {
+                    let scope = node.parent();
+                    latest_plan_by_scope
+                        .get(&scope)
+                        .filter(|d| {
+                            plan_docs
+                                .get(*d)
+                                .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
+                        })
+                        .cloned()
+                });
                 if let Some(d) = target_digest {
                     closed_tasks_by_plan
-                        .entry(d)
+                        .entry(d.clone())
                         .or_default()
                         .insert(task.to_string());
+                    if let Some(sd) = spec_digest {
+                        let resolved_spec = spec_docs.get(sd).cloned().or_else(|| {
+                            engine
+                                .blobs()
+                                .get(sd)
+                                .ok()
+                                .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok())
+                        });
+                        if let Some(sp) = resolved_spec {
+                            spec_docs.insert(sd.clone(), sp.clone());
+                            task_spec_by_plan.insert((d, task.to_string()), sp);
+                        }
+                    }
                 }
             }
             EventBody::DocumentAccepted {
@@ -2726,14 +2805,15 @@ fn collect_delivery_checks(
                 doc_kind: DocumentKind::Tasks,
                 digest,
                 ..
-            } => {
-                if let Ok(bytes) = engine.blobs().get(digest) {
-                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+            } => match engine.blobs().get(digest) {
+                Ok(bytes) => match serde_json::from_slice::<TasksDocument>(&bytes) {
+                    Ok(doc) => {
                         let key = (node.clone(), output.clone());
                         let old_digest = plans_by_producer.insert(key, digest.clone());
                         if let Some(prev) = old_digest {
                             if prev != *digest && !plans_by_producer.values().any(|d| d == &prev) {
                                 closed_tasks_by_plan.remove(&prev);
+                                task_spec_by_plan.retain(|(d, _), _| d != &prev);
                             }
                         }
                         let scope = node.parent();
@@ -2743,74 +2823,72 @@ fn collect_delivery_checks(
                             plan_order.push((scope, digest.clone()));
                         }
                     }
-                }
-            }
+                    Err(_) => evidence_errors.push(format!(
+                        "corrupt parent tasks document blob `{}`",
+                        digest.as_str()
+                    )),
+                },
+                Err(_) => evidence_errors.push(format!(
+                    "missing parent tasks document blob `{}`",
+                    digest.as_str()
+                )),
+            },
             EventBody::DocumentAccepted {
                 node,
                 doc_kind: DocumentKind::Spec,
                 digest,
                 ..
-            } => {
-                if let Ok(bytes) = engine.blobs().get(digest) {
-                    if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                        latest_spec_by_scope.insert(node.parent(), doc.clone());
-                        latest_spec = Some(doc);
+            } => match engine.blobs().get(digest) {
+                Ok(bytes) => match serde_json::from_slice::<SpecDocument>(&bytes) {
+                    Ok(doc) => {
+                        spec_docs.insert(digest.clone(), doc.clone());
+                        latest_spec_by_scope.insert(node.parent(), doc);
                     }
-                }
-            }
+                    Err(_) => evidence_errors.push(format!(
+                        "corrupt parent spec document blob `{}`",
+                        digest.as_str()
+                    )),
+                },
+                Err(_) => evidence_errors.push(format!(
+                    "missing parent spec document blob `{}`",
+                    digest.as_str()
+                )),
+            },
             _ => {}
         }
     }
 
     let active_digests: BTreeSet<&Digest> = plans_by_producer.values().collect();
-    let active_plans: Vec<(&Option<NodePath>, &Digest)> = plan_order
-        .iter()
-        .filter(|(_, d)| active_digests.contains(d))
-        .map(|(s, d)| (s, d))
-        .collect();
-    let multi_plan = active_plans.len() > 1;
-    let mut emitted_digests: BTreeSet<&Digest> = BTreeSet::new();
-    for (plan_idx, (scope, digest)) in active_plans.into_iter().enumerate() {
-        if !emitted_digests.insert(digest) {
+    let mut emitted_digests: BTreeSet<Digest> = BTreeSet::new();
+    let mut plans = Vec::new();
+    for (scope, digest) in plan_order {
+        if !active_digests.contains(&digest) || !emitted_digests.insert(digest.clone()) {
             continue;
         }
-        let Some(plan) = plan_docs.get(digest) else {
+        let Some(plan) = plan_docs.remove(&digest) else {
             continue;
         };
-        let Some(closed_for_plan) = closed_tasks_by_plan.get(digest) else {
-            continue;
-        };
-        let spec = latest_spec_by_scope.get(scope).or(latest_spec.as_ref());
+        let closed_task_ids = closed_tasks_by_plan.remove(&digest).unwrap_or_default();
+        let mut task_specs = BTreeMap::new();
         for task in &plan.tasks {
-            if !closed_for_plan.contains(task.id.as_str()) {
-                continue;
-            }
-            for mut cs in task_check_specs(task, &state.config, spec) {
-                if multi_plan {
-                    let prefix = scope.as_ref().map_or_else(
-                        || format!("plan-{}", plan_idx + 1),
-                        |s| s.as_str().to_string(),
-                    );
-                    cs.id = format!("{prefix}/{}", cs.id);
-                }
-                specs.push(cs);
-            }
-            for (id, needle, in_glob, _proves) in task_gone_specs(task) {
-                let gone_id = if multi_plan {
-                    let prefix = scope.as_ref().map_or_else(
-                        || format!("plan-{}", plan_idx + 1),
-                        |s| s.as_str().to_string(),
-                    );
-                    format!("{prefix}/{id}")
-                } else {
-                    id
-                };
-                gone.push((gone_id, needle, in_glob));
+            if let Some(sp) = task_spec_by_plan.get(&(digest.clone(), task.id.to_string())) {
+                task_specs.insert(task.id.to_string(), sp.clone());
             }
         }
+        let default_spec = latest_spec_by_scope.get(&scope).cloned();
+        plans.push(ActivePlanEntry {
+            scope,
+            plan,
+            closed_task_ids,
+            task_specs,
+            default_spec,
+        });
     }
 
-    (specs, gone)
+    ActivePlansSummary {
+        plans,
+        evidence_errors,
+    }
 }
 
 /// Helper to emit `RunStopped` cleanly on terminal session stops (`QuotaExhausted`, `Authentication`, `ProviderLimit`),

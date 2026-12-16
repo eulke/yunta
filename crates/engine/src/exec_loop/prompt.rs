@@ -217,10 +217,15 @@ fn load_prompt_file(
     node: Option<&NodePath>,
     rel: &str,
 ) -> Option<String> {
-    let wf_path = node
-        .and_then(NodePath::parent)
-        .and_then(|call_path| engine.call_workflow_path(run_id, &call_path))
-        .or_else(|| engine.run_workflow_path(run_id));
+    if let Some(call_path) = node.and_then(NodePath::parent) {
+        if let Some(recorded) = engine.call_prompt_file_blob(run_id, &call_path, rel) {
+            return Some(recorded);
+        }
+        // Never fall back to the root workflow's prompt directory for a sub-workflow node.
+        let wf_path = engine.call_workflow_path(run_id, &call_path);
+        return load_prompt_file_for_workflow(engine, wf_path.as_deref(), rel);
+    }
+    let wf_path = engine.run_workflow_path(run_id);
     load_prompt_file_for_workflow(engine, wf_path.as_deref(), rel)
 }
 
@@ -931,13 +936,6 @@ pub(crate) fn collect_recommended_gate_menus(
     out
 }
 
-pub(crate) fn latest_plan_and_spec(
-    engine: &Engine,
-    events: &[Event],
-) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    latest_plan_and_spec_for_refs(engine, events, None, None, None)
-}
-
 /// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
 /// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] (matching `spec_ref`
 /// when supplied) from `events`.
@@ -948,39 +946,50 @@ pub(crate) fn latest_plan_and_spec_for_refs(
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
+    let (plan, spec) =
+        latest_plan_and_spec_with_digests(engine, events, call_prefix, plan_ref, spec_ref);
+    (plan.map(|(_, p)| p), spec.map(|(_, s)| s))
+}
+
+/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests) strictly
+/// within the requesting workflow frame (`call_prefix`) and verified accepted-document provenance.
+pub(crate) fn latest_plan_and_spec_with_digests(
+    engine: &Engine,
+    events: &[Event],
+    call_prefix: Option<&NodePath>,
+    plan_ref: Option<&str>,
+    spec_ref: Option<&ReadKind>,
+) -> (
+    Option<(yunta_domain::id::Digest, TasksDocument)>,
+    Option<(yunta_domain::id::Digest, SpecDocument)>,
+) {
     let qualify = |ref_node: &str| -> String {
         match call_prefix {
             Some(prefix) => format!("{}/{ref_node}", prefix.as_str()),
             None => ref_node.to_string(),
         }
     };
-    let (scoped_events, frame_input_docs, frame_inputs): (
+    let (scoped_events, frame_input_docs): (
         &[Event],
         Option<&BTreeMap<String, yunta_domain::event::CallInputDocument>>,
-        Option<&BTreeMap<String, String>>,
     ) = if let Some(prefix) = call_prefix {
         match events.iter().enumerate().rev().find_map(|(idx, ev)| {
             if let EventBody::CallEntered {
                 node,
                 input_documents,
-                inputs,
                 ..
             } = &ev.body
             {
-                (node == prefix).then_some((idx, input_documents, inputs))
+                (node == prefix).then_some((idx, input_documents))
             } else {
                 None
             }
         }) {
-            Some((idx, docs, inputs)) => (&events[idx..], Some(docs), Some(inputs)),
-            None => (&events[events.len()..], None, None),
+            Some((idx, docs)) => (&events[idx..], Some(docs)),
+            None => (&events[events.len()..], None),
         }
     } else {
-        let root_inputs = events.iter().find_map(|ev| match &ev.body {
-            EventBody::RunCreated { inputs, .. } => Some(inputs),
-            _ => None,
-        });
-        (events, None, root_inputs)
+        (events, None)
     };
 
     let plan_input_name = plan_ref
@@ -1005,11 +1014,13 @@ pub(crate) fn latest_plan_and_spec_for_refs(
     };
     let explicit_spec = spec_ref.is_some();
 
-    let mut matched_plan = None;
-    let mut fallback_plan = None;
-    let mut matched_spec = None;
-    let mut fallback_spec = None;
+    let mut matched_plan: Option<(yunta_domain::id::Digest, TasksDocument)> = None;
+    let mut fallback_plan: Option<(yunta_domain::id::Digest, TasksDocument)> = None;
+    let mut matched_spec: Option<(yunta_domain::id::Digest, SpecDocument)> = None;
+    let mut fallback_spec: Option<(yunta_domain::id::Digest, SpecDocument)> = None;
 
+    // Only previously accepted documents (`CallEntered.input_documents`) can satisfy
+    // `inputs.*` plan/spec references; raw unaccepted run inputs never bypass document acceptance.
     if let Some(ref in_name) = plan_input_name {
         if let Some(doc_ref) = frame_input_docs
             .and_then(|docs| docs.get(in_name))
@@ -1017,13 +1028,7 @@ pub(crate) fn latest_plan_and_spec_for_refs(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                    matched_plan = Some(p);
-                }
-            }
-        } else if call_prefix.is_none() {
-            if let Some(raw) = frame_inputs.and_then(|m| m.get(in_name)) {
-                if let Ok(p) = serde_json::from_str::<TasksDocument>(raw) {
-                    matched_plan = Some(p);
+                    matched_plan = Some((doc_ref.digest.clone(), p));
                 }
             }
         }
@@ -1036,13 +1041,7 @@ pub(crate) fn latest_plan_and_spec_for_refs(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                    matched_spec = Some(s);
-                }
-            }
-        } else if call_prefix.is_none() {
-            if let Some(raw) = frame_inputs.and_then(|m| m.get(in_name)) {
-                if let Ok(s) = serde_json::from_str::<SpecDocument>(raw) {
-                    matched_spec = Some(s);
+                    matched_spec = Some((doc_ref.digest.clone(), s));
                 }
             }
         }
@@ -1057,10 +1056,10 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             ..
         } = &ev.body
         {
-            if let Some(prefix) = call_prefix {
-                if node.parent().as_ref() != Some(prefix) {
-                    continue;
-                }
+            // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
+            // so private unexported child documents never leak into root lookups.
+            if node.parent().as_ref() != call_prefix {
+                continue;
             }
             match doc_kind {
                 DocumentKind::Tasks => {
@@ -1068,10 +1067,10 @@ pub(crate) fn latest_plan_and_spec_for_refs(
                         if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
                             if let Some((ref ref_node, ref ref_out)) = target_node_out {
                                 if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_plan = Some(p.clone());
+                                    matched_plan = Some((digest.clone(), p.clone()));
                                 }
                             }
-                            fallback_plan = Some(p);
+                            fallback_plan = Some((digest.clone(), p));
                         }
                     }
                 }
@@ -1080,10 +1079,10 @@ pub(crate) fn latest_plan_and_spec_for_refs(
                         if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
                             if let Some((ref ref_node, ref ref_out)) = target_spec_out {
                                 if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_spec = Some(s.clone());
+                                    matched_spec = Some((digest.clone(), s.clone()));
                                 }
                             }
-                            fallback_spec = Some(s);
+                            fallback_spec = Some((digest.clone(), s));
                         }
                     }
                 }
@@ -1101,7 +1100,9 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             .find(|d| d.doc_kind == DocumentKind::Tasks)
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
-                fallback_plan = serde_json::from_slice::<TasksDocument>(&bytes).ok();
+                if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                    fallback_plan = Some((doc_ref.digest.clone(), p));
+                }
             }
         }
     }
@@ -1112,7 +1113,9 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             .find(|d| d.doc_kind == DocumentKind::Spec)
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
-                fallback_spec = serde_json::from_slice::<SpecDocument>(&bytes).ok();
+                if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                    fallback_spec = Some((doc_ref.digest.clone(), s));
+                }
             }
         }
     }
@@ -1956,7 +1959,8 @@ pub(crate) fn collect_carried_notes(
     task_id: Option<&TaskId>,
 ) -> Vec<CarriedNoteInfo> {
     let events = events_for_active_invocation(events, node);
-    let (plan, spec) = latest_plan_and_spec(engine, events);
+    let (plan, spec) =
+        latest_plan_and_spec_for_refs(engine, events, node.parent().as_ref(), None, None);
     let mut proof_files = BTreeMap::new();
     if let Some(s) = &spec {
         for ts in s.tasks.values() {

@@ -1068,6 +1068,13 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
+            "prompt_files": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Digest"
+              },
+              "description": "Content digests of `prompt_file` templates referenced by the called workflow at entry,\nenabling immutable prompt rendering and dependency rehydration across restarts.",
+              "type": "object"
+            },
             "visit": {
               "format": "uint32",
               "minimum": 0,
@@ -1589,6 +1596,28 @@
             },
             "passed": {
               "type": "boolean"
+            },
+            "plan_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the accepted `TasksDocument` bound to this task closure."
+            },
+            "spec_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the accepted `SpecDocument` bound to this task closure, when any."
             },
             "task": {
               "$ref": "#/$defs/TaskId"

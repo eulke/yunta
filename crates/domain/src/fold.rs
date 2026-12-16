@@ -96,6 +96,9 @@ pub struct ActiveCallFrame {
     /// Verified accepted documents forwarded into this invocation's document-typed inputs.
     #[serde(default)]
     pub input_documents: BTreeMap<String, crate::event::CallInputDocument>,
+    /// Immutable `prompt_file` digests captured when entering this sub-workflow invocation.
+    #[serde(default)]
+    pub prompt_files: BTreeMap<String, Digest>,
 }
 
 /// Complete deterministic run state derived purely by folding recorded events.
@@ -429,6 +432,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             workflow_pack,
             workflow_pack_digest,
             input_documents,
+            prompt_files,
         } => {
             // Reset any prior descendant node/call states and previous call outputs under `node`
             // so repeatable or re-routed call visits start cleanly without inheriting an earlier visit.
@@ -457,6 +461,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     workflow_pack: workflow_pack.clone(),
                     workflow_pack_digest: workflow_pack_digest.clone(),
                     input_documents: input_documents.clone(),
+                    prompt_files: prompt_files.clone(),
                 },
             );
         }
@@ -677,11 +682,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         }
                     }
                     DecisionKind::Failure => {
+                        let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                        node_state.in_flight = false;
+                        node_state.in_flight = is_active_call;
                         node_state.last_failed = None;
                         node_state.consecutive_failures = 0;
-                        if option.as_str() == "retry" && node_state.last_visit_was_routed {
+                        if !is_active_call
+                            && option.as_str() == "retry"
+                            && node_state.last_visit_was_routed
+                        {
                             node_state.owed_by_route = true;
                         }
                         if state.writer_lease_held_by.as_ref() == Some(&closed.node) {

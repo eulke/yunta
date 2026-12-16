@@ -219,13 +219,19 @@ pub async fn execute_run_agent(
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
-    let (accepted_plan, accepted_spec) = crate::exec_loop::prompt::latest_plan_and_spec_for_refs(
-        engine,
-        events,
-        node.parent().as_ref(),
-        None,
-        None,
-    );
+    let (accepted_plan_entry, accepted_spec_entry) =
+        crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
+            engine,
+            events,
+            node.parent().as_ref(),
+            None,
+            None,
+        );
+    let (accepted_plan_digest, accepted_plan) = match accepted_plan_entry {
+        Some((d, p)) => (Some(d), Some(p)),
+        None => (None, None),
+    };
+    let accepted_spec = accepted_spec_entry.map(|(_, s)| s);
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -256,7 +262,11 @@ pub async fn execute_run_agent(
             secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let closed_task_guards = collect_closed_tasks_from_events(events, accepted_plan.as_ref());
+    let closed_task_guards = collect_closed_tasks_from_events(
+        events,
+        accepted_plan_digest.as_ref(),
+        accepted_plan.as_ref(),
+    );
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);
@@ -534,24 +544,40 @@ pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::A
 
 fn collect_closed_tasks_from_events(
     events: &[Event],
+    plan_digest: Option<&yunta_domain::id::Digest>,
     plan: Option<&TasksDocument>,
 ) -> Vec<TaskItem> {
     let Some(plan) = plan else {
         return Vec::new();
     };
     let mut closed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut latest_tasks_digest: Option<&yunta_domain::id::Digest> = None;
     for ev in events {
         match &ev.body {
             EventBody::DocumentAccepted {
                 doc_kind: DocumentKind::Tasks,
+                digest,
                 ..
             } => {
-                closed_ids.clear();
+                // Re-exporting the exact same plan digest from a `call` node preserves closed tasks.
+                if plan_digest.is_none() && latest_tasks_digest != Some(digest) {
+                    closed_ids.clear();
+                    latest_tasks_digest = Some(digest);
+                }
             }
             EventBody::TaskClosed {
-                task, passed: true, ..
+                task,
+                passed: true,
+                plan_digest: closed_plan,
+                ..
             } => {
-                closed_ids.insert(task.to_string());
+                let matches_plan = match (plan_digest, closed_plan) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (Some(_), None) | (None, _) => true,
+                };
+                if matches_plan {
+                    closed_ids.insert(task.to_string());
+                }
             }
             _ => {}
         }

@@ -783,6 +783,8 @@ impl WorkflowStore {
             called_workflow_errors,
             call_path_prefix: None,
             runner_overrides: BTreeMap::new(),
+            called_workflows_by_path: BTreeMap::new(),
+            called_workflow_prompts_by_path: BTreeMap::new(),
         }
     }
 

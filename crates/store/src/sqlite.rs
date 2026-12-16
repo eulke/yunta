@@ -4738,11 +4738,15 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         EventBody::CallEntered {
             workflow_digest,
             input_documents,
+            prompt_files,
             ..
         } => {
             out.push(workflow_digest);
             for doc in input_documents.values() {
                 out.push(&doc.digest);
+            }
+            for d in prompt_files.values() {
+                out.push(d);
             }
         }
         EventBody::RunFinished { receipt, .. } | EventBody::PullRequestOpened { receipt, .. } => {
@@ -4807,6 +4811,18 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
             out.push(query_digest);
             out.push(result_digest);
         }
+        EventBody::TaskClosed {
+            plan_digest,
+            spec_digest,
+            ..
+        } => {
+            if let Some(d) = plan_digest {
+                out.push(d);
+            }
+            if let Some(d) = spec_digest {
+                out.push(d);
+            }
+        }
         EventBody::RunStopped { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
@@ -4822,7 +4838,6 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::ToolRefused { .. }
         | EventBody::TaskStarted { .. }
         | EventBody::JudgmentStarted { .. }
-        | EventBody::TaskClosed { .. }
         | EventBody::CriterionContested { .. }
         | EventBody::ContestResolved { .. }
         | EventBody::ScopeRequested { .. }

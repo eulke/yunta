@@ -221,6 +221,12 @@ pub struct CheckContext {
     pub call_path_prefix: Option<NodePath>,
     /// Run-level runner overrides (including hierarchical `call/node` keys) applied per invocation path.
     pub runner_overrides: BTreeMap<String, RunnerName>,
+    /// Rehydrated called workflows pinned by exact invocation [`NodePath`] (takes precedence over
+    /// `called_workflows` by name during replay when two calls resolved different digests).
+    pub called_workflows_by_path: BTreeMap<NodePath, Workflow>,
+    /// Rehydrated prompt file metadata pinned by exact invocation [`NodePath`].
+    pub called_workflow_prompts_by_path:
+        BTreeMap<NodePath, (Option<BTreeSet<String>>, BTreeMap<String, String>)>,
 }
 
 /// Validates `workflow` against `config` and `ctx`, returning a [`CheckedWorkflow`]
@@ -350,12 +356,26 @@ pub fn check_workflow(
         }
     };
 
+    let mut base_visited: BTreeSet<String> = ctx.call_stack.iter().cloned().collect();
+    if let Some(cur) = &ctx.current_workflow {
+        base_visited.insert(cur.clone());
+    }
     let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         if matches!(node.kind, NodeKind::Call(_)) {
+            let child_path = match &ctx.call_path_prefix {
+                Some(prefix) => prefix.join(id),
+                None => NodePath::from_node(id),
+            };
             call_outputs.insert(
                 id.clone(),
-                resolve_node_outputs(node, &ctx.called_workflows),
+                resolve_node_outputs_for_path(
+                    node,
+                    Some(&child_path),
+                    &ctx.called_workflows,
+                    &ctx.called_workflows_by_path,
+                    &mut base_visited.clone(),
+                ),
             );
         }
     }
@@ -371,7 +391,13 @@ pub fn check_workflow(
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
-    let type_env = WorkflowTypeEnv::new(&workflow, &ctx.called_workflows);
+    let type_env = WorkflowTypeEnv::new(
+        &workflow,
+        &ctx.called_workflows,
+        &ctx.called_workflows_by_path,
+        ctx.call_path_prefix.as_ref(),
+        base_visited,
+    );
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
@@ -577,8 +603,21 @@ fn check_workflow_outputs(
             }
         }
         match crate::expr::parse_expr(trimmed) {
-            Ok(expr) => {
-                if let Err(err) = type_check_expr(&expr, type_env) {
+            Ok(expr) => match type_check_expr(&expr, type_env) {
+                Ok(ty) if matches!(ty.unwrap_optional(), ExprType::Document(_)) => {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::ExprType,
+                        span: *span,
+                        node: None,
+                        message: format!(
+                            "workflow output `{out_name}` expression `{trimmed}` produces a document without preserving provenance"
+                        ),
+                        fix: "export document outputs directly as `nodes.<id>.<output>` or `inputs.<name>`"
+                            .to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::ExprType,
                         span: *span,
@@ -590,7 +629,7 @@ fn check_workflow_outputs(
                             .to_string(),
                     });
                 }
-            }
+            },
             Err(err) => {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::ExprType,
@@ -691,17 +730,20 @@ fn topo_sort(
 
 /// Resolves declared outputs of `node`, inferring `NodeKind::Call` outputs from preloaded
 /// called workflows while guarding against static cycles via `visited`.
-pub(crate) fn resolve_node_outputs(
+pub fn resolve_node_outputs(
     node: &Node,
     called_workflows: &BTreeMap<String, Workflow>,
 ) -> IndexMap<OutputName, OutputType> {
     let mut visited = BTreeSet::new();
-    resolve_node_outputs_inner(node, called_workflows, &mut visited)
+    let empty_by_path = BTreeMap::new();
+    resolve_node_outputs_for_path(node, None, called_workflows, &empty_by_path, &mut visited)
 }
 
-fn resolve_node_outputs_inner(
+fn resolve_node_outputs_for_path(
     node: &Node,
+    call_path: Option<&NodePath>,
     called_workflows: &BTreeMap<String, Workflow>,
+    called_workflows_by_path: &BTreeMap<NodePath, Workflow>,
     visited: &mut BTreeSet<String>,
 ) -> IndexMap<OutputName, OutputType> {
     match &node.kind {
@@ -711,10 +753,19 @@ fn resolve_node_outputs_inner(
             if !visited.insert(wf_name.clone()) {
                 return out;
             }
-            if let Some(callee) = called_workflows.get(&wf_name) {
+            let callee = call_path
+                .and_then(|cp| called_workflows_by_path.get(cp))
+                .or_else(|| called_workflows.get(&wf_name));
+            if let Some(callee) = callee {
                 for (out_name, (_, target_ref)) in &callee.outputs {
-                    let ty =
-                        infer_workflow_output_type(callee, target_ref, called_workflows, visited);
+                    let ty = infer_workflow_output_type(
+                        callee,
+                        target_ref,
+                        call_path,
+                        called_workflows,
+                        called_workflows_by_path,
+                        visited,
+                    );
                     out.insert(out_name.clone(), ty);
                 }
             }
@@ -728,7 +779,9 @@ fn resolve_node_outputs_inner(
 fn infer_workflow_output_type(
     wf: &Workflow,
     target_ref: &str,
+    call_path_prefix: Option<&NodePath>,
     called_workflows: &BTreeMap<String, Workflow>,
+    called_workflows_by_path: &BTreeMap<NodePath, Workflow>,
     visited: &mut BTreeSet<String>,
 ) -> OutputType {
     let trimmed = target_ref.trim().trim_end_matches('?');
@@ -740,8 +793,16 @@ fn infer_workflow_output_type(
             if let Some((nid_s, out_s)) = rest.split_once('.') {
                 if let (Ok(nid), Ok(on)) = (NodeId::parse(nid_s), OutputName::parse(out_s)) {
                     if let Some(child_node) = wf.nodes.get(&nid) {
-                        let child_outs =
-                            resolve_node_outputs_inner(child_node, called_workflows, visited);
+                        let child_path = call_path_prefix
+                            .map(|p| p.join(&nid))
+                            .unwrap_or_else(|| NodePath::from_node(&nid));
+                        let child_outs = resolve_node_outputs_for_path(
+                            child_node,
+                            Some(&child_path),
+                            called_workflows,
+                            called_workflows_by_path,
+                            visited,
+                        );
                         if let Some(ty) = child_outs.get(&on).copied() {
                             return ty;
                         }
@@ -764,7 +825,13 @@ fn infer_workflow_output_type(
         }
     }
     if let Ok(expr) = crate::expr::parse_expr(trimmed) {
-        let type_env = WorkflowTypeEnv::new(wf, called_workflows);
+        let type_env = WorkflowTypeEnv::new(
+            wf,
+            called_workflows,
+            called_workflows_by_path,
+            call_path_prefix,
+            visited.clone(),
+        );
         if let Ok(expr_ty) = type_check_expr(&expr, &type_env) {
             return match expr_ty.unwrap_optional() {
                 ExprType::Bool => OutputType::Bool,
@@ -783,14 +850,26 @@ fn infer_workflow_output_type(
 struct WorkflowTypeEnv<'a> {
     workflow: &'a Workflow,
     called_workflows: &'a BTreeMap<String, Workflow>,
+    called_workflows_by_path: &'a BTreeMap<NodePath, Workflow>,
+    call_path_prefix: Option<&'a NodePath>,
+    visited: std::cell::RefCell<BTreeSet<String>>,
     in_tasks_node: bool,
 }
 
 impl<'a> WorkflowTypeEnv<'a> {
-    fn new(workflow: &'a Workflow, called_workflows: &'a BTreeMap<String, Workflow>) -> Self {
+    fn new(
+        workflow: &'a Workflow,
+        called_workflows: &'a BTreeMap<String, Workflow>,
+        called_workflows_by_path: &'a BTreeMap<NodePath, Workflow>,
+        call_path_prefix: Option<&'a NodePath>,
+        visited: BTreeSet<String>,
+    ) -> Self {
         Self {
             workflow,
             called_workflows,
+            called_workflows_by_path,
+            call_path_prefix,
+            visited: std::cell::RefCell::new(visited),
             in_tasks_node: false,
         }
     }
@@ -799,6 +878,9 @@ impl<'a> WorkflowTypeEnv<'a> {
         Self {
             workflow: self.workflow,
             called_workflows: self.called_workflows,
+            called_workflows_by_path: self.called_workflows_by_path,
+            call_path_prefix: self.call_path_prefix,
+            visited: std::cell::RefCell::new(self.visited.borrow().clone()),
             in_tasks_node: true,
         }
     }
@@ -831,7 +913,17 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
                 let id = NodeId::parse(nid).ok()?;
                 let out_name = OutputName::parse(out).ok()?;
                 let node = self.workflow.nodes.get(&id)?;
-                let outputs = resolve_node_outputs(node, self.called_workflows);
+                let child_path = match self.call_path_prefix {
+                    Some(prefix) => prefix.join(&id),
+                    None => NodePath::from_node(&id),
+                };
+                let outputs = resolve_node_outputs_for_path(
+                    node,
+                    Some(&child_path),
+                    self.called_workflows,
+                    self.called_workflows_by_path,
+                    &mut self.visited.borrow_mut(),
+                );
                 let ty = outputs.get(&out_name)?;
                 Some(match ty {
                     OutputType::Text => ExprType::Text,
@@ -882,7 +974,13 @@ fn check_node_expressions(
     let env = if matches!(node.kind, NodeKind::Tasks(_)) {
         base_env.with_tasks()
     } else {
-        WorkflowTypeEnv::new(base_env.workflow, base_env.called_workflows)
+        WorkflowTypeEnv::new(
+            base_env.workflow,
+            base_env.called_workflows,
+            base_env.called_workflows_by_path,
+            base_env.call_path_prefix,
+            base_env.visited.borrow().clone(),
+        )
     };
 
     match &node.kind {
@@ -1617,7 +1715,15 @@ fn check_known_names(
                 });
                 return;
             }
-            if let Some(callee) = ctx.called_workflows.get(target) {
+            let child_path = match &ctx.call_path_prefix {
+                Some(prefix) => prefix.join(id),
+                None => NodePath::from_node(id),
+            };
+            let callee_opt = ctx
+                .called_workflows_by_path
+                .get(&child_path)
+                .or_else(|| ctx.called_workflows.get(target));
+            if let Some(callee) = callee_opt {
                 for (in_name, raw_val) in &c.inputs {
                     let Some(in_def) = callee.inputs.get(in_name) else {
                         diags.push(CheckDiagnostic {
@@ -1704,16 +1810,13 @@ fn check_known_names(
                 }
 
                 let (child_known_prompts, child_prompt_contents) = ctx
-                    .called_workflow_prompts
-                    .get(target)
+                    .called_workflow_prompts_by_path
+                    .get(&child_path)
+                    .or_else(|| ctx.called_workflow_prompts.get(target))
                     .cloned()
                     .unwrap_or_default();
                 let mut child_stack = active_stack;
                 child_stack.push(target.to_string());
-                let child_path = match &ctx.call_path_prefix {
-                    Some(prefix) => prefix.join(id),
-                    None => NodePath::from_node(id),
-                };
                 let mut effective_callee = callee.clone();
                 if !ctx.runner_overrides.is_empty() {
                     let path_prefix = format!("{}/", child_path.as_str());
@@ -1759,6 +1862,8 @@ fn check_known_names(
                     called_workflow_errors: ctx.called_workflow_errors.clone(),
                     call_path_prefix: Some(child_path),
                     runner_overrides: ctx.runner_overrides.clone(),
+                    called_workflows_by_path: ctx.called_workflows_by_path.clone(),
+                    called_workflow_prompts_by_path: ctx.called_workflow_prompts_by_path.clone(),
                 };
                 if let Err(child_diags) = check_workflow(effective_callee, config, &child_ctx) {
                     for cd in child_diags {

@@ -1059,6 +1059,19 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
             unresolved.insert(nid.clone());
         } else {
             active.insert(nid.clone());
+            // Completed nodes that omitted an optional declared output (such as a `call`
+            // omitting an optional branch export) resolve that output to `Absent` so downstream
+            // `present(nodes.X.out?)` settles cleanly instead of staying unknown indefinitely.
+            let np = NodePath::from_node(nid);
+            if let Some(ns) = state.nodes.get(&np) {
+                if ns.last_finished_seq.is_some() && !ns.in_flight && ns.last_failed.is_none() {
+                    for out in plan.declared_outputs_for(nid).keys() {
+                        env.values
+                            .entry(format!("nodes.{nid}.{out}"))
+                            .or_insert(ExprValue::Absent);
+                    }
+                }
+            }
             continue;
         }
         // Previous visits stay in the log, but cannot authorize a different branch.
