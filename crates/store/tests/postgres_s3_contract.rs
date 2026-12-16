@@ -300,6 +300,40 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
     assert_eq!(envelope["payload"]["decision"], "dec-42");
     assert_eq!(envelope["payload"]["decision_id"], "dec-42");
 
+    // Opposite batch order must not invert the fingerprint and public-event locks.
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (batch, keys) in [(0u128, ["alpha", "beta"]), (1, ["beta", "alpha"])] {
+            let barrier = &barrier;
+            let store = &pg_isolated;
+            scope.spawn(move || {
+                let items = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, key)| {
+                        let id = RunId::from_parts(1_700_000_501_000, batch * 2 + idx as u128);
+                        yunta_store::sqlite::PreparedIngestItem::prepare(
+                            key.into(),
+                            1_700_000_501_000,
+                            60_000,
+                            run_created_event(&id),
+                            &[],
+                            "default".into(),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                barrier.wait();
+                let outcomes = store.ingest_incident_and_create_run_batch(items).unwrap();
+                assert_eq!(outcomes.len(), 2);
+                for outcome in outcomes {
+                    outcome.unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(pg_isolated.list_runs().unwrap().len(), 2);
+
     // 3d. Verify concurrent same-fingerprint incident dedup (advisory lock prevents PK errors)
     //     and `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
     let results: Vec<IncidentCheck> = std::thread::scope(|scope| {
@@ -957,16 +991,19 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         let wid = yunta_domain::id::WorkerId::from_parts(1_700_000_009_000, 1);
         let cp_dig = Digest::of_bytes(b"pg-interrupted-cp");
         let dec_id = yunta_domain::id::DecisionId::from_parts(1_700_000_009_000, 7);
-        let lease1 = pg
-            .claim_worker_lease_with_meta(
+        let lease1 = match pg
+            .claim_explicit_queued_run_atomic(
                 retry_run.as_str(),
                 wid.as_str(),
                 1_700_000_009_000,
-                None,
-                None,
-                None,
+                Some(1),
             )
-            .unwrap();
+            .unwrap()
+        {
+            yunta_store::traits::ExplicitClaimOutcome::Claimed(claim) => Some(claim.lease),
+            _ => None,
+        }
+        .expect("expected an active lease");
         assert_eq!(lease1.lease_epoch, 1);
         pg.append_fenced_worker_events(
             &retry_run,
@@ -1002,6 +1039,7 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
                         decision: dec_id.clone(),
                         lease_epoch: yunta_domain::id::LeaseEpoch(1),
                         checkpoint_digest: Some(cp_dig.clone()),
+                        work_spec_digest: None,
                     },
                 )],
                 None,
@@ -1022,16 +1060,19 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
             },
         })
         .unwrap();
-        let lease2 = pg
-            .claim_worker_lease_with_meta(
+        let lease2 = match pg
+            .claim_explicit_queued_run_atomic(
                 retry_run.as_str(),
                 wid.as_str(),
                 1_700_000_009_040,
-                None,
-                None,
-                None,
+                Some(1),
             )
-            .unwrap();
+            .unwrap()
+        {
+            yunta_store::traits::ExplicitClaimOutcome::Claimed(claim) => Some(claim.lease),
+            _ => None,
+        }
+        .expect("expected an active lease");
         assert_eq!(lease2.lease_epoch, 2);
         let consume_ev = EventBody::WorkerRetryConsumed {
             worker_id: wid.clone(),

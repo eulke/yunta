@@ -695,74 +695,11 @@ impl ControlStore {
         dispatch_store!(self, list_worker_queue(pool))
     }
 
-    pub fn remove_worker_queue_run(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<WorkerQueueRow>, StoreError> {
-        dispatch_store!(self, remove_worker_queue_run(run_id))
-    }
-
-    pub fn claim_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-    ) -> Result<WorkerLeaseRecord, StoreError> {
-        dispatch_store!(self, claim_worker_lease(run_id, worker_id))
-    }
-
-    pub fn claim_worker_lease_with_meta(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-    ) -> Result<WorkerLeaseRecord, StoreError> {
-        dispatch_store!(
-            self,
-            claim_worker_lease_with_meta(
-                run_id,
-                worker_id,
-                leased_at_ms,
-                source_bundle_digest,
-                base_sha,
-                work_spec_json
-            )
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_claim_worker_lease_with_meta(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-        allow_steal_active: bool,
-    ) -> Result<Option<WorkerLeaseRecord>, StoreError> {
-        dispatch_store!(
-            self,
-            try_claim_worker_lease_with_meta(
-                run_id,
-                worker_id,
-                leased_at_ms,
-                source_bundle_digest,
-                base_sha,
-                work_spec_json,
-                allow_steal_active
-            )
-        )
-    }
-
     pub fn claim_explicit_queued_run_atomic(
         &self,
         run_id: &str,
         worker_id: &str,
         leased_at_ms: i64,
-        allow_steal_active: bool,
         max_concurrent_for_project: Option<u32>,
     ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
         dispatch_store!(
@@ -771,7 +708,6 @@ impl ControlStore {
                 run_id,
                 worker_id,
                 leased_at_ms,
-                allow_steal_active,
                 max_concurrent_for_project
             )
         )
@@ -843,26 +779,6 @@ impl ControlStore {
 
     pub fn list_active_worker_leases(&self) -> Result<Vec<ActiveWorkerLeaseRow>, StoreError> {
         dispatch_store!(self, list_active_worker_leases())
-    }
-
-    pub fn release_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(
-            self,
-            release_worker_lease(run_id, worker_id, expected_epoch)
-        )
-    }
-
-    pub fn force_release_worker_lease(
-        &self,
-        run_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(self, force_release_worker_lease(run_id, expected_epoch))
     }
 
     pub fn upsert_initiative(

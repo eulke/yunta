@@ -1,11 +1,25 @@
 //! PostgreSQL persistence for remote worker nodes, WFQ dispatch queues, fenced
 //! execution leases, and worker blob-upload authorization.
 
-use yunta_domain::cluster::{WorkerLeaseRecord, WorkerNodeRecord};
+use yunta_domain::cluster::{worker_project, WorkerLeaseRecord, WorkerNodeRecord};
 use yunta_domain::id::Digest;
 
 use crate::postgres::{get_client, pg_err, PostgresStore};
 use crate::traits::{ActiveWorkerLeaseRow, StoreError, WorkerQueueRow};
+
+async fn active_worker_slots(
+    tx: &deadpool_postgres::Transaction<'_>,
+) -> Result<std::collections::BTreeMap<String, u32>, StoreError> {
+    let mut counts = std::collections::BTreeMap::new();
+    for row in tx
+        .query(crate::sqlite::ACTIVE_WORKER_SLOTS, &[])
+        .await
+        .map_err(pg_err)?
+    {
+        crate::sqlite::add_worker_slots(&mut counts, row.get::<_, Option<&str>>(0), row.get(1));
+    }
+    Ok(counts)
+}
 
 impl PostgresStore {
     /// Upserts a standalone worker node heartbeat and capability advertisement in `worker_nodes`.
@@ -156,9 +170,9 @@ impl PostgresStore {
             let rows = if let Some(ref p) = pf {
                 let stmt = client
                     .prepare_cached(
-                        "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                        "SELECT wq.run_id, rs.project_id, wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair,
                                 source_bundle_digest, base_sha, work_spec_json
-                         FROM worker_queue WHERE pool = $1 ORDER BY enqueued_at_ms ASC, run_id ASC",
+                         FROM worker_queue wq LEFT JOIN run_starters rs ON rs.run_id = wq.run_id WHERE pool = $1 ORDER BY enqueued_at_ms ASC, wq.run_id ASC",
                     )
                     .await
                     .map_err(pg_err)?;
@@ -166,9 +180,9 @@ impl PostgresStore {
             } else {
                 let stmt = client
                     .prepare_cached(
-                        "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                        "SELECT wq.run_id, rs.project_id, wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair,
                                 source_bundle_digest, base_sha, work_spec_json
-                         FROM worker_queue ORDER BY enqueued_at_ms ASC, run_id ASC",
+                         FROM worker_queue wq LEFT JOIN run_starters rs ON rs.run_id = wq.run_id ORDER BY enqueued_at_ms ASC, wq.run_id ASC",
                     )
                     .await
                     .map_err(pg_err)?;
@@ -206,7 +220,7 @@ impl PostgresStore {
                 };
                 out.push(WorkerQueueRow {
                     run_id,
-                    project_id: row.get(1),
+                    project_id: worker_project(row.get::<_, Option<&str>>(1)).to_string(),
                     pool: row.get(2),
                     priority,
                     enqueued_at_ms: row.get(4),
@@ -220,157 +234,6 @@ impl PostgresStore {
         })
     }
 
-    /// Removes `run_id` from `worker_queue`; returns the removed row if present.
-    pub fn remove_worker_queue_run(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<WorkerQueueRow>, StoreError> {
-        let pool = self.pool();
-        let rid = run_id.to_string();
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "DELETE FROM worker_queue WHERE run_id = $1
-                     RETURNING run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
-                               source_bundle_digest, base_sha, work_spec_json",
-                )
-                .await
-                .map_err(pg_err)?;
-            let row = client.query_opt(&stmt, &[&rid]).await.map_err(pg_err)?;
-            let Some(r) = row else {
-                return Ok(None);
-            };
-            let priority_s: String = r.get(3);
-            let bundle_s: Option<String> = r.get(6);
-            Ok(Some(WorkerQueueRow {
-                run_id: r.get(0),
-                project_id: r.get(1),
-                pool: r.get(2),
-                priority: serde_json::from_str(&priority_s)?,
-                enqueued_at_ms: r.get(4),
-                is_merge_repair: r.get(5),
-                source_bundle_digest: match bundle_s {
-                    Some(s) => Some(Digest::parse(s)?),
-                    None => None,
-                },
-                base_sha: r.get(7),
-                work_spec_json: r.get(8),
-            }))
-        })
-    }
-
-    /// Atomically claims or re-claims a run lease in `worker_leases`, incrementing `lease_epoch`
-    /// strictly monotonically.
-    pub fn claim_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-    ) -> Result<WorkerLeaseRecord, StoreError> {
-        self.claim_worker_lease_with_meta(run_id, worker_id, 0, None, None, None)
-    }
-
-    /// Atomically claims or re-claims a run lease in `worker_leases` with source bundle and
-    /// work metadata, incrementing `lease_epoch` strictly monotonically.
-    pub fn claim_worker_lease_with_meta(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-    ) -> Result<WorkerLeaseRecord, StoreError> {
-        self.try_claim_worker_lease_with_meta(
-            run_id,
-            worker_id,
-            leased_at_ms,
-            source_bundle_digest,
-            base_sha,
-            work_spec_json,
-            true,
-        )?
-        .ok_or_else(|| StoreError::Postgres("unconditional lease claim returned None".to_string()))
-    }
-
-    /// Atomically claims a run lease in `worker_leases` with optional active-lease protection.
-    ///
-    /// When `allow_steal_active` is `false` and `run_id` already has an active lease,
-    /// returns `Ok(None)` without modifying `worker_leases` or bumping `lease_epoch`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_claim_worker_lease_with_meta(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-        allow_steal_active: bool,
-    ) -> Result<Option<WorkerLeaseRecord>, StoreError> {
-        let pool = self.pool();
-        let rid = run_id.to_string();
-        let wid = worker_id.to_string();
-        let bundle = source_bundle_digest.map(|d| d.as_str().to_string());
-        let base = base_sha.map(ToString::to_string);
-        let spec = work_spec_json.map(ToString::to_string);
-        self.block_on(async move {
-            let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('yunta_worker_claim'), 0)",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
-                &[&rid],
-            )
-            .await
-            .map_err(pg_err)?;
-            let existing = tx
-                .query_opt(
-                    "SELECT active, lease_epoch FROM worker_leases WHERE run_id = $1 FOR UPDATE",
-                    &[&rid],
-                )
-                .await
-                .map_err(pg_err)?;
-            if let Some(ref row) = existing {
-                let active: bool = row.get(0);
-                if !allow_steal_active && active {
-                    return Ok(None);
-                }
-            }
-            let row = tx
-                .query_one(
-                    "INSERT INTO worker_leases
-                     (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
-                     VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6, $6)
-                     ON CONFLICT (run_id) DO UPDATE SET
-                       worker_id = EXCLUDED.worker_id,
-                       lease_epoch = worker_leases.lease_epoch + 1,
-                       active = TRUE,
-                       source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
-                       base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
-                       work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
-                       leased_at_ms = EXCLUDED.leased_at_ms,
-                       last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
-                     RETURNING lease_epoch",
-                    &[&rid, &wid, &bundle, &base, &spec, &leased_at_ms],
-                )
-                .await
-                .map_err(pg_err)?;
-            tx.commit().await.map_err(pg_err)?;
-            let epoch_i: i64 = row.get(0);
-            Ok(Some(WorkerLeaseRecord {
-                run_id: rid,
-                worker_id: wid,
-                lease_epoch: u64::try_from(epoch_i).unwrap_or(1),
-            }))
-        })
-    }
-
     /// Atomically removes an explicitly requested `run_id` from `worker_queue` (if queued) and
     /// claims its lease in `worker_leases` inside one PostgreSQL transaction.
     pub fn claim_explicit_queued_run_atomic(
@@ -378,7 +241,6 @@ impl PostgresStore {
         run_id: &str,
         worker_id: &str,
         leased_at_ms: i64,
-        allow_steal_active: bool,
         max_concurrent_for_project: Option<u32>,
     ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
         let pool = self.pool();
@@ -420,7 +282,7 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let was_active = existing.as_ref().is_some_and(|row| row.get::<_, bool>(0));
-            if !allow_steal_active && was_active {
+            if was_active {
                 return Ok(crate::traits::ExplicitClaimOutcome::AlreadyLeased);
             }
             let queued_peek = tx
@@ -432,7 +294,7 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            if !allow_steal_active {
+            {
                 let open_failure = tx
                     .query_opt(
                         "SELECT 1 FROM decisions WHERE run_id = $1 AND kind = 'failure' LIMIT 1",
@@ -447,10 +309,8 @@ impl PostgresStore {
                     let prev_spec: Option<String> = existing.as_ref().and_then(|r| r.get(3));
                     let inactive_non_repeatable = prev_spec
                         .as_deref()
-                        .and_then(|raw| {
-                            serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw).ok()
-                        })
-                        .is_some_and(|spec| spec.has_network_or_secrets && !spec.repeatable);
+                        .is_some_and(|raw| serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw)
+                        .map_or(true, |spec| spec.has_network_or_secrets && !spec.repeatable));
                     if inactive_non_repeatable {
                         return Ok(
                             crate::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization,
@@ -466,37 +326,17 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let starter_proj: Option<String> = starter_row.map(|r| r.get(0));
-            let queued_proj: Option<String> = queued_peek.as_ref().map(|r| r.get(0));
-            let project_id = starter_proj
-                .as_deref()
-                .or(queued_proj.as_deref())
-                .map(crate::sqlite::normalize_incident_project)
-                .unwrap_or("default")
-                .to_string();
+            let project_id = worker_project(starter_proj.as_deref()).to_string();
             if let Some(limit) = max_concurrent_for_project {
-                if !was_active {
-                    let active_row = tx
-                        .query_one(
-                            "SELECT COUNT(*)
-                             FROM worker_leases wl
-                             LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
-                             WHERE wl.active = TRUE
-                               AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = $1",
-                            &[&project_id],
-                        )
-                        .await
-                        .map_err(pg_err)?;
-                    let active_i64: i64 = active_row.get(0);
-                    let active = u32::try_from(active_i64).unwrap_or(u32::MAX);
-                    if active >= limit.max(1) {
-                        return Ok(
-                            crate::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
-                                project_id,
-                                active,
-                                limit: limit.max(1),
-                            },
-                        );
-                    }
+                let active = active_worker_slots(&tx).await?.get(&project_id).copied().unwrap_or(0);
+                if active >= limit.max(1) {
+                    return Ok(
+                        crate::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
+                            project_id,
+                            active,
+                            limit: limit.max(1),
+                        },
+                    );
                 }
             }
             if queued_peek.is_some() {
@@ -540,6 +380,7 @@ impl PostgresStore {
             let bundle_s = q_bundle.or(e_bundle);
             let base_sha = q_base.or(e_base);
             let work_spec_json = q_spec.or(e_spec);
+            let work_spec = work_spec_json.as_deref().map(serde_json::from_str).transpose()?;
             let source_bundle_digest = match bundle_s.as_deref() {
                 Some(s) => Some(Digest::parse(s)?),
                 None => None,
@@ -576,7 +417,7 @@ impl PostgresStore {
                     },
                     source_bundle_digest,
                     base_sha,
-                    work_spec_json,
+                    work_spec,
                     dequeued_row,
                 },
             )))
@@ -619,7 +460,7 @@ impl PostgresStore {
                 let rows = tx
                     .query(
                         "SELECT wq.run_id,
-                                COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), wq.project_id),
+                                COALESCE(rs.project_id, ''),
                                 wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair
                          FROM worker_queue wq
                          JOIN runs r ON r.run_id = wq.run_id
@@ -653,7 +494,7 @@ impl PostgresStore {
                     }
                     let raw_proj: String = r.get(1);
                     let norm_proj =
-                        crate::sqlite::normalize_incident_project(&raw_proj).to_string();
+                        worker_project(Some(&raw_proj)).to_string();
                     if let Some(ref sc) = scope {
                         if &norm_proj != sc {
                             continue;
@@ -674,24 +515,7 @@ impl PostgresStore {
                 if candidates.is_empty() {
                     return Ok(None);
                 }
-                let active_rows = tx
-                    .query(
-                        "SELECT COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default'), COUNT(*)
-                         FROM worker_leases wl
-                         LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
-                         WHERE wl.active = TRUE
-                         GROUP BY 1",
-                        &[],
-                    )
-                    .await
-                    .map_err(pg_err)?;
-                let mut active_per_project: std::collections::BTreeMap<String, u32> =
-                    std::collections::BTreeMap::new();
-                for ar in active_rows {
-                    let proj: String = ar.get(0);
-                    let cnt: i64 = ar.get(1);
-                    active_per_project.insert(proj, u32::try_from(cnt).unwrap_or(u32::MAX));
-                }
+                let active_per_project = active_worker_slots(&tx).await?;
                 let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
                     .iter()
                     .map(|c| yunta_domain::cluster::PoolQueueEntry {
@@ -792,19 +616,14 @@ impl PostgresStore {
                     .await
                     .map_err(pg_err)?;
                 let starter_proj: Option<String> = starter_row.map(|r| r.get(0));
-                let live_norm_proj = crate::sqlite::normalize_incident_project(
-                    starter_proj
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty() && *s != "01J00000000000000000000000")
-                        .unwrap_or(&del_raw_proj),
-                )
-                .to_string();
+                let live_norm_proj = worker_project(starter_proj.as_deref()).to_string();
                 // Verify live scheduling attributes still match the selected WFQ winner, pool,
                 // tenant scope, and per-project concurrency cap before deleting the queue row.
                 let scope_matches = scope.as_ref().is_none_or(|sc| sc == &live_norm_proj);
                 let attrs_unchanged = del_pool == p_name
                     && scope_matches
                     && live_norm_proj == chosen.norm_proj
+                    && del_enqueued_ms == chosen.enqueued_at_ms
                     && del_prio == chosen.priority
                     && del_is_repair == chosen.is_merge_repair;
                 if !attrs_unchanged {
@@ -868,6 +687,7 @@ impl PostgresStore {
                 let bundle_s = del_q_bundle.or(e_bundle);
                 let base_sha = del_q_base.or(e_base);
                 let work_spec_json = del_q_spec.or(e_spec);
+                let work_spec = work_spec_json.as_deref().map(serde_json::from_str).transpose()?;
                 let source_bundle_digest = match bundle_s.as_deref() {
                     Some(s) => Some(Digest::parse(s)?),
                     None => None,
@@ -903,7 +723,7 @@ impl PostgresStore {
                     },
                     source_bundle_digest,
                     base_sha,
-                    work_spec_json,
+                    work_spec,
                     dequeued_row,
                 }));
             }
@@ -1222,63 +1042,6 @@ impl PostgresStore {
                 });
             }
             Ok(out)
-        })
-    }
-
-    /// Releases a worker lease if `(worker_id, expected_epoch)` matches an active lease while
-    /// preserving the monotonic high-water `lease_epoch`; returns `false` on stale epoch or
-    /// mismatched owner.
-    pub fn release_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        let pool = self.pool();
-        let rid = run_id.to_string();
-        let wid = worker_id.to_string();
-        let exp_i = i64::try_from(expected_epoch).unwrap_or(i64::MAX);
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "UPDATE worker_leases SET active = FALSE
-                     WHERE run_id = $1 AND worker_id = $2 AND lease_epoch = $3 AND active = TRUE",
-                )
-                .await
-                .map_err(pg_err)?;
-            let affected = client
-                .execute(&stmt, &[&rid, &wid, &exp_i])
-                .await
-                .map_err(pg_err)?;
-            Ok(affected > 0)
-        })
-    }
-
-    /// Force-releases a stale active worker lease by `(run_id, expected_epoch)` during
-    /// Control Plane reaping, preserving the monotonic high-water `lease_epoch`.
-    pub fn force_release_worker_lease(
-        &self,
-        run_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        let pool = self.pool();
-        let rid = run_id.to_string();
-        let exp_i = i64::try_from(expected_epoch).unwrap_or(i64::MAX);
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "UPDATE worker_leases SET active = FALSE
-                     WHERE run_id = $1 AND lease_epoch = $2 AND active = TRUE",
-                )
-                .await
-                .map_err(pg_err)?;
-            let affected = client
-                .execute(&stmt, &[&rid, &exp_i])
-                .await
-                .map_err(pg_err)?;
-            Ok(affected > 0)
         })
     }
 }

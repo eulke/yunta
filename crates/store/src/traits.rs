@@ -168,7 +168,7 @@ pub struct ClaimedQueuedRun {
     pub lease: yunta_domain::cluster::WorkerLeaseRecord,
     pub source_bundle_digest: Option<Digest>,
     pub base_sha: Option<String>,
-    pub work_spec_json: Option<String>,
+    pub work_spec: Option<yunta_domain::cluster::WorkerWorkSpec>,
     /// Exact row removed from `worker_queue` (if any), preserved so failed post-claim event
     /// commits can restore the queue entry atomically alongside lease rollback.
     pub dequeued_row: Option<WorkerQueueRow>,

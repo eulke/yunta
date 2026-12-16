@@ -813,6 +813,7 @@ export type EventBody = {
   decision: DecisionId;
   kind: "worker_interruption_recorded";
   lease_epoch: LeaseEpoch;
+  work_spec_digest?: Digest | null | undefined;
 } | {
   checkpoint_digest?: Digest | null | undefined;
   decision: DecisionId;
@@ -2584,6 +2585,7 @@ export type WorkerClaimResult = {
   checkpoint_digest?: Digest | null | undefined;
   lease_epoch: number;
   retry_authorization?: WorkerRetryAuthorization | null | undefined;
+  retry_required: boolean;
   run_id: string;
   source_bundle_digest?: Digest | null | undefined;
   work_spec?: WorkerWorkSpec | null | undefined;

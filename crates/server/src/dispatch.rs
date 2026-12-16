@@ -2632,7 +2632,6 @@ impl Dispatcher {
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
                 let run = eng.stop_run(&p.run_id, effective_actor).await?;
-                self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
                 to_val(run)
@@ -2699,7 +2698,6 @@ impl Dispatcher {
                     .await?;
                 self.voice.clear(&p.run_id);
                 self.gateway.evict_run(p.run_id.as_str());
-                self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
                 to_val(run)
@@ -3159,9 +3157,16 @@ impl Dispatcher {
                     eng.validate_steer_session(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
+                let lease = eng
+                    .store_arc()
+                    .get_worker_lease(p.run_id.as_str())
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+                    })?;
                 eng.steer_session(&p, false, effective_actor).await?;
                 self.broadcast_worker_control(
                     &p.run_id,
+                    lease,
                     WorkerControlSignal::Steer {
                         text: p.message.clone().unwrap_or_default(),
                     },
@@ -3181,8 +3186,14 @@ impl Dispatcher {
                     eng.validate_steer_session(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
+                let lease = eng
+                    .store_arc()
+                    .get_worker_lease(p.run_id.as_str())
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+                    })?;
                 eng.steer_session(&p, true, effective_actor).await?;
-                self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
+                self.broadcast_worker_control(&p.run_id, lease, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -5189,7 +5200,12 @@ impl Dispatcher {
                     }
                 }
                 p.project_id = Some(resolved_proj);
-                let item = target_engine.merge_queue_enqueue(&p)?;
+                let item =
+                    tokio::task::spawn_blocking(move || target_engine.merge_queue_enqueue(&p))
+                        .await
+                        .map_err(|err| {
+                            ProtocolError::new(ErrorCode::Internal, Some("forge"), err.to_string())
+                        })??;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
@@ -5240,7 +5256,11 @@ impl Dispatcher {
                     "evict merge queue item for project",
                 )?;
                 let item = match self.engine_for_project(&existing.project_id) {
-                    Ok(eng) => eng.merge_queue_evict(&p)?,
+                    Ok(eng) => tokio::task::spawn_blocking(move || eng.merge_queue_evict(&p))
+                        .await
+                        .map_err(|err| {
+                            ProtocolError::new(ErrorCode::Internal, Some("forge"), err.to_string())
+                        })??,
                     Err(_) => self.engine.merge_queue_evict_store_only(&p)?,
                 };
                 self.publish_merge_queue_change(Some(&item.project_id));
@@ -5369,14 +5389,8 @@ impl Dispatcher {
                         .map_err(|e| {
                             ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
                         })?;
-                    let owner = match raw_proj.as_deref() {
-                        Some(proj)
-                            if !proj.trim().is_empty() && proj != "01J00000000000000000000000" =>
-                        {
-                            proj.to_string()
-                        }
-                        _ => "default".to_string(),
-                    };
+                    let owner =
+                        yunta_domain::cluster::worker_project(raw_proj.as_deref()).to_string();
                     let eng = self.engine_for_project(&owner)?;
                     let limit = eng.load_config().limits.max_concurrent_runs_per_repo.max(1);
                     per_project_limits.insert(owner, limit);
@@ -5423,13 +5437,7 @@ impl Dispatcher {
                             ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
                         })?;
                     for row in queued {
-                        let norm = if row.project_id.trim().is_empty()
-                            || row.project_id == "01J00000000000000000000000"
-                        {
-                            "default".to_string()
-                        } else {
-                            row.project_id
-                        };
+                        let norm = row.project_id;
                         if auth.project.as_deref().is_none_or(|scoped| scoped == norm) {
                             candidate_projects.insert(norm);
                         }
@@ -5531,13 +5539,27 @@ impl Dispatcher {
         }
     }
 
-    fn broadcast_worker_control(&self, run_id: &RunId, signal: WorkerControlSignal) {
-        self.engine
-            .worker_queue_control_signal(run_id, signal.clone());
+    fn broadcast_worker_control(
+        &self,
+        run_id: &RunId,
+        lease: Option<yunta_domain::cluster::WorkerLeaseRecord>,
+        signal: WorkerControlSignal,
+    ) {
+        let Some(lease) = lease else { return };
+        self.engine.worker_queue_control_signal(
+            run_id,
+            &lease.worker_id,
+            lease.lease_epoch,
+            signal.clone(),
+        );
         if let Some(pg) = self.engine.store_arc().as_postgres() {
-            if let Some(payload) =
-                serialize_bounded_worker_control_notify(&self.instance_id, run_id, signal)
-            {
+            if let Some(payload) = serialize_bounded_worker_control_notify(
+                &self.instance_id,
+                run_id,
+                &lease.worker_id,
+                lease.lease_epoch,
+                signal,
+            ) {
                 // best-effort: deliver worker steer/interrupt signals across stateless API pods.
                 let _ = pg.notify(PG_CHANNEL_WORKER_CONTROL, &payload);
             }
@@ -6547,9 +6569,7 @@ impl Dispatcher {
     /// falling back to `RunCreated.spend_project` and then `RunCreated.project` when non-placeholder.
     fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
         if let Ok(Some(proj)) = self.engine.store_arc().get_run_project(run_id.as_str()) {
-            if !proj.trim().is_empty() {
-                return Some(proj);
-            }
+            return Some(yunta_domain::cluster::worker_project(Some(&proj)).to_owned());
         }
         let events = self.engine.events_for_run(run_id).ok()?;
         events.into_iter().find_map(|ev| match ev.body {

@@ -1673,10 +1673,6 @@ impl PostgresStore {
             if lease_row.is_none() {
                 return Ok(None);
             }
-            if bodies_vec.is_empty() {
-                tx.commit().await.map_err(pg_err)?;
-                return Ok(Some(Vec::new()));
-            }
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1689,8 +1685,15 @@ impl PostgresStore {
             };
             let status_s: String = row.get(0);
             let last_seq_i: i64 = row.get(1);
+            if status_s == "stopped" {
+                return Ok(None);
+            }
             if status_s == "finished" || status_s == "closed" {
                 return Err(StoreError::RunFinalized { run: run_clone });
+            }
+            if bodies_vec.is_empty() {
+                tx.commit().await.map_err(pg_err)?;
+                return Ok(Some(Vec::new()));
             }
             let has_retry_consume = bodies_vec
                 .iter()
@@ -1800,6 +1803,13 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let mut tx = client.transaction().await.map_err(pg_err)?;
+            // A savepoint retains its locks on success. Reserve every fingerprint
+            // before any item takes the public-event lock, in the same order on all pods.
+            let fingerprints: Vec<_> = items
+                .iter()
+                .map(|item| crate::sqlite::scoped_incident_key(&item.project_id, &item.fingerprint))
+                .collect();
+            lock_incident_fingerprints(&tx, &fingerprints).await?;
             let mut outcomes = Vec::with_capacity(items.len());
             for item in items {
                 let sp = tx.savepoint("ingest_item").await.map_err(pg_err)?;
@@ -1836,6 +1846,8 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            lock_incident_fingerprints(&tx, &[crate::sqlite::scoped_incident_key("default", &fp)])
+                .await?;
             let res =
                 check_or_record_incident_pg(&tx, "default", &fp, &run_id, now_ms, cooldown_ms)
                     .await?;
@@ -3186,6 +3198,18 @@ async fn apply_prepared_ingest_pg(
     Ok((IncidentCheck::Accepted, follow_committed))
 }
 
+async fn lock_incident_fingerprints(
+    tx: &deadpool_postgres::Transaction<'_>,
+    keys: &[String],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(k) FROM
+            (SELECT DISTINCT hashtextextended(fp, 1) AS k FROM unnest($1::text[]) AS t(fp) ORDER BY k) AS keys",
+        &[&keys],
+    ).await.map_err(pg_err)?;
+    Ok(())
+}
+
 async fn check_or_record_incident_pg(
     tx: &deadpool_postgres::Transaction<'_>,
     project_id: &str,
@@ -3196,15 +3220,6 @@ async fn check_or_record_incident_pg(
 ) -> Result<IncidentCheck, StoreError> {
     let norm_proj = crate::sqlite::normalize_incident_project(project_id);
     let scoped_fp = crate::sqlite::scoped_incident_key(norm_proj, fingerprint);
-    // Serialize concurrent first-time inserts on the project-scoped fingerprint so two
-    // simultaneous webhooks for the same repository deduplicate cleanly while distinct
-    // repositories never contend or suppress each other.
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))",
-        &[&scoped_fp],
-    )
-    .await
-    .map_err(pg_err)?;
     let existing = tx
         .query_opt(
             "SELECT active_run_id, occurrence_count, cooldown_until_ms

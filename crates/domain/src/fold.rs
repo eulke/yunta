@@ -623,6 +623,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             decision,
             lease_epoch,
             checkpoint_digest,
+            ..
         } => {
             state.worker_interruptions.insert(
                 decision.clone(),

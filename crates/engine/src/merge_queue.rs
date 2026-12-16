@@ -458,63 +458,8 @@ fn finalize_evict_side_effects(
     Ok(())
 }
 
-/// Records a `yunta/merge-repair` child run result on a queue item.
-///
-/// Whenever `spec.modified_code_files` is non-empty, sets `requires_human_reapproval = true`
-/// and transitions to `AwaitingReapproval` unless `human_approved_sha` already matches
-/// `repaired_head_sha` (non-disableable in Levels 1–2). Exhausting `config.max_repairs`
-/// evicts the item cleanly.
-pub fn record_merge_repair(
-    store: &ControlStore,
-    forge: &dyn ForgePort,
-    config: &MergeQueueConfig,
-    item_id: &str,
-    spec: &MergeRepairSpec,
-    repaired_head_sha: &str,
-    now: Timestamp,
-) -> Result<MergeQueueItem, ProtocolError> {
-    record_merge_repair_opts(
-        store,
-        forge,
-        config,
-        item_id,
-        spec,
-        repaired_head_sha,
-        now,
-        true,
-    )
-}
-
-/// Records a `yunta/merge-repair` child run result, optionally incrementing `repair_count`
-/// (`false` when completing an asynchronous `Repairing` attempt already counted at spawn).
-#[allow(clippy::too_many_arguments)]
-pub fn record_merge_repair_opts(
-    store: &ControlStore,
-    forge: &dyn ForgePort,
-    config: &MergeQueueConfig,
-    item_id: &str,
-    spec: &MergeRepairSpec,
-    repaired_head_sha: &str,
-    now: Timestamp,
-    increment_repair_count: bool,
-) -> Result<MergeQueueItem, ProtocolError> {
-    record_merge_repair_fenced(
-        store,
-        forge,
-        config,
-        item_id,
-        spec,
-        repaired_head_sha,
-        now,
-        increment_repair_count,
-        None,
-        &|| Ok(true),
-    )?
-    .ok_or_else(|| ProtocolError::not_found("merge_queue_item", item_id))
-}
-
-/// Fenced variant of [`record_merge_repair_opts`] enforcing lease ownership and expected
-/// `(updated_at_ms, state, repair_run_id)` before persisting the repair completion.
+/// Records the completed repair only while ownership and the expected
+/// `(updated_at_ms, state, repair_run_id)` still match.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_merge_repair_fenced<F>(
     store: &ControlStore,
@@ -525,7 +470,7 @@ pub(crate) fn record_merge_repair_fenced<F>(
     repaired_head_sha: &str,
     now: Timestamp,
     increment_repair_count: bool,
-    expected: Option<(i64, MergeQueueItemState, Option<&str>)>,
+    expected: (i64, MergeQueueItemState, Option<&str>),
     fence: &F,
 ) -> Result<Option<MergeQueueItem>, ProtocolError>
 where
@@ -537,7 +482,8 @@ where
     let Some(mut item) = store.get_merge_queue_item(item_id).map_err(store_err)? else {
         return Ok(None);
     };
-    if let Some((exp_rev, exp_state, exp_child)) = expected {
+    {
+        let (exp_rev, exp_state, exp_child) = expected;
         if item.updated_at_ms != exp_rev
             || item.state != exp_state
             || item.repair_run_id.as_deref() != exp_child
@@ -558,10 +504,15 @@ where
                 config.max_repairs, item.pr_number
             ),
         };
-        if let Some((exp_rev, exp_state, _)) = expected {
-            return evict_item_fenced(store, forge, &evict_params, now, exp_rev, exp_state, fence);
-        }
-        return evict_item(store, forge, &evict_params, now).map(Some);
+        return evict_item_fenced(
+            store,
+            forge,
+            &evict_params,
+            now,
+            prev_rev,
+            prev_state,
+            fence,
+        );
     }
     item.pr_head_sha = repaired_head_sha.to_string();
     item.repair_run_id = None;
@@ -577,7 +528,7 @@ where
         item.state = MergeQueueItemState::Queued;
     }
     item.updated_at_ms = next_updated_at_ms(prev_rev, now);
-    if expected.is_some() {
+    {
         if !fence()? {
             return Ok(None);
         }
@@ -587,11 +538,7 @@ where
         if !ok {
             return Ok(None);
         }
-    } else {
-        store.upsert_merge_queue_item(&item).map_err(store_err)?;
     }
-    // best-effort: sync repaired head SHA in forge double after durable state commits.
-    let _ = forge.update_pull_request(item.pr_number, None, None, Some(repaired_head_sha));
     store
         .append_merge_queue_event(
             item_id,
@@ -731,53 +678,6 @@ where
         )
         .map_err(store_err)?;
     Ok(Some(item))
-}
-
-/// Runs one serial reconciliation tick over queued items for `project_id` using a caller-supplied
-/// `rejudgment_passed` verdict (useful for deterministic unit tests and manual ticks).
-///
-/// Under `PrApiStrict` (default):
-/// 1. Enforces mandatory human re-approval if `merge_repair` modified code.
-/// 2. Syncs PR branch against `target_branch` via forge API (zero direct push to `main`).
-/// 3. Persists a [`RejudgmentReceipt`] blob + `ObjectRefOwner::MergeQueue` GC root without
-///    mutating the finished parent run.
-/// 4. Publishes `yunta/verified` check tied to that `RejudgmentReceipt` on `pr_head_sha`.
-/// 5. Merges via `forge.merge_pull_request_strict(pr_number, synced_sha)` and publishes
-///    `PublicEvent::MergeQueueMerged`.
-pub fn reconcile_next_item<B: BlobStore>(
-    store: &ControlStore,
-    blobs: &B,
-    forge: &dyn ForgePort,
-    config: &MergeQueueConfig,
-    project_id: Option<&str>,
-    rejudgment_passed: bool,
-    now: Timestamp,
-) -> Result<Option<MergeQueueItem>, ProtocolError> {
-    let Some(mut item) = next_queued_item_checked(store, project_id, now)? else {
-        return Ok(None);
-    };
-
-    // 1. Sync PR branch via forge API (NEVER direct git push to protected target_branch).
-    let synced_sha =
-        match sync_queued_item_fenced(store, forge, config, &mut item, now, &|| Ok(true))? {
-            SyncOutcome::Synced(sha) => sha,
-            SyncOutcome::AwaitingReapproval => return Ok(Some(item)),
-            SyncOutcome::FencedOut => return Ok(None),
-        };
-
-    // 2-5. Persist receipt, publish `yunta/verified`, and merge or transition to `Repairing`.
-    let updated = finalize_rejudged_item_fenced(
-        store,
-        blobs,
-        forge,
-        config,
-        item,
-        &synced_sha,
-        rejudgment_passed,
-        now,
-        || Ok(true),
-    )?;
-    Ok(updated)
 }
 
 /// Finds the next `Queued` merge queue item and enforces mandatory human re-approval
@@ -1006,16 +906,16 @@ where
     F: Fn() -> Result<bool, ProtocolError>,
 {
     let expected_rev = item.updated_at_ms;
-    if !fence()? {
-        return Ok(SyncOutcome::FencedOut);
-    }
-    let Some(cur) = store
-        .get_merge_queue_item(&item.item_id)
-        .map_err(store_err)?
-    else {
-        return Ok(SyncOutcome::FencedOut);
+    let current = || -> Result<bool, ProtocolError> {
+        Ok(fence()?
+            && store
+                .get_merge_queue_item(&item.item_id)
+                .map_err(store_err)?
+                .is_some_and(|cur| {
+                    cur.updated_at_ms == expected_rev && cur.state == MergeQueueItemState::Queued
+                }))
     };
-    if cur.updated_at_ms != expected_rev || cur.state != MergeQueueItemState::Queued {
+    if !current()? {
         return Ok(SyncOutcome::FencedOut);
     }
 
@@ -1027,6 +927,9 @@ where
         None,
     )?;
 
+    if !current()? {
+        return Ok(SyncOutcome::FencedOut);
+    }
     let prev_sha = item.pr_head_sha.clone();
     let synced_sha = forge
         .sync_pr_branch(item.pr_number, &item.target_branch)
@@ -1039,6 +942,9 @@ where
             };
             ProtocolError::new(code, Some("forge_sync"), e.to_string())
         })?;
+    if !current()? {
+        return Ok(SyncOutcome::FencedOut);
+    }
     item.pr_head_sha = synced_sha.clone();
     store
         .append_merge_queue_event(
@@ -1276,7 +1182,17 @@ where
                     Some(MergeQueueItemState::Queued),
                 )
                 .map_err(store_err)?;
-            if !locked_in {
+            let merging = || -> Result<bool, ProtocolError> {
+                Ok(fence()?
+                    && store
+                        .get_merge_queue_item(&item.item_id)
+                        .map_err(store_err)?
+                        .is_some_and(|cur| {
+                            cur.updated_at_ms == merging_rev
+                                && cur.state == MergeQueueItemState::Rejudging
+                        }))
+            };
+            if !locked_in || !merging()? {
                 return Ok(None);
             }
             let merge_sha = match forge.merge_pull_request_strict(item.pr_number, synced_sha) {
@@ -1330,6 +1246,9 @@ where
                     ));
                 }
             };
+            if !merging()? {
+                return Ok(None);
+            }
             let audit_detail = format!("merged PR #{} via pr_api_strict", item.pr_number);
             let ok = finalize_merged_evidence_and_state(
                 store,

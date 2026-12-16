@@ -82,6 +82,9 @@ async fn setup_server() -> (
         &["config", "user.name", "T"][..],
         &["add", "."][..],
         &["commit", "-m", "init"][..],
+        &["branch", "yunta/feat-1"][..],
+        &["branch", "yunta/feat-2"][..],
+        &["branch", "yunta/feat-3"][..],
     ] {
         let st = std::process::Command::new("git")
             .current_dir(&project)
@@ -540,7 +543,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     // Reconcile PR #1 and PR #2 sequentially via `pr_api_strict` with ZERO direct pushes to `main`!
     let m1 = dispatcher
         .engine()
-        .merge_queue_reconcile_tick(Some("default"), true)
+        .merge_queue_reconcile_next(Some("default"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(m1.item_id, item1.item_id);
@@ -556,7 +560,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     // Reconcile PR #2: syncs against the NEW `main` head produced by PR #1's merge, rejudges, and merges!
     let m2 = dispatcher
         .engine()
-        .merge_queue_reconcile_tick(Some("default"), true)
+        .merge_queue_reconcile_next(Some("default"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(m2.item_id, item2.item_id);
@@ -658,9 +663,13 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         inherited_criteria: vec!["cargo test".into()],
         modified_code_files: vec!["src/lib.rs".into()],
     };
+    forge
+        .update_pull_request(pr3.number, None, None, Some("sha-pr3-repaired-1"))
+        .unwrap();
     let repaired = dispatcher
         .engine()
         .merge_queue_record_repair(&item3.item_id, &repair_spec, "sha-pr3-repaired-1")
+        .await
         .unwrap();
     assert_eq!(repaired.state, MergeQueueItemState::AwaitingReapproval);
     assert!(repaired.requires_human_reapproval);
@@ -712,7 +721,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     assert_eq!(approved.state, MergeQueueItemState::Queued);
     let synced3 = dispatcher
         .engine()
-        .merge_queue_reconcile_tick(Some("default"), true)
+        .merge_queue_reconcile_next(Some("default"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(synced3.state, MergeQueueItemState::AwaitingReapproval);
@@ -724,7 +734,8 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     assert_eq!(approved_synced.state, MergeQueueItemState::Queued);
     let merged3 = dispatcher
         .engine()
-        .merge_queue_reconcile_tick(Some("default"), true)
+        .merge_queue_reconcile_next(Some("default"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(merged3.state, MergeQueueItemState::Merged);
@@ -799,10 +810,12 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     let _ = dispatcher
         .engine()
         .merge_queue_record_repair(&item4.item_id, &repair_spec, "sha-pr4-r1")
+        .await
         .unwrap();
     let evicted = dispatcher
         .engine()
         .merge_queue_record_repair(&item4.item_id, &repair_spec, "sha-pr4-r2")
+        .await
         .unwrap();
     assert_eq!(evicted.state, MergeQueueItemState::Evicted);
     assert!(!forge.comments_for(pr4.number).is_empty());

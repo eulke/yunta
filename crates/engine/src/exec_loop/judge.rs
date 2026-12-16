@@ -2544,7 +2544,7 @@ pub fn emit_run_stopped(
     reason: StopReason,
 ) -> Result<(), ProtocolError> {
     engine.release_all_leases_for_run(run_id);
-    engine.append_next_event(run_id, Actor::engine(), EventBody::RunStopped { reason })
+    engine.stop_and_fence_workers(run_id, Actor::engine(), reason)
 }
 
 /// Executes one fresh `base_sha` judgment pass for `spec` and returns the captured `$YUNTA_REPORT`

@@ -29,6 +29,38 @@ use crate::traits::{
     StoreError,
 };
 
+use yunta_domain::cluster::worker_project;
+
+fn active_worker_slots(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<BTreeMap<String, u32>, StoreError> {
+    let mut stmt = tx.prepare_cached(ACTIVE_WORKER_SLOTS)?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let (proj, count) = row?;
+        add_worker_slots(&mut counts, proj.as_deref(), count);
+    }
+    Ok(counts)
+}
+
+pub(crate) const ACTIVE_WORKER_SLOTS: &str = "SELECT rs.project_id, COUNT(*)
+    FROM worker_leases wl LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
+    WHERE wl.active GROUP BY rs.project_id";
+
+pub(crate) fn add_worker_slots(
+    counts: &mut BTreeMap<String, u32>,
+    starter: Option<&str>,
+    count: i64,
+) {
+    let slots = counts
+        .entry(worker_project(starter).to_owned())
+        .or_default();
+    *slots = slots.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+}
+
 /// Result of checking and recording an inbound work-item fingerprint in `incidents`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncidentCheck {
@@ -819,10 +851,6 @@ impl SqliteStore {
         if !lease_valid {
             return Ok(None);
         }
-        if bodies.is_empty() {
-            tx.commit()?;
-            return Ok(Some(Vec::new()));
-        }
         let existing: Option<(String, i64)> = tx
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -830,8 +858,15 @@ impl SqliteStore {
         let Some((status_s, last_seq_i)) = existing else {
             return Ok(None);
         };
+        if status_s == "stopped" {
+            return Ok(None);
+        }
         if status_s == "finished" || status_s == "closed" {
             return Err(StoreError::RunFinalized { run: run.clone() });
+        }
+        if bodies.is_empty() {
+            tx.commit()?;
+            return Ok(Some(Vec::new()));
         }
         let has_retry_consume = bodies
             .iter()
@@ -2255,19 +2290,19 @@ impl SqliteStore {
     ) -> Result<Vec<crate::traits::WorkerQueueRow>, StoreError> {
         let conn = self.lock()?;
         let sql = if pool.is_some() {
-            "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+            "SELECT wq.run_id, rs.project_id, wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair,
                     source_bundle_digest, base_sha, work_spec_json
-             FROM worker_queue WHERE pool = ?1 ORDER BY enqueued_at_ms ASC, run_id ASC"
+             FROM worker_queue wq LEFT JOIN run_starters rs ON rs.run_id = wq.run_id WHERE pool = ?1 ORDER BY enqueued_at_ms ASC, wq.run_id ASC"
         } else {
-            "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+            "SELECT wq.run_id, rs.project_id, wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair,
                     source_bundle_digest, base_sha, work_spec_json
-             FROM worker_queue ORDER BY enqueued_at_ms ASC, run_id ASC"
+             FROM worker_queue wq LEFT JOIN run_starters rs ON rs.run_id = wq.run_id ORDER BY enqueued_at_ms ASC, wq.run_id ASC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
@@ -2324,7 +2359,7 @@ impl SqliteStore {
             };
             out.push(crate::traits::WorkerQueueRow {
                 run_id,
-                project_id,
+                project_id: worker_project(project_id.as_deref()).to_owned(),
                 pool,
                 priority,
                 enqueued_at_ms,
@@ -2337,167 +2372,6 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Removes `run_id` from `worker_queue`; returns the removed row if present.
-    pub fn remove_worker_queue_run(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<crate::traits::WorkerQueueRow>, StoreError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let raw = tx
-            .prepare_cached(
-                "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
-                        source_bundle_digest, base_sha, work_spec_json
-                 FROM worker_queue WHERE run_id = ?1",
-            )?
-            .query_row([run_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })
-            .optional()?;
-        if raw.is_some() {
-            tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
-                .execute([run_id])?;
-        }
-        tx.commit()?;
-        let Some((
-            run_id,
-            project_id,
-            pool,
-            priority_s,
-            enqueued_at_ms,
-            is_merge_repair,
-            bundle_s,
-            base_sha,
-            work_spec_json,
-        )) = raw
-        else {
-            return Ok(None);
-        };
-        let priority = serde_json::from_str(&priority_s)?;
-        let source_bundle_digest = match bundle_s {
-            Some(s) => Some(Digest::parse(s)?),
-            None => None,
-        };
-        Ok(Some(crate::traits::WorkerQueueRow {
-            run_id,
-            project_id,
-            pool,
-            priority,
-            enqueued_at_ms,
-            is_merge_repair: is_merge_repair != 0,
-            source_bundle_digest,
-            base_sha,
-            work_spec_json,
-        }))
-    }
-
-    /// Atomically claims or re-claims a run lease in `worker_leases`, incrementing `lease_epoch`
-    /// monotonically without ever resetting past epochs.
-    pub fn claim_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-    ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, StoreError> {
-        self.claim_worker_lease_with_meta(run_id, worker_id, 0, None, None, None)
-    }
-
-    /// Atomically claims or re-claims a run lease in `worker_leases` along with source bundle
-    /// and work specification metadata, incrementing `lease_epoch` strictly monotonically.
-    pub fn claim_worker_lease_with_meta(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-    ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, StoreError> {
-        self.try_claim_worker_lease_with_meta(
-            run_id,
-            worker_id,
-            leased_at_ms,
-            source_bundle_digest,
-            base_sha,
-            work_spec_json,
-            true,
-        )?
-        .ok_or_else(|| {
-            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
-                "unconditional lease claim returned None".to_string(),
-            ))
-        })
-    }
-
-    /// Atomically claims a run lease in `worker_leases` with optional active-lease protection.
-    ///
-    /// When `allow_steal_active` is `false` and `run_id` already has an active lease,
-    /// returns `Ok(None)` without modifying `worker_leases` or bumping `lease_epoch`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_claim_worker_lease_with_meta(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-        allow_steal_active: bool,
-    ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, StoreError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(i64, i64)> = tx
-            .prepare_cached("SELECT active, lease_epoch FROM worker_leases WHERE run_id = ?1")?
-            .query_row([run_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        if let Some((active, _)) = existing {
-            if !allow_steal_active && active != 0 {
-                return Ok(None);
-            }
-        }
-        let next_epoch = u64::try_from(existing.map_or(0, |(_, e)| e))
-            .unwrap_or(0)
-            .saturating_add(1);
-        tx.prepare_cached(
-            "INSERT INTO worker_leases
-             (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT(run_id) DO UPDATE SET
-               worker_id = excluded.worker_id,
-               lease_epoch = excluded.lease_epoch,
-               active = 1,
-               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
-               base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
-               work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
-               leased_at_ms = excluded.leased_at_ms,
-               last_heartbeat_ms = excluded.last_heartbeat_ms",
-        )?
-        .execute(params![
-            run_id,
-            worker_id,
-            i64::try_from(next_epoch).unwrap_or(i64::MAX),
-            source_bundle_digest.map(Digest::as_str),
-            base_sha,
-            work_spec_json,
-            leased_at_ms,
-        ])?;
-        tx.commit()?;
-        Ok(Some(yunta_domain::cluster::WorkerLeaseRecord {
-            run_id: run_id.to_string(),
-            worker_id: worker_id.to_string(),
-            lease_epoch: next_epoch,
-        }))
-    }
-
     /// Atomically removes an explicitly requested `run_id` from `worker_queue` (if queued) and
     /// claims its lease in `worker_leases` inside one immediate SQLite transaction, enforcing
     /// active lease exclusivity and optional per-project `max_concurrent_runs_per_repo`.
@@ -2506,7 +2380,6 @@ impl SqliteStore {
         run_id: &str,
         worker_id: &str,
         leased_at_ms: i64,
-        allow_steal_active: bool,
         max_concurrent_for_project: Option<u32>,
     ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
         struct ExistingLeaseRow {
@@ -2554,7 +2427,7 @@ impl SqliteStore {
             })
             .optional()?;
         let was_active = existing.as_ref().is_some_and(|row| row.active != 0);
-        if !allow_steal_active && was_active {
+        if was_active {
             return Ok(crate::traits::ExplicitClaimOutcome::AlreadyLeased);
         }
         let queued: Option<QueuedMetaRow> = tx
@@ -2576,7 +2449,7 @@ impl SqliteStore {
                 })
             })
             .optional()?;
-        if !allow_steal_active {
+        {
             let has_open_failure_decision: Option<i64> = tx
                 .prepare_cached(
                     "SELECT 1 FROM decisions WHERE run_id = ?1 AND kind = 'failure' LIMIT 1",
@@ -2590,10 +2463,10 @@ impl SqliteStore {
                 let inactive_non_repeatable = existing
                     .as_ref()
                     .and_then(|e| e.work_spec_json.as_deref())
-                    .and_then(|raw| {
-                        serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw).ok()
-                    })
-                    .is_some_and(|spec| spec.has_network_or_secrets && !spec.repeatable);
+                    .is_some_and(|raw| {
+                        serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw)
+                            .map_or(true, |spec| spec.has_network_or_secrets && !spec.repeatable)
+                    });
                 if inactive_non_repeatable {
                     return Ok(crate::traits::ExplicitClaimOutcome::RunAwaitingHumanAuthorization);
                 }
@@ -2603,33 +2476,20 @@ impl SqliteStore {
             .prepare_cached("SELECT project_id FROM run_starters WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?;
-        let project_id = starter_project
-            .as_deref()
-            .or_else(|| queued.as_ref().map(|q| q.project_id.as_str()))
-            .map(normalize_incident_project)
-            .unwrap_or("default")
-            .to_string();
+        let project_id = worker_project(starter_project.as_deref()).to_string();
         if let Some(limit) = max_concurrent_for_project {
-            if !was_active {
-                let active_i64: i64 = tx
-                    .prepare_cached(
-                        "SELECT COUNT(*)
-                         FROM worker_leases wl
-                         LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
-                         WHERE wl.active = 1
-                           AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
-                    )?
-                    .query_row([project_id.as_str()], |r| r.get(0))?;
-                let active = u32::try_from(active_i64).unwrap_or(u32::MAX);
-                if active >= limit.max(1) {
-                    return Ok(
-                        crate::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
-                            project_id,
-                            active,
-                            limit: limit.max(1),
-                        },
-                    );
-                }
+            let active = active_worker_slots(&tx)?
+                .get(&project_id)
+                .copied()
+                .unwrap_or(0);
+            if active >= limit.max(1) {
+                return Ok(
+                    crate::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
+                        project_id,
+                        active,
+                        limit: limit.max(1),
+                    },
+                );
             }
         }
         if queued.is_some() {
@@ -2652,6 +2512,10 @@ impl SqliteStore {
             .as_ref()
             .and_then(|q| q.work_spec_json.clone())
             .or_else(|| existing.as_ref().and_then(|e| e.work_spec_json.clone()));
+        let work_spec = work_spec_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
         let source_bundle_digest = match bundle_s {
             Some(s) => Some(Digest::parse(s)?),
             None => None,
@@ -2716,7 +2580,7 @@ impl SqliteStore {
                 },
                 source_bundle_digest,
                 base_sha,
-                work_spec_json,
+                work_spec,
                 dequeued_row,
             },
         )))
@@ -2749,16 +2613,17 @@ impl SqliteStore {
             e_bundle: Option<String>,
             e_base: Option<String>,
             e_spec: Option<String>,
+            queue_label: String,
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let raw_queue: Vec<CandidateQueueRow> = {
             let mut stmt = tx.prepare_cached(
                 "SELECT wq.run_id,
-                        COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), wq.project_id),
+                        COALESCE(rs.project_id, ''),
                         wq.pool, wq.priority, wq.enqueued_at_ms,
                         wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
-                        COALESCE(wl.lease_epoch, 0), wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
+                        COALESCE(wl.lease_epoch, 0), wl.source_bundle_digest, wl.base_sha, wl.work_spec_json, wq.project_id
                  FROM worker_queue wq
                  JOIN runs r ON r.run_id = wq.run_id
                  LEFT JOIN run_starters rs ON rs.run_id = wq.run_id
@@ -2787,6 +2652,7 @@ impl SqliteStore {
                     e_bundle: r.get(10)?,
                     e_base: r.get(11)?,
                     e_spec: r.get(12)?,
+                    queue_label: r.get(13)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -2794,7 +2660,7 @@ impl SqliteStore {
 
         let mut candidates = Vec::new();
         for row in raw_queue {
-            let norm_proj = normalize_incident_project(&row.project_id).to_string();
+            let norm_proj = worker_project(Some(&row.project_id)).to_string();
             if let Some(scoped) = project_scope {
                 if norm_proj != scoped {
                     continue;
@@ -2808,23 +2674,7 @@ impl SqliteStore {
             return Ok(None);
         }
 
-        let mut active_per_project: std::collections::BTreeMap<String, u32> =
-            std::collections::BTreeMap::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default'), COUNT(*)
-                 FROM worker_leases wl
-                 LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
-                 WHERE wl.active = 1
-                 GROUP BY 1",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-            for pair in rows {
-                let (proj, cnt) = pair?;
-                active_per_project.insert(proj, u32::try_from(cnt).unwrap_or(u32::MAX));
-            }
-        }
-
+        let active_per_project = active_worker_slots(&tx)?;
         let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
             .iter()
             .map(|(proj, prio, row)| yunta_domain::cluster::PoolQueueEntry {
@@ -2860,7 +2710,7 @@ impl SqliteStore {
         };
         let dequeued_row = Some(crate::traits::WorkerQueueRow {
             run_id: chosen.run_id.clone(),
-            project_id: chosen.project_id.clone(),
+            project_id: chosen.queue_label.clone(),
             pool: chosen.pool.clone(),
             priority: chosen_prio,
             enqueued_at_ms: chosen.enqueued_at_ms,
@@ -2872,6 +2722,10 @@ impl SqliteStore {
         let bundle_s = chosen.q_bundle.or(chosen.e_bundle);
         let base_sha = chosen.q_base.or(chosen.e_base);
         let work_spec_json = chosen.q_spec.or(chosen.e_spec);
+        let work_spec = work_spec_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
         let source_bundle_digest = match bundle_s {
             Some(s) => Some(Digest::parse(s)?),
             None => None,
@@ -2913,7 +2767,7 @@ impl SqliteStore {
             },
             source_bundle_digest,
             base_sha,
-            work_spec_json,
+            work_spec,
             dequeued_row,
         }))
     }
@@ -3694,49 +3548,6 @@ impl SqliteStore {
             });
         }
         Ok(out)
-    }
-
-    /// Releases a worker lease if `(worker_id, expected_epoch)` matches an active lease while
-    /// preserving the monotonic high-water `lease_epoch`; returns `false` on stale epoch or
-    /// mismatched owner.
-    pub fn release_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        let conn = self.lock()?;
-        let affected = conn
-            .prepare_cached(
-                "UPDATE worker_leases SET active = 0
-                 WHERE run_id = ?1 AND worker_id = ?2 AND lease_epoch = ?3 AND active = 1",
-            )?
-            .execute(params![
-                run_id,
-                worker_id,
-                i64::try_from(expected_epoch).unwrap_or(i64::MAX)
-            ])?;
-        Ok(affected > 0)
-    }
-
-    /// Force-releases a stale active worker lease by `(run_id, expected_epoch)` during
-    /// Control Plane reaping, preserving the monotonic high-water `lease_epoch`.
-    pub fn force_release_worker_lease(
-        &self,
-        run_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        let conn = self.lock()?;
-        let affected = conn
-            .prepare_cached(
-                "UPDATE worker_leases SET active = 0
-                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1",
-            )?
-            .execute(params![
-                run_id,
-                i64::try_from(expected_epoch).unwrap_or(i64::MAX)
-            ])?;
-        Ok(affected > 0)
     }
 
     /// Persists an initiative specification and runtime view in `initiatives`.

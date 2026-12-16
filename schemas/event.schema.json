@@ -2210,6 +2210,17 @@
             },
             "lease_epoch": {
               "$ref": "#/$defs/LeaseEpoch"
+            },
+            "work_spec_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Identifies the interrupted command without logging its contents."
             }
           },
           "required": [

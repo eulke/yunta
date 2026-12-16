@@ -909,6 +909,9 @@ pub enum EventBody {
         lease_epoch: LeaseEpoch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint_digest: Option<Digest>,
+        /// Identifies the interrupted command without logging its contents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_spec_digest: Option<Digest>,
     },
     /// Atomically consumes a human-authorized worker retry decision before re-executing
     /// an interrupted non-repeatable step on `lease_epoch`.

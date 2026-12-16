@@ -179,6 +179,15 @@ pub struct WorkerLeaseRecord {
     pub lease_epoch: u64,
 }
 
+/// Worker slots and claims belong to the durable run starter. Queue labels never grant access.
+#[must_use]
+pub fn worker_project(starter: Option<&str>) -> &str {
+    starter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "01J00000000000000000000000")
+        .unwrap_or("default")
+}
+
 /// Execution specification dispatched to a standalone `yunta-worker` for a leased run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerWorkSpec {
@@ -193,6 +202,12 @@ pub struct WorkerWorkSpec {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_checkpoint_bytes: Option<u64>,
+}
+
+impl WorkerWorkSpec {
+    pub fn digest(&self) -> Result<Digest, serde_json::Error> {
+        Ok(Digest::of_bytes(&serde_json::to_vec(self)?))
+    }
 }
 
 /// One-use human retry authorization permitting a worker lease to resume an interrupted
@@ -244,52 +259,46 @@ pub fn derive_worker_retry_authorization(
         None => 0,
     };
     let tail = events.get(start_idx..)?;
-    let mut bindings: BTreeMap<crate::id::DecisionId, (usize, u64, Option<Digest>)> =
-        BTreeMap::new();
-    for (rel_idx, ev) in tail.iter().enumerate() {
-        if let crate::event::EventBody::WorkerInterruptionRecorded {
-            decision,
-            lease_epoch: int_ep,
-            checkpoint_digest: int_cp,
-        } = &ev.body
-        {
-            bindings.insert(decision.clone(), (rel_idx, int_ep.0, int_cp.clone()));
+    use crate::event::EventBody;
+    // Only the latest interruption can authorize this step. A later answer cannot
+    // move the start of the consumption window past a previous use.
+    let index = tail
+        .iter()
+        .rposition(|ev| matches!(ev.body, EventBody::WorkerInterruptionRecorded { .. }))?;
+    let EventBody::WorkerInterruptionRecorded {
+        decision: decision_id,
+        lease_epoch: interrupted,
+        checkpoint_digest: bound,
+        ..
+    } = &tail.get(index)?.body
+    else {
+        return None;
+    };
+    if interrupted.0 >= lease_epoch || bound.as_ref() != checkpoint_digest {
+        return None;
+    }
+    let mut approved = false;
+    for ev in tail.get(index + 1..)? {
+        match &ev.body {
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } if decision == decision_id => {
+                if option.as_str() != "retry" {
+                    return None;
+                }
+                approved = true;
+            }
+            EventBody::WorkerRetryConsumed { decision, .. } if decision == decision_id => {
+                return None
+            }
+            EventBody::WorkerLeased {
+                lease_epoch: epoch, ..
+            } if epoch.0 != lease_epoch || !approved => return None,
+            EventBody::WorkerReleased { .. } | EventBody::WorkerLost { .. } => return None,
+            _ => {}
         }
     }
-    let (rel_res_idx, decision_id) =
-        tail.iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, ev)| match &ev.body {
-                crate::event::EventBody::DecisionResolved {
-                    decision, option, ..
-                } if option.as_str() == "retry" => {
-                    let (rec_idx, int_ep, int_cp) = bindings.get(decision)?;
-                    if idx > *rec_idx
-                        && *int_ep < lease_epoch
-                        && int_cp.as_ref() == checkpoint_digest
-                    {
-                        Some((idx, decision.clone()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            })?;
-    let after_res = tail.get(rel_res_idx.saturating_add(1)..).unwrap_or(&[]);
-    let already_consumed = after_res.iter().any(|ev| match &ev.body {
-        crate::event::EventBody::WorkerRetryConsumed { decision, .. }
-            if decision == &decision_id =>
-        {
-            true
-        }
-        crate::event::EventBody::WorkerInterruptionRecorded { .. } => true,
-        crate::event::EventBody::WorkerLeased {
-            lease_epoch: ep, ..
-        } if ep.0 != lease_epoch => true,
-        _ => false,
-    });
-    if already_consumed {
+    if !approved {
         return None;
     }
     Some(WorkerRetryAuthorization {

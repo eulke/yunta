@@ -14108,6 +14108,17 @@
                   },
                   "lease_epoch": {
                     "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "work_spec_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Identifies the interrupted command without logging its contents."
                   }
                 },
                 "required": [
@@ -33057,6 +33068,10 @@
               }
             ]
           },
+          "retry_required": {
+            "description": "The current step resumes a durable interruption, even without a checkpoint.",
+            "type": "boolean"
+          },
           "run_id": {
             "type": "string"
           },
@@ -33087,7 +33102,8 @@
         "required": [
           "run_id",
           "worker_id",
-          "lease_epoch"
+          "lease_epoch",
+          "retry_required"
         ],
         "title": "WorkerClaimResult",
         "type": "object"
@@ -35421,6 +35437,17 @@
                   },
                   "lease_epoch": {
                     "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "work_spec_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Identifies the interrupted command without logging its contents."
                   }
                 },
                 "required": [

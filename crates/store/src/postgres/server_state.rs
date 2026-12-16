@@ -853,13 +853,23 @@ impl PostgresStore {
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         let pool = self.pool();
         self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached("SELECT bundle_json FROM policy_state WHERE id = 1")
-                .await
-                .map_err(pg_err)?;
-            let row = client.query_opt(&stmt, &[]).await.map_err(pg_err)?;
-            Ok(row.map(|r| r.get(0)))
+            // Bound pool wait and query together so the policy sync mutex cannot
+            // remain held indefinitely when a peer holds an exclusive table lock.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut client = get_client(&pool).await?;
+                let tx = client.transaction().await.map_err(pg_err)?;
+                tx.batch_execute("SET LOCAL statement_timeout = '4s'")
+                    .await
+                    .map_err(pg_err)?;
+                let row = tx
+                    .query_opt("SELECT bundle_json FROM policy_state WHERE id = 1", &[])
+                    .await
+                    .map_err(pg_err)?;
+                tx.commit().await.map_err(pg_err)?;
+                Ok(row.map(|r| r.get(0)))
+            })
+            .await
+            .map_err(|_| StoreError::Postgres("policy reload timed out".into()))?
         })
     }
 

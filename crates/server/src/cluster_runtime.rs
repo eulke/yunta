@@ -284,6 +284,8 @@ pub struct WorkerControlNotify {
     #[serde(default)]
     pub origin_id: String,
     pub run_id: RunId,
+    pub worker_id: String,
+    pub lease_epoch: u64,
     pub signal: WorkerControlSignal,
 }
 
@@ -398,11 +400,15 @@ pub fn serialize_bounded_voice_notify(
 pub fn serialize_bounded_worker_control_notify(
     origin_id: &str,
     run_id: &RunId,
+    worker_id: &str,
+    lease_epoch: u64,
     mut signal: WorkerControlSignal,
 ) -> Option<String> {
     let mut env = WorkerControlNotify {
         origin_id: origin_id.to_string(),
         run_id: run_id.clone(),
+        worker_id: worker_id.to_string(),
+        lease_epoch,
         signal: signal.clone(),
     };
     if let Ok(json) = serde_json::to_string(&env) {
@@ -467,6 +473,7 @@ pub struct ClusterRuntimeHandle {
     elector: Option<LeaderElector>,
     leader_id: String,
     pubsub: Option<PgPubSub>,
+    election: Option<tokio::task::JoinHandle<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -520,6 +527,7 @@ impl ClusterRuntimeHandle {
 
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
+        let mut election = None;
         let mut elector_opt = None;
         let mut pubsub_opt = None;
 
@@ -598,7 +606,10 @@ impl ClusterRuntimeHandle {
                     tokio::select! {
                         () = policy_cancel.cancelled() => break,
                         _ = ticker.tick() => {
-                            policy_disp.reload_policy_from_store_async().await;
+                            tokio::select! {
+                                () = policy_cancel.cancelled() => break,
+                                _ = policy_disp.reload_policy_from_store_async() => {}
+                            }
                         }
                     }
                 }
@@ -610,7 +621,7 @@ impl ClusterRuntimeHandle {
             let loop_disp = Arc::clone(&dispatcher);
             let loop_cfg = cfg.clone();
             let loop_cancel = cancel.clone();
-            tasks.push(tokio::spawn(async move {
+            election = Some(tokio::spawn(async move {
                 let mut was_active = initially_active;
                 let mut ticker = tokio::time::interval(loop_cfg.election_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -697,6 +708,7 @@ impl ClusterRuntimeHandle {
             elector: elector_opt,
             leader_id: cfg.leader_id,
             pubsub: pubsub_opt,
+            election,
             tasks,
         })
     }
@@ -723,13 +735,17 @@ impl ClusterRuntimeHandle {
         if let Some(pubsub) = self.pubsub.take() {
             pubsub.shutdown();
         }
-        for handle in self.tasks.drain(..) {
-            // best-effort: wait for background cluster tasks to exit after cancellation.
-            let _ = handle.await;
+        if let Some(task) = self.election.take() {
+            // best-effort: finish any in-flight acquisition before releasing the lock.
+            let _ = task.await;
         }
         if let Some(elector) = self.elector.take() {
             // best-effort: release leader advisory lock explicitly for immediate standby handoff.
             let _ = elector.release_async(&self.leader_id).await;
+        }
+        for handle in self.tasks.drain(..) {
+            // best-effort: wait for background cluster tasks to exit after cancellation.
+            let _ = handle.await;
         }
     }
 }
@@ -739,6 +755,9 @@ impl Drop for ClusterRuntimeHandle {
         self.cancel.cancel();
         if let Some(pubsub) = self.pubsub.take() {
             pubsub.shutdown();
+        }
+        if let Some(task) = self.election.take() {
+            task.abort();
         }
         for handle in self.tasks.drain(..) {
             handle.abort();
@@ -825,8 +844,12 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                 if !note.origin_id.is_empty() && note.origin_id == disp.instance_id() {
                     return;
                 }
-                disp.engine()
-                    .worker_queue_control_signal(&note.run_id, note.signal);
+                disp.engine().worker_queue_control_signal(
+                    &note.run_id,
+                    &note.worker_id,
+                    note.lease_epoch,
+                    note.signal,
+                );
             }
         }
         PG_CHANNEL_CONTROL_SYNC => {

@@ -3889,14 +3889,19 @@ contents:
         .policy()
         .spend_cents_for_project("default", live_now)
         .unwrap();
+    let worker = yunta_domain::id::WorkerId::example();
     let lease = engine
-        .store_arc()
-        .claim_worker_lease(ask_run.id.as_str(), "worker-spend-test")
-        .unwrap();
+        .worker_claim(&WorkerClaimParams {
+            run_id: Some(gate_run_id.clone()),
+            worker_id: worker.to_string(),
+            pool: None,
+        })
+        .unwrap()
+        .lease;
     let appended = engine
         .worker_append_events(&WorkerAppendEventsParams {
-            run_id: ask_run.id.clone(),
-            worker_id: "worker-spend-test".into(),
+            run_id: gate_run_id,
+            worker_id: worker.to_string(),
             lease_epoch: lease.lease_epoch,
             bodies: vec![EventBody::TurnFinished {
                 session: SessionId::example(),
@@ -7324,7 +7329,11 @@ nodes:
     );
 }
 
+type ForgeHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 struct NonSyntheticForge {
+    on_lookup: ForgeHook,
+    on_sync: ForgeHook,
     inner: InMemoryForge,
     sync_overrides: Mutex<BTreeMap<u64, Result<String, yunta_forge::port::ForgeError>>>,
     merge_overrides: Mutex<BTreeMap<u64, Result<String, yunta_forge::port::ForgeError>>>,
@@ -7334,6 +7343,8 @@ impl NonSyntheticForge {
     fn new() -> Self {
         Self {
             inner: InMemoryForge::new(),
+            on_lookup: Mutex::default(),
+            on_sync: Mutex::default(),
             sync_overrides: Mutex::new(BTreeMap::new()),
             merge_overrides: Mutex::new(BTreeMap::new()),
         }
@@ -7380,6 +7391,9 @@ impl ForgePort for NonSyntheticForge {
         &self,
         number: u64,
     ) -> Result<yunta_forge::port::PullRequestRecord, yunta_forge::port::ForgeError> {
+        if let Some(hook) = self.on_lookup.lock().unwrap().take() {
+            hook();
+        }
         self.inner.get_pull_request(number)
     }
 
@@ -7404,6 +7418,9 @@ impl ForgePort for NonSyntheticForge {
         number: u64,
         _target_branch: &str,
     ) -> Result<String, yunta_forge::port::ForgeError> {
+        if let Some(hook) = self.on_sync.lock().unwrap().take() {
+            hook();
+        }
         if let Some(res) = self.sync_overrides.lock().unwrap().remove(&number) {
             if let Ok(ref sha) = res {
                 let _ = self
@@ -7693,6 +7710,41 @@ nodes:
             pr_head_sha: remote_pr_sha.clone(),
         })
         .unwrap();
+    // Lose the revision first during lookup and then during sync. Neither tick
+    // can report a completed sync, and the first cannot even call sync.
+    for during_sync in [false, true] {
+        let owner = Arc::clone(&engine);
+        let key = behind_item.item_id.clone();
+        let hook = if during_sync {
+            &forge.on_sync
+        } else {
+            &forge.on_lookup
+        };
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            owner.merge_queue_pause(&key).unwrap();
+        }));
+        forge.set_sync_override(pr_behind.number, Ok(remote_pr_sha.clone()));
+        assert!(engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            forge
+                .sync_overrides
+                .lock()
+                .unwrap()
+                .contains_key(&pr_behind.number),
+            !during_sync
+        );
+        assert!(!engine
+            .store_arc()
+            .list_merge_queue_events(&behind_item.item_id)
+            .unwrap()
+            .iter()
+            .any(|ev| ev.kind == yunta_domain::merge_queue::MergeQueueEventKind::Synced));
+        engine.merge_queue_resume(&behind_item.item_id).unwrap();
+    }
     // Simulate sync returning the unchanged stale SHA (still behind `main`).
     forge.set_sync_override(pr_behind.number, Ok(remote_pr_sha.clone()));
     let _ = engine
@@ -9054,7 +9106,6 @@ async fn policy_mid_batch_schedules_merge_queue_and_worker_retry_recovery_contra
         QueuePriority, WorkerCapabilities, WorkerRetryAuthorization, WorkerWorkSpec,
     };
     use yunta_domain::document::RejudgmentReceipt;
-    use yunta_domain::id::Digest;
     use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
     use yunta_domain::policy::{PolicyKeyPair, SignedPolicyBundle};
     use yunta_forge::port::{ForgeError, PullRequestSpec, PullRequestState};
@@ -10714,15 +10765,43 @@ nodes:
             }),
         )
         .await;
+        let original = engine
+            .store_arc()
+            .list_worker_queue(Some("retry-pool"))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.run_id == no_cp_run.id.as_str())
+            .unwrap();
+        let other = WorkerWorkSpec {
+            command: "echo unrelated".into(),
+            ..work_spec.clone()
+        };
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                work_spec_json: Some(serde_json::to_string(&other).unwrap()),
+                ..original.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            runner
+                .claim_next_wfq(Some("retry-pool"))
+                .await
+                .unwrap_err()
+                .rule
+                .as_deref(),
+            Some("run_awaiting_human_authorization")
+        );
+        engine.store_arc().enqueue_worker_run(&original).unwrap();
         let no_cp_claim_2 = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
-        assert_eq!(no_cp_claim_2.lease.lease_epoch, 2);
+        assert_eq!(no_cp_claim_2.lease.lease_epoch, 3);
         assert!(no_cp_claim_2.checkpoint_digest.is_none());
         assert_eq!(
             no_cp_claim_2.retry_authorization,
             Some(WorkerRetryAuthorization {
                 decision_id: no_cp_dec.id.as_str().to_string(),
                 checkpoint_digest: None,
-                lease_epoch: 2,
+                lease_epoch: 3,
             })
         );
         let mut no_cp_stripped = no_cp_claim_2.clone();
@@ -10772,7 +10851,7 @@ nodes:
             json!(WorkerReleaseParams {
                 run_id: no_cp_run.id.clone(),
                 worker_id: wid.clone(),
-                lease_epoch: 2,
+                lease_epoch: 3,
                 reason: "done".into(),
             }),
         )
@@ -10906,6 +10985,31 @@ nodes:
             .append_fenced_events(&older_cp_run.id, 2, vec![direct_consume.clone()])
             .await
             .expect("first direct WorkerRetryConsumed on unchanged checkpoint must succeed");
+        // A second resolver observes the same open decision, then writes after consumption.
+        // Replay must reject that duplicate even in a log produced without a revision check.
+        let history = engine.events_for_run(&older_cp_run.id).unwrap();
+        let answer = history
+            .iter()
+            .find(|ev| {
+                matches!(&ev.body,
+            EventBody::DecisionResolved { decision, .. } if decision == &older_dec.id)
+            })
+            .unwrap();
+        let late_answer = vec![(answer.actor.clone(), answer.body.clone())];
+        assert!(matches!(
+            engine.store_arc().append_checked_batch(
+                &older_cp_run.id,
+                answer.seq.get() - 1,
+                answer.at,
+                late_answer.clone()
+            ),
+            Err(yunta_store::traits::StoreError::SequenceMismatch { .. })
+        ));
+        engine
+            .store_arc()
+            .append_next_batch(&older_cp_run.id, answer.at, late_answer)
+            .unwrap()
+            .unwrap();
         let dup_direct_err = runner
             .append_fenced_events(&older_cp_run.id, 2, vec![direct_consume])
             .await
@@ -10964,11 +11068,50 @@ nodes:
             priority: QueuePriority::High,
             enqueued_at_ms: FIXED_NOW_MS + 50,
             is_merge_repair: true,
-            source_bundle_digest: Some(Digest::of_bytes(b"rb-bundle")),
+            source_bundle_digest: Some(src_bundle_digest.clone()),
             base_sha: Some(base_sha),
             work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
         };
-        engine.store_arc().enqueue_worker_run(&rb_row).unwrap();
+        // A queue label cannot substitute for a missing, blank, or sentinel starter.
+        let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        let mut mislabeled = rb_row.clone();
+        mislabeled.project_id = "unrelated".into();
+        engine.store_arc().enqueue_worker_run(&mislabeled).unwrap();
+        for starter in [Some("  "), Some("01J00000000000000000000000"), None] {
+            if let Some(project) = starter {
+                conn.execute(
+                    "UPDATE run_starters SET project_id = ?1 WHERE run_id = ?2",
+                    rusqlite::params![project, rb_run.id.as_str()],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "DELETE FROM run_starters WHERE run_id = ?1",
+                    [rb_run.id.as_str()],
+                )
+                .unwrap();
+            }
+            assert!(engine
+                .store_arc()
+                .claim_next_queued_run_atomic(
+                    "rb-pool",
+                    Some("unrelated"),
+                    &wid,
+                    FIXED_NOW_MS,
+                    &BTreeMap::new(),
+                    Some(4)
+                )
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                engine
+                    .store_arc()
+                    .list_worker_queue(Some("rb-pool"))
+                    .unwrap()[0]
+                    .project_id,
+                "default"
+            );
+        }
         let claimed_rb = engine
             .store_arc()
             .claim_next_queued_run_atomic(
@@ -11002,141 +11145,140 @@ nodes:
                 .is_none(),
             "rollback_worker_claim_atomic must deactivate the rolled-back lease"
         );
-        let reclaimed_rb = engine
+        let restored = engine
             .store_arc()
-            .claim_next_queued_run_atomic(
-                "rb-pool",
-                None,
-                &wid,
-                FIXED_NOW_MS + 70,
-                &BTreeMap::new(),
-                Some(4),
+            .list_worker_queue(Some("rb-pool"))
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].is_merge_repair);
+        assert_eq!(restored[0].work_spec_json, rb_row.work_spec_json);
+        for epoch in [2, 3] {
+            if epoch == 3 {
+                let next_spec = WorkerWorkSpec {
+                    command: "echo next-step".into(),
+                    ..work_spec.clone()
+                };
+                engine
+                    .store_arc()
+                    .enqueue_worker_run(&WorkerQueueRow {
+                        work_spec_json: Some(serde_json::to_string(&next_spec).unwrap()),
+                        ..rb_row.clone()
+                    })
+                    .unwrap();
+            }
+            let claim = runner.claim_next_wfq(Some("rb-pool")).await.unwrap();
+            assert_eq!(claim.lease.lease_epoch, epoch);
+            assert!(claim.retry_authorization.is_none());
+            let outcome = execute_claimed_run(
+                &mut runner,
+                &claim,
+                Some(tmp.path()),
+                true,
+                CancellationToken::new(),
             )
-            .unwrap()
-            .expect("rollback_worker_claim_atomic must restore exact worker_queue row");
-        assert_eq!(reclaimed_rb.lease.run_id, rb_run.id.as_str());
-        assert_eq!(reclaimed_rb.lease.lease_epoch, 2);
-        assert!(reclaimed_rb
-            .dequeued_row
-            .as_ref()
-            .is_some_and(|r| r.is_merge_repair));
-        assert_eq!(
-            reclaimed_rb.source_bundle_digest,
-            rb_row.source_bundle_digest
-        );
-        assert_eq!(reclaimed_rb.work_spec_json, rb_row.work_spec_json);
-        let _: Value = rpc_ok(
-            &disp,
-            &admin,
-            "worker.release",
-            json!(WorkerReleaseParams {
-                run_id: rb_run.id.clone(),
-                worker_id: wid.clone(),
-                lease_epoch: 2,
-                reason: "done".into(),
-            }),
-        )
-        .await;
+            .await
+            .unwrap();
+            assert!(outcome.passed);
+            assert!(outcome.distilled_output.contains(if epoch == 2 {
+                "authorized-retry-ok"
+            } else {
+                "next-step"
+            }));
+            runner.release_run(&rb_run.id, epoch, "done").await.unwrap();
+        }
 
         // 5c. Ordinary workflow node literally named `"worker"` failing with a `retry` option
         //     CANNOT impersonate a Control-Plane worker interruption (must neither enqueue
         //     `worker_queue` nor grant `WorkerRetryAuthorization`).
-        let spoof_run = engine
-            .start_run(
-                &RunRequest {
-                    workflow: "wf-worker-node".into(),
+        for with_checkpoint in [false, true] {
+            let spoof_run = engine
+                .start_run(
+                    &RunRequest {
+                        workflow: "wf-worker-node".into(),
+                        ..Default::default()
+                    },
+                    Actor::engine(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(spoof_run.status, RunStatus::Waiting);
+            let spoof_cp_digest = with_checkpoint.then(|| {
+                let spoof_cp = build_checkpoint_with_limit(
+                    &git,
+                    &project,
+                    &spoof_run.id,
+                    &git.rev_parse(&project, "HEAD").unwrap(),
+                    &[],
+                    true,
+                    TEST_MAX_CHECKPOINT_BYTES,
+                )
+                .unwrap();
+                engine
+                    .save_checkpoint(&spoof_run.id, &spoof_cp.artifact, &[])
+                    .unwrap()
+            });
+            rusqlite::Connection::open(data.join("yunta.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO worker_leases(run_id, worker_id, lease_epoch, active, work_spec_json)
+             VALUES (?1, ?2, 1, 0, ?3)",
+                rusqlite::params![
+                    spoof_run.id.as_str(),
+                    &wid,
+                    serde_json::to_string(&work_spec).unwrap()
+                ],
+            )
+            .unwrap();
+            let spoof_decs: Page<DecisionSummaryView> = rpc_ok(
+                &disp,
+                &admin,
+                "decision.list",
+                json!(DecisionListParams {
+                    run_id: Some(spoof_run.id.clone()),
                     ..Default::default()
-                },
-                Actor::engine(),
+                }),
             )
-            .await
-            .unwrap();
-        assert_eq!(spoof_run.status, RunStatus::Waiting);
-        // Seed an inactive worker lease row AND a real `CheckpointSaved` event on `spoof_run`
-        // BEFORE resolving the ordinary `"worker"` node decision so `derive_worker_retry_authorization`
-        // directly exercises the `WorkerInterruptionRecorded` binding guard (not a missing-checkpoint shortcut).
-        let spoof_cp = build_checkpoint_with_limit(
-            &git,
-            &project,
-            &spoof_run.id,
-            &git.rev_parse(&project, "HEAD").unwrap(),
-            &[],
-            true,
-            TEST_MAX_CHECKPOINT_BYTES,
-        )
-        .unwrap();
-        let spoof_cp_digest = engine
-            .save_checkpoint(&spoof_run.id, &spoof_cp.artifact, &[])
-            .unwrap();
-        engine
-            .store_arc()
-            .claim_worker_lease_with_meta(
-                spoof_run.id.as_str(),
-                &wid,
-                FIXED_NOW_MS,
-                None,
-                None,
-                Some(&serde_json::to_string(&work_spec).unwrap()),
-            )
-            .unwrap();
-        engine
-            .store_arc()
-            .release_worker_lease(spoof_run.id.as_str(), &wid, 1)
-            .unwrap();
-        let spoof_decs: Page<DecisionSummaryView> = rpc_ok(
-            &disp,
-            &admin,
-            "decision.list",
-            json!(DecisionListParams {
-                run_id: Some(spoof_run.id.clone()),
-                ..Default::default()
-            }),
-        )
-        .await;
-        let spoof_worker_dec = spoof_decs
-            .items
-            .iter()
-            .find(|d| d.node.as_str() == "worker")
-            .expect("ordinary workflow node named `worker` must open a failure decision");
-        let _: Value = rpc_ok(
-            &disp,
-            &admin,
-            "decision.resolve",
-            json!(DecisionResolveParams {
-                run_id: spoof_run.id.clone(),
-                decision_id: spoof_worker_dec.id.clone(),
-                option: OptionId::parse("retry").unwrap(),
-                text: Some("retry ordinary workflow node".into()),
-                answers: BTreeMap::new(),
-                delegated_actor: None,
-                expected_revision: None,
-            }),
-        )
-        .await;
-        assert!(
-            !engine
-                .store_arc()
-                .list_worker_queue(None)
-                .unwrap()
+            .await;
+            let spoof_worker_dec = spoof_decs
+                .items
                 .iter()
-                .any(|q| q.run_id == spoof_run.id.as_str()),
-            "resolving an ordinary workflow node named `worker` must NOT enqueue worker_queue"
-        );
-        let spoof_events = engine.events_for_run(&spoof_run.id).unwrap();
-        assert!(
-            yunta_domain::cluster::derive_worker_retry_authorization(
-                &spoof_events,
-                2,
-                Some(&spoof_cp_digest),
+                .find(|d| d.node.as_str() == "worker")
+                .expect("ordinary workflow node named `worker` must open a failure decision");
+            let _: Value = rpc_ok(
+                &disp,
+                &admin,
+                "decision.resolve",
+                json!(DecisionResolveParams {
+                    run_id: spoof_run.id.clone(),
+                    decision_id: spoof_worker_dec.id.clone(),
+                    option: OptionId::parse("retry").unwrap(),
+                    text: Some("retry ordinary workflow node".into()),
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: None,
+                }),
             )
-            .is_none(),
-            "ordinary workflow node named `worker` with matching CheckpointSaved must NEVER yield WorkerRetryAuthorization"
-        );
-        assert!(
-            yunta_domain::cluster::derive_worker_retry_authorization(&spoof_events, 2, None)
+            .await;
+            assert!(
+                !engine
+                    .store_arc()
+                    .list_worker_queue(None)
+                    .unwrap()
+                    .iter()
+                    .any(|q| q.run_id == spoof_run.id.as_str()),
+                "resolving an ordinary workflow node named `worker` must NOT enqueue worker_queue"
+            );
+            let spoof_events = engine.events_for_run(&spoof_run.id).unwrap();
+            assert!(
+                yunta_domain::cluster::derive_worker_retry_authorization(
+                    &spoof_events,
+                    2,
+                    spoof_cp_digest.as_ref(),
+                )
                 .is_none(),
-            "ordinary workflow node named `worker` must NEVER yield checkpoint-free WorkerRetryAuthorization"
-        );
+                "an ordinary worker node cannot authorize a retry (checkpoint = {with_checkpoint})"
+            );
+        }
 
         // 5d. Stopped runs are refused by explicit/implicit worker claims AND stale-lease reaping
         //     releases stopped leases without re-enqueueing or opening failure decisions.
@@ -11181,17 +11323,29 @@ nodes:
             .stop_run(&stopped_run.id, Actor::engine())
             .await
             .unwrap();
-        let seeded_stopped_lease = engine
-            .store_arc()
-            .claim_worker_lease_with_meta(
-                stopped_run.id.as_str(),
-                &wid,
-                FIXED_NOW_MS,
-                None,
-                None,
-                Some(&serde_json::to_string(&repeatable_spec).unwrap()),
+        let seeded_stopped_lease = stopped_claim.lease;
+        rusqlite::Connection::open(data.join("yunta.db"))
+            .unwrap()
+            .execute(
+                "UPDATE worker_leases SET active = 1 WHERE run_id = ?1",
+                [stopped_run.id.as_str()],
             )
             .unwrap();
+        assert!(engine
+            .store_arc()
+            .append_fenced_worker_events(
+                &stopped_run.id,
+                &wid,
+                seeded_stopped_lease.lease_epoch,
+                &Actor::engine(),
+                Timestamp::from_millis(FIXED_NOW_MS),
+                &[EventBody::CheckpointSaved {
+                    digest: src_bundle_digest.clone(),
+                    refs: Vec::new()
+                }],
+            )
+            .unwrap()
+            .is_none());
         // Verify strict `<` boundary equality directly at the store transaction level:
         // `stale_cutoff_ms == leased_at_ms` MUST NOT reap; `stale_cutoff_ms == leased_at_ms + 1` MUST reap.
         let boundary_eq = engine
@@ -11432,6 +11586,7 @@ nodes:
                     decision,
                     lease_epoch,
                     checkpoint_digest,
+                    ..
                 } => Some((decision.clone(), lease_epoch.0, checkpoint_digest.clone())),
                 _ => None,
             })
@@ -11590,8 +11745,8 @@ nodes:
             "parking a Waiting repeatable run with no checkpoint must re-enqueue it"
         );
         engine
-            .store_arc()
-            .remove_worker_queue_run(waiting_rep.id.as_str())
+            .stop_run(&waiting_rep.id, Actor::engine())
+            .await
             .unwrap();
 
         // 5g. Sequence-change optimistic concurrency AND transient blob I/O deferral retain
@@ -11672,6 +11827,19 @@ nodes:
         let io_blob_path = data.join("objects").join(&io_hex[..2]).join(io_hex);
         std::fs::remove_file(&io_blob_path).unwrap();
         std::fs::create_dir_all(&io_blob_path).unwrap();
+        let stale = engine
+            .worker_release(&WorkerReleaseParams {
+                run_id: io_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 2,
+                reason: "parked".into(),
+            })
+            .unwrap_err();
+        assert_eq!(stale.rule.as_deref(), Some("stale_lease"));
+        let stale = engine
+            .worker_mark_lost_and_redispatch(&io_run.id, &wid, 2, "late", &wid)
+            .unwrap_err();
+        assert_eq!(stale.rule.as_deref(), Some("stale_lease"));
         let io_rel_err = rpc_call(
             &disp,
             &admin,
@@ -11759,6 +11927,12 @@ nodes:
             .unwrap();
         let (hl_claim_1, _) = runner.claim_run_full(&hard_loss_rep.id).await.unwrap();
         assert_eq!(hl_claim_1.lease.lease_epoch, 1);
+        engine
+            .worker_mark_lost_and_redispatch(&hard_loss_rep.id, &wid, 1, "timeout", "invalid")
+            .expect_err("invalid replacement must leave the original lease active");
+        engine
+            .worker_verify_active_lease(&hard_loss_rep.id, &wid, 1)
+            .unwrap();
         let (hl_lease_2, _) = engine
             .worker_mark_lost_and_redispatch(&hard_loss_rep.id, &wid, 1, "SIGKILL", wid_other)
             .unwrap();
@@ -11792,6 +11966,56 @@ nodes:
             lost_count_before_stale,
             "stale loss report must not append a spurious WorkerLost event"
         );
+
+        // A delayed interrupt from another pod cannot follow the run to a new lease.
+        engine.worker_queue_control_signal(
+            &hard_loss_rep.id,
+            &wid,
+            1,
+            yunta_domain::cluster::WorkerControlSignal::Interrupt,
+        );
+        let signals = engine
+            .worker_poll_control_signals(&yunta_protocol::methods::WorkerControlStreamParams {
+                run_id: hard_loss_rep.id.clone(),
+                worker_id: wid_other.to_string(),
+                lease_epoch: 2,
+            })
+            .unwrap();
+        assert!(signals.signals.is_empty());
+        // A failed replacement claim must leave a recoverable queue entry.
+        let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_replacement BEFORE UPDATE ON worker_leases
+            WHEN NEW.active = 1 BEGIN SELECT RAISE(ABORT, 'replacement failed'); END;",
+        )
+        .unwrap();
+        engine
+            .worker_mark_lost_and_redispatch(&hard_loss_rep.id, wid_other, 2, "timeout", wid_third)
+            .unwrap_err();
+        conn.execute_batch("DROP TRIGGER fail_replacement").unwrap();
+        let recovery = engine
+            .store_arc()
+            .list_worker_queue(None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.run_id == hard_loss_rep.id.as_str())
+            .unwrap();
+        assert_eq!(
+            recovery.work_spec_json,
+            Some(serde_json::to_string(&repeatable_spec).unwrap())
+        );
+        let mut corrupt = recovery.clone();
+        corrupt.work_spec_json = Some("{".into());
+        engine.store_arc().enqueue_worker_run(&corrupt).unwrap();
+        assert!(runner.claim_run_full(&hard_loss_rep.id).await.is_err());
+        assert!(runner.claim_next_wfq(Some(&recovery.pool)).await.is_err());
+        engine.store_arc().enqueue_worker_run(&recovery).unwrap();
+        let recovered = runner.claim_next_wfq(Some(&recovery.pool)).await.unwrap();
+        assert_eq!(recovered.lease.lease_epoch, 3);
+        runner
+            .release_run(&hard_loss_rep.id, 3, "done")
+            .await
+            .unwrap();
 
         let hard_loss_nonrep = engine
             .start_run(

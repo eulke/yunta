@@ -204,13 +204,8 @@ pub async fn execute_claimed_run_with_steering(
     // 2b. Enforce strictly one-use atomic consumption for EVERY human-authorized retry —
     //     whether backed by an interrupted checkpoint, an older checkpoint, or no checkpoint at all
     //     — BEFORE executing any non-repeatable command.
-    let non_repeatable_retry = claim
-        .work_spec
-        .as_ref()
-        .is_some_and(|s| s.has_network_or_secrets && !s.repeatable)
-        && lease_epoch > 1;
     let requires_retry_auth = checkpoint_interrupted_non_repeatable
-        || non_repeatable_retry
+        || claim.retry_required
         || claim.retry_authorization.is_some();
     if requires_retry_auth {
         let Some(auth) = claim.retry_authorization.as_ref().filter(|auth| {
