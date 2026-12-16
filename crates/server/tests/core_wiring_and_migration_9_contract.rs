@@ -6717,7 +6717,15 @@ nodes:
         .success());
     assert!(std::process::Command::new("git")
         .current_dir(&project)
-        .args(["commit", "-m", "satisfy strict guard"])
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-m",
+            "satisfy strict guard",
+        ])
         .status()
         .unwrap()
         .success());
