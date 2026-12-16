@@ -741,12 +741,23 @@ impl Effect {
                 let s = *scope;
                 let src = source.clone();
                 let exp = expected_revision.clone();
-                decode_or_err::<WorkflowCheckView>(val, |report| News::ConfigChecked {
-                    scope: s,
-                    source: src,
-                    expected_revision: exp,
-                    report,
-                })
+                match serde_json::from_value::<WorkflowCheckView>(val) {
+                    Ok(report) => News::ConfigChecked {
+                        scope: s,
+                        source: src,
+                        expected_revision: exp,
+                        report,
+                    },
+                    Err(err) => News::EditorSaveFailed {
+                        label: format!("{}.config.yaml", s.as_str()),
+                        scope: Some(s),
+                        error: ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode_response"),
+                            format!("failed to decode daemon response: {err}"),
+                        ),
+                    },
+                }
             }
             Self::SaveConfig { scope, source, .. } => News::ConfigSaved {
                 scope: *scope,
@@ -910,6 +921,7 @@ pub enum News {
     },
     EditorSaveFailed {
         label: String,
+        scope: Option<SettingsScope>,
         error: ProtocolError,
     },
     DecisionResolved(RunView),

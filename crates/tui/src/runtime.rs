@@ -1074,6 +1074,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             (Effect::CheckWorkflow { name, .. } | Effect::SaveWorkflow { name, .. }, _) => {
                 News::EditorSaveFailed {
                     label: format!("{name}.yaml"),
+                    scope: None,
                     error: err,
                 }
             }
@@ -1089,6 +1090,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             (Effect::CheckConfig { scope, .. } | Effect::SaveConfig { scope, .. }, _) => {
                 News::EditorSaveFailed {
                     label: format!("{}.config.yaml", scope.as_str()),
+                    scope: Some(*scope),
                     error: err,
                 }
             }

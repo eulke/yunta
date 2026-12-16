@@ -3905,7 +3905,9 @@ impl TuiApp {
                         return effects;
                     }
                     cfg.loaded = true;
-                    let is_post_save_reload = cfg.save_reload_req_id == Some(req_id);
+                    let is_post_save_reload = cfg
+                        .save_reload_req_id
+                        .is_some_and(|min_req| req_id >= min_req);
                     if is_post_save_reload {
                         cfg.save_reload_req_id = None;
                         let ack_source = cfg.last_saved_source.take();
@@ -4273,9 +4275,16 @@ impl TuiApp {
                     run_id.short_id()
                 ));
             }
-            News::EditorSaveFailed { label, error } => {
+            News::EditorSaveFailed {
+                label,
+                scope,
+                error,
+            } => {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
+                if let Some(target_scope) = scope {
+                    self.config_state_mut(target_scope).saving = false;
+                }
                 self.last_error = Some(error.clone());
                 if let Some(recovery) = &mut self.editor_recovery {
                     recovery.editor_error = Some(format!("Save failed for {label}: {}", error.fix));
@@ -4286,8 +4295,6 @@ impl TuiApp {
             News::Error(err) => {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
-                self.project_config.saving = false;
-                self.person_config.saving = false;
                 self.in_flight_run_graphs.clear();
                 if err.rule.as_deref() == Some("decode_response") {
                     self.start_form.preflight_loading = false;
@@ -4951,6 +4958,15 @@ impl TuiApp {
                     });
                     self.screen = ScreenId::EditorDiagnostics;
                     return Vec::new();
+                }
+                if let EditorTarget::Config { scope } = &target {
+                    if self.config_state(*scope).saving {
+                        self.notice = Some(format!(
+                            "Save already in progress for {} config; wait for it to finish.",
+                            scope.as_str()
+                        ));
+                        return Vec::new();
+                    }
                 }
                 // Retain recovery buffer while daemon checks and performs CAS save so 409 conflicts
                 // and transient RPC failures never lose edits.
@@ -5988,10 +6004,21 @@ impl TuiApp {
             self.screen = self.previous_screen_before_editor;
             return UpdateOutcome::handled(Vec::new());
         };
+        let saving_config_scope = match recovery.target {
+            EditorTarget::Config { scope } if self.config_state(scope).saving => Some(scope),
+            _ => None,
+        };
         if recovery.confirm_discard {
             return match key.code {
                 KeyCode::Enter => {
                     if is_repeat {
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if let Some(scope) = saving_config_scope {
+                        self.notice = Some(format!(
+                            "Save in progress for {} config; wait for it to finish before discarding.",
+                            scope.as_str()
+                        ));
                         return UpdateOutcome::handled(Vec::new());
                     }
                     if !self.terminal_focused {
@@ -6034,6 +6061,13 @@ impl TuiApp {
         }
         match key.code {
             KeyCode::Char('e') => {
+                if let Some(scope) = saving_config_scope {
+                    self.notice = Some(format!(
+                        "Save in progress for {} config; wait for it to finish.",
+                        scope.as_str()
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let jump_line = recovery.first_error_line();
                 self.pending_editor = Some(EditorRequest {
                     target: recovery.target,
@@ -6046,6 +6080,13 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('w') if recovery.ready_to_save || recovery.editor_error.is_some() => {
+                if let Some(scope) = saving_config_scope {
+                    self.notice = Some(format!(
+                        "Save already in progress for {} config.",
+                        scope.as_str()
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let local_diagnostics = match &recovery.target {
                     EditorTarget::Workflow { .. } => {
                         crate::editor::extract_workflow_syntax_diagnostics(&recovery.source)
@@ -6082,6 +6123,13 @@ impl TuiApp {
                 }
             },
             KeyCode::Char('q') | KeyCode::Esc => {
+                if let Some(scope) = saving_config_scope {
+                    self.notice = Some(format!(
+                        "Save in progress for {} config; wait for it to finish.",
+                        scope.as_str()
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 if let Some(r) = &mut self.editor_recovery {
                     r.confirm_discard = true;
                 }
@@ -6512,7 +6560,8 @@ mod voice_tests {
             req_id: init_req,
         });
 
-        // Start a save -> concurrent inline edit (`i`) and duplicate save (`w`) are blocked while saving.
+        // Start a save -> concurrent inline edit (`i`) and duplicate save (`w`) are blocked while saving,
+        // and unrelated `News::Error` must NOT unlock the in-flight save.
         app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
         for ch in "# first".chars() {
             app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
@@ -6521,6 +6570,15 @@ mod voice_tests {
         let save1 = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
         assert_eq!(save1.effects.len(), 1);
         assert!(app.project_config.saving);
+        app.apply_news(News::Error(yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("unrelated_rpc"),
+            "unrelated background failure",
+        )));
+        assert!(
+            app.project_config.saving,
+            "unrelated News::Error must not unlock an in-flight config save"
+        );
         app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
         assert!(
             !app.editing_settings,
@@ -6532,7 +6590,27 @@ mod voice_tests {
             "overlapping save must be blocked while a save is in flight"
         );
 
-        // Save completes -> allocates a fresh post-save reload req_id; delayed pre-save reload is dropped.
+        // Non-conflict config save failure (`EditorSaveFailed`) unlocks ONLY the failed scope.
+        app.person_config.saving = true;
+        app.apply_news(News::EditorSaveFailed {
+            label: "project.config.yaml".into(),
+            scope: Some(SettingsScope::Project),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("io"),
+                "transient write failure",
+            ),
+        });
+        assert!(!app.project_config.saving);
+        assert!(
+            app.person_config.saving,
+            "Project save failure must not unlock an unrelated Person save"
+        );
+        app.person_config.saving = false;
+
+        // Retry save -> completes and allocates post-save reload req_id.
+        let save1_retry = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(save1_retry.effects.len(), 1);
         let post_save_effects = app.apply_news(News::ConfigSaved {
             scope: SettingsScope::Project,
             saved_source: "version: 1\n# first\n".into(),
@@ -6545,7 +6623,7 @@ mod voice_tests {
         };
         assert!(post_save_req > init_req);
 
-        // Delayed pre-save reload arriving after ConfigSaved must be dropped.
+        // Delayed pre-save reload arriving while clean must be dropped without reverting source/revision.
         app.apply_news(News::ConfigLoaded {
             scope: Some(SettingsScope::Project),
             source: "version: 1\n".into(),
@@ -6554,36 +6632,39 @@ mod voice_tests {
         });
         assert!(app.project_config.source.contains("# first"));
 
-        // Operator starts editing `# second` BEFORE post-save reload arrives.
+        // Operator starts `# second` BEFORE reload arrives, AND a reconnect supersedes with a newer req_id.
         app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
         for ch in "# second".chars() {
             app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
         }
         app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
         assert!(app.project_config.dirty);
+        let reconnect_eff = app.fetch_effect_for_settings_scope(SettingsScope::Project);
+        let reconnect_req = match reconnect_eff {
+            Effect::GetConfig { req_id, .. } => req_id,
+            other => panic!("expected reconnect GetConfig, got {other:?}"),
+        };
+        assert!(reconnect_req > post_save_req);
 
-        // Matching post-save reload advances revision to `rev-1` while preserving dirty `# second`.
+        // Superseded post-save reload is dropped; newer reconnect reload with matching source advances CAS!
         app.apply_news(News::ConfigLoaded {
             scope: Some(SettingsScope::Project),
             source: "version: 1\n# first\n".into(),
             revision: Some("rev-1".into()),
             req_id: post_save_req,
         });
+        assert_eq!(app.project_config.revision.as_deref(), Some("rev-0"));
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# first\n".into(),
+            revision: Some("rev-1".into()),
+            req_id: reconnect_req,
+        });
         assert_eq!(app.project_config.revision.as_deref(), Some("rev-1"));
         assert!(app.project_config.source.contains("# second"));
         assert!(app.project_config.dirty);
 
-        // Another delayed pre-save reload arriving AFTER matching reload is ALSO dropped.
-        app.apply_news(News::ConfigLoaded {
-            scope: Some(SettingsScope::Project),
-            source: "version: 1\n".into(),
-            revision: Some("rev-0".into()),
-            req_id: init_req,
-        });
-        assert_eq!(app.project_config.revision.as_deref(), Some("rev-1"));
-        assert!(app.project_config.source.contains("# second"));
-
-        // Pressing `w` now submits `# second` with updated `rev-1` base revision (no spurious 409).
+        // Pressing `w` submits `# second` with updated `rev-1`; simulate external-editor save & recovery guard.
         let save2 = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
         assert_eq!(
             save2.effects,
@@ -6594,7 +6675,7 @@ mod voice_tests {
             }]
         );
 
-        // Enter 409 Conflict recovery; unsolicited reload and unrelated scope ack must not clear it.
+        // Enter 409 Conflict recovery; arm `r`, verify stale response does NOT clear conflict, then matching clears it.
         app.apply_news(News::ConfigSaveConflict {
             scope: SettingsScope::Project,
             message: "stale revision".into(),
@@ -6606,22 +6687,25 @@ mod voice_tests {
             saved_source: "version: 1\n# person\n".into(),
         });
         assert_eq!(app.screen, ScreenId::EditorDiagnostics);
-        assert!(app.editor_recovery.is_some());
-        app.apply_news(News::ConfigLoaded {
-            scope: Some(SettingsScope::Project),
-            source: "version: 1\n# remote\n".into(),
-            revision: Some("rev-2".into()),
-            req_id: post_save_req,
-        });
-        let rec = app.editor_recovery.as_ref().unwrap();
-        assert!(rec.conflict_notice.is_some() && !rec.ready_to_save);
-
-        // Explicit `r` arms a fresh req_id; matching ConfigLoaded refreshes expected_revision cleanly.
         let reload_step = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
         let conflict_req = match reload_step.effects.first() {
             Some(Effect::GetConfig { req_id, .. }) => *req_id,
             other => panic!("expected conflict reload GetConfig, got {other:?}"),
         };
+        // Stale response arriving after `r` was armed must NOT clear conflict.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-2".into()),
+            req_id: reconnect_req,
+        });
+        assert!(app
+            .editor_recovery
+            .as_ref()
+            .unwrap()
+            .conflict_notice
+            .is_some());
+        // Matching conflict reload refreshes expected_revision and enables saving.
         app.apply_news(News::ConfigLoaded {
             scope: Some(SettingsScope::Project),
             source: "version: 1\n# remote\n".into(),
@@ -6632,5 +6716,56 @@ mod voice_tests {
         assert!(rec.conflict_notice.is_none());
         assert!(rec.ready_to_save);
         assert_eq!(rec.expected_revision.as_deref(), Some("rev-2"));
+
+        // Saving from EditorDiagnostics sets `saving = true` and blocks `e`/`q`/re-`w` while in flight.
+        let save_from_rec = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(save_from_rec.effects.len(), 1);
+        assert!(app.project_config.saving);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert!(
+            app.pending_editor.is_none(),
+            "EditorDiagnostics must block `e` while a config save is in flight"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
+        assert!(
+            !app.editor_recovery.as_ref().unwrap().confirm_discard,
+            "EditorDiagnostics must block discard while a config save is in flight"
+        );
+        // Save completes cleanly, then another writer replacing disk does NOT advance a new dirty draft's revision.
+        let post_rec_effects = app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n# first\n# second\n".into(),
+        });
+        assert!(!app.project_config.saving);
+        assert_eq!(app.screen, ScreenId::Settings);
+        let post_rec_req = match post_rec_effects.first() {
+            Some(Effect::GetConfig { req_id, .. }) => *req_id,
+            other => panic!("expected post-recovery GetConfig, got {other:?}"),
+        };
+        // Clean stale response (old conflict_req) must not revert clean source.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-2".into()),
+            req_id: conflict_req,
+        });
+        assert!(app.project_config.source.contains("# second"));
+        // Operator starts `# third`, while another writer saved `# external-writer` (`rev-4`).
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# third".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# external-writer\n".into(),
+            revision: Some("rev-4".into()),
+            req_id: post_rec_req,
+        });
+        assert_ne!(
+            app.project_config.revision.as_deref(),
+            Some("rev-4"),
+            "different remote source from another writer must not advance dirty draft CAS revision"
+        );
     }
 }

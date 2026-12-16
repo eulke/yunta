@@ -1256,6 +1256,7 @@ nodes:
         app.screen = ScreenId::Runs;
         let _ = app.apply_news(News::EditorSaveFailed {
             label: "ship.yaml".into(),
+            scope: None,
             error: yunta_protocol::error::ProtocolError::new(
                 yunta_protocol::error::ErrorCode::Unavailable,
                 Some("daemon_offline"),
