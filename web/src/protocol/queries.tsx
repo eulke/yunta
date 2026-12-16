@@ -1215,7 +1215,8 @@ export function useDecisionMutations() {
       },
     }),
     resolveDecision: useMutation({
-      mutationFn: (params: DecisionResolveParams) => yuntaClient.call("decision.resolve", params),
+      mutationFn: (params: DecisionResolveParams) =>
+        yuntaClient.call("decision.resolve", { ...params, return_after_commit: true }),
       onSuccess: (run, vars) => {
         qc.setQueryData<RunView>(queryKeys.run(run.id), (old) =>
           old && old.revision > run.revision ? old : run,

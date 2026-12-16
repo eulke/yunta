@@ -284,6 +284,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
             &run_b.id,
             lease_b.lease_epoch,
             vec![EventBody::TurnStarted {
+                allocation: None,
                 session: SessionId::example(),
                 step: StepId::run_level(StepKind::Turn, 1),
                 carried_messages: vec![checkpoint_digest.clone()],

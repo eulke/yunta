@@ -2613,14 +2613,17 @@ impl DaemonConnection {
                         .invoke_for_generation(
                             expected_gen,
                             Method::DecisionResolve,
-                            json!(DecisionResolveParams {
-                                run_id,
-                                decision_id,
-                                option,
-                                text,
-                                answers,
-                                delegated_actor: None,
-                                expected_revision,
+                            json!(yunta_protocol::methods::DecisionSubmission {
+                                return_after_commit: true,
+                                answer: DecisionResolveParams {
+                                    run_id,
+                                    decision_id,
+                                    option,
+                                    text,
+                                    answers,
+                                    delegated_actor: None,
+                                    expected_revision,
+                                }
                             }),
                         )
                         .await

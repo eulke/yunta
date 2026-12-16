@@ -83,6 +83,20 @@ pub struct CliProfile {
 }
 
 impl CliProfile {
+    /// Require a concrete model for a family request. Pins must match exactly.
+    pub fn confirms_model(&self, requested: &str, observed: &str) -> bool {
+        if self.families().contains(&requested) {
+            observed
+                .strip_prefix(self.id)
+                .and_then(|s| s.strip_prefix('-'))
+                .and_then(|s| s.strip_prefix(requested))
+                .and_then(|s| s.strip_prefix('-'))
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        } else {
+            requested == observed
+        }
+    }
+
     pub fn families(&self) -> &'static [&'static str] {
         match self.discovery {
             Discovery::Families(names) => names,

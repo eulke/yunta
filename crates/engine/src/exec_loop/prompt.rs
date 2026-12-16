@@ -64,13 +64,24 @@ pub(crate) struct ResolvedRunner {
 pub(crate) fn resolve_runner_chain(
     state: &RunState,
     events: &[Event],
+    node: &NodePath,
     node_runner: Option<&RunnerName>,
 ) -> Vec<ResolvedRunner> {
-    // Check if the most recent `RunResumed` event carried a `--runner` override.
-    let resume_override = events.iter().rev().find_map(|e| match &e.body {
-        EventBody::RunResumed { runner_override } => runner_override.clone(),
-        _ => None,
-    });
+    // Only the interrupted visit owns a resume override. A newer resume
+    // without a runner clears it even if an older resume names one.
+    let resume_override = events.iter().rposition(|e| matches!(e.body, EventBody::RunResumed { .. }))
+        .and_then(|index| {
+            let (before, rest) = events.split_at(index);
+            let EventBody::RunResumed {runner_override: Some(name)} = &rest.first()?.body else {return None};
+            if rest.iter().any(|event| matches!(&event.body, EventBody::NodeFinished {node: completed, ..} if completed == node)) {
+                return None;
+            }
+            let owner = before.iter().rev().find_map(|e| match &e.body {
+                EventBody::SessionOpened { node, .. } | EventBody::NodeStarted { node, .. } => Some(node),
+                _ => None,
+            });
+            (owner == Some(node)).then(|| name.clone())
+        });
 
     let mut names: Vec<RunnerName> = Vec::new();
     if let Some(ov) = resume_override {
@@ -560,7 +571,10 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
         DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument, TasksDocument,
     };
 
-    let mut state = crate::tools::session_handler::SessionToolState::default();
+    let mut state = crate::tools::session_handler::SessionToolState {
+        contested: crate::exec_loop::accepted_deviations(events, true),
+        ..Default::default()
+    };
     let mut start_idx = 0usize;
     for (idx, ev) in events.iter().enumerate() {
         match &ev.body {
@@ -712,7 +726,7 @@ fn relevant_plan(plan: &TasksDocument, task: Option<&TaskItem>) -> String {
 
 /// A completed planning visit supplies an editable draft for that same output.
 /// It does not satisfy submit, approval, shape, or base validation on a new visit.
-pub(super) fn prior_plan_output(inv: &SessionInvocation) -> Option<String> {
+pub(super) fn prior_plan_output(inv: &SessionInvocation) -> Option<(String, String)> {
     let prior = inv.state.nodes.get(&inv.node)?;
     let mut outputs = inv
         .declared_outputs
@@ -725,8 +739,8 @@ pub(super) fn prior_plan_output(inv: &SessionInvocation) -> Option<String> {
     {
         return None;
     }
-    prior.outputs.get(name)?.get("digest")?.as_str()?;
-    Some(name.to_string())
+    let digest = prior.outputs.get(name)?.get("digest")?.as_str()?;
+    Some((name.to_string(), digest.to_owned()))
 }
 
 pub(crate) fn task_effort(
@@ -734,7 +748,7 @@ pub(crate) fn task_effort(
     task: Option<&TaskItem>,
     repair: bool,
 ) -> Option<String> {
-    if runner.effort.is_some() {
+    if runner.effort.as_deref() != Some("adaptive") {
         return runner.effort.clone();
     }
     let t = task?;
@@ -758,7 +772,7 @@ pub(crate) fn build_compiled_visit_prompt(
     inv: &SessionInvocation,
     compiled_knowledge: &str,
     handover: Option<&HandoverDigest>,
-) -> String {
+) -> (String, BTreeMap<String, u64>) {
     // System rules are delivered once via `SessionSpec.system_prompt` (honored by Claude,
     // Codex, and ACP drivers), so leave `stable_rules` empty here to avoid duplicating them.
     let stable_rules = String::new();
@@ -784,8 +798,8 @@ pub(crate) fn build_compiled_visit_prompt(
         volatile.push_str("\nRecovered checkout needs correction.\n");
         volatile.push_str(feedback);
     }
-    if let Some(output) = prior_plan_output(inv) {
-        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with a path or task_id to revise one part, or submit the full replacement. Revalidation is required.\n"));
+    if let Some((output, digest)) = prior_plan_output(inv) {
+        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or task_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
     }
     volatile.push('\n');
 
@@ -845,8 +859,10 @@ pub(crate) fn build_compiled_visit_prompt(
         }
     }
 
+    let mut assigned_bytes = 0;
     if let Some(task) = &inv.current_task {
         if let Ok(tj) = serde_json::to_string(task) {
+            assigned_bytes = tj.len();
             volatile.push_str(&format!(
                 "\n### Current Task (`{}`)\n```json\n{tj}\n```\n",
                 task.id
@@ -881,13 +897,27 @@ pub(crate) fn build_compiled_visit_prompt(
         volatile.push_str(&hd.render_markdown());
     }
 
-    compile_visit_prompt(&PromptLayers {
-        stable_rules,
-        org_knowledge: compiled_knowledge.to_string(),
-        repo_context: repo_agents,
-        shared_plan,
-        volatile_visit: volatile,
-    })
+    let parts = [
+        ("knowledge", compiled_knowledge.len()),
+        ("repository", repo_agents.len()),
+        ("plan", shared_plan.len()),
+        ("assignment", assigned_bytes),
+        ("context", inv.context_sections.len()),
+    ]
+    .into_iter()
+    .filter(|(_, bytes)| *bytes > 0)
+    .map(|(k, v)| (k.to_owned(), v as u64))
+    .collect();
+    (
+        compile_visit_prompt(&PromptLayers {
+            stable_rules,
+            org_knowledge: compiled_knowledge.to_string(),
+            repo_context: repo_agents,
+            shared_plan,
+            volatile_visit: volatile,
+        }),
+        parts,
+    )
 }
 
 pub(crate) fn build_handover_digest(
@@ -972,74 +1002,36 @@ pub(crate) fn latest_plan_and_spec(
     engine: &Engine,
     events: &[Event],
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    latest_plan_and_spec_for_refs(engine, events, None, None)
-}
-
-/// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
-/// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] (matching `spec_ref`
-/// when supplied) from `events`.
-pub(crate) fn latest_plan_and_spec_for_refs(
-    engine: &Engine,
-    events: &[Event],
-    plan_ref: Option<&str>,
-    spec_ref: Option<&ReadKind>,
-) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    let target_node_out = plan_ref.and_then(|r| {
-        let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
-        rest.split_once('.')
-    });
-    let target_spec_out = match spec_ref {
-        Some(ReadKind::NodeOutput { node, output, .. }) => Some((node.as_str(), output.as_str())),
-        _ => None,
-    };
-    let mut matched_plan = None;
-    let mut fallback_plan = None;
-    let mut matched_spec = None;
-    let mut fallback_spec = None;
-    for ev in events {
+    let mut plan = None;
+    let mut spec = None;
+    for event in events.iter().rev() {
         if let EventBody::DocumentAccepted {
-            node,
-            output,
-            doc_kind,
-            digest,
-            ..
-        } = &ev.body
+            doc_kind, digest, ..
+        } = &event.body
         {
             match doc_kind {
-                DocumentKind::Tasks => {
-                    if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                            if let Some((ref_node, ref_out)) = target_node_out {
-                                if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_plan = Some(p.clone());
-                                }
-                            }
-                            fallback_plan = Some(p);
-                        }
-                    }
-                }
-                DocumentKind::Spec => {
-                    if let Ok(bytes) = engine.blobs().get(digest) {
-                        if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                            if let Some((ref_node, ref_out)) = target_spec_out {
-                                if node.as_str() == ref_node && output.as_str() == ref_out {
-                                    matched_spec = Some(s.clone());
-                                }
-                            }
-                            fallback_spec = Some(s);
-                        }
-                    }
-                }
+                DocumentKind::Tasks if plan.is_none() => plan = Some(digest),
+                DocumentKind::Spec if spec.is_none() => spec = Some(digest),
                 _ => {}
+            }
+            if plan.is_some() && spec.is_some() {
+                break;
             }
         }
     }
-    let resolved_spec = if target_spec_out.is_some() {
-        matched_spec
-    } else {
-        fallback_spec
+    let verified = |digest: &yunta_domain::id::Digest| {
+        engine
+            .blobs()
+            .get(digest)
+            .ok()
+            .filter(|bytes| &yunta_domain::id::Digest::of_bytes(bytes) == digest)
     };
-    (matched_plan.or(fallback_plan), resolved_spec)
+    (
+        plan.and_then(verified)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        spec.and_then(verified)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+    )
 }
 
 /// Resolves declared `context:` reads on a node into formatted markdown sections, spilling
@@ -1075,7 +1067,7 @@ pub(crate) async fn resolve_context_reads(
                     engine
                         .workspace()
                         .git()
-                        .diff_unified(tree, &state.base_sha, None)
+                        .diff_unified(tree, &state.base_sha, Some(&state.head_commit))
                         .unwrap_or_default()
                 } else {
                     String::new()
@@ -2051,6 +2043,8 @@ mod tests {
         worker.criteria.truncate(1);
         worker.changes.truncate(1);
         worker.scope = vec!["one".into()];
+        assert_eq!(task_effort(&runner, Some(&worker), true), None);
+        runner.effort = Some("adaptive".into());
         assert_eq!(
             task_effort(&runner, Some(&worker), false).as_deref(),
             Some("low")
@@ -2220,6 +2214,7 @@ nodes:
                 decision: id,
                 option: OptionId::parse(choice).unwrap(),
                 text: None,
+                checked_revision: None,
                 how: DecisionResolutionHow::Person,
             });
             bodies.push(EventBody::ScopeDecided {
@@ -2312,6 +2307,7 @@ nodes:
                     decision: d1.clone(),
                     option: OptionId::parse("reopen").expect("opt"),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2357,6 +2353,7 @@ nodes:
                     decision: d1.clone(),
                     option: OptionId::parse("answer").expect("opt"),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2466,6 +2463,7 @@ nodes:
                     decision: d2,
                     option: OptionId::parse("answer").expect("opt"),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),

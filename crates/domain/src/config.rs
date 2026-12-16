@@ -294,7 +294,9 @@ pub fn validate_runner_effort(
     if let Some(cli) = resolve_cli(provider, configured) {
         let allowed = cli.profile().efforts;
         let normalized = trimmed.to_ascii_lowercase();
-        if allowed.contains(&normalized.as_str()) {
+        if allowed.contains(&normalized.as_str())
+            || (normalized == "adaptive" && allowed.contains(&"medium"))
+        {
             Ok(normalized)
         } else {
             let options = allowed.join(", ");
@@ -433,6 +435,9 @@ pub struct LimitsConfig {
     /// Weighted tokens unavailable to task workers, for downstream agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downstream_tokens: Option<u64>,
+    /// Require enforceable weighted limits before calling a provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_token_budget: bool,
     pub weighted_tokens_per_session: u64,
     pub tool_output_inline: ByteSize,
     pub session_idle: DurationSpec,
@@ -487,6 +492,7 @@ impl Default for LimitsConfig {
         Self {
             weighted_tokens_per_run: DEFAULT_WEIGHTED_TOKENS_PER_RUN,
             downstream_tokens: None,
+            strict_token_budget: false,
             weighted_tokens_per_session: DEFAULT_WEIGHTED_TOKENS_PER_SESSION,
             tool_output_inline: ByteSize(DEFAULT_TOOL_OUTPUT_INLINE_BYTES),
             session_idle: DurationSpec(DEFAULT_SESSION_IDLE_SECS),
@@ -1526,6 +1532,7 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
         map,
         &[
             "downstream_tokens",
+            "strict_token_budget",
             "weighted_tokens_per_run",
             "weighted_tokens_per_session",
             "tool_output_inline",
@@ -1554,6 +1561,9 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
         layer.explicit_limits.insert(key.clone());
     }
     let lim = &mut layer.config.limits;
+    if let Some((_, v)) = map.get("strict_token_budget") {
+        lim.strict_token_budget = v.as_bool("limits.strict_token_budget")?;
+    }
     if let Some((_, v)) = map.get("downstream_tokens") {
         lim.downstream_tokens = Some(v.as_u64("limits.downstream_tokens")?);
     }
@@ -2857,6 +2867,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.default_loads = c.default_loads;
         }
 
+        out.limits.strict_token_budget |= c.limits.strict_token_budget;
         if let Some(tokens) = c.limits.downstream_tokens {
             out.limits.downstream_tokens =
                 Some(tokens.max(out.limits.downstream_tokens.unwrap_or_default()));

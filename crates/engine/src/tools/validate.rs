@@ -153,8 +153,14 @@ pub(crate) fn validate_tasks_static(
             .and_then(Value::as_array);
         for (c_idx, crit) in task.criteria.iter().enumerate() {
             match crit {
-                TaskCriterion::Cmd { guard, .. } | TaskCriterion::Run { guard, .. } => {
+                TaskCriterion::Cmd { guard, proof, .. }
+                | TaskCriterion::Run { guard, proof, .. } => {
                     if !*guard {
+                        if !task.changes.is_empty()
+                            && task.changes.iter().all(|change| proof.contains(&change.at))
+                        {
+                            return Err(refusal(RuleId::ProofDeclared, Some("Copying every planned change to the base also copies the solution. List only independent proof files or use an empty proof list for a self-contained check.")));
+                        }
                         all_guards = false;
                         // Require explicit `proof` key in the submitted JSON (even `proof: []`).
                         let has_proof_key = raw_criteria

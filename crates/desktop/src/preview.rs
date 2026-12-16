@@ -92,6 +92,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_plan.clone(),
                     kind: "agent".to_string(),
                     in_walk: true,
@@ -101,6 +102,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_gate.clone(),
                     kind: "gate".to_string(),
                     in_walk: true,
@@ -110,6 +112,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: Some(dec_plan.clone()),
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_impl.clone(),
                     kind: "tasks".to_string(),
                     in_walk: true,
@@ -119,6 +122,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_verify.clone(),
                     kind: "check".to_string(),
                     in_walk: true,
@@ -214,6 +218,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_plan.clone(),
                     kind: "agent".to_string(),
                     in_walk: true,
@@ -223,6 +228,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_impl.clone(),
                     kind: "tasks".to_string(),
                     in_walk: true,

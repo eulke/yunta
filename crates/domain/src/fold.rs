@@ -90,6 +90,9 @@ pub struct RunState {
     pub open_decisions: BTreeMap<DecisionId, OpenDecision>,
     pub parked_sessions: BTreeMap<SessionId, DecisionId>,
     pub active_sessions: BTreeMap<SessionId, NodePath>,
+    /// Unsettled allocations survive stops and worker loss until actual usage arrives.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocations: BTreeMap<SessionId, (u64, crate::event::TurnAllocation)>,
     pub active_leases: BTreeSet<LeaseId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
@@ -153,6 +156,7 @@ impl Default for RunState {
             open_decisions: BTreeMap::new(),
             parked_sessions: BTreeMap::new(),
             active_sessions: BTreeMap::new(),
+            allocations: BTreeMap::new(),
             active_leases: BTreeSet::new(),
             deadlines: BTreeMap::new(),
             tokens: TokenTotals::default(),
@@ -186,6 +190,36 @@ impl RunState {
     /// Whether a decision currently has an open parked session holding the tree lock.
     pub fn has_parked_session(&self) -> bool {
         !self.parked_sessions.is_empty()
+    }
+
+    /// A partial counter consumes its reservation first. Excess is real exposure.
+    pub fn committed_and_reserved(&self, live: &BTreeMap<SessionId, u64>) -> u64 {
+        let occupied = self.allocations.iter().fold(
+            self.tokens.weighted_tokens,
+            |n, (id, (_, allocation))| {
+                n.saturating_add(
+                    allocation
+                        .tokens
+                        .max(live.get(id).copied().unwrap_or_default()),
+                )
+            },
+        );
+        live.iter()
+            .filter(|(id, _)| !self.allocations.contains_key(id))
+            .fold(occupied, |n, (_, used)| n.saturating_add(*used))
+    }
+
+    /// Older logs do not identify a start and retain their original interpretation.
+    pub fn owns_charge(
+        &self,
+        session: &SessionId,
+        metrics: Option<&crate::event::TurnMetrics>,
+    ) -> bool {
+        match (self.allocations.get(session), metrics.and_then(|m| m.start)) {
+            (None, None) => true,
+            (Some((expected, _)), Some(start)) => *expected == start,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
     }
 
     /// Computes total token cap including any person-granted extensions.
@@ -333,6 +367,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             entry.consecutive_failures = 0;
             entry.last_visit_was_routed = false;
             for (k, v) in outputs {
+                // Concurrent submitters can finish in a different order from the declared roles.
+                if entry.documents.contains_key(k) {
+                    if let Some(digest) = v
+                        .get("digest")
+                        .and_then(|d| d.as_str())
+                        .or_else(|| v.as_str())
+                        .and_then(|s| Digest::parse(s).ok())
+                    {
+                        entry.documents.insert(k.clone(), digest);
+                    }
+                }
                 entry.outputs.insert(k.clone(), v.clone());
             }
             if state.writer_lease_held_by.as_ref() == Some(node) {
@@ -373,11 +418,37 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
         }
-        EventBody::SessionModelResolved { .. } => {}
-        EventBody::TurnStarted { .. } => {}
+        EventBody::SessionModelResolved { .. } | EventBody::ReviewCompleted { .. } => {}
+        EventBody::TurnStarted {
+            session,
+            allocation: Some(allocation),
+            ..
+        } => {
+            state
+                .allocations
+                .entry(session.clone())
+                .or_insert_with(|| (event.seq.get(), allocation.clone()));
+        }
+        EventBody::TurnStarted {
+            allocation: None, ..
+        } => {}
         EventBody::MessageAccepted { .. } => {}
-        EventBody::TurnFinished { usage, .. } => {
-            state.tokens.add_assign(*usage);
+        EventBody::TurnFinished {
+            session,
+            usage,
+            metrics,
+            ..
+        } => {
+            if state.owns_charge(session, metrics.as_ref()) {
+                if metrics.as_ref().is_some_and(|m| m.unsettled) {
+                    if let Some((_, allocation)) = state.allocations.get_mut(session) {
+                        allocation.tokens = allocation.tokens.max(usage.weighted_tokens);
+                    }
+                } else {
+                    state.allocations.remove(session);
+                    state.tokens.add_assign(*usage);
+                }
+            }
         }
         EventBody::SessionClosed { session, .. } => {
             state.active_sessions.remove(session);
@@ -393,6 +464,16 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             digest,
             ..
         } => {
+            if matches!(
+                &event.body,
+                EventBody::DocumentAccepted {
+                    doc_kind: crate::document::DocumentKind::Tasks
+                        | crate::document::DocumentKind::Spec,
+                    ..
+                }
+            ) {
+                state.delivered_judged_commits.clear();
+            }
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.documents.insert(output.clone(), digest.clone());
         }
@@ -711,7 +792,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     state
 }
 
-fn cap_key(cap: CapKind) -> &'static str {
+/// Stable configuration and grant key of a budget scope.
+pub fn cap_key(cap: CapKind) -> &'static str {
     match cap {
         CapKind::Tokens => "tokens",
         CapKind::WallTime => "wall_time",

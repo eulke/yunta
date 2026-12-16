@@ -165,6 +165,10 @@ export function DecisionBar({
     offeredEntries.find((m) => m.recommended)?.option ?? offeredEntries[0]?.option;
 
   const isAdjustLike = Boolean(selectedEntry?.to_node);
+  const granting = decision.kind === "cap" && selectedOption === "grant";
+  const invalidAmount =
+    granting &&
+    (!/^[1-9][0-9]*$/.test(answerText.trim()) || !Number.isSafeInteger(Number(answerText)));
   const unroutedNotes = (selectedEntry?.note_routing ?? []).filter(
     (r) => r.target_kind === "no_session",
   );
@@ -310,6 +314,7 @@ export function DecisionBar({
                 runRevision !== undefined &&
                 !resolving &&
                 !staleConfirm &&
+                !invalidAmount &&
                 !blockedByQuestions &&
                 (!needsUnopenedAck || ackUnopened);
               if (canSign) {
@@ -468,9 +473,11 @@ export function DecisionBar({
               htmlFor="decision-answer-text"
               className="block text-caption font-medium text-ink-primary"
             >
-              {isAdjustLike
-                ? "Additional guidance for the next round (optional)"
-                : "Decision note (optional)"}
+              {granting
+                ? "Amount to add to the run (positive whole number)"
+                : isAdjustLike
+                  ? "Additional guidance for the next round (optional)"
+                  : "Decision note (optional)"}
             </label>
             <textarea
               id="decision-answer-text"
@@ -478,9 +485,11 @@ export function DecisionBar({
               value={answerText}
               onChange={(e) => onAnswerTextChange(e.target.value)}
               placeholder={
-                isAdjustLike
-                  ? "Carried notes above are sent automatically; add overall guidance here if needed…"
-                  : "Optional summary recorded with your decision…"
+                granting
+                  ? "Enter the amount to add"
+                  : isAdjustLike
+                    ? "Carried notes above are sent automatically; add overall guidance here if needed…"
+                    : "Optional summary recorded with your decision…"
               }
               className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
             />
@@ -506,6 +515,7 @@ export function DecisionBar({
                   runRevision === undefined ||
                   resolving ||
                   staleConfirm ||
+                  invalidAmount ||
                   blockedByQuestions ||
                   (needsUnopenedAck && !ackUnopened)
                 }

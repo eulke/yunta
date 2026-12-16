@@ -8673,6 +8673,7 @@ nodes:
                 decision: gate_decision_id.clone(),
                 option: OptionId::parse("go").unwrap(),
                 text: None,
+                checked_revision: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
             },
         })
@@ -9730,6 +9731,7 @@ nodes:
                     decision: occ_dec_id,
                     option: OptionId::parse("go").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: yunta_domain::event::DecisionResolutionHow::Person,
                 },
             })

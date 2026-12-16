@@ -476,14 +476,17 @@ impl Effect {
                 text,
                 answers,
                 expected_revision,
-            } => to_json(DecisionResolveParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                option: option.clone(),
-                text: text.clone(),
-                answers: answers.clone().unwrap_or_default(),
-                delegated_actor: None,
-                expected_revision: *expected_revision,
+            } => to_json(yunta_protocol::methods::DecisionSubmission {
+                return_after_commit: true,
+                answer: DecisionResolveParams {
+                    run_id: run_id.clone(),
+                    decision_id: decision_id.clone(),
+                    option: option.clone(),
+                    text: text.clone(),
+                    answers: answers.clone().unwrap_or_default(),
+                    delegated_actor: None,
+                    expected_revision: *expected_revision,
+                },
             }),
             Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),

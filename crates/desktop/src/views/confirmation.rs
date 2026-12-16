@@ -1126,7 +1126,7 @@ impl Render for ConfirmationSheet {
                             .children(unanswered_row)
                             .children(block_notice)
                             .when(
-                                arm.option.as_str() == "adjust" || arm.next_round.is_some(),
+                                matches!(arm.option.as_str(),"grant"|"adjust") || arm.next_round.is_some(),
                                 |col| {
                                 col.child(
                                     div()
@@ -1138,7 +1138,7 @@ impl Render for ConfirmationSheet {
                                             div()
                                                 .text_size(theme.type_px(TypeRole::Caption))
                                                 .text_color(theme.ink_muted())
-                                                .child("Adjustment instructions"),
+                                                .child(if arm.option.as_str()=="grant" {"Amount to add to this run"} else {"Adjustment instructions"}),
                                         )
                                         .child(self.adjustment_input.clone()),
                                 )

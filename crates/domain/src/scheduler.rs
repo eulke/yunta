@@ -576,6 +576,45 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
     resolve_walk(state, plan).env
 }
 
+/// Explain membership with the same facts and topological ordering used for execution.
+/// An unresolved condition can still enter the walk once its producer completes.
+pub fn excluded_reasons(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> BTreeMap<NodePath, &'static str> {
+    let walk = resolve_walk(state, plan);
+    plan.workflow
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            let path = NodePath::from_node(id);
+            let reason = if node.is_invariant() {
+                "checked at delivery"
+            } else if node.common.standby {
+                if state
+                    .nodes
+                    .get(&path)
+                    .is_some_and(|n| n.in_flight || n.owed_by_route)
+                {
+                    return None;
+                }
+                "standby"
+            } else if walk.unresolved.contains(id) {
+                "waiting for a condition"
+            } else if walk.active.contains(id) {
+                return None;
+            } else if is_recommender_skipped(id, node, state, plan) {
+                "a decision already supplies the answer"
+            } else if when_matches(node, &walk.env) == Some(false) {
+                "condition is false or its operand is absent"
+            } else {
+                "required input is outside this branch"
+            };
+            Some((path, reason))
+        })
+        .collect()
+}
+
 struct Walk {
     env: MapValueEnv,
     active: BTreeSet<NodeId>,
@@ -1330,6 +1369,8 @@ fn extract_recommended_option(
 /// Scripted responses used by [`run_pure_driver`] to test workflows without processes or I/O.
 #[derive(Debug, Clone, Default)]
 pub struct PureScript {
+    /// Frozen run inputs for conditions evaluated in the same way as a live run.
+    pub inputs: BTreeMap<String, String>,
     /// Gate answers keyed by `(gate_node_id, visit_number)`.
     pub gate_answers: BTreeMap<(String, u32), OptionId>,
     /// Node outputs keyed by `(node_id, visit_number)`.
@@ -1372,7 +1413,7 @@ pub fn run_pure_driver(
             workflow_digest: Digest::example(),
             config: Box::new(crate::config::Config::default()),
             base_sha: "0000000000000000000000000000000000000000".to_string(),
-            inputs: BTreeMap::new(),
+            inputs: script.inputs.clone(),
             given_gates,
             work_item_fingerprint: None,
             effective_level: None,
@@ -1499,6 +1540,7 @@ pub fn run_pure_driver(
                         option: chosen.clone(),
                         text: None,
                         how,
+                        checked_revision: None,
                     },
                     &mut state,
                     &mut events,
@@ -1543,6 +1585,7 @@ pub fn run_pure_driver(
                         decision,
                         option: to,
                         text: None,
+                        checked_revision: None,
                         how: DecisionResolutionHow::Fit,
                     },
                     &mut state,
@@ -1613,6 +1656,7 @@ pub fn run_pure_driver(
                         decision,
                         option,
                         text: None,
+                        checked_revision: None,
                         how: DecisionResolutionHow::Expiry,
                     },
                     &mut state,
@@ -1781,6 +1825,7 @@ nodes:
                     decision,
                     option: OptionId::parse("approve").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2028,6 +2073,7 @@ nodes:
                     decision: d_gate,
                     option: OptionId::parse("redo").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2086,6 +2132,7 @@ nodes:
                     decision: d_ask,
                     option: OptionId::parse("answer").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2138,6 +2185,7 @@ nodes:
                 decision: d_fail,
                 option: OptionId::parse("retry").unwrap(),
                 text: None,
+                checked_revision: None,
                 how: DecisionResolutionHow::Person,
             },
         ));
@@ -2263,6 +2311,7 @@ nodes:
                     decision: d_fail,
                     option: OptionId::parse("retry").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -3021,6 +3070,7 @@ nodes:
                     decision: dec1,
                     option: OptionId::parse("direct").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),

@@ -15,9 +15,9 @@ use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::{
     BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
-    DocumentDelivererView, FindingView, NodeRouteView, NoteAnswerView, NoteView, PullRequestView,
-    RecommendationView, RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView,
-    TreeView, UsageView, VerifyReport,
+    DocumentDelivererView, FindingView, NodeRouteView, NoteAnswerView, NoteView, PartDiffState,
+    PullRequestView, RecommendationView, RoundComparisonView, RouteView, RunView, SessionView,
+    StatsView, TaskView, TreeView, UsageView, VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
@@ -61,7 +61,11 @@ pub fn project_run_view(
     let mut interrupted_non_repeatable = false;
 
     for ev in events {
+        let duplicate = matches!(&ev.body, EventBody::TurnFinished { session,metrics,.. } if !state.owns_charge(session,metrics.as_ref()));
         state = fold(state, ev);
+        if duplicate {
+            continue;
+        }
         match &ev.body {
             EventBody::SessionOpened {
                 session,
@@ -98,6 +102,33 @@ pub fn project_run_view(
                     },
                 );
             }
+            EventBody::TurnStarted {
+                session,
+                allocation: Some(grant),
+                ..
+            } => {
+                if let Some(a) = sessions_map
+                    .get_mut(session)
+                    .and_then(|s| s.accounting.as_mut())
+                {
+                    a.reserved_weighted = grant.tokens;
+                    a.review_role = grant.role.as_ref().map(ToString::to_string);
+                }
+            }
+            EventBody::ReviewCompleted {
+                session,
+                role,
+                candidate,
+                ..
+            } => {
+                if let Some(accounting) = sessions_map
+                    .get_mut(session)
+                    .and_then(|s| s.accounting.as_mut())
+                {
+                    accounting.review_role = Some(role.to_string());
+                    accounting.reviewed_commit = Some(candidate.clone());
+                }
+            }
             EventBody::TurnFinished {
                 session,
                 usage,
@@ -108,9 +139,21 @@ pub fn project_run_view(
                     .get_mut(session)
                     .and_then(|s| s.accounting.as_mut())
                 {
+                    if metrics.as_ref().is_some_and(|m| m.unsettled) {
+                        a.reserved_weighted = a.reserved_weighted.max(usage.weighted_tokens);
+                        a.uncertain = true;
+                        continue;
+                    }
+                    a.reserved_weighted = 0;
                     a.turns = a.turns.saturating_add(1);
                     a.tokens.add_assign(*usage);
                     if let Some(m) = metrics {
+                        a.uncertain |= m.uncertain;
+                        a.reconciled_turns += u64::from(m.provisional.is_some());
+                        for (source, bytes) in &m.prompt_parts {
+                            let count = a.prompt_parts.entry(source.clone()).or_default();
+                            *count = count.saturating_add(*bytes);
+                        }
                         a.prompt_bytes = a.prompt_bytes.saturating_add(m.prompt_bytes);
                         a.tool_calls = a.tool_calls.saturating_add(m.tool_calls);
                         a.tool_errors = a.tool_errors.saturating_add(m.tool_errors);
@@ -408,7 +451,45 @@ pub fn project_run_view(
                     .map(|d| d.decision.clone())
             });
             if let Some(path) = np {
+                let mut review_roles = BTreeMap::new();
+                if let NodeKind::Agent(agent) = &node.kind {
+                    if agent.runners.len() > 1 {
+                        review_roles
+                            .extend(agent.runners.iter().map(|role| (role.to_string(), None)));
+                        let mut current = None;
+                        for e in events.iter().rev() {
+                            match &e.body {
+                                EventBody::NodeFinished { node, visit, .. }
+                                    if node == &path
+                                        && Some(*visit) != visit_state.map(|n| n.visits) =>
+                                {
+                                    break
+                                }
+                                EventBody::ReviewCompleted {
+                                    node,
+                                    role,
+                                    session,
+                                    candidate,
+                                    contract,
+                                    ..
+                                } if node == &path => {
+                                    if candidate != &state.head_commit
+                                        || current.is_some_and(|c| c != contract)
+                                    {
+                                        break;
+                                    }
+                                    current = Some(contract);
+                                    if let Some(slot) = review_roles.get_mut(role.as_str()) {
+                                        slot.get_or_insert_with(|| session.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 route_nodes.push(NodeRouteView {
+                    review_roles,
                     path,
                     kind: kind.to_string(),
                     in_walk: !node.common.standby,
@@ -421,7 +502,11 @@ pub fn project_run_view(
         }
     }
 
-    let total_in = state.tokens.uncached_input + state.tokens.cache_read + state.tokens.cache_write;
+    let total_in = state
+        .tokens
+        .uncached_input
+        .saturating_add(state.tokens.cache_read)
+        .saturating_add(state.tokens.cache_write);
     let cache_hit_rate = if total_in > 0 {
         state.tokens.cache_read as f64 / total_in as f64
     } else {
@@ -484,6 +569,7 @@ pub fn project_decision_view<B: BlobStore>(
 ) -> Result<DecisionView, ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
+    let mut caps = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
     let mut scope_requests = BTreeMap::new();
     let mut contests = BTreeMap::new();
@@ -510,6 +596,35 @@ pub fn project_decision_view<B: BlobStore>(
     let mut sessions_by_node_visit: BTreeMap<(NodePath, u32), (SessionId, String, String)> =
         BTreeMap::new();
     let mut started_tasks: BTreeSet<TaskId> = BTreeSet::new();
+    let target = events.iter().find_map(|e| match &e.body {
+        EventBody::DecisionOpened {
+            decision,
+            node,
+            decision_kind,
+            ..
+        } if decision == decision_id => Some((node, *decision_kind)),
+        _ => None,
+    });
+    let sources: Vec<_> = target
+        .and_then(|(path, _)| {
+            workflow?
+                .nodes
+                .get(&yunta_domain::id::NodeId::parse(path.as_str()).ok()?)
+        })
+        .and_then(|n| match &n.kind {
+            NodeKind::Gate(g) => Some(&g.shows),
+            _ => None,
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|r| match &r.kind {
+            yunta_domain::workflow::ReadKind::NodeOutput { node, output, .. } => {
+                Some((node.as_str(), output.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut prior = None;
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
@@ -559,6 +674,9 @@ pub fn project_decision_view<B: BlobStore>(
                 failure,
                 ..
             } => {
+                if let yunta_domain::event::Failure::Cap { cap, used, allowed } = failure {
+                    caps.insert(node, (*cap, *used, *allowed));
+                }
                 if let yunta_domain::event::Failure::Infra { detail, .. } = failure {
                     infrastructure.insert(node, detail);
                 } else {
@@ -593,9 +711,14 @@ pub fn project_decision_view<B: BlobStore>(
                 digest,
                 session,
             } => {
-                if *doc_kind == DocumentKind::Tasks {
-                    prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
-                } else if *doc_kind == DocumentKind::Spec {
+                if target_node.is_some() {
+                    continue;
+                }
+                let shown =
+                    sources.is_empty() || sources.contains(&(node.as_str(), output.as_str()));
+                if *doc_kind == DocumentKind::Tasks && shown {
+                    latest_plan_digest = Some(digest.clone());
+                } else if *doc_kind == DocumentKind::Spec && shown {
                     latest_spec_digest = Some(digest.clone());
                     spec_writer_node = Some(node.clone());
                 } else if *doc_kind == DocumentKind::Recommendation {
@@ -682,12 +805,59 @@ pub fn project_decision_view<B: BlobStore>(
                 parked_session,
                 ..
             } => {
+                if target_node.is_none()
+                    && decision != decision_id
+                    && target == Some((node, *decision_kind))
+                {
+                    prior = Some(decision);
+                    prev_round_plan_digest = latest_plan_digest.clone();
+                }
                 if decision == decision_id {
                     let task = parked_session
                         .as_ref()
                         .and_then(|s| session_tasks.get(s))
                         .map_or_else(|| node.to_string(), ToString::to_string);
                     match decision_kind {
+                        DecisionKind::Cap => {
+                            if let Some((cap, used, allowed)) = caps.get(node) {
+                                let needed = workflow
+                                    .and_then(|workflow| {
+                                        workflow.nodes.get(
+                                            &yunta_domain::id::NodeId::parse(node.as_str()).ok()?,
+                                        )
+                                    })
+                                    .and_then(|n| match &n.kind {
+                                        NodeKind::Agent(a)
+                                            if a.runners.len() > 1
+                                                && *cap == yunta_domain::event::CapKind::Tokens =>
+                                        {
+                                            let ceiling =
+                                                events.iter().find_map(|e| match &e.body {
+                                                    EventBody::RunCreated { config, .. } => Some(
+                                                        config.limits.weighted_tokens_per_session,
+                                                    ),
+                                                    _ => None,
+                                                });
+                                            ceiling
+                                                .into_iter()
+                                                .chain(a.max_weighted_tokens)
+                                                .filter(|v| *v > 0)
+                                                .min()
+                                        }
+                                        _ => None,
+                                    });
+                                let gap = needed
+                                    .map(|n| {
+                                        format!(
+                                            " The next review needs {n}. Shortfall is {}.",
+                                            used.saturating_add(n).saturating_sub(*allowed)
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                let cap = yunta_domain::fold::cap_key(*cap);
+                                request_question=Some(format!("The {cap} limit at {node} is {allowed}. Usage or commitments total {used}.{gap} Grant adds the amount entered to the run only. Session, node and organization limits still apply."));
+                            }
+                        }
                         DecisionKind::Failure => {
                             if let Some(detail) = infrastructure.get(node) {
                                 request_question =
@@ -713,7 +883,7 @@ pub fn project_decision_view<B: BlobStore>(
                             {
                                 let task = owner.as_ref().map_or(task, ToString::to_string);
                                 request_question = Some(format!(
-                                    "Accept {criterion} without proof for {task}?\n{reason}"
+                                    "Accept {criterion} without proof for {task}? Waiving the base proof keeps candidate and delivery checks. Full approval waives all three.\n{reason}"
                                 ));
                             }
                         }
@@ -781,7 +951,7 @@ pub fn project_decision_view<B: BlobStore>(
                     open = false;
                     resolved_option = Some(option.clone());
                     resolved_text = txt;
-                } else if target_node.is_none() {
+                } else if target_node.is_none() && prior == Some(decision) {
                     prev_same_node_decision = Some((decision.clone(), option.clone(), txt));
                 }
             }
@@ -1059,7 +1229,29 @@ pub fn project_decision_view<B: BlobStore>(
             option_taken: opt_taken,
             answer_text: ans_text,
             notes: prev_notes,
-            part_changes: BTreeMap::new(),
+            part_changes: match (&prev_plan, &plan) {
+                (Some(before), Some(after)) => {
+                    let impacted = after.impacted_tasks(before);
+                    let mut diffs: BTreeMap<_, _> = before
+                        .tasks
+                        .iter()
+                        .map(|t| (format!("task:{}", t.id), PartDiffState::Gone))
+                        .collect();
+                    for t in &after.tasks {
+                        let key = format!("task:{}", t.id);
+                        let diff = if !diffs.contains_key(&key) {
+                            PartDiffState::New
+                        } else if impacted.contains(&t.id) {
+                            PartDiffState::Changed
+                        } else {
+                            PartDiffState::Stands
+                        };
+                        diffs.insert(key, diff);
+                    }
+                    diffs
+                }
+                _ => BTreeMap::new(),
+            },
         }
     });
 
@@ -1069,7 +1261,7 @@ pub fn project_decision_view<B: BlobStore>(
         None
     };
 
-    let question = if let Some(request) = request_question {
+    let mut question = if let Some(request) = request_question {
         request
     } else if let Some(qdoc) = &questions {
         if qdoc.questions.len() == 1 {
@@ -1084,6 +1276,17 @@ pub fn project_decision_view<B: BlobStore>(
         format!("Decision on `{node}`")
     };
 
+    if let Some(round) = &previous_round {
+        for (part, change) in &round.part_changes {
+            let label = match change {
+                PartDiffState::New => "added",
+                PartDiffState::Gone => "removed",
+                PartDiffState::Changed => "requires revalidation",
+                PartDiffState::Stands | PartDiffState::Settled => continue,
+            };
+            question.push_str(&format!(" {part} {label}."));
+        }
+    }
     Ok(DecisionView {
         id: decision_id.clone(),
         run: run_id.clone(),

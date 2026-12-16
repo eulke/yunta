@@ -10,7 +10,7 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{
     AcceptedDeviation, DocumentKind, FindingsDocument, QuestionsDocument, Receipt, ReceiptSession,
-    SpecDocument, TasksDocument,
+    TasksDocument,
 };
 use yunta_domain::event::{
     Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionOption,
@@ -746,6 +746,7 @@ pub(crate) fn build_open_gate_events(
                 decision: dec_id,
                 option: opt,
                 text: None,
+                checked_revision: None,
                 how,
             },
         ));
@@ -791,7 +792,7 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
             engine
                 .workspace()
                 .git()
-                .diff_unified(tree, &state.base_sha, None)
+                .diff_unified(tree, &state.base_sha, Some(&state.head_commit))
                 .ok()
                 .filter(|d| !d.trim().is_empty())
                 .and_then(|unified| {
@@ -851,7 +852,11 @@ pub async fn execute_delivery_judge(
         commit,
         delivery_point,
     } = req;
-    let (specs, gone_criteria) = collect_delivery_checks(engine, state, events, checked);
+    let DeliveryChecks {
+        specs,
+        gone: gone_criteria,
+        missing,
+    } = collect_delivery_checks(engine, state, events, checked);
     let accepted_contested = collect_accepted_contested_criteria(events);
 
     let nonce = next_temp_nonce();
@@ -878,18 +883,43 @@ pub async fn execute_delivery_judge(
     };
 
     let mut results = Vec::new();
-    let mut all_passed = true;
+    let mut all_passed = missing.is_none();
+    if let Some(cause) = missing {
+        results.push(CriterionJudgment {
+            name: "task evidence".into(),
+            verdict: CriterionVerdict::NoResult { cause },
+            output: None,
+            duration_ms: 0,
+            reused: false,
+            phase: CriterionPhase::Delivered,
+            red_on_base: false,
+        });
+    }
 
-    let prior_red_on_base: BTreeSet<String> = events
-        .iter()
-        .filter_map(|ev| match &ev.body {
-            EventBody::CriteriaJudged { results, .. } => Some(results),
-            _ => None,
-        })
-        .flatten()
-        .filter(|r| r.red_on_base)
-        .map(|r| r.name.clone())
-        .collect();
+    let mut prior_red_on_base = BTreeSet::new();
+    for event in events {
+        match &event.body {
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks,
+                ..
+            } => prior_red_on_base.clear(),
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Spec,
+                ..
+            } => prior_red_on_base.retain(|key: &String| !key.starts_with("spec:")),
+            EventBody::CriteriaJudged { results, .. } => {
+                for result in results.iter().filter(|r| r.phase == CriterionPhase::Proof) {
+                    if result.red_on_base && matches!(result.verdict, CriterionVerdict::Red { .. })
+                    {
+                        prior_red_on_base.insert(result.name.clone());
+                    } else {
+                        prior_red_on_base.remove(&result.name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     let mut runnable_specs = Vec::new();
     for spec in specs {
@@ -1199,9 +1229,8 @@ pub async fn execute_delivery_judge(
                     reason: v.distilled_output.clone(),
                 },
             };
-            let red_on_base = guard_red_on_base
-                || (!v.is_guard
-                    && (prior_red_on_base.is_empty() || prior_red_on_base.contains(&v.id)));
+            let red_on_base =
+                guard_red_on_base || (!v.is_guard && prior_red_on_base.contains(&v.id));
             results.push(CriterionJudgment {
                 name: v.id,
                 verdict,
@@ -2249,6 +2278,7 @@ fn build_and_store_receipt(
                                 if let Some(reason) = task.unproven {
                                     if !reason.trim().is_empty() {
                                         accepted_without_evidence.push(AcceptedDeviation {
+                                            base_only: false,
                                             node: node.clone(),
                                             task: Some(task.id),
                                             criterion: "unproven_task".to_string(),
@@ -2294,6 +2324,7 @@ fn build_and_store_receipt(
                         )
                     });
                 accepted_without_evidence.push(AcceptedDeviation {
+                    base_only: events.iter().any(|e| matches!(&e.body, EventBody::DecisionResolved { decision: id, option, .. } if id == decision && option.as_str() == "approve_base")),
                     node,
                     task,
                     criterion: crit.clone(),
@@ -2430,12 +2461,18 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
     false
 }
 
+struct DeliveryChecks {
+    specs: Vec<CheckSpec>,
+    gone: Vec<(String, String, String)>,
+    missing: Option<String>,
+}
+
 fn collect_delivery_checks(
     engine: &Engine,
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
-) -> (Vec<CheckSpec>, Vec<(String, String, String)>) {
+) -> DeliveryChecks {
     let mut specs = Vec::new();
     let mut gone = Vec::new();
 
@@ -2505,57 +2542,29 @@ fn collect_delivery_checks(
         }
     }
 
-    // 3. Criteria from closed tasks in the latest accepted `TasksDocument` + `SpecDocument`.
-    let mut closed_tasks: BTreeSet<String> = BTreeSet::new();
-    let mut latest_tasks: Option<TasksDocument> = None;
-    let mut latest_spec: Option<SpecDocument> = None;
-    for ev in events {
-        match &ev.body {
-            EventBody::TaskClosed {
-                task, passed: true, ..
-            } => {
-                closed_tasks.insert(task.to_string());
+    let contracts = match super::tasks::delivery_contracts(engine, state, events, checked) {
+        Ok(contracts) => contracts,
+        Err(cause) => {
+            return DeliveryChecks {
+                specs,
+                gone,
+                missing: Some(cause),
             }
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Tasks,
-                digest,
-                ..
-            } => {
-                closed_tasks.clear();
-                if let Ok(bytes) = engine.blobs().get(digest) {
-                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                        latest_tasks = Some(doc);
-                    }
-                }
-            }
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Spec,
-                digest,
-                ..
-            } => {
-                if let Ok(bytes) = engine.blobs().get(digest) {
-                    if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                        latest_spec = Some(doc);
-                    }
-                }
-            }
-            _ => {}
         }
-    }
-
-    if let Some(plan) = latest_tasks {
+    };
+    for (plan, spec) in contracts {
         for task in &plan.tasks {
-            if !closed_tasks.contains(task.id.as_str()) {
-                continue;
-            }
-            specs.extend(task_check_specs(task, &state.config, latest_spec.as_ref()));
-            for (id, needle, in_glob, _proves) in task_gone_specs(task) {
-                gone.push((id, needle, in_glob));
+            specs.extend(task_check_specs(task, &state.config, spec.as_ref()));
+            for (id, needle, glob, _) in task_gone_specs(task) {
+                gone.push((id, needle, glob));
             }
         }
     }
-
-    (specs, gone)
+    DeliveryChecks {
+        specs,
+        gone,
+        missing: None,
+    }
 }
 
 /// Helper to emit `RunStopped` cleanly on terminal session stops (`QuotaExhausted`, `Authentication`, `ProviderLimit`),

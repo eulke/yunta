@@ -1277,6 +1277,14 @@ impl PlanReviewState {
 
         let answers = self.encode_question_answers();
         let trimmed_text = confirm.answer_text.as_str().trim().to_string();
+        if self.decision.kind == yunta_domain::event::DecisionKind::Cap
+            && confirm.option.as_str() == "grant"
+            && !trimmed_text.parse::<u64>().is_ok_and(|amount| amount > 0)
+        {
+            self.validation_error =
+                Some("Enter a positive whole amount to add to this run.".into());
+            return None;
+        }
         let text = (!trimmed_text.is_empty()).then_some(trimmed_text);
         let option = confirm.option.clone();
         self.confirm = None;

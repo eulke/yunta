@@ -154,7 +154,11 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
     s.accounting ? [{ session: s, totals: s.accounting }] : [],
   );
   const live = measured.reduce((sum, s) => sum + s.totals.in_flight_weighted, 0);
-  const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens - live);
+  const roles = run.route.nodes
+    .filter((node) => node.in_walk)
+    .flatMap((node) => Object.values(node.review_roles ?? {}));
+  const reserved = measured.reduce((sum, s) => sum + (s.totals.reserved_weighted ?? 0), 0);
+  const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens - live - reserved);
   const activeSession = run.sessions.find((s) => s.active);
   const stopReasonText = formatStopReason(run.stop_reason);
 
@@ -233,8 +237,17 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
             <span>{formatTokens(run.usage.weighted_tokens)} weighted tokens</span>
             <span>·</span>
             {live > 0 && <span>{formatTokens(live)} in progress</span>}
+            {reserved > 0 && <span>{formatTokens(reserved)} reserved</span>}
+            {measured.some(({ totals }) => totals.uncertain) && <span>Usage uncertain</span>}
             {run.usage.cap > 0 && <span>{formatTokens(remaining)} remaining</span>}
-            <span>{run.tasks.length} tasks</span>
+            <span>
+              {run.tasks.filter((t) => t.status === "passed").length}/{run.tasks.length} tasks
+            </span>
+            {roles.length > 0 && (
+              <span>
+                {roles.filter(Boolean).length}/{roles.length} review reports on this candidate
+              </span>
+            )}
           </div>
         </div>
 
@@ -321,6 +334,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                     "Repairs",
                     "Weighted",
                     "Live",
+                    "Reserved",
                     "New input",
                     "Cache read",
                     "Cache write",
@@ -339,7 +353,11 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 {measured.map(({ session: s, totals: a }) => (
                   <tr key={s.id} className="border-t border-line-subtle">
                     <th className="px-2 py-2 text-left font-medium" title={s.id}>
-                      {a.task ?? s.node}
+                      {a.task ?? a.review_role ?? s.node}
+                      {a.reviewed_commit === run.head_commit && a.reviewed_commit
+                        ? " · reviewed"
+                        : ""}
+                      {a.uncertain ? " · uncertain" : ""}
                     </th>
                     <td className="px-2">
                       {s.model}
@@ -351,6 +369,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                       repairs: a.repair_turns,
                       weighted: a.tokens.weighted_tokens,
                       live: a.in_flight_weighted,
+                      reserved: a.reserved_weighted,
                       input: a.tokens.uncached_input,
                       read: a.tokens.cache_read,
                       write: a.tokens.cache_write,
@@ -358,7 +377,17 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                       reasoning: a.reasoning,
                       bytes: a.prompt_bytes,
                     }).map(([key, n]) => (
-                      <td key={key} className="px-2">
+                      <td
+                        key={key}
+                        title={
+                          key === "bytes"
+                            ? Object.entries(a.prompt_parts ?? {})
+                                .map(([part, n]) => part + " " + n + " bytes")
+                                .join(", ")
+                            : undefined
+                        }
+                        className="px-2"
+                      >
                         {n?.toLocaleString() ?? "—"}
                       </td>
                     ))}
@@ -505,7 +534,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                                     : "neutral"
                           }
                         >
-                          {node.status}
+                          {node.excluded_reason ?? node.status}
                         </TonePill>
                         {node.visits > 0 ? (
                           <span className="text-caption text-ink-muted tabular-nums">

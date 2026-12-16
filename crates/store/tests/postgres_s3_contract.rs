@@ -1323,6 +1323,7 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
                 decision: dec_id.clone(),
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
+                checked_revision: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
             },
         })
@@ -1382,4 +1383,150 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     let post = PostgresStore::apply_admin_migrations(cfg, true).unwrap();
     assert!(post.event_count >= 4);
     assert!(!post.pending_projection_rebuild);
+}
+
+/// Two drivers compute the same balance before either writes. A restart sees
+/// the single winning debit until the owning session supplies final usage.
+/// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/domain/src/fold.rs`
+fn competing_turns(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    use yunta_domain::{
+        event::{TurnAllocation, TurnMetrics},
+        fold::{fold, RunState},
+        id::SessionId,
+    };
+    for reverse in [false, true] {
+        let run = RunId::from_parts(1_700_000_100_000, 1 + u128::from(reverse));
+        let mut seed = run_created_event(&run);
+        if let EventBody::RunCreated { config, .. } = &mut seed.body {
+            config.limits.weighted_tokens_per_run = 1_094_778;
+        }
+        open().append(&seed).unwrap();
+        let writers = [open(), open()];
+        let ready = std::sync::Barrier::new(2);
+        let submitted = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (index, store) in writers.iter().enumerate() {
+                let ready = &ready;
+                let submitted = &submitted;
+                let run = &run;
+                let first = (index == 0) ^ reverse;
+                scope.spawn(move || {
+                    let state = store
+                        .events_for_run(run)
+                        .unwrap()
+                        .iter()
+                        .fold(RunState::default(), fold);
+                    assert_eq!(state.last_seq, 1);
+                    let turn = EventBody::TurnStarted {
+                        allocation: Some(TurnAllocation {
+                            node: NodePath::parse(format!("review-{index}")).unwrap(),
+                            visit: 1,
+                            task: None,
+                            role: None,
+                            implementation: false,
+                            tokens: 600_000,
+                        }),
+                        session: SessionId::from_parts(1_700_000_100_000, index as u128 + 1),
+                        step: StepId::example(),
+                        carried_messages: vec![],
+                    };
+                    ready.wait();
+                    if !first {
+                        submitted.wait();
+                    }
+                    let result = store.append_checked_batch(
+                        run,
+                        state.last_seq,
+                        seed.at,
+                        vec![(Actor::engine(), turn)],
+                    );
+                    if first {
+                        submitted.wait();
+                        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+                    } else {
+                        assert!(
+                            matches!(result, Err(StoreError::SequenceMismatch { .. })),
+                            "{result:?}"
+                        );
+                    }
+                });
+            }
+        });
+        drop(writers);
+        let store = open();
+        let snapshot = || {
+            store
+                .events_for_run(&run)
+                .unwrap()
+                .iter()
+                .fold(RunState::default(), fold)
+        };
+        let state = snapshot();
+        assert_eq!(
+            state.effective_token_cap() - state.committed_and_reserved(&Default::default()),
+            494_778
+        );
+        let (owner, (start, _)) = state.allocations.iter().next().unwrap();
+        let receipt = |count, unsettled| {
+            (
+                Actor::engine(),
+                EventBody::TurnFinished {
+                    session: owner.clone(),
+                    metrics: Some(TurnMetrics {
+                        start: Some(*start),
+                        unsettled,
+                        ..Default::default()
+                    }),
+                    usage: yunta_domain::document::TokenTotals {
+                        weighted_tokens: count,
+                        ..Default::default()
+                    },
+                    stop_reason: "ended".into(),
+                },
+            )
+        };
+        store
+            .append_checked_batch(
+                &run,
+                state.last_seq,
+                seed.at,
+                vec![receipt(35, true), receipt(40, false), receipt(40, false)],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot().committed_and_reserved(&Default::default()), 40);
+        let aggregate = store
+            .compute_metrics_summary_for_project_since(None, None)
+            .unwrap()
+            .economics
+            .unwrap();
+        assert_eq!(
+            aggregate.total_weighted_tokens,
+            if reverse { 80 } else { 40 }
+        );
+    }
+}
+
+#[test]
+fn sqlite_competing_turns_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    competing_turns(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("turns.db")).unwrap()
+    });
+}
+
+#[test]
+fn postgres_competing_turns_survive_restart() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("turns");
+    competing_turns(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
 }

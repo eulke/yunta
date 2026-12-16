@@ -1563,7 +1563,7 @@ impl Engine {
         yunta_sandbox::env::SecretRedactor::with_patterns(secrets, &patterns)
     }
 
-    fn emit_run_event(&self, run_id: &RunId) {
+    pub(crate) fn emit_run_event(&self, run_id: &RunId) {
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
@@ -1952,6 +1952,101 @@ impl Engine {
         body: EventBody,
     ) -> Result<(), ProtocolError> {
         self.append_next_event_with_handoff(run_id, actor, body, || {})
+    }
+
+    /// Commit only on the version that supplied both the owner and the balance.
+    /// The caller notifies subscribers after releasing its live accounting lock.
+    pub(crate) fn try_append_at_revision(
+        &self,
+        run: &RunId,
+        seq: u64,
+        body: EventBody,
+    ) -> Result<bool, ProtocolError> {
+        if self.is_shutting_down() {
+            return Err(ProtocolError::refused(
+                "daemon_shutting_down",
+                "The daemon is stopping",
+            ));
+        }
+        match self.store.append_checked_batch(
+            run,
+            seq,
+            (self.clock)(),
+            vec![(Actor::engine(), body)],
+        ) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Err(ProtocolError::not_found("run", run.as_str())),
+            Err(StoreError::SequenceMismatch { .. }) => Ok(false),
+            Err(error) => Err(store_err(error)),
+        }
+    }
+
+    /// Two drivers may compute the same next step. Only the writer holding the
+    /// scheduling revision can claim it, including the interval spent judging.
+    pub(crate) fn claim_visit(
+        &self,
+        run: &RunId,
+        state: &RunState,
+        node: &NodePath,
+        visit: u32,
+    ) -> Result<bool, ProtocolError> {
+        let owned = self.try_append_at_revision(
+            run,
+            state.last_seq,
+            EventBody::NodeStarted {
+                node: node.clone(),
+                visit,
+                base_commit: state.head_commit.clone(),
+                reads: Vec::new(),
+                owed_by_route: None,
+                run_changed_digest: None,
+            },
+        )?;
+        if owned {
+            self.emit_run_event(run);
+        }
+        Ok(owned)
+    }
+
+    /// Close a review only if its owner, visit and checkout still match after provider teardown.
+    pub(crate) fn commit_review(
+        &self,
+        run: &RunId,
+        node: &NodePath,
+        visit: u32,
+        candidate: &str,
+        owner: Option<&SessionId>,
+        batch: Vec<(Actor, EventBody)>,
+    ) -> Result<bool, ProtocolError> {
+        loop {
+            let state = self.fold_run_state(run)?;
+            if self.is_shutting_down()
+                || !(state.status == RunStatus::Running
+                    || owner.is_some() && state.status == RunStatus::Waiting)
+                || state.head_commit != candidate
+                || !state
+                    .nodes
+                    .get(node)
+                    .is_some_and(|n| n.in_flight && n.visits == visit)
+                || owner.is_some_and(|session| state.active_sessions.get(session) != Some(node))
+            {
+                return Ok(false);
+            }
+            match self.store.append_checked_batch(
+                run,
+                state.last_seq,
+                (self.clock)(),
+                batch.clone(),
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(run);
+                    return Ok(true);
+                }
+                Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
+                Err(StoreError::SequenceMismatch { .. }) => continue,
+                Err(error) => return Err(store_err(error)),
+            }
+        }
     }
 
     /// Transfer any live state to the durable event before subscribers read the run.
@@ -5131,6 +5226,21 @@ impl Engine {
                     .values()
                     .any(|n| matches!(n.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)));
 
+                if workflow_uses_providers
+                    && cfg.limits.strict_token_budget
+                    && (cfg.limits.weighted_tokens_per_run > 0
+                        || cfg.limits.weighted_tokens_per_session > 0
+                        || wf.nodes.values().any(|n| match &n.kind {
+                            NodeKind::Agent(a) => a.max_weighted_tokens.is_some_and(|v| v > 0),
+                            NodeKind::Tasks(t) => t.max_weighted_tokens.is_some_and(|v| v > 0),
+                            _ => false,
+                        }))
+                {
+                    errors.push(
+                        "Strict weighted token limits require an enforceable provider ceiling"
+                            .to_string(),
+                    );
+                }
                 if let Some(pol) = active_policy.as_ref() {
                     if let Err(err) = validate_policy_for_run(
                         &wf,
@@ -5847,6 +5957,7 @@ impl Engine {
             batch,
             None,
             admission,
+            None,
         ) {
             Ok(Some(_)) => {
                 self.emit_run_event(run);
@@ -5887,6 +5998,7 @@ impl Engine {
                     decision: open.decision.clone(),
                     option: option.clone(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Expiry,
                 },
             ));
@@ -6008,9 +6120,9 @@ impl Engine {
                     }
                     Step::RunAgent { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        if crate::exec_loop::session::execute_run_agent(
+                        if Box::pin(crate::exec_loop::session::execute_run_agent(
                             self, run_id, &state, &events, &checked, node, visit,
-                        )
+                        ))
                         .await?
                         {
                             waited = true;
@@ -6018,9 +6130,9 @@ impl Engine {
                     }
                     Step::RunTasks { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        match crate::exec_loop::tasks::execute_run_tasks(
+                        match Box::pin(crate::exec_loop::tasks::execute_run_tasks(
                             self, run_id, &state, &events, &checked, node, visit,
-                        )
+                        ))
                         .await
                         {
                             Ok(paused) => waited = paused,
@@ -6108,6 +6220,7 @@ impl Engine {
                                     decision: dec_id,
                                     option: to,
                                     text: None,
+                                    checked_revision: None,
                                     how: DecisionResolutionHow::Fit,
                                 },
                             ));
@@ -6636,7 +6749,8 @@ impl Engine {
         params: &DecisionResolveParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
-        self.resolve_decision_checked(params, None, actor).await
+        self.resolve_decision_checked(params, params.expected_revision, actor)
+            .await
     }
 
     /// Pre-checks gate approver authorization for an open `Gate` or `Reopen` decision without
@@ -6735,6 +6849,7 @@ impl Engine {
 
     fn already_resolved(
         &self,
+        actor: &Actor,
         params: &DecisionResolveParams,
         expected_revision: Option<u64>,
         events: &[Event],
@@ -6753,6 +6868,7 @@ impl Engine {
                     decision,
                     option,
                     text: existing_text,
+                    checked_revision,
                     ..
                 } if decision == &params.decision_id => {
                     let same_answer = if option != &params.option {
@@ -6781,11 +6897,24 @@ impl Engine {
                             None => false,
                         }
                     } else {
-                        true
+                        params.answers.is_empty()
+                            && format_resolved_decision_payload(
+                                &BTreeMap::new(),
+                                params.text.as_deref(),
+                            )
+                            .filter(|p| !p.is_empty())
+                            .map(|p| Digest::of_bytes(p.as_bytes()))
+                                == *existing_text
                     };
+                    // Unversioned equivalent answers are idempotent across authorized callers.
+                    let same_answer = same_answer
+                        && (expected_revision.is_none()
+                            || (actor.kind == ev.actor.kind
+                                && actor.id == ev.actor.id
+                                && actor.relayed_by == ev.actor.relayed_by));
                     if let Some(expected_rev) = expected_revision {
                         let current_rev = events.last().map_or(0, |e| e.seq.get());
-                        if current_rev != expected_rev {
+                        if *checked_revision != Some(expected_rev) {
                             return Err(ProtocolError::conflict(
                                 "stale_review_revision",
                                 serde_json::json!({
@@ -6829,9 +6958,25 @@ impl Engine {
         actor: Actor,
         actor_groups: &[String],
     ) -> Result<RunView, ProtocolError> {
+        if self.commit_decision(params, expected_revision, actor.clone(), actor_groups, None)? {
+            self.drive_run(&params.run_id, actor).await?;
+        }
+        self.get_run(&params.run_id)
+    }
+
+    /// Records the answer and its effects together. Only the winning writer may
+    /// continue execution. Stops and equivalent replays need no continuation.
+    pub fn commit_decision(
+        &self,
+        params: &DecisionResolveParams,
+        expected_revision: Option<u64>,
+        actor: Actor,
+        actor_groups: &[String],
+        relay_key: Option<String>,
+    ) -> Result<bool, ProtocolError> {
         let events = self.events_for_run(&params.run_id)?;
-        if self.already_resolved(params, expected_revision, &events)? {
-            return self.get_run(&params.run_id);
+        if self.already_resolved(&actor, params, expected_revision, &events)? {
+            return Ok(false);
         }
         let mut state = RunState::default();
         for ev in &events {
@@ -6892,6 +7037,12 @@ impl Engine {
         {
             self.check_session_reopen(&params.run_id, &state, &open_dec.node, &params.option)?;
         }
+        if open_dec.kind != DecisionKind::Questions && !params.answers.is_empty() {
+            return Err(ProtocolError::invalid(
+                "unexpected_answers",
+                "Only a question accepts structured answers",
+            ));
+        }
         let resolved_answers = if open_dec.kind == DecisionKind::Questions {
             if let Some(qdoc) = load_questions_document_for_decision(
                 self.blobs.as_ref(),
@@ -6920,7 +7071,7 @@ impl Engine {
 
         let cap_grant_spec =
             if open_dec.kind == DecisionKind::Cap && params.option.as_str() == "grant" {
-                let (cap, failed_limit) = events
+                let (cap, _) = events
                     .iter()
                     .rev()
                     .find_map(|ev| match &ev.body {
@@ -6937,7 +7088,12 @@ impl Engine {
                     .as_deref()
                     .and_then(|raw| raw.trim().parse::<u64>().ok())
                     .filter(|&v| v > 0)
-                    .unwrap_or_else(|| failed_limit.max(1));
+                    .ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "grant_amount",
+                            "Enter a positive amount to add to the run budget",
+                        )
+                    })?;
                 if cap == CapKind::Tokens {
                     self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
                 }
@@ -6956,6 +7112,7 @@ impl Engine {
             decision: params.decision_id.clone(),
             option: params.option.clone(),
             text: text_digest,
+            checked_revision: Some(state.last_seq),
             how: DecisionResolutionHow::Person,
         };
         // The last answer unblocks scheduling. Make its grant or waiver visible
@@ -7056,13 +7213,31 @@ impl Engine {
                             _ => None,
                         }
                     });
+                if params.option.as_str() != "deny"
+                    && (contested_crit.is_none()
+                        || events.iter().skip(open_idx).any(|ev| {
+                            matches!(
+                                ev.body,
+                                EventBody::DocumentAccepted {
+                                    doc_kind: yunta_domain::document::DocumentKind::Tasks
+                                        | yunta_domain::document::DocumentKind::Spec,
+                                    ..
+                                }
+                            )
+                        }))
+                {
+                    return Err(ProtocolError::refused("stale_criterion", "The proof or plan changed. Review the current criterion before granting an exception."));
+                }
                 batch.push((
                     actor.clone(),
                     EventBody::ContestResolved {
                         decision: params.decision_id.clone(),
-                        accepted_criterion: (params.option.as_str() == "approve")
-                            .then_some(contested_crit)
-                            .flatten(),
+                        accepted_criterion: matches!(
+                            params.option.as_str(),
+                            "approve" | "approve_base"
+                        )
+                        .then_some(contested_crit)
+                        .flatten(),
                     },
                 ));
             }
@@ -7114,9 +7289,17 @@ impl Engine {
                     ));
                 }
             }
-            if self.try_stop_and_fence(&params.run_id, actor, reason, &events, batch)? {
+            if self.try_stop_and_fence(
+                &params.run_id,
+                actor.clone(),
+                reason,
+                &events,
+                batch,
+                relay_key,
+            )? {
                 self.release_all_leases_for_run(&params.run_id);
             } else if !self.already_resolved(
+                &actor,
                 params,
                 expected_revision,
                 &self.events_for_run(&params.run_id)?,
@@ -7127,7 +7310,7 @@ impl Engine {
                     "review changed concurrently before stop",
                 ));
             }
-            return self.get_run(&params.run_id);
+            return Ok(false);
         }
         if let Some((cap, amount)) = cap_grant_spec {
             batch.push((actor.clone(), EventBody::GrantRecorded { cap, amount }));
@@ -7195,18 +7378,20 @@ impl Engine {
                 batch,
                 enqueue,
                 admission,
+                relay_key,
             );
             match appended {
                 Ok(Some(_)) => self.emit_run_event(&params.run_id),
                 Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
                 Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
                     if self.already_resolved(
+                        &actor,
                         params,
                         expected_revision,
                         &self.events_for_run(&params.run_id)?,
                     )? =>
                 {
-                    return self.get_run(&params.run_id);
+                    return Ok(false);
                 }
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
@@ -7254,8 +7439,7 @@ impl Engine {
                 }
             }
         }
-        self.drive_run(&params.run_id, actor).await?;
-        self.get_run(&params.run_id)
+        Ok(true)
     }
 
     /// Queries the forge for the run's PR and resolves any matching open `external` gate.
@@ -7329,6 +7513,7 @@ impl Engine {
                                     decision: dec.decision.clone(),
                                     option: option.clone(),
                                     text: None,
+                                    checked_revision: None,
                                     how: DecisionResolutionHow::Forge,
                                 },
                             ),
@@ -7762,6 +7947,7 @@ impl Engine {
                 reason.clone(),
                 &events,
                 Vec::new(),
+                None,
             )? {
                 return Ok(());
             }
@@ -7780,6 +7966,7 @@ impl Engine {
         reason: StopReason,
         events: &[Event],
         mut batch: Vec<(Actor, EventBody)>,
+        relay_key: Option<String>,
     ) -> Result<bool, ProtocolError> {
         use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
         let lease = self
@@ -7799,6 +7986,7 @@ impl Engine {
             }
         }
         let fence = WorkerStopFence {
+            relay_key,
             lease_epoch: lease.map(|l| l.lease_epoch),
             last_seq: events.last().map_or(0, |ev| ev.seq.get()),
             events: batch,
@@ -8674,7 +8862,12 @@ impl Engine {
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
-        let wf = self.workflow_for_run(run_id);
+        let checked = self.checked_workflow_for_run(run_id);
+        let fallback = checked
+            .is_none()
+            .then(|| self.workflow_for_run(run_id))
+            .flatten();
+        let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
         let req = self
             .requests
             .lock()
@@ -8686,10 +8879,22 @@ impl Engine {
                     _ => None,
                 })
             });
-        let mut view = project_run_view(run_id, &events, wf.as_ref(), req);
+        let mut view = project_run_view(run_id, &events, wf, req);
+        if let Some(checked) = checked.as_ref() {
+            let state = events.iter().fold(RunState::default(), fold);
+            let reasons = yunta_domain::scheduler::excluded_reasons(&state, checked);
+            for entry in &mut view.route.nodes {
+                entry.excluded_reason = reasons.get(&entry.path).map(|s| s.to_string());
+                entry.in_walk = entry.excluded_reason.is_none();
+            }
+            view.usage.cap =
+                crate::exec_loop::budget::ceiling(self, &state, false).unwrap_or_default();
+        }
         for session in &mut view.sessions {
             if let Some(a) = &mut session.accounting {
                 a.in_flight_weighted = live.get(&session.id).copied().unwrap_or_default();
+                a.reserved_weighted = a.reserved_weighted.saturating_sub(a.in_flight_weighted);
+                a.uncertain |= a.reserved_weighted > 0 && !live.contains_key(&session.id);
             }
         }
         Ok(view)
@@ -8726,14 +8931,11 @@ impl Engine {
         let Ok(events) = self.store.events_for_run(&parsed) else {
             return 0;
         };
-        events.iter().fold(0u64, |acc, ev| match &ev.body {
-            EventBody::TurnFinished { usage, .. } => acc
-                .saturating_add(usage.uncached_input)
-                .saturating_add(usage.cache_write)
-                .saturating_add(usage.cache_read)
-                .saturating_add(usage.output),
-            _ => acc,
-        })
+        let t = events.iter().fold(RunState::default(), fold).tokens;
+        t.uncached_input
+            .saturating_add(t.cache_write)
+            .saturating_add(t.cache_read)
+            .saturating_add(t.output)
     }
 
     /// Lists all runs in the store as [`RunView`] snapshots.
@@ -10891,6 +11093,7 @@ impl Engine {
                         ));
                     }
                 }
+                let mut parent_workflow = None;
                 match self.load_verified_parent_workflow_from_blobs(&parent_id) {
                     Err(err) => {
                         evidence_errors.push(err);
@@ -10951,6 +11154,7 @@ impl Engine {
                                 }
                             }
                         }
+                        parent_workflow = Some(checked);
                     }
                 }
                 match self.events_for_run(&parent_id) {
@@ -10968,64 +11172,23 @@ impl Engine {
                         ));
                     }
                     Ok(events) => {
-                        let mut verified_plan: Option<yunta_domain::document::TasksDocument> = None;
-                        let mut verified_spec: Option<yunta_domain::document::SpecDocument> = None;
-                        for ev in &events {
-                            if let EventBody::DocumentAccepted {
-                                doc_kind, digest, ..
-                            } = &ev.body
-                            {
-                                match doc_kind {
-                                    yunta_domain::document::DocumentKind::Tasks => {
-                                        match self.blobs.get(digest) {
-                                            Ok(bytes) => {
-                                                match serde_json::from_slice::<
-                                                    yunta_domain::document::TasksDocument,
-                                                >(
-                                                    &bytes
-                                                ) {
-                                                    Ok(doc) => verified_plan = Some(doc),
-                                                    Err(_) => evidence_errors.push(format!(
-                                                        "corrupt parent tasks document blob `{}`",
-                                                        digest.as_str()
-                                                    )),
-                                                }
-                                            }
-                                            Err(_) => evidence_errors.push(format!(
-                                                "missing parent tasks document blob `{}`",
-                                                digest.as_str()
-                                            )),
-                                        }
-                                    }
-                                    yunta_domain::document::DocumentKind::Spec => {
-                                        match self.blobs.get(digest) {
-                                            Ok(bytes) => {
-                                                match serde_json::from_slice::<
-                                                    yunta_domain::document::SpecDocument,
-                                                >(
-                                                    &bytes
-                                                ) {
-                                                    Ok(doc) => verified_spec = Some(doc),
-                                                    Err(_) => evidence_errors.push(format!(
-                                                        "corrupt parent spec document blob `{}`",
-                                                        digest.as_str()
-                                                    )),
-                                                }
-                                            }
-                                            Err(_) => evidence_errors.push(format!(
-                                                "missing parent spec document blob `{}`",
-                                                digest.as_str()
-                                            )),
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
                         let accepted_contested =
                             crate::exec_loop::collect_accepted_contested_criteria(&events);
-                        let (plan, spec) = (verified_plan, verified_spec);
-                        if let Some(tasks_doc) = plan {
+                        let state = events.iter().fold(RunState::default(), fold);
+                        let contracts = if let Some(checked) = parent_workflow {
+                            match crate::exec_loop::tasks::delivery_contracts(
+                                self, &state, &events, &checked,
+                            ) {
+                                Ok(contracts) => contracts,
+                                Err(error) => {
+                                    evidence_errors.push(error);
+                                    Vec::new()
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        for (tasks_doc, spec) in contracts {
                             for task in &tasks_doc.tasks {
                                 for (idx, crit) in task.criteria.iter().enumerate() {
                                     if let yunta_domain::document::TaskCriterion::Run {
@@ -14742,6 +14905,8 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
             Some("run_finalized"),
             format!("cannot append event to finalized run `{run}`"),
         ),
+        StoreError::DelegatedReplay=>ProtocolError::conflict("delegated_approval_replay",serde_json::json!({}),"delegated bridge webhook event already processed"),
+        StoreError::WorkerTurnUnsupported=>ProtocolError::refused("worker_turn_unsupported","Workers cannot authorize provider turns or replace a recorded usage receipt"),
         StoreError::RetryAuthorizationConsumed(detail) => {
             ProtocolError::refused("retry_authorization_consumed", detail)
         }
@@ -14802,8 +14967,11 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
             | EventBody::CommitRecorded { .. }
             | EventBody::SessionOpened { .. }
             | EventBody::SessionModelResolved { .. }
-            | EventBody::TurnStarted { .. }
-            | EventBody::TurnFinished { .. }
+            | EventBody::TurnStarted {
+                allocation: None,
+                ..
+            }
+            | EventBody::TurnFinished { metrics: None, .. }
             | EventBody::SessionClosed { .. }
             | EventBody::SessionLost { .. }
             | EventBody::CapabilityDegraded { .. }

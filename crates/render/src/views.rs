@@ -48,9 +48,9 @@ pub fn render_run_status(run: &RunView) -> Document {
         .route
         .nodes
         .iter()
-        .filter(|n| n.status == "done" || n.status == "finished")
+        .filter(|n| n.in_walk && (n.status == "done" || n.status == "finished"))
         .count();
-    let total_nodes = run.route.nodes.len();
+    let total_nodes = run.route.nodes.iter().filter(|node| node.in_walk).count();
     let mut doc = ribbon_doc(
         format!("run {} ({})", run.id.short_id(), run.workflow),
         run_status_label(run.status),
@@ -62,11 +62,29 @@ pub fn render_run_status(run: &RunView) -> Document {
         doc = doc.with(prose(req));
     }
 
+    let (live, reserved) = run.pending_tokens();
     let mut facts = vec![
         kv_code("id", run.id.as_str()),
         kv_code("base", &run.base_sha),
         kv_code("head", &run.head_commit),
         kv("revision", run.revision.to_string()),
+        kv(
+            "in progress",
+            format!("{live} reported, {reserved} reserved"),
+        ),
+        kv(
+            "available",
+            run.available_tokens()
+                .map_or_else(|| "unlimited".to_string(), |n| n.to_string()),
+        ),
+        kv(
+            "tasks",
+            format!(
+                "{}/{} passed",
+                run.tasks.iter().filter(|t| t.status == "passed").count(),
+                run.tasks.len()
+            ),
+        ),
         kv(
             "tokens",
             format!(
@@ -76,6 +94,13 @@ pub fn render_run_status(run: &RunView) -> Document {
             ),
         ),
     ];
+    let (reviewed, required) = run.review_progress();
+    if required > 0 {
+        facts.push(kv(
+            "review reports",
+            format!("{reviewed}/{required} on this candidate"),
+        ));
+    }
     if let Some(branch) = &run.branch {
         facts.push(kv_code("branch", branch));
     }
@@ -96,6 +121,49 @@ pub fn render_run_status(run: &RunView) -> Document {
     }
     doc = doc.with(kv_block(facts));
 
+    let sessions: Vec<_> = run
+        .sessions
+        .iter()
+        .filter_map(|s| {
+            let a = s.accounting.as_ref()?;
+            let label = a
+                .task
+                .as_ref()
+                .or(a.review_role.as_ref())
+                .map_or(s.node.as_str(), String::as_str);
+            let status = if a.uncertain {
+                "uncertain"
+            } else if a.reviewed_commit.as_ref() == Some(&run.head_commit) {
+                "review recorded"
+            } else if s.parked {
+                "waiting"
+            } else if s.active {
+                "running"
+            } else {
+                "closed"
+            };
+            Some(TableRow::new(vec![
+                cell_strong(label),
+                cell_plain(&s.model),
+                cell_plain(a.tokens.weighted_tokens.to_string()),
+                cell_plain(status),
+            ]))
+        })
+        .collect();
+    if !sessions.is_empty() {
+        doc = doc.with(section(
+            "Sessions",
+            vec![table_block(
+                vec![
+                    col_left("Task or role"),
+                    col_left("Model"),
+                    col_right("Weighted"),
+                    col_left("State"),
+                ],
+                sessions,
+            )],
+        ));
+    }
     if !run.route.nodes.is_empty() {
         let rows: Vec<TableRow> = run
             .route

@@ -62,6 +62,44 @@ pub struct RunView {
     pub project: Option<String>,
 }
 
+impl RunView {
+    /// Usage already reported on open turns and the unspent part of their reservations.
+    pub fn pending_tokens(&self) -> (u64, u64) {
+        self.sessions
+            .iter()
+            .filter_map(|s| s.accounting.as_ref())
+            .fold((0u64, 0u64), |(live, reserved), a| {
+                (
+                    live.saturating_add(a.in_flight_weighted),
+                    reserved.saturating_add(a.reserved_weighted),
+                )
+            })
+    }
+
+    /// Counts reports on the current candidate separately from task completion.
+    pub fn review_progress(&self) -> (usize, usize) {
+        self.route
+            .nodes
+            .iter()
+            .filter(|n| n.in_walk)
+            .flat_map(|n| n.review_roles.values())
+            .fold((0, 0), |(done, total), report| {
+                (done + usize::from(report.is_some()), total + 1)
+            })
+    }
+
+    pub fn available_tokens(&self) -> Option<u64> {
+        let (live, reserved) = self.pending_tokens();
+        (self.usage.cap > 0).then(|| {
+            self.usage
+                .cap
+                .saturating_sub(self.usage.weighted_tokens)
+                .saturating_sub(live)
+                .saturating_sub(reserved)
+        })
+    }
+}
+
 /// Folded summary of worker failover recovery after `worker_lost`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerRecoveryView {
@@ -80,6 +118,9 @@ pub struct RouteView {
 /// Status of one node in the run's route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeRouteView {
+    /// Independent review roles and the sessions with evidence for this candidate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_roles: BTreeMap<String, Option<SessionId>>,
     pub path: NodePath,
     pub kind: String,
     pub in_walk: bool,
@@ -303,11 +344,26 @@ pub struct FindingView {
 /// Per-session accounting from completed turns plus a separate live estimate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionAccounting {
+    /// The role credited for this session, even when a fallback executes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
+    #[serde(default)]
+    pub reconciled_turns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     pub tokens: TokenTotals,
     pub turns: u64,
     pub in_flight_weighted: u64,
+    /// Remaining commitment after accounting for any live estimate.
+    #[serde(default)]
+    pub reserved_weighted: u64,
+    /// Bytes of supplied context by source. Includes no document content.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_parts: BTreeMap<String, u64>,
     pub prompt_bytes: u64,
     pub tool_calls: u64,
     pub tool_errors: u64,

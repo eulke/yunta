@@ -246,7 +246,7 @@ impl ControlStore {
             matches!(items.first(), Some((_, EventBody::RunCreated { .. }))).then_some(0);
         dispatch_store!(
             self,
-            append_batch_internal(run, expected, at, items, None, Some(parallel_runs))
+            append_batch_internal(run, expected, at, items, None, Some(parallel_runs), None)
         )
     }
 
@@ -274,6 +274,7 @@ impl ControlStore {
 
     /// An answer, its route, admission of newly runnable work and any
     /// authorized retry all commit at the same observed revision.
+    #[allow(clippy::too_many_arguments)]
     pub fn append_decision_batch(
         &self,
         run: &RunId,
@@ -282,6 +283,7 @@ impl ControlStore {
         items: Vec<(Actor, EventBody)>,
         enqueue: Option<WorkerQueueRow>,
         parallel_runs: Option<u32>,
+        relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         dispatch_store!(
             self,
@@ -291,7 +293,8 @@ impl ControlStore {
                 at,
                 items,
                 enqueue,
-                parallel_runs
+                parallel_runs,
+                relay_key
             )
         )
     }

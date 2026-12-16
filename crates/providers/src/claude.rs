@@ -545,8 +545,8 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                         .unwrap_or(false);
                     let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
                     let cost = val.get("total_cost_usd").and_then(Value::as_f64);
-                    let (remainder, reported_turn_usage) = std::mem::take(&mut usage)
-                        .finish(parse_claude_usage(val.get("usage"), cost));
+                    let (remainder, reported_turn_usage) =
+                        std::mem::take(&mut usage).finish_report(val.get("usage"), cost);
                     if !remainder.is_zero() {
                         // best-effort: emit final turn usage remainder.
                         let _ = tx.send(SessionEvent::Usage(remainder)).await;
@@ -927,14 +927,40 @@ impl TurnUsage {
         delta
     }
 
+    fn finish_report(self, report: Option<&Value>, cost: Option<f64>) -> (Usage, Option<Usage>) {
+        let mut incomplete = false;
+        let mut counter = |key: &str, streamed| {
+            report
+                .and_then(|v| v.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| {
+                    incomplete |= streamed != 0;
+                    streamed
+                })
+        };
+        let mut total = Usage::from_counters(
+            counter("input_tokens", self.emitted.uncached_input),
+            counter("cache_creation_input_tokens", self.emitted.cache_write),
+            counter("cache_read_input_tokens", self.emitted.cache_read),
+            counter("output_tokens", self.emitted.output),
+            cost,
+        );
+        total.uncertain = incomplete
+            || report
+                .and_then(Value::as_object)
+                .is_none_or(|o| o.is_empty());
+        self.finish(Some(total))
+    }
+
     fn finish(mut self, result: Option<Usage>) -> (Usage, Option<Usage>) {
         let remainder = result
+            .filter(|total| !total.corrects(&self.emitted))
             .map(|total| total.delta_from(&mut self.emitted))
             .unwrap_or_default();
         self.emitted.cost_usd = result.and_then(|u| u.cost_usd);
         (
             remainder,
-            (result.is_some() || !self.emitted.is_zero()).then_some(self.emitted),
+            result.or_else(|| (!self.emitted.is_zero()).then_some(self.emitted)),
         )
     }
 }
@@ -1019,6 +1045,38 @@ mod tests {
             turn.finish(Some(total)),
             (Usage::from_counters(0, 0, 20, 1, Some(0.1)), Some(total))
         );
+    }
+
+    #[test]
+    fn turn_end_corrects_overstated_partial_counters() {
+        let mut turn = TurnUsage::default();
+        turn.assistant(&json!({"id":"a", "usage":{"input_tokens":500}}));
+        let total = Usage::from_counters(400, 0, 0, 1, None);
+        let (delta, settled) = turn.finish(Some(total));
+        assert!(delta.is_zero());
+        assert_eq!(settled, Some(total));
+    }
+
+    #[test]
+    fn partial_closure_preserves_streamed_counts_and_avoids_transient_overcharge() {
+        for value in [json!(null), json!({}), json!({"output_tokens":4})] {
+            let mut turn = TurnUsage::default();
+            turn.assistant(&json!({"usage":{"input_tokens":1000}}));
+            let (_, actual) = turn.finish_report(Some(&value), None);
+            let actual = actual.unwrap();
+            assert!(actual.uncertain);
+            assert_eq!(actual.uncached_input, 1000);
+        }
+        for fresh in [0, 500] {
+            let mut turn = TurnUsage::default();
+            turn.assistant(&json!({"usage":{"input_tokens":1000}}));
+            let (remainder, actual) = turn.finish_report(
+                Some(&json!({"input_tokens":fresh,"cache_read_input_tokens":500})),
+                None,
+            );
+            assert!(remainder.is_zero());
+            assert_eq!(actual.unwrap().weighted_tokens, fresh + 50);
+        }
     }
 
     #[test]

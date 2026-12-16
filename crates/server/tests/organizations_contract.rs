@@ -290,7 +290,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
             "decision.resolve",
             &DecisionResolveParams {
                 run_id: run.id.clone(),
-                decision_id: dec_id,
+                decision_id: dec_id.clone(),
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
@@ -316,6 +316,22 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
     assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
     assert_eq!(disp.policy().step_network_calls(), 0);
 
+    let replayed: RunView = bob
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run.id.clone(),
+                decision_id: dec_id,
+                option: OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision, finished.revision);
     let checks = forge.checks_for(pr.number);
     assert_eq!(checks.len(), 1, "expected yunta/verified check on PR");
     assert_eq!(checks[0].context, "yunta/verified");

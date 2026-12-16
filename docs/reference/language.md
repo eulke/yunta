@@ -46,17 +46,25 @@ The limit covers checks on the base, proof files, live work, task integration an
 
 ## Token budgets and task recovery
 
-Yunta counts completed turns once and adds usage reported by every active turn when enforcing the run limit. It asks active providers to interrupt when the total crosses that limit. A provider that reports usage only at the end can exceed the limit before Yunta can intervene.
+Yunta counts a completed turn once. Each turn reserves capacity in the run log before the provider receives the prompt. Reported usage consumes that reservation first. With 100 reserved and 35 reported, 65 remain reserved. Final usage replaces the estimate. A lost connection leaves uncertain capacity committed until the matching receipt arrives. A retry needs its own available allowance.
+
+An explicit `limits.strict_token_budget: true` requires an enforceable ceiling. Providers that can only report or interrupt cannot satisfy a strict finite limit. Preflight explains the incompatibility. With ordinary budgets Yunta adds usage reported by every active turn when enforcing the run limit. It asks active providers to interrupt when the total crosses that limit. A provider that reports usage only at the end can exceed the limit before Yunta can intervene.
 
 Set `limits.downstream_tokens` to hold back part of a finite run budget for agents outside assigned tasks, such as reviewers. For example, a run limit of 500000 with 100000 held back gives task workers a cumulative ceiling of 400000, including earlier planning spend. The largest configured reserve applies. Omitting it leaves the full budget available.
 
-The engine sizes each parallel batch from the remaining allowance and the median reported turn for the same task node. It uses the tighter session or node ceiling when history is sparse. Estimates constrain concurrency without adding charges to the run. A single worker can use the remaining allowance.
+The engine sizes each parallel batch from the remaining allowance and the median reported turn for the same task node. It uses the tighter session or node ceiling when history is sparse. Estimates constrain concurrency without adding charges to the run. A single worker can use the remaining allowance. An independent reviewer needs room for its whole configured session allowance. When a limit blocks work, enter a positive amount to add to this run. The session, node and organization ceilings still apply.
+
+A read-only agent with `runners` records each completed report against the reviewed commit and inputs. After a quota stop, matching reports survive a restart. The reviewer roles come from the workflow even when the implementation uses a temporary runner override. The default `independence: session` requires separate sessions. Use `independence: provider` for different known providers or `independence: model` for different confirmed models. Two profiles of one provider cannot prove provider independence. An unconfirmed model blocks completion.
 
 After a budget or infrastructure interruption, a task with a saved edit on the same base can finish through the usual checks before another model turn. An outstanding question or reviewer note still requires an answer. A check that exits with shell status `126` or `127` supplies no proof. An inconclusive check skips the remaining commands in that phase. Restore the command and retry.
 
 The run detail and `yunta status --json` show completed session totals separately from reported usage in progress. Reasoning counts toward output once. Providers may omit the reasoning breakdown. Prompt bytes measure text sent by Yunta, excluding the provider's own context. Tool counts measure reported activity. Older sessions can lack these details.
 
-A task receives its assignment, direct dependencies and applicable shared contracts. Explicit workflow context reads still deliver their declared content. When planning repeats, the planner can revise its own prior output with `patch_submission`. The engine validates the resulting document and applies normal approvals.
+A task receives its assignment, direct dependencies and applicable shared contracts. The `task` tool returns proof paths, contestable checks and notes. Pass `include_contract: true` to request the assignment again. Session accounting attributes prompt bytes to repository instructions, knowledge, plan, assignment and explicit context where available. Formatting, instructions and follow-up turns also contribute to the total.
+
+For a base proof, list only files that implement the check. When the check is already available on the base, use `proof: []`. Copying the deliverable would also copy the behavior under test. In a contest, `approve_base` waives only the base demonstration for the named criterion. Its candidate check and all other criteria remain required. `approve` accepts the contested criterion itself.
+
+Explicit workflow context reads still deliver their declared content. When planning repeats, the planner can revise its own prior output with `patch_submission`. Use the supplied `base_digest` for the first edit of a prior plan. Choose either a JSON pointer or a task identifier. Edits of a rejected submission in the same session use the latest draft. Yunta validates the complete result, compares affected assignments at the next gate and applies the workflow's approval rules. A local edit also affects dependent assignments. Changes to shared instructions or integration order require full revalidation. Work retained on the same checkout must still pass the checks for the current candidate.
 
 ## Runner configuration (`model` and `effort`)
 
@@ -72,7 +80,7 @@ A named profile in `providers:` takes precedence over a built-in name. A profile
 
 Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
 
-An explicit `effort` always wins. When you omit it, assigned tasks use a supported low setting for a single narrow change, medium for broader work and high for work with invariants, multiple dependencies or integration repairs. A provider without the requested profile setting keeps its own default.
+Omitting `effort` keeps the provider default. An explicit supported level stays fixed. Set `effort: adaptive` to opt into task-specific effort on a supported profile. The runner requests low effort for a narrow assignment, medium for broader work and high for invariants, multiple dependencies or integration repairs when the profile declares that level. Other visits use the provider default. This setting never selects a workflow route or skips an approval.
 
 Use `yunta check --config` to verify provider-specific effort values and `yunta provider models` to inspect the host's available choices.
 

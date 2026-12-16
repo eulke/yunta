@@ -455,9 +455,10 @@ pub(crate) async fn evaluate_closing_judgment(
     // 4. Evaluate command criteria (task criteria, plan: self submitted tasks, node criteria,
     //    previously closed tasks as guards, and project guards), respecting accepted contested
     //    deviations (`ContestResolved { accepted_criterion: Some(..) }`).
-    let accepted_contested = collect_accepted_contested_criteria(
-        &engine.events_for_run(&inv.run_id).unwrap_or_default(),
-    );
+    let events = engine.events_for_run(&inv.run_id)?;
+    let accepted_contested = collect_accepted_contested_criteria(&events);
+    let waived_proofs = super::accepted_deviations(&events, true);
+    let mut proven_on_base = BTreeSet::new();
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
     let mut guard_gone_checks = Vec::new();
@@ -600,7 +601,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 break;
             }
             if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                && accepted_contested.contains(&spec.id)
+                && waived_proofs.contains(&spec.id)
             {
                 proof_results.push(CriterionJudgment {
                     name: spec.id,
@@ -625,21 +626,24 @@ pub(crate) async fn evaluate_closing_judgment(
                     duration_ms: 0,
                     reused: false,
                     phase: CriterionPhase::Proof,
-                    red_on_base: true,
+                    red_on_base: false,
                 });
                 continue;
             }
             if !has_git {
+                let cause = "A base proof requires a Git checkout".to_string();
+                inconclusive = Some(Failure::Infra {
+                    detail: cause.clone(),
+                    retries: 0,
+                });
                 proof_results.push(CriterionJudgment {
                     name: spec.id,
-                    verdict: CriterionVerdict::Skipped {
-                        reason: "proof phase requires a git repository".to_string(),
-                    },
+                    verdict: CriterionVerdict::NoResult { cause },
                     output: None,
                     duration_ms: 0,
                     reused: false,
                     phase: CriterionPhase::Proof,
-                    red_on_base: true,
+                    red_on_base: false,
                 });
                 continue;
             }
@@ -696,6 +700,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 };
                 match v.status {
                     CheckStatus::Red => {
+                        proven_on_base.insert(v.id.clone());
                         proof_results.push(CriterionJudgment {
                             name: v.id,
                             verdict: CriterionVerdict::Red {
@@ -747,7 +752,7 @@ pub(crate) async fn evaluate_closing_judgment(
                             duration_ms: v.duration_ms,
                             reused: false,
                             phase: CriterionPhase::Proof,
-                            red_on_base: true,
+                            red_on_base: false,
                         });
                     }
                 }
@@ -876,6 +881,7 @@ pub(crate) async fn evaluate_closing_judgment(
                         .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
                         .ok()
                 };
+                let red_on_base = proven_on_base.contains(&v.id);
                 match v.status {
                     CheckStatus::Green => {
                         last_green.push(format!("{}: {}", v.id, v.proves));
@@ -886,7 +892,7 @@ pub(crate) async fn evaluate_closing_judgment(
                             duration_ms: v.duration_ms,
                             reused: false,
                             phase: CriterionPhase::Head,
-                            red_on_base: !v.is_guard,
+                            red_on_base,
                         });
                     }
                     CheckStatus::Red => {
@@ -909,7 +915,7 @@ pub(crate) async fn evaluate_closing_judgment(
                             duration_ms: v.duration_ms,
                             reused: false,
                             phase: CriterionPhase::Head,
-                            red_on_base: !v.is_guard,
+                            red_on_base,
                         });
                     }
                     CheckStatus::NoResult => {
@@ -922,7 +928,7 @@ pub(crate) async fn evaluate_closing_judgment(
                             duration_ms: v.duration_ms,
                             reused: false,
                             phase: CriterionPhase::Head,
-                            red_on_base: !v.is_guard,
+                            red_on_base,
                         });
                     }
                     CheckStatus::Skipped => {
@@ -935,7 +941,7 @@ pub(crate) async fn evaluate_closing_judgment(
                             duration_ms: v.duration_ms,
                             reused: false,
                             phase: CriterionPhase::Head,
-                            red_on_base: !v.is_guard,
+                            red_on_base,
                         });
                     }
                 }

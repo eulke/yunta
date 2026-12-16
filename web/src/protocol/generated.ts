@@ -45,6 +45,7 @@ export const SUBSCRIPTION_EVENT_METHOD = "subscription.event" as const;
 
 export type AcceptedDeviation = {
   accepted_by: string;
+  base_only?: boolean | undefined;
   criterion: string;
   node: NodePath;
   reason: string;
@@ -386,6 +387,7 @@ export type DecisionResolveParams = {
   delegated_actor?: DelegatedActor | null | undefined;
   expected_revision?: number | null | undefined;
   option: OptionId;
+  return_after_commit?: boolean | undefined;
   run_id: RunId;
   text?: string | null | undefined;
 };
@@ -612,6 +614,7 @@ export type EventBody = {
   model: string;
   session: SessionId;
 } | {
+  allocation?: TurnAllocation | null | undefined;
   carried_messages?: Array<Digest> | undefined;
   kind: "turn_started";
   session: SessionId;
@@ -627,6 +630,15 @@ export type EventBody = {
   session: SessionId;
   stop_reason: string;
   usage: TokenTotals;
+} | {
+  candidate: string;
+  contract: Digest;
+  kind: "review_completed";
+  node: NodePath;
+  outputs: Record<string, unknown>;
+  role: RunnerName;
+  session: SessionId;
+  visit: number;
 } | {
   hosts_used?: Array<string> | undefined;
   kind: "session_closed";
@@ -765,6 +777,7 @@ export type EventBody = {
   task?: TaskId | null | undefined;
   text: Digest;
 } | {
+  checked_revision?: number | null | undefined;
   decision: DecisionId;
   how: DecisionResolutionHow;
   kind: "decision_resolved";
@@ -1398,6 +1411,7 @@ export type LimitsConfig = {
   session_memory?: ByteSize | null | undefined;
   session_processes?: number | null | undefined;
   session_wall?: DurationSpec | null | undefined;
+  strict_token_budget?: boolean | undefined;
   tool_output_inline: ByteSize;
   visits: number;
   weighted_tokens_per_run: number;
@@ -1579,6 +1593,7 @@ export type NodeRouteView = {
   kind: string;
   parked_by?: DecisionId | null | undefined;
   path: NodePath;
+  review_roles?: Record<string, SessionId | null> | undefined;
   status: string;
   visits: number;
 };
@@ -2230,14 +2245,20 @@ export type Seq = number;
 export type SessionAccounting = {
   in_flight_weighted: number;
   prompt_bytes: number;
+  prompt_parts?: Record<string, number> | undefined;
   reasoning?: number | null | undefined;
+  reconciled_turns?: number | undefined;
   repair_turns: number;
   requested_effort?: string | null | undefined;
+  reserved_weighted?: number | undefined;
+  review_role?: string | null | undefined;
+  reviewed_commit?: string | null | undefined;
   task?: string | null | undefined;
   tokens: TokenTotals;
   tool_calls: number;
   tool_errors: number;
   turns: number;
+  uncertain?: boolean | undefined;
 };
 
 export type SessionFailureCause = {
@@ -2487,13 +2508,27 @@ export type TreeView = {
   path: string;
 };
 
+export type TurnAllocation = {
+  implementation: boolean;
+  node: NodePath;
+  role?: RunnerName | null | undefined;
+  task?: TaskId | null | undefined;
+  tokens: number;
+  visit: number;
+};
+
 export type TurnMetrics = {
   prompt_bytes: number;
+  prompt_parts?: Record<string, number> | undefined;
+  provisional?: TokenTotals | null | undefined;
   reasoning?: number | null | undefined;
   repair: boolean;
   requested_effort?: string | null | undefined;
+  start?: number | null | undefined;
   tool_calls: number;
   tool_errors: number;
+  uncertain?: boolean | undefined;
+  unsettled?: boolean | undefined;
 };
 
 export type UntrustedMode = "gate_before_any_agent" | "untrusted_safe_workflow";

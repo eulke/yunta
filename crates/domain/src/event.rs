@@ -573,6 +573,21 @@ pub struct TaskRepair {
 /// Tool counts and prompt byte lengths never include tool arguments or content.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TurnMetrics {
+    /// Sequence of the start that owns these counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
+    /// A partial snapshot after loss of contact keeps the allocation open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsettled: bool,
+    /// Provider counters do not reconcile or the turn ends without a usage report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
+    /// Estimate visible before the provider supplies its final turn totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisional: Option<TokenTotals>,
+    /// Bytes of supplied context by source. Includes no document content.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompt_parts: BTreeMap<String, u64>,
     pub prompt_bytes: u64,
     pub tool_calls: u64,
     pub tool_errors: u64,
@@ -581,6 +596,21 @@ pub struct TurnMetrics {
     pub reasoning: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_effort: Option<String>,
+}
+
+/// Ownership and remaining exposure of a paid turn. The log sequence identifies
+/// one attempt even if a new session derives the same workflow step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnAllocation {
+    pub node: NodePath,
+    pub visit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RunnerName>,
+    /// Includes a writer planning its own work before individual tasks exist.
+    pub implementation: bool,
+    pub tokens: u64,
 }
 
 /// Closed set of run event bodies stored in the append-only log.
@@ -691,6 +721,8 @@ pub enum EventBody {
         model: String,
     },
     TurnStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allocation: Option<TurnAllocation>,
         session: SessionId,
         step: StepId,
         #[serde(default)]
@@ -707,6 +739,16 @@ pub enum EventBody {
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metrics: Option<TurnMetrics>,
+    },
+    /// The read-only role satisfies its criteria for this candidate and set of inputs.
+    ReviewCompleted {
+        node: NodePath,
+        visit: u32,
+        role: RunnerName,
+        session: SessionId,
+        candidate: String,
+        contract: Digest,
+        outputs: BTreeMap<OutputName, serde_json::Value>,
     },
     SessionClosed {
         session: SessionId,
@@ -877,6 +919,9 @@ pub enum EventBody {
         #[serde(default)]
         text: Option<Digest>,
         how: DecisionResolutionHow,
+        /// Revision verified before the complete transaction, including any worker release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked_revision: Option<u64>,
     },
     TreeLeased {
         lease_id: LeaseId,
@@ -1028,6 +1073,7 @@ impl EventBody {
             Self::TurnStarted { .. } => "turn_started",
             Self::MessageAccepted { .. } => "message_accepted",
             Self::TurnFinished { .. } => "turn_finished",
+            Self::ReviewCompleted { .. } => "review_completed",
             Self::SessionClosed { .. } => "session_closed",
             Self::SessionLost { .. } => "session_lost",
             Self::CapabilityDegraded { .. } => "capability_degraded",

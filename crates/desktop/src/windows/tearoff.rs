@@ -936,10 +936,12 @@ fn render_session_pane(
             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
             .text_color(theme.ink_muted())
             .child(SharedString::from(format!(
-                "Tokens: {} weighted / {} cap | Cache hit: {:.0}%",
+                "{} weighted | {} live | {} reserved | {} available",
                 run.usage.weighted_tokens,
-                run.usage.cap,
-                run.usage.cache_hit_rate * 100.0
+                run.pending_tokens().0,
+                run.pending_tokens().1,
+                run.available_tokens()
+                    .map_or_else(|| "unlimited".into(), |n| n.to_string())
             ))),
     );
 

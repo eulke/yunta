@@ -6424,6 +6424,7 @@ pub fn seeded_app() -> TuiApp {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "agent".into(),
                     in_walk: true,
@@ -6433,6 +6434,7 @@ pub fn seeded_app() -> TuiApp {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "gate".into(),
                     in_walk: true,
@@ -6442,6 +6444,7 @@ pub fn seeded_app() -> TuiApp {
                     parked_by: Some(dec_seeded.id.clone()),
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("implement").unwrap_or_else(|_| NodePath::example()),
                     kind: "tasks".into(),
                     in_walk: true,
@@ -6498,6 +6501,7 @@ pub fn seeded_app() -> TuiApp {
         branch: Some("yunta/auth-rotation".into()),
         route: RouteView {
             nodes: vec![NodeRouteView {
+                review_roles: Default::default(),
                 path: NodePath::parse("reproduce").unwrap_or_else(|_| NodePath::example()),
                 kind: "agent".into(),
                 in_walk: true,

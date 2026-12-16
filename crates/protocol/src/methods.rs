@@ -1210,6 +1210,16 @@ pub struct DecisionResolveParams {
     pub expected_revision: Option<u64>,
 }
 
+/// Optional early acknowledgement for interactive connections.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "DecisionResolveParams")]
+pub struct DecisionSubmission {
+    #[serde(flatten)]
+    pub answer: DecisionResolveParams,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_after_commit: bool,
+}
+
 /// Parameters for `session.steer` and `session.interrupt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionMessageParams {
@@ -1534,10 +1544,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<DecisionNoteRequest>(),
             schema_val::<DecisionView>(),
         ),
-        Method::DecisionResolve => (
-            schema_val::<DecisionResolveParams>(),
-            schema_val::<RunView>(),
-        ),
+        Method::DecisionResolve => (schema_val::<DecisionSubmission>(), schema_val::<RunView>()),
         Method::DecisionMarkOpened => (
             schema_val::<DecisionMarkOpenedParams>(),
             schema_val::<AckResult>(),

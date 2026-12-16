@@ -41,7 +41,9 @@ A task session identifies its task in `session_opened`. During integration repai
 ### Decision note batches and revision checks
 
 - `decision.note` accepts either a single note object (`run_id`, `decision_id`, `part`, optional `passage`, `text`) or an atomic `batch` array of note objects (`{ "batch": [...] }`). Every item in `batch` is validated against the live decision before any event appends; if any item fails validation, zero notes are persisted.
-- `decision.resolve` accepts an optional `expected_revision` integer (optimistic compare-and-swap against the run's current event sequence). When supplied and not equal to the live revision, the daemon rejects the resolution with `conflict` (`stale_review_revision`) even if the chosen option matches an already-resolved decision.
+- `decision.resolve` accepts `expected_revision`. A stale decision conflicts. An identical retry by the same actor against the same recorded revision returns the current run without repeating the effect. The answer and its effect share a single transaction. A different reply or a different reviewed revision requires a refresh.
+- With `return_after_commit: true`, a connected client can receive the committed revision before execution continues. The response acknowledges the decision. Use run notifications or `run.get` to follow subsequent work, outstanding decisions and any new failure. A client that omits the option waits for the normal drive.
+- `turn_started.allocation` identifies a reserved attempt. A matching `turn_finished.metrics.start` attributes usage to that start sequence. An unsettled receipt leaves capacity pending. A final receipt settles the attempt once. Older entries without start sequences retain their recorded totals. Independent `review_completed` events retain per-role evidence even when the combined node output has a shared name.
 
 ## Structured errors
 

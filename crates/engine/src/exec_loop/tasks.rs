@@ -27,8 +27,8 @@ use crate::exec_loop::closing::{
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
     collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    latest_plan_and_spec_for_refs, load_and_render_prompt, load_node_skills, resolve_context_reads,
-    resolve_runner_chain, ResolvedRunner,
+    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
+    ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
@@ -67,24 +67,16 @@ pub async fn execute_run_tasks(
     };
 
     let base_commit = state.head_commit.clone();
-    engine.append_next_event(
-        run_id,
-        Actor::engine(),
-        EventBody::NodeStarted {
-            node: node.clone(),
-            visit,
-            base_commit: base_commit.clone(),
-            reads: Vec::new(),
-            owed_by_route: None,
-            run_changed_digest: None,
-        },
-    )?;
+    if !engine.claim_visit(run_id, state, &node, visit)? {
+        return Ok(false);
+    }
 
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
     let runners = resolve_runner_chain(
         state,
         events,
+        &node,
         tasks_node
             .runner
             .as_ref()
@@ -317,51 +309,30 @@ pub async fn execute_run_tasks(
             }
         }
         TaskPlanSource::Ref(plan_ref) => {
-            let (maybe_plan, accepted_spec) = latest_plan_and_spec_for_refs(
-                engine,
-                events,
-                Some(plan_ref),
-                tasks_node.spec.as_ref().map(|(_, r)| r),
-            );
-            let Some(plan) = maybe_plan else {
-                engine.append_next_event(
-                    run_id,
-                    Actor::engine(),
-                    EventBody::NodeFailed {
-                        node,
-                        visit,
-                        failure: Failure::Document {
-                            output: OutputName::parse("tasks")
-                                .unwrap_or_else(|_| OutputName::example()),
-                            problems: vec![format!(
-                                "no accepted `tasks` plan document found for `{plan_ref}` in run log"
-                            )],
+            let contract = match task_contract(engine, state, events, checked, &node) {
+                Ok(contract) => contract,
+                Err(detail) => {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Document {
+                                output: OutputName::parse("tasks")
+                                    .unwrap_or_else(|_| OutputName::example()),
+                                problems: vec![detail],
+                            },
+                            retry_at: None,
                         },
-                        retry_at: None,
-                    },
-                )?;
-                return Ok(false);
+                    )?;
+                    return Ok(false);
+                }
             };
-
-            // Seed already-closed tasks from the current plan so retries continue from the
-            // first unclosed task while still enforcing earlier closed tasks as guards.
-            let latest_plan_seq = events
-                .iter()
-                .rev()
-                .find_map(|e| match &e.body {
-                    EventBody::DocumentAccepted {
-                        node: owner,
-                        output,
-                        doc_kind: DocumentKind::Tasks,
-                        ..
-                    } if plan_ref.trim().trim_end_matches('?')
-                        == format!("nodes.{owner}.{output}") =>
-                    {
-                        Some(e.seq.get())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(0);
+            let source = plan_ref.trim().trim_end_matches('?');
+            let latest_plan_seq = contract.sequence;
+            let plan = contract.plan;
+            let accepted_spec = contract.spec;
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
                 if ev.seq.get() > latest_plan_seq {
@@ -375,6 +346,77 @@ pub async fn execute_run_tasks(
                         if tnode == &node {
                             closed_ids.insert(task.to_string());
                         }
+                    }
+                }
+            }
+            if closed_ids.is_empty() && contract.revised_plan {
+                let eligible = unchanged_assignments(
+                    engine,
+                    events,
+                    &node,
+                    source,
+                    latest_plan_seq,
+                    &plan,
+                    accepted_spec.as_ref(),
+                    &base_commit,
+                );
+                if !eligible.is_empty()
+                    && engine
+                        .workspace()
+                        .git()
+                        .rev_parse(&run_tree, "HEAD")
+                        .is_ok_and(|h| h == base_commit)
+                    && matches!(engine.workspace().git().is_dirty(&run_tree), Ok(false))
+                {
+                    // A retained assignment supplies work, never a transferable verdict.
+                    // Check its obligations on the integrated candidate, without old waivers.
+                    match verify_integrated_tasks_hold(
+                        engine,
+                        run_id,
+                        state,
+                        &run_tree,
+                        &eligible,
+                        accepted_spec.as_ref(),
+                        &BTreeSet::new(),
+                    )
+                    .await?
+                    {
+                        IntegrationJudgment::Inconclusive(failure) => {
+                            engine.append_next_event(
+                                run_id,
+                                Actor::engine(),
+                                EventBody::NodeFailed {
+                                    node,
+                                    visit,
+                                    failure,
+                                    retry_at: None,
+                                },
+                            )?;
+                            return Ok(false);
+                        }
+                        IntegrationJudgment::Checked(failed) if failed.is_empty() => {
+                            let checked_at = engine.fold_run_state(run_id)?;
+                            if checked_at.status != yunta_domain::event::RunStatus::Running
+                                || checked_at.head_commit != base_commit
+                            {
+                                return Ok(true);
+                            }
+                            let mut receipts = Vec::new();
+                            for task in eligible {
+                                closed_ids.insert(task.id.to_string());
+                                receipts.push((
+                                    Actor::engine(),
+                                    EventBody::TaskClosed {
+                                        node: node.clone(),
+                                        task: task.id,
+                                        passed: true,
+                                        commit: Some(base_commit.clone()),
+                                    },
+                                ));
+                            }
+                            engine.append_next_events(run_id, receipts)?;
+                        }
+                        IntegrationJudgment::Checked(_) => {}
                     }
                 }
             }
@@ -447,8 +489,9 @@ pub async fn execute_run_tasks(
                 while !remaining.is_empty() {
                     // Reprice the next batch only after all earlier judgments and integrations.
                     let snapshot = engine.fold_run_state(run_id)?;
-                    let room = super::budget::ceiling(engine, &snapshot, true)
-                        .map(|cap| cap.saturating_sub(snapshot.tokens.weighted_tokens));
+                    let room = super::budget::ceiling(engine, &snapshot, true).map(|cap| {
+                        cap.saturating_sub(snapshot.committed_and_reserved(&BTreeMap::new()))
+                    });
                     let width = super::budget::task_width(
                         &engine.events_for_run(run_id)?,
                         &node,
@@ -456,6 +499,30 @@ pub async fn execute_run_tasks(
                         max_parallel,
                         super::budget::session_ceiling(&snapshot, tasks_node.max_weighted_tokens),
                     );
+                    // Local judgment can recover a saved edit even with no
+                    // funded turn. Provider entry still checks admission.
+                    if width == 0
+                        && !remaining
+                            .first()
+                            .is_some_and(|t| shared.contains(&t.id) || saved.contains_key(&t.id))
+                    {
+                        engine.append_next_event(
+                            run_id,
+                            Actor::engine(),
+                            EventBody::NodeFailed {
+                                node,
+                                visit,
+                                failure: Failure::Cap {
+                                    cap: yunta_domain::event::CapKind::Tokens,
+                                    used: snapshot.committed_and_reserved(&BTreeMap::new()),
+                                    allowed: super::budget::ceiling(engine, &snapshot, true)
+                                        .unwrap_or_default(),
+                                },
+                                retry_at: None,
+                            },
+                        )?;
+                        return Ok(false);
+                    }
                     // A grant can widen the next batch. Finish any assignment that
                     // owns edits in the run checkout there before starting siblings.
                     let available = remaining
@@ -1272,6 +1339,24 @@ async fn run_single_plan_task(
             .collect();
         local_guards.retain(|task| visible.contains(&task.id));
     }
+    // A prior assignment can already satisfy part of a revised contract
+    // on the integrated head. Judge that baseline against its original base.
+    let first_in_contract = plan_events
+        .first()
+        .map_or(state.last_seq.saturating_add(1), |event| event.seq.get());
+    let prior_base = fresh_events
+        .iter()
+        .rev()
+        .filter(|e| e.seq.get() < first_in_contract)
+        .find_map(|e| match &e.body {
+            EventBody::TaskClosed {
+                node: n,
+                task: id,
+                passed: true,
+                ..
+            } if n == node && *id == task.id => Some(state.base_sha.as_str()),
+            _ => None,
+        });
     if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
         for (idx, crit) in task.criteria.iter().enumerate() {
@@ -1294,7 +1379,7 @@ async fn run_single_plan_task(
                     run_id,
                     &state.config,
                     tree,
-                    base_commit,
+                    prior_base.unwrap_or(base_commit),
                     &command,
                     cmd_name.as_ref(),
                     CommandEvalTarget::Base,
@@ -1507,6 +1592,272 @@ async fn run_single_plan_task(
 enum IntegrationJudgment {
     Checked(Vec<String>),
     Inconclusive(Failure),
+}
+
+/// One published plan and the proof document that applies to it. A task
+/// closure belongs to both sources, even when only the proof visit changes.
+struct TaskContract {
+    plan: TasksDocument,
+    spec: Option<SpecDocument>,
+    sequence: u64,
+    revised_plan: bool,
+}
+
+fn task_contract(
+    engine: &Engine,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+    path: &NodePath,
+) -> Result<TaskContract, String> {
+    use yunta_domain::workflow::ReadKind;
+    let wf_node = NodeId::parse(path.as_str())
+        .ok()
+        .and_then(|id| checked.workflow.nodes.get(&id))
+        .ok_or_else(|| format!("Missing workflow node {path}"))?;
+    let NodeKind::Tasks(tasks) = &wf_node.kind else {
+        return Err(format!("Missing task contract for {path}"));
+    };
+    let excluded = yunta_domain::scheduler::excluded_reasons(state, checked);
+    let published = |owner: &NodePath, output: &OutputName, digest: &yunta_domain::id::Digest| {
+        state
+            .nodes
+            .get(owner)
+            .and_then(|n| n.outputs.get(output))
+            .and_then(|v| v.as_str().or_else(|| v.get("digest")?.as_str()))
+            == Some(digest.as_str())
+    };
+    let verified = |digest: &yunta_domain::id::Digest| {
+        engine
+            .blobs()
+            .get(digest)
+            .ok()
+            .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
+            .ok_or_else(|| format!("Missing or corrupt task evidence {digest}"))
+    };
+    let mut plan = None;
+    let mut spec = None;
+    let mut plan_seq = 0;
+    let mut spec_seq = 0;
+    let required_spec = match &tasks.spec {
+        Some((_, ReadKind::NodeOutput { node, optional, .. })) => {
+            !*optional || !excluded.contains_key(&NodePath::from_node(node))
+        }
+        Some(_) => return Err(format!("Unsupported proof source for {path}")),
+        None => false,
+    };
+    for event in events.iter().rev() {
+        let EventBody::DocumentAccepted {
+            node,
+            output,
+            doc_kind,
+            digest,
+            ..
+        } = &event.body
+        else {
+            continue;
+        };
+        match doc_kind {
+            DocumentKind::Tasks if plan.is_none() => {
+                match &tasks.plan {
+                    TaskPlanSource::Ref(source) => {
+                        if source.trim().trim_end_matches('?') != format!("nodes.{node}.{output}") {
+                            continue;
+                        }
+                        if !published(node, output, digest) {
+                            return Err(format!("Plan {source} has no verified completed output"));
+                        }
+                    }
+                    TaskPlanSource::SelfPlan if node != path => continue,
+                    TaskPlanSource::SelfPlan => {}
+                }
+                plan = Some(
+                    serde_json::from_slice(&verified(digest)?)
+                        .map_err(|_| format!("Invalid tasks document {digest}"))?,
+                );
+                plan_seq = event.seq.get();
+            }
+            DocumentKind::Spec if spec.is_none() => {
+                let selected = match &tasks.spec {
+                    Some((
+                        _,
+                        ReadKind::NodeOutput {
+                            node: producer,
+                            output: name,
+                            ..
+                        },
+                    )) => required_spec && producer.as_str() == node.as_str() && name == output,
+                    None => {
+                        !excluded.contains_key(node)
+                            && wf_node
+                                .common
+                                .after
+                                .iter()
+                                .any(|(_, id)| id.as_str() == node.as_str())
+                    }
+                    _ => false,
+                };
+                if !selected {
+                    continue;
+                }
+                if !published(node, output, digest) {
+                    return Err(format!(
+                        "Spec nodes.{node}.{output} has no verified completed output"
+                    ));
+                }
+                spec = Some(
+                    serde_json::from_slice(&verified(digest)?)
+                        .map_err(|_| format!("Invalid spec document {digest}"))?,
+                );
+                spec_seq = event.seq.get();
+            }
+            _ => {}
+        }
+    }
+    if required_spec && spec.is_none() {
+        return Err(format!("Missing proof document for {path}"));
+    }
+    let plan = plan.ok_or_else(|| format!("Missing published plan for {path}"))?;
+    Ok(TaskContract {
+        plan,
+        spec,
+        sequence: plan_seq.max(spec_seq),
+        revised_plan: plan_seq > spec_seq,
+    })
+}
+
+/// Delivery and queue rejudgment enforce each applied source, including when
+/// later agents publish other plans with the same output or assignment names.
+pub(crate) fn delivery_contracts(
+    engine: &Engine,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+) -> Result<Vec<(TasksDocument, Option<SpecDocument>)>, String> {
+    let nodes: BTreeSet<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::TaskClosed {
+                node, passed: true, ..
+            } => Some(node),
+            _ => None,
+        })
+        .collect();
+    let mut contracts = Vec::new();
+    let mut owners = BTreeSet::new();
+    for path in nodes {
+        let contract = task_contract(engine, state, events, checked, path)?;
+        let closed: BTreeSet<_> = events
+            .iter()
+            .filter(|e| e.seq.get() > contract.sequence)
+            .filter_map(|e| match &e.body {
+                EventBody::TaskClosed {
+                    node,
+                    task,
+                    passed: true,
+                    ..
+                } if node == path => Some(task),
+                _ => None,
+            })
+            .collect();
+        for task in &contract.plan.tasks {
+            if !closed.contains(&task.id) {
+                return Err(format!(
+                    "Task {} needs judgment against the current plan and proofs",
+                    task.id
+                ));
+            }
+            if !owners.insert(task.id.clone()) {
+                return Err(format!(
+                    "Ambiguous delivery criterion owner for task {}",
+                    task.id
+                ));
+            }
+        }
+        contracts.push((contract.plan, contract.spec));
+    }
+    Ok(contracts)
+}
+
+/// A patch can inherit material only from the immediately preceding
+/// published source on the same integrated head. A spec change, a new note,
+/// or an earlier deviation requires fresh work and proof validation.
+#[allow(clippy::too_many_arguments)]
+fn unchanged_assignments(
+    engine: &Engine,
+    events: &[Event],
+    node: &NodePath,
+    source: &str,
+    seq: u64,
+    plan: &TasksDocument,
+    spec: Option<&SpecDocument>,
+    head: &str,
+) -> Vec<TaskItem> {
+    let mut closed = BTreeSet::new();
+    let mut found_spec = None;
+    let mut integrated = false;
+    for event in events.iter().rev() {
+        match &event.body {
+            EventBody::DocumentAccepted {
+                node: owner,
+                output,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } if event.seq.get() < seq && source == format!("nodes.{owner}.{output}") => {
+                if !integrated || spec != found_spec.as_ref() {
+                    return Vec::new();
+                }
+                let Some(previous) = engine
+                    .blobs()
+                    .get(digest)
+                    .ok()
+                    .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
+                    .and_then(|b| serde_json::from_slice::<TasksDocument>(&b).ok())
+                else {
+                    return Vec::new();
+                };
+                let impacted = plan.impacted_tasks(&previous);
+                return plan
+                    .tasks
+                    .iter()
+                    .filter(|task| closed.contains(&task.id) && !impacted.contains(&task.id))
+                    .cloned()
+                    .collect();
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Spec,
+                digest,
+                ..
+            } if event.seq.get() < seq && found_spec.is_none() => {
+                found_spec = engine
+                    .blobs()
+                    .get(digest)
+                    .ok()
+                    .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
+                    .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok());
+                if found_spec.is_none() {
+                    return Vec::new();
+                }
+            }
+            EventBody::TaskClosed {
+                node: owner,
+                task,
+                passed: true,
+                commit: Some(commit),
+            } if owner == node && event.seq.get() < seq => {
+                if closed.is_empty() {
+                    integrated = commit == head;
+                }
+                closed.insert(task.clone());
+            }
+            EventBody::ContestResolved { .. } | EventBody::DecisionNoted { .. } => {
+                return Vec::new()
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
 }
 
 async fn verify_integrated_tasks_hold(
@@ -1728,6 +2079,12 @@ mod tests {
         materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Fresh).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
         git.run(tree, &["restore", "--", &proof.path]).unwrap();
+        // Git applies the process umask on restore. Preserve the actual checkout mode.
+        #[cfg(unix)]
+        let restored_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata().unwrap().permissions().mode() & 0o777
+        };
         assert!(materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).is_err());
         materialize_proofs(
             tree,
@@ -1740,7 +2097,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(
+                path.metadata().unwrap().permissions().mode() & 0o777,
+                restored_mode
+            );
+            assert_ne!(restored_mode & 0o100, 0);
         }
         materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).unwrap();
         std::fs::write(&path, "unexpected edit").unwrap();

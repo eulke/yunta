@@ -1345,7 +1345,16 @@ fn render_confirm_footer(
     }
 
     let (before, after) = confirm.answer_text.split_at_cursor();
-    let note_prompt = format_confirm_note_prompt(before, after);
+    let note_prompt = if confirm.option.as_str() == "grant"
+        && app
+            .plan_review
+            .as_ref()
+            .is_some_and(|pr| pr.decision.kind == yunta_domain::event::DecisionKind::Cap)
+    {
+        format!("Amount to add to this run: {before}▏{after}")
+    } else {
+        format_confirm_note_prompt(before, after)
+    };
     lines.push(Line::from(Span::styled(
         truncate_to_width(&note_prompt, inner_w, theme.ellipsis()),
         theme.muted(),

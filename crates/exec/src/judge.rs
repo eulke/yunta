@@ -296,9 +296,24 @@ pub async fn judge_check(
                 } else {
                     format!("{}\n{}", outcome.stdout, outcome.stderr)
                 };
-                let unavailable = unavailable_command(outcome.exit_code);
+                let unavailable = unavailable_command(outcome.exit_code).or_else(|| {
+                    if !spec.report_junit {
+                        return None;
+                    }
+                    let report = report_xml
+                        .as_deref()
+                        .and_then(|xml| yunta_domain::flakiness::parse_junit_xml(xml).ok());
+                    match (outcome.exit_code, report) {
+                        (Some(0), Some(r)) if r.total_tests > 0 && r.failing_ids.is_empty() => None,
+                        (Some(code), Some(r)) if code != 0 && !r.failing_ids.is_empty() => None,
+                        _ => Some(
+                            "JUnit evidence is absent, empty or inconsistent with the exit status"
+                                .into(),
+                        ),
+                    }
+                });
                 match outcome.exit_code {
-                    Some(0) => (
+                    Some(0) if unavailable.is_none() => (
                         CheckStatus::Green,
                         Some(0),
                         None,
@@ -307,7 +322,7 @@ pub async fn judge_check(
                         full,
                         report_xml,
                     ),
-                    // POSIX shells reserve these statuses for a command that cannot start.
+                    // A missing command or missing declared evidence cannot supply a verdict.
                     Some(code) if unavailable.is_some() => (
                         CheckStatus::NoResult,
                         Some(code),
@@ -642,6 +657,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn an_empty_junit_report_proves_neither_success_nor_failure() {
+        let (_dir, conf) = test_confinement("empty-report");
+        let redactor = SecretRedactor::default();
+        for code in [0, 1] {
+            let spec = CheckSpec {
+                id: "proof".into(),
+                report_junit: true,
+                has_proof_files: true,
+                command: format!(r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit {code}"#),
+                ..CheckSpec::default()
+            };
+            let report = judge_phase(
+                JudgmentPhase::Proof,
+                &[spec],
+                &conf,
+                &JudgeOptions {
+                    session_mark: "empty-report",
+                    timeout: Duration::from_secs(10),
+                    inline_limit: 4096,
+                    redactor: &redactor,
+                    clone_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.verdicts[0].status, CheckStatus::NoResult);
+            assert!(!report.passed);
+        }
+    }
+
+    #[tokio::test]
     async fn work_phase_fast_fails_after_compile_red() {
         let (_dir, conf) = test_confinement("judge-test");
         let specs = vec![
@@ -689,7 +735,7 @@ mod tests {
 
         let mut delivery = specs;
         delivery[1].report_junit = true;
-        delivery[1].command = r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit 1"#.into();
+        delivery[1].command = r#"echo '<testsuite name="compile"><testcase name="build"><failure/></testcase></testsuite>' > "$YUNTA_REPORT"; exit 1"#.into();
         delivery[0].command = "exit 7".into();
         let report = judge_phase(
             JudgmentPhase::Delivery,

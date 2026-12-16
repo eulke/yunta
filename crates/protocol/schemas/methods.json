@@ -2179,6 +2179,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -2677,6 +2691,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -2685,12 +2708,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -2719,6 +2768,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -3447,6 +3499,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -3945,6 +4011,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -3953,12 +4028,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -3987,6 +4088,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -4729,6 +4833,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -5386,6 +5504,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -5394,12 +5521,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -5428,6 +5581,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -6048,6 +6204,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -6546,6 +6716,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -6554,12 +6733,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -6588,6 +6793,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -7370,6 +7578,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -7868,6 +8090,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -7876,12 +8107,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -7910,6 +8167,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -8668,6 +8928,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -9166,6 +9440,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -9174,12 +9457,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -9208,6 +9517,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -10155,6 +10467,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -10653,6 +10979,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -10661,12 +10996,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -10695,6 +11056,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -11423,6 +11787,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -11921,6 +12299,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -11929,12 +12316,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -11963,6 +12376,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -13630,6 +14046,16 @@
               },
               {
                 "properties": {
+                  "allocation": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TurnAllocation"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "carried_messages": {
                     "default": [],
                     "items": {
@@ -13710,6 +14136,50 @@
                   "session",
                   "usage",
                   "stop_reason"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The read-only role satisfies its criteria for this candidate and set of inputs.",
+                "properties": {
+                  "candidate": {
+                    "type": "string"
+                  },
+                  "contract": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "kind": {
+                    "const": "review_completed",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "outputs": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/RunnerName"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "role",
+                  "session",
+                  "candidate",
+                  "contract",
+                  "outputs"
                 ],
                 "type": "object"
               },
@@ -14492,6 +14962,15 @@
               },
               {
                 "properties": {
+                  "checked_revision": {
+                    "description": "Revision verified before the complete transaction, including any worker release.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "decision": {
                     "$ref": "#/$defs/DecisionId"
                   },
@@ -16007,6 +16486,10 @@
                 ],
                 "default": null
               },
+              "strict_token_budget": {
+                "description": "Require enforceable weighted limits before calling a provider.",
+                "type": "boolean"
+              },
               "tool_output_inline": {
                 "$ref": "#/$defs/ByteSize"
               },
@@ -17040,6 +17523,55 @@
             ],
             "type": "object"
           },
+          "TurnAllocation": {
+            "description": "Ownership and remaining exposure of a paid turn. The log sequence identifies\none attempt even if a new session derives the same workflow step.",
+            "properties": {
+              "implementation": {
+                "description": "Includes a writer planning its own work before individual tasks exist.",
+                "type": "boolean"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "implementation",
+              "tokens"
+            ],
+            "type": "object"
+          },
           "TurnMetrics": {
             "description": "Measured turn activity. Reasoning is a subset of output when reported.\nTool counts and prompt byte lengths never include tool arguments or content.",
             "properties": {
@@ -17047,6 +17579,26 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
+              "provisional": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TokenTotals"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Estimate visible before the provider supplies its final turn totals."
               },
               "reasoning": {
                 "format": "uint64",
@@ -17065,6 +17617,15 @@
                   "null"
                 ]
               },
+              "start": {
+                "description": "Sequence of the start that owns these counters.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "tool_calls": {
                 "format": "uint64",
                 "minimum": 0,
@@ -17074,6 +17635,14 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "description": "Provider counters do not reconcile or the turn ends without a usage report.",
+                "type": "boolean"
+              },
+              "unsettled": {
+                "description": "A partial snapshot after loss of contact keeps the allocation open.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -17239,6 +17808,10 @@
             "properties": {
               "accepted_by": {
                 "type": "string"
+              },
+              "base_only": {
+                "description": "Only the proof on the original base is waived.",
+                "type": "boolean"
               },
               "criterion": {
                 "type": "string"
@@ -17632,6 +18205,10 @@
             "properties": {
               "accepted_by": {
                 "type": "string"
+              },
+              "base_only": {
+                "description": "Only the proof on the original base is waived.",
+                "type": "boolean"
               },
               "criterion": {
                 "type": "string"
@@ -21120,7 +21697,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `decision.resolve`.",
+        "description": "Optional early acknowledgement for interactive connections.",
         "properties": {
           "answers": {
             "additionalProperties": true,
@@ -21150,6 +21727,9 @@
           },
           "option": {
             "$ref": "#/$defs/OptionId"
+          },
+          "return_after_commit": {
+            "type": "boolean"
           },
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -21384,6 +21964,20 @@
               },
               "path": {
                 "$ref": "#/$defs/NodePath"
+              },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
               },
               "status": {
                 "type": "string"
@@ -21883,6 +22477,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -21891,12 +22494,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -21925,6 +22554,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -24447,6 +25079,10 @@
                   }
                 ],
                 "default": null
+              },
+              "strict_token_budget": {
+                "description": "Require enforceable weighted limits before calling a provider.",
+                "type": "boolean"
               },
               "tool_output_inline": {
                 "$ref": "#/$defs/ByteSize"
@@ -35134,6 +35770,16 @@
               },
               {
                 "properties": {
+                  "allocation": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TurnAllocation"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "carried_messages": {
                     "default": [],
                     "items": {
@@ -35214,6 +35860,50 @@
                   "session",
                   "usage",
                   "stop_reason"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The read-only role satisfies its criteria for this candidate and set of inputs.",
+                "properties": {
+                  "candidate": {
+                    "type": "string"
+                  },
+                  "contract": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "kind": {
+                    "const": "review_completed",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "outputs": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/RunnerName"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "role",
+                  "session",
+                  "candidate",
+                  "contract",
+                  "outputs"
                 ],
                 "type": "object"
               },
@@ -35996,6 +36686,15 @@
               },
               {
                 "properties": {
+                  "checked_revision": {
+                    "description": "Revision verified before the complete transaction, including any worker release.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "decision": {
                     "$ref": "#/$defs/DecisionId"
                   },
@@ -37511,6 +38210,10 @@
                 ],
                 "default": null
               },
+              "strict_token_budget": {
+                "description": "Require enforceable weighted limits before calling a provider.",
+                "type": "boolean"
+              },
               "tool_output_inline": {
                 "$ref": "#/$defs/ByteSize"
               },
@@ -38531,6 +39234,55 @@
             ],
             "type": "object"
           },
+          "TurnAllocation": {
+            "description": "Ownership and remaining exposure of a paid turn. The log sequence identifies\none attempt even if a new session derives the same workflow step.",
+            "properties": {
+              "implementation": {
+                "description": "Includes a writer planning its own work before individual tasks exist.",
+                "type": "boolean"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunnerName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node",
+              "visit",
+              "implementation",
+              "tokens"
+            ],
+            "type": "object"
+          },
           "TurnMetrics": {
             "description": "Measured turn activity. Reasoning is a subset of output when reported.\nTool counts and prompt byte lengths never include tool arguments or content.",
             "properties": {
@@ -38538,6 +39290,26 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
+              "provisional": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TokenTotals"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Estimate visible before the provider supplies its final turn totals."
               },
               "reasoning": {
                 "format": "uint64",
@@ -38556,6 +39328,15 @@
                   "null"
                 ]
               },
+              "start": {
+                "description": "Sequence of the start that owns these counters.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "tool_calls": {
                 "format": "uint64",
                 "minimum": 0,
@@ -38565,6 +39346,14 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "description": "Provider counters do not reconcile or the turn ends without a usage report.",
+                "type": "boolean"
+              },
+              "unsettled": {
+                "description": "A partial snapshot after loss of contact keeps the allocation open.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -39626,6 +40415,20 @@
               "path": {
                 "$ref": "#/$defs/NodePath"
               },
+              "review_roles": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SessionId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "description": "Independent review roles and the sessions with evidence for this candidate.",
+                "type": "object"
+              },
               "status": {
                 "type": "string"
               },
@@ -40305,6 +41108,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "prompt_parts": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Bytes of supplied context by source. Includes no document content.",
+                "type": "object"
+              },
               "reasoning": {
                 "format": "uint64",
                 "minimum": 0,
@@ -40313,12 +41125,38 @@
                   "null"
                 ]
               },
+              "reconciled_turns": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "repair_turns": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
               "requested_effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved_weighted": {
+                "default": 0,
+                "description": "Remaining commitment after accounting for any live estimate.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "review_role": {
+                "description": "The role credited for this session, even when a fallback executes it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewed_commit": {
                 "type": [
                   "string",
                   "null"
@@ -40347,6 +41185,9 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "uncertain": {
+                "type": "boolean"
               }
             },
             "required": [

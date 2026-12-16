@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::watch;
-use yunta_domain::event::{Actor, CapKind, Event, EventBody, Failure};
+use yunta_domain::event::{Actor, CapKind, Event, EventBody, Failure, RunStatus, TurnAllocation};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodePath, RunId, SessionId};
+use yunta_domain::id::{Digest, NodePath, RunId, SessionId, StepId};
 use yunta_protocol::error::ProtocolError;
 
 use crate::engine::Engine;
@@ -31,9 +31,19 @@ impl Ledger {
             .fold(committed, |sum, (used, _)| sum.saturating_add(*used))
     }
 
+    fn occupied(&self, state: &RunState) -> u64 {
+        state.committed_and_reserved(
+            &self
+                .turns
+                .iter()
+                .map(|(id, (used, _))| (id.clone(), *used))
+                .collect(),
+        )
+    }
+
     fn admission_failure(&self, engine: &Engine, state: &RunState, task: bool) -> Option<Failure> {
         let allowed = ceiling(engine, state, task)?;
-        let used = self.total(state.tokens.weighted_tokens);
+        let used = self.occupied(state);
         (used >= allowed).then_some(Failure::Cap {
             cap: CapKind::Tokens,
             used,
@@ -65,6 +75,7 @@ pub(super) struct ActiveTurn {
     id: SessionId,
     run: RunId,
     task: bool,
+    pub(super) start: u64,
     pub(super) limit: watch::Receiver<Option<(u64, u64)>>,
 }
 
@@ -116,24 +127,76 @@ impl Budgets {
         engine: &Engine,
         run: &RunId,
         id: &SessionId,
-        task: bool,
+        step: StepId,
+        carried_messages: Vec<Digest>,
+        mut request: TurnAllocation,
     ) -> Result<Result<ActiveTurn, Failure>, ProtocolError> {
         let ledger = self.ledger(run);
-        let (tx, limit) = watch::channel(None);
-        {
-            let mut live = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let task = request.implementation;
+        let desired = request.tokens;
+        let start = loop {
             let state = engine.fold_run_state(run)?;
-            if let Some(failure) = live.admission_failure(engine, &state, task) {
-                return Ok(Err(failure));
+            if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
+                || (request.role.is_some() && state.status != RunStatus::Running)
+                || state.active_sessions.get(id) != Some(&request.node)
+                || !state
+                    .nodes
+                    .get(&request.node)
+                    .is_some_and(|n| n.in_flight && n.visits == request.visit)
+                || state.allocations.iter().any(|(holder, (_, a))| {
+                    a.node == request.node
+                        && a.visit == request.visit
+                        && a.task == request.task
+                        && a.role == request.role
+                        && state.active_sessions.contains_key(holder)
+                })
+            {
+                return Ok(Err(Failure::Infra {
+                    detail: "The turn has no current owner or another attempt is still unsettled"
+                        .into(),
+                    retries: 0,
+                }));
             }
-            live.turns.insert(id.clone(), (0, tx));
-        }
+            if let Some(allowed) = ceiling(engine, &state, task) {
+                let used = live.occupied(&state);
+                let room = allowed.saturating_sub(used);
+                if room == 0
+                    || (room < desired && (request.role.is_some() || !state.allocations.is_empty()))
+                {
+                    return Ok(Err(Failure::Cap {
+                        cap: CapKind::Tokens,
+                        used,
+                        allowed,
+                    }));
+                }
+                request.tokens = if desired == 0 {
+                    room
+                } else {
+                    desired.min(room)
+                };
+            }
+            let body = EventBody::TurnStarted {
+                session: id.clone(),
+                step: step.clone(),
+                carried_messages: carried_messages.clone(),
+                allocation: Some(request.clone()),
+            };
+            if engine.try_append_at_revision(run, state.last_seq, body)? {
+                break state.last_seq.saturating_add(1);
+            }
+        };
+        let (tx, limit) = watch::channel(None);
+        live.turns.insert(id.clone(), (0, tx));
+        drop(live);
+        engine.emit_run_event(run);
         Ok(Ok(ActiveTurn {
             ledger,
             id: id.clone(),
             run: run.clone(),
             task,
             limit,
+            start,
         }))
     }
 }
@@ -174,7 +237,7 @@ impl Drop for ActiveTurn {
     }
 }
 
-pub(super) fn ceiling(engine: &Engine, state: &RunState, task: bool) -> Option<u64> {
+pub(crate) fn ceiling(engine: &Engine, state: &RunState, task: bool) -> Option<u64> {
     let cap = state.effective_token_cap();
     let org = engine
         .active_policy()
@@ -238,10 +301,26 @@ pub(super) fn task_width(
             _ => {}
         }
     }
-    width(&mut samples, room, max, explicit)
+    let slots = width(&mut samples, room, max, explicit);
+    slots.min(width(&mut [], room, max, explicit))
+}
+
+/// Independent reviewers require a full slot even after an earlier role settles.
+pub(super) fn review_width(room: Option<u64>, count: usize, per_role: Option<u64>) -> usize {
+    match (room, per_role) {
+        (Some(0), _) => 0,
+        (Some(balance), Some(cost)) => {
+            count.min(usize::try_from(balance / cost.max(1)).unwrap_or(usize::MAX))
+        }
+        (Some(_), None) => count.min(1),
+        (None, _) => count,
+    }
 }
 
 fn width(samples: &mut [u64], room: u64, max: usize, explicit: Option<u64>) -> usize {
+    if room == 0 || max == 0 {
+        return 0;
+    }
     let ceiling = explicit.filter(|n| *n > 0);
     let estimate = if samples.len() >= 2 {
         samples.sort_unstable();
@@ -261,6 +340,23 @@ fn width(samples: &mut [u64], room: u64, max: usize, explicit: Option<u64>) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_shortfall_and_reported_excess_are_distinct() {
+        let committed = 4_905_222u64;
+        let cap = 6_000_000u64;
+        let room = cap - committed;
+        assert_eq!(2 * 600_000 - room, 105_222);
+        assert_eq!(review_width(Some(room), 2, Some(600_000)), 1);
+        assert_eq!(review_width(Some(room - 550_000), 1, Some(600_000)), 0);
+        assert_eq!(
+            review_width(Some(room - 550_000 + 55_222), 1, Some(600_000)),
+            1
+        );
+        assert_eq!(width(&mut [], 0, 2, Some(600_000)), 0);
+        assert_eq!(width(&mut [], 1_200_000, 2, Some(600_000)), 2);
+        assert_eq!(committed + 602_117 + 825_370 - cap, 332_709);
+    }
 
     #[test]
     fn admission_limits_concurrency_without_charging_a_prediction() {

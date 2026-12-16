@@ -57,6 +57,9 @@ pub struct Usage {
     /// Separately reported reasoning already included in output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<u64>,
+    /// The transport cannot reconcile its counters with the reported total.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
     pub cost_usd: Option<f64>,
 }
 
@@ -81,8 +84,17 @@ impl Usage {
                 output,
             ),
             reasoning: None,
+            uncertain: false,
             cost_usd,
         }
+    }
+
+    /// A downward correction must replace the complete snapshot atomically.
+    pub(crate) fn corrects(&self, previous: &Self) -> bool {
+        self.uncached_input < previous.uncached_input
+            || self.cache_read < previous.cache_read
+            || self.cache_write < previous.cache_write
+            || self.output < previous.output
     }
 
     /// Computes a monotonic non-negative delta from `prev` to `self`, advancing `prev` to the high-water mark.
@@ -102,6 +114,8 @@ impl Usage {
             prev.output,
         );
         let mut delta = Self::from_counters(du, dw, dr, do_, self.cost_usd);
+        delta.uncertain = self.uncertain;
+        prev.uncertain = self.uncertain;
         if let Some(total) = self.reasoning {
             let last = prev.reasoning.unwrap_or_default();
             delta.reasoning = Some(total.saturating_sub(last));
@@ -112,6 +126,7 @@ impl Usage {
 
     /// Adds `other` into `self` saturating on overflow.
     pub fn saturating_add_assign(&mut self, other: Self) {
+        self.uncertain |= other.uncertain;
         self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
@@ -242,6 +257,7 @@ pub enum SessionEvent {
     TurnEnded {
         turn_id: String,
         stop_reason: StopReason,
+        /// Authoritative turn totals, including any previously streamed deltas.
         usage: Option<Usage>,
         response_text: String,
     },

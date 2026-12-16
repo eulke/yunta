@@ -250,6 +250,7 @@ pub fn all_stories() -> Vec<Story> {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "agent".into(),
                     in_walk: true,
@@ -259,6 +260,7 @@ pub fn all_stories() -> Vec<Story> {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "gate".into(),
                     in_walk: true,

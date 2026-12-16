@@ -6,6 +6,10 @@
         "accepted_by": {
           "type": "string"
         },
+        "base_only": {
+          "description": "Only the proof on the original base is waived.",
+          "type": "boolean"
+        },
         "criterion": {
           "type": "string"
         },

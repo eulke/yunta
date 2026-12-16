@@ -55,9 +55,16 @@ impl ProviderRuntime for AcpDriver {
 #[derive(Default)]
 struct AcpUsageState {
     prev: Usage,
+    settled: Usage,
+    last_input: u64,
     last_output_base: u64,
+    last_snapshot: Usage,
     last_thought: u64,
     last_cost_usd: f64,
+    settled_cost: f64,
+    cache_separate: Option<bool>,
+    thought_separate: Option<bool>,
+    unknown_scope: bool,
 }
 
 struct AcpControl {
@@ -150,11 +157,17 @@ impl SessionControl for AcpControl {
                                 })
                                 .await;
                         }
-                        let turn_usage = resp.usage.and_then(|u| {
-                            let mut guard = prev_usage_arc.lock().ok()?;
-                            parse_acp_schema_usage_delta(&u, &mut guard)
-                        });
-                        if let Some(delta) = turn_usage {
+                        let (remainder, turn_usage) = prev_usage_arc
+                            .lock()
+                            .map(|mut state| {
+                                let delta = resp
+                                    .usage
+                                    .as_ref()
+                                    .and_then(|u| parse_acp_schema_usage_delta(u, &mut state));
+                                (delta, state.finish_turn(resp.usage.is_some()))
+                            })
+                            .unwrap_or_default();
+                        if let Some(delta) = remainder {
                             // best-effort: emit remaining turn-end usage delta.
                             let _ = events_tx.send(SessionEvent::Usage(delta)).await;
                         }
@@ -355,7 +368,10 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let session_id_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_text_arc = Arc::new(Mutex::new(String::new()));
     let voice_redactor_arc = Arc::new(Mutex::new(spec.redactor.streaming()));
-    let prev_usage_arc = Arc::new(Mutex::new(AcpUsageState::default()));
+    let prev_usage_arc = Arc::new(Mutex::new(AcpUsageState {
+        unknown_scope: spec.provider.builtin.is_none() || spec.resume_handle.is_some(),
+        ..Default::default()
+    }));
     let pending_writes_arc: Arc<Mutex<HashMap<String, Vec<PathBuf>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let closed_arc = Arc::new(Mutex::new(false));
@@ -1194,30 +1210,111 @@ fn notice_severity_label(severity: acp_schema::NoticeSeverity) -> &'static str {
     }
 }
 
+impl AcpUsageState {
+    /// ACP reports session counters. Use the reported sum to distinguish a
+    /// breakdown from an additional charge. Context occupancy is not a total.
+    fn observe(&mut self, total: Option<u64>, read: u64, write: u64) -> Usage {
+        let input = self.last_input;
+        let output = self.last_output_base;
+        let thought = self.last_thought;
+        let cached = read.saturating_add(write);
+        let mut value = Usage::from_counters(
+            if self.cache_separate == Some(true) || cached > input {
+                input
+            } else {
+                input.saturating_sub(cached)
+            },
+            write,
+            read,
+            if self.thought_separate == Some(false) {
+                output
+            } else {
+                output.saturating_add(thought)
+            },
+            None,
+        );
+        if let Some(total) = total {
+            let mut matched = None;
+            let mut ambiguous = false;
+            for fresh in [input.checked_sub(cached), Some(input)]
+                .into_iter()
+                .flatten()
+            {
+                for billed in [
+                    (thought <= output).then_some(output),
+                    output.checked_add(thought),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if fresh
+                        .checked_add(cached)
+                        .and_then(|i| i.checked_add(billed))
+                        == Some(total)
+                    {
+                        let pair = (fresh, billed);
+                        ambiguous |= matched.is_some_and(|previous| previous != pair);
+                        matched = Some(pair);
+                    }
+                }
+            }
+            if let Some((fresh, billed)) = matched {
+                value = Usage::from_counters(fresh, write, read, billed, None);
+                if !ambiguous {
+                    if cached > 0 {
+                        self.cache_separate = Some(fresh == input);
+                    }
+                    if thought > 0 {
+                        self.thought_separate = Some(billed != output);
+                    }
+                }
+            }
+            value.uncertain = ambiguous || matched.is_none();
+        } else {
+            value.uncertain = (cached > 0 && self.cache_separate.is_none())
+                || (thought > 0 && self.thought_separate.is_none());
+        }
+        value.uncertain |= self.unknown_scope;
+        self.last_snapshot = value;
+        value
+    }
+
+    /// Reconcile against the previous closed turn even if a partial report used
+    /// a different breakdown. A session counter reset needs explicit evidence.
+    fn finish_turn(&mut self, has_final: bool) -> Option<Usage> {
+        let total = if has_final {
+            self.last_snapshot
+        } else {
+            self.prev
+        };
+        let mut turn = total.delta_from(&mut self.settled);
+        turn.uncertain |= total.corrects(&self.settled) || self.unknown_scope;
+        if self.last_cost_usd > self.settled_cost {
+            turn.cost_usd = Some(self.last_cost_usd - self.settled_cost);
+            self.settled_cost = self.last_cost_usd;
+        }
+        self.prev = self.settled;
+        (has_final || !turn.is_zero() || turn.uncertain || turn.cost_usd.is_some()).then_some(turn)
+    }
+}
+
 fn parse_acp_schema_usage_delta(
     usage: &acp_schema::Usage,
     state: &mut AcpUsageState,
 ) -> Option<Usage> {
-    let output_base = usage.output_tokens;
-    let thought = usage.thought_tokens.unwrap_or(state.last_thought);
-    state.last_output_base = output_base;
-    state.last_thought = thought;
-    let cache_read = usage.cached_read_tokens.unwrap_or(state.prev.cache_read);
-    let cache_write = usage.cached_write_tokens.unwrap_or(state.prev.cache_write);
-    let uncached_input = usage
-        .input_tokens
-        .saturating_sub(cache_read)
-        .saturating_sub(cache_write);
-    let mut snapshot = Usage::from_counters(
-        uncached_input,
-        cache_write,
-        cache_read,
-        output_base.saturating_add(thought),
-        None,
+    state.last_input = usage.input_tokens;
+    state.last_output_base = usage.output_tokens;
+    state.last_thought = usage.thought_tokens.unwrap_or(state.last_thought);
+    let mut snapshot = state.observe(
+        Some(usage.total_tokens),
+        usage.cached_read_tokens.unwrap_or(state.prev.cache_read),
+        usage.cached_write_tokens.unwrap_or(state.prev.cache_write),
     );
-    snapshot.reasoning = usage.thought_tokens;
+    snapshot.reasoning = usage.thought_tokens.or(state.prev.reasoning);
+    let correction = snapshot.corrects(&state.prev);
+    state.last_snapshot = snapshot;
     let delta = snapshot.delta_from(&mut state.prev);
-    (!delta.is_zero()).then_some(delta)
+    (!correction && !delta.is_zero()).then_some(delta)
 }
 
 fn parse_acp_usage_delta(
@@ -1225,17 +1322,11 @@ fn parse_acp_usage_delta(
     cost_fallback: Option<f64>,
     state: &mut AcpUsageState,
 ) -> Option<Usage> {
-    let total_input = update
+    state.last_input = update
         .get("inputTokens")
         .or_else(|| update.get("input_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(
-            state
-                .prev
-                .uncached_input
-                .saturating_add(state.prev.cache_read)
-                .saturating_add(state.prev.cache_write),
-        );
+        .unwrap_or(state.last_input);
     let output_base = update
         .get("outputTokens")
         .or_else(|| update.get("output_tokens"))
@@ -1278,20 +1369,39 @@ fn parse_acp_usage_delta(
             None
         }
     });
-    let uncached_input = total_input
-        .saturating_sub(cache_read)
-        .saturating_sub(cache_write);
-    let mut snapshot = Usage::from_counters(
-        uncached_input,
-        cache_write,
-        cache_read,
-        output_base.saturating_add(thought),
-        None,
-    );
+    let total = update
+        .get("totalTokens")
+        .or_else(|| update.get("total_tokens"))
+        .and_then(Value::as_u64);
+    if total.is_none()
+        && ![
+            "inputTokens",
+            "input_tokens",
+            "outputTokens",
+            "output_tokens",
+            "thoughtTokens",
+            "thought_tokens",
+            "cachedReadTokens",
+            "cachedInputTokens",
+            "cache_read_tokens",
+            "cachedWriteTokens",
+            "cache_write_tokens",
+        ]
+        .iter()
+        .any(|key| update.get(*key).is_some_and(Value::is_u64))
+    {
+        return cost_delta.map(|cost| Usage {
+            cost_usd: Some(cost),
+            ..Usage::default()
+        });
+    }
+    let mut snapshot = state.observe(total, cache_read, cache_write);
     snapshot.reasoning = update
         .get("thoughtTokens")
         .or_else(|| update.get("thought_tokens"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .or(state.prev.reasoning);
+    state.last_snapshot = snapshot;
     let mut delta = snapshot.delta_from(&mut state.prev);
     delta.cost_usd = cost_delta;
     (!delta.is_zero() || delta.cost_usd.is_some()).then_some(delta)
@@ -1348,6 +1458,79 @@ fn extract_acp_config_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn acp_token_totals_disambiguate_cache_and_reasoning() {
+        let mut state = AcpUsageState::default();
+        let update = json!({"totalTokens": 33226, "inputTokens": 15506,
+            "cachedReadTokens": 17235, "cachedWriteTokens": 0,
+            "outputTokens": 485, "thoughtTokens": 336});
+        let u = parse_acp_usage_delta(&update, None, &mut state).unwrap();
+        assert_eq!(
+            (u.uncached_input, u.cache_read, u.output, u.reasoning),
+            (15506, 17235, 485, Some(336))
+        );
+        let end = serde_json::from_value(update).unwrap();
+        assert!(parse_acp_schema_usage_delta(&end, &mut state).is_none());
+        assert_eq!(state.finish_turn(true), Some(u));
+        let next = json!({"totalTokens": 33243, "inputTokens": 15509,
+            "cachedReadTokens": 17240, "cachedWriteTokens": 2,
+            "outputTokens": 492, "thoughtTokens": 337});
+        let end = serde_json::from_value(next).unwrap();
+        let delta = parse_acp_schema_usage_delta(&end, &mut state).unwrap();
+        assert_eq!(
+            (
+                delta.uncached_input,
+                delta.cache_read,
+                delta.cache_write,
+                delta.output,
+                delta.reasoning
+            ),
+            (3, 5, 2, 7, Some(1))
+        );
+        assert_eq!(state.finish_turn(true), Some(delta));
+        let mut state = AcpUsageState::default();
+        let inclusive = json!({"totalTokens": 113, "inputTokens": 100,
+            "cachedReadTokens": 50, "cachedWriteTokens": 5, "outputTokens": 10,
+            "thoughtTokens": 3});
+        let u = parse_acp_usage_delta(&inclusive, None, &mut state).unwrap();
+        assert_eq!(
+            (u.uncached_input, u.cache_read, u.cache_write, u.output),
+            (45, 50, 5, 13)
+        );
+    }
+
+    #[test]
+    fn cost_and_occupancy_do_not_reinterpret_previous_counters() {
+        let mut state = AcpUsageState::default();
+        parse_acp_usage_delta(
+            &json!({"totalTokens":110,"inputTokens":100,"outputTokens":10,"thoughtTokens":4}),
+            None,
+            &mut state,
+        )
+        .unwrap();
+        assert!(parse_acp_usage_delta(&json!({"used":120}), None, &mut state).is_none());
+        assert!(parse_acp_usage_delta(&json!({}), Some(0.5), &mut state)
+            .unwrap()
+            .is_zero());
+        let end =
+            serde_json::from_value(json!({"totalTokens":110,"inputTokens":100,"outputTokens":10}))
+                .unwrap();
+        assert!(parse_acp_schema_usage_delta(&end, &mut state).is_none());
+        let u = state.finish_turn(true).unwrap();
+        assert_eq!(
+            (u.output, u.reasoning, u.cost_usd),
+            (10, Some(4), Some(0.5))
+        );
+        let u = parse_acp_usage_delta(
+            &json!({"outputTokens":12,"thoughtTokens":6}),
+            None,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!((u.output, u.reasoning), (2, Some(2)));
+        assert_eq!(state.finish_turn(false), Some(u));
+    }
+
     #[test]
     fn reasoning_is_a_subset_of_output_even_with_repeated_snapshots() {
         let mut state = AcpUsageState::default();

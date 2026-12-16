@@ -911,7 +911,7 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items, None, None)
+        self.append_batch_internal(run, None, at, items, None, None, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -923,7 +923,7 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None, None)
     }
 
     /// Atomically releases a stale active worker lease (fenced by `lease_epoch` and
@@ -1356,6 +1356,7 @@ impl PostgresStore {
                 last_appended = Some(rel_ev);
                 next_seq = next_seq.saturating_add(1);
             }
+            claim_relay_key(&tx, fence.relay_key.as_deref(), at).await?;
             for (actor, body) in fence.events {
                 let event = Event {
                     run: run_clone.clone(),
@@ -1474,6 +1475,7 @@ impl PostgresStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_batch_internal(
         &self,
         run: &RunId,
@@ -1482,6 +1484,7 @@ impl PostgresStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
         parallel_runs: Option<u32>,
+        relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
@@ -1531,6 +1534,7 @@ impl PostgresStore {
                     });
                 }
             }
+            claim_relay_key(&tx, relay_key.as_deref(), at).await?;
             if let Some(limit) = parallel_runs {
                 crate::traits::check_run_admission(
                     count_live_and_waiting_on_tx(&tx).await?.0,
@@ -1674,10 +1678,10 @@ impl PostgresStore {
                 tx.commit().await.map_err(pg_err)?;
                 return Ok(Some(Vec::new()));
             }
-            let has_retry_consume = bodies_vec
+            let needs_validation = bodies_vec
                 .iter()
-                .any(|b| matches!(b, EventBody::WorkerRetryConsumed { .. }));
-            if has_retry_consume {
+                .any(|b| matches!(b, EventBody::WorkerRetryConsumed { .. } | EventBody::TurnStarted{..}|EventBody::TurnFinished{..}));
+            if needs_validation {
                 if status_s != "running" && status_s != "waiting" {
                     return Err(StoreError::RetryAuthorizationConsumed(format!(
                         "cannot consume worker retry authorization for `{status_s}` run `{run_clone}`"
@@ -1707,7 +1711,8 @@ impl PostgresStore {
                 }
                 let mut sim_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
                 for body in &bodies_vec {
-                    if let EventBody::WorkerRetryConsumed {
+                    crate::traits::check_worker_usage(&existing_events,body)?;
+                if let EventBody::WorkerRetryConsumed {
                         worker_id: ev_wid,
                         lease_epoch: ev_ep,
                         decision,
@@ -2984,12 +2989,12 @@ async fn apply_event_projections_in_tx(
                 .await
                 .map_err(pg_err)?;
         }
-        EventBody::TurnFinished { usage, .. } => {
-            let wt = i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX);
-            let cr = i64::try_from(usage.cache_read).unwrap_or(i64::MAX);
+        EventBody::TurnFinished { .. } => {
+            let wt = i64::try_from(next_state.tokens.weighted_tokens).unwrap_or(i64::MAX);
+            let cr = i64::try_from(next_state.tokens.cache_read).unwrap_or(i64::MAX);
             let stmt = tx
                 .prepare_cached(
-                    "UPDATE runs SET weighted_tokens = weighted_tokens + $2, cache_read_tokens = cache_read_tokens + $3,
+                    "UPDATE runs SET weighted_tokens = $2, cache_read_tokens = $3,
                      status = $4, outcome = $5, last_seq = $6, updated_at_ms = $7 WHERE run_id = $1",
                 )
                 .await
@@ -3434,6 +3439,19 @@ pub(crate) fn event_kind_name(body: &EventBody) -> String {
                 .map(ToString::to_string)
         })
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+async fn claim_relay_key(
+    tx: &deadpool_postgres::Transaction<'_>,
+    key: Option<&str>,
+    at: Timestamp,
+) -> Result<(), StoreError> {
+    if let Some(key) = key {
+        if tx.execute("INSERT INTO delegated_approvals (webhook_event_id, at_ms) VALUES ($1, $2) ON CONFLICT (webhook_event_id) DO NOTHING",&[&key,&at.as_millis()]).await.map_err(pg_err)?==0 {
+                return Err(StoreError::DelegatedReplay);
+            }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -69,8 +69,14 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
 
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> BTreeSet<String> {
+    accepted_deviations(events, false)
+}
+
+/// Base-only decisions cannot waive a candidate check, guard or delivery check.
+pub(crate) fn accepted_deviations(events: &[Event], proof: bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut open = BTreeSet::new();
+    let mut base_only = BTreeSet::new();
     for ev in events {
         match &ev.body {
             EventBody::DocumentAccepted {
@@ -94,6 +100,11 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> BTreeSet<
             } => {
                 open.insert(decision);
             }
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } if option.as_str() == "approve_base" => {
+                base_only.insert(decision);
+            }
             _ => {}
         }
         if let EventBody::ContestResolved {
@@ -101,6 +112,9 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> BTreeSet<
             decision,
         } = &ev.body
         {
+            if !proof && base_only.contains(decision) {
+                continue;
+            }
             if open.remove(decision) || !(crit.starts_with("task:") || crit.starts_with("spec:")) {
                 out.insert(crit.clone());
             }
