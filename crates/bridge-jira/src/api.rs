@@ -24,11 +24,12 @@ const JIRA_API_RETRY_MAX_SECS: u64 = 4;
 /// Maximum `Retry-After` wait respected on Jira 429 / 503 responses (`60` seconds).
 const JIRA_API_MAX_RETRY_AFTER_SECS: u64 = 60;
 
-/// Page size requested per Jira comment-reconciliation GET (`50` comments per page).
-const JIRA_COMMENT_RECONCILE_LIMIT: usize = 50;
+/// Page size requested per Jira comment-reconciliation GET (`100` comments per page).
+const JIRA_COMMENT_RECONCILE_LIMIT: usize = 100;
 
-/// Maximum pages scanned when reconciling ambiguous Jira comment deliveries (`10` pages = `500` recent comments).
-const MAX_JIRA_COMMENT_RECONCILE_PAGES: usize = 10;
+/// Safety bound on paginated Jira comment-reconciliation requests (`1000` pages = `100,000` comments),
+/// covering full issue comment histories while preventing infinite loops against non-terminating servers.
+const MAX_JIRA_COMMENT_RECONCILE_PAGES: usize = 1_000;
 
 /// Hidden Jira comment property key marking comments written by this bridge for anti-loop immunity.
 pub const JIRA_BRIDGE_PROPERTY_KEY: &str = "yunta.bridge";
@@ -97,8 +98,8 @@ impl JiraApiClient {
     }
 
     /// Checks whether a comment carrying `yunta.bridge` metadata for `(run_id, event_position)`
-    /// already exists on `issue_key` (scanning up to `500` newest comments across paginated
-    /// responses) so retries after ambiguous POST failures or restarts do not duplicate comments.
+    /// already exists on `issue_key` across all comment pages (newest-first, up to `100,000`
+    /// comments) so retries after ambiguous POST failures or restarts do not duplicate comments.
     pub async fn has_delivery_comment(
         &self,
         issue_key: &str,

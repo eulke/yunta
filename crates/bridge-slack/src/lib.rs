@@ -509,6 +509,14 @@ impl ChannelRunState {
         self.latest_active.retain(|_, rid| rid != &run_id);
     }
 
+    fn mark_inactive(&mut self, run_id: &RunId) {
+        self.latest_active.retain(|_, rid| rid != run_id);
+    }
+
+    fn clear_terminal(&mut self, run_id: &RunId) {
+        self.terminal_runs.remove(run_id);
+    }
+
     fn remove_if_matches(&mut self, channel: &str, run_id: &RunId) {
         if self.latest_active.get(channel) == Some(run_id) {
             self.latest_active.remove(channel);
@@ -823,14 +831,24 @@ impl SlackBridgeServer {
                     let cstate = Arc::clone(&channel_state);
                     let flush_lock = Arc::clone(&thread_store_flush_lock);
                     async move {
-                        let is_terminal = matches!(
-                            ev.kind.as_str(),
-                            "run_finished" | "run_stopped" | "run_closed"
-                        );
-                        if is_terminal {
-                            // Always invalidate terminal runs from implicit channel selection,
-                            // independent of outbound Slack API token configuration or post success.
+                        let is_final = matches!(ev.kind.as_str(), "run_finished" | "run_closed");
+                        let is_stopped = ev.kind == "run_stopped";
+                        if is_final {
+                            // Irreversible final states permanently exclude the run from implicit
+                            // channel selection, independent of outbound Slack API delivery.
                             cstate.lock().await.mark_terminal(ev.run_id.clone());
+                        } else if is_stopped {
+                            // Stopped runs can be resumed later, so evict from `latest_active`
+                            // without permanently blacklisting in `terminal_runs`.
+                            cstate.lock().await.mark_inactive(&ev.run_id);
+                        } else if ev.kind == "run_resumed" {
+                            let resumed_ch =
+                                r2t.lock().await.get(&ev.run_id).map(|(ch, _)| ch.clone());
+                            let mut st = cstate.lock().await;
+                            st.clear_terminal(&ev.run_id);
+                            if let Some(ch) = resumed_ch {
+                                st.record_active(ch, ev.run_id.clone());
+                            }
                         }
                         let Some(api_client) = api_c.as_ref() else {
                             return Ok(());
@@ -852,7 +870,7 @@ impl SlackBridgeServer {
                                     &post.blocks,
                                 )
                                 .await?;
-                            if !is_terminal {
+                            if !is_final && !is_stopped {
                                 cstate
                                     .lock()
                                     .await
@@ -1105,6 +1123,10 @@ async fn validate_active_channel_run(
     {
         Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {
             Ok(Some(rid.clone()))
+        }
+        Ok(view) if view.status == RunStatus::Stopped => {
+            state.channel_state.lock().await.mark_inactive(rid);
+            Ok(None)
         }
         Ok(_) => {
             state.channel_state.lock().await.mark_terminal(rid.clone());
@@ -2229,5 +2251,26 @@ mod tests {
             Some(("C123".to_string(), None))
         );
         assert_eq!(parse_slack_fingerprint("github:a/b#1"), None);
+    }
+
+    #[test]
+    fn channel_run_state_allows_resumed_stopped_runs_while_excluding_final_runs() {
+        let mut st = ChannelRunState::default();
+        let run1 = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
+        let run2 = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
+
+        st.record_active("C1".into(), run1.clone());
+        assert_eq!(st.get_latest("C1"), Some(run1.clone()));
+
+        // Stopping removes from latest_active without permanently excluding on resume.
+        st.mark_inactive(&run1);
+        assert_eq!(st.get_latest("C1"), None);
+        st.record_active("C1".into(), run1.clone());
+        assert_eq!(st.get_latest("C1"), Some(run1.clone()));
+
+        // Finalizing permanently excludes the run from implicit channel selection.
+        st.mark_terminal(run2.clone());
+        st.record_active("C2".into(), run2);
+        assert_eq!(st.get_latest("C2"), None);
     }
 }

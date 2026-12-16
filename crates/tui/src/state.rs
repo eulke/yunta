@@ -253,8 +253,13 @@ pub struct ScopeConfigState {
     pub dirty: bool,
     pub revision: Option<String>,
     pub source: String,
-    /// Last source saved by this TUI while follow-up edits remained dirty so the matching
-    /// post-save `ConfigLoaded` reply advances `revision` without losing newer edits.
+    /// Monotonic counter incremented on every inline edit so async save acknowledgments
+    /// never overwrite edits made while validation/save was in flight.
+    pub edit_gen: u64,
+    /// `edit_gen` captured when an inline or external-editor save was submitted.
+    pub pending_save_edit_gen: Option<u64>,
+    /// Last source acknowledged by `config.save`, retained until the matching post-save
+    /// `ConfigLoaded` arrives so delayed pre-save reloads never drop the new CAS revision.
     pub last_acknowledged_source: Option<String>,
 }
 
@@ -2706,6 +2711,7 @@ impl TuiApp {
                     cfg.source.push_str(&line);
                     cfg.source.push('\n');
                     cfg.dirty = true;
+                    cfg.edit_gen = cfg.edit_gen.saturating_add(1);
                     UpdateOutcome::handled(Vec::new())
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2860,6 +2866,8 @@ impl TuiApp {
                     cfg.source.clone()
                 };
                 let expected_revision = cfg.revision.clone();
+                let current_gen = cfg.edit_gen;
+                self.config_state_mut(scope).pending_save_edit_gen = Some(current_gen);
                 self.previous_screen_before_editor = ScreenId::Settings;
                 UpdateOutcome::handled(vec![Effect::CheckConfig {
                     scope,
@@ -3873,15 +3881,17 @@ impl TuiApp {
                 {
                     let cfg = self.config_state_mut(target_scope);
                     cfg.loaded = true;
-                    if !cfg.dirty {
+                    if cfg.last_acknowledged_source.as_deref() == Some(source.as_str()) {
+                        // Matching post-save reload arrived: advance CAS base revision and
+                        // consume the acknowledgement without clobbering any newer dirty draft.
+                        cfg.revision = revision.clone();
+                        cfg.last_acknowledged_source = None;
+                        if !cfg.dirty {
+                            cfg.source = source.clone();
+                        }
+                    } else if !cfg.dirty && cfg.last_acknowledged_source.is_none() {
                         cfg.revision = revision.clone();
                         cfg.source = source.clone();
-                        cfg.last_acknowledged_source = None;
-                    } else if cfg.last_acknowledged_source.as_deref() == Some(source.as_str()) {
-                        // The reload reflects our own acknowledged save while newer edits stayed
-                        // dirty; advance the CAS base revision so the next save avoids a 409.
-                        cfg.revision = revision.clone();
-                        cfg.last_acknowledged_source = None;
                     }
                 }
                 if let Some(recovery) = &mut self.editor_recovery {
@@ -3959,10 +3969,16 @@ impl TuiApp {
                     }
                 }
                 let cfg = self.config_state_mut(scope);
+                let unchanged_since_submit = cfg
+                    .pending_save_edit_gen
+                    .is_some_and(|submitted| submitted == cfg.edit_gen);
+                cfg.pending_save_edit_gen = None;
                 if matches_recovery {
-                    cfg.source = saved_source.clone();
-                    cfg.dirty = false;
-                } else if cfg.source == saved_source {
+                    if unchanged_since_submit {
+                        cfg.source = saved_source.clone();
+                        cfg.dirty = false;
+                    }
+                } else if unchanged_since_submit && cfg.source == saved_source {
                     cfg.dirty = false;
                 }
                 // Retain the acknowledged source until its matching post-save `ConfigLoaded`
@@ -4923,6 +4939,8 @@ impl TuiApp {
                         }]
                     }
                     EditorTarget::Config { scope } => {
+                        let current_gen = self.config_state(scope).edit_gen;
+                        self.config_state_mut(scope).pending_save_edit_gen = Some(current_gen);
                         vec![Effect::CheckConfig {
                             scope,
                             source,
@@ -6515,5 +6533,72 @@ mod voice_tests {
         assert!(rec.conflict_notice.is_none());
         assert!(rec.ready_to_save);
         assert_eq!(rec.expected_revision.as_deref(), Some("rev-c"));
+
+        // Case 2: Post-ack edit racing with a stale pre-save reload still advances CAS on matching reload.
+        let mut app2 = TuiApp::new();
+        app2.connected_role = Some(Role::Admin);
+        app2.screen = ScreenId::Settings;
+        app2.settings_scope = SettingsScope::Project;
+        app2.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n".into(),
+            revision: Some("rev-0".into()),
+        });
+        app2.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# first".chars() {
+            app2.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app2.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let _ = app2.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        app2.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n# first\n".into(),
+        });
+        assert!(!app2.project_config.dirty);
+        // Delayed pre-save reload arrives while clean: must NOT erase `# first` or consume ack.
+        app2.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n".into(),
+            revision: Some("rev-0".into()),
+        });
+        assert!(app2.project_config.source.contains("# first"));
+        // Operator now edits `# second` before the matching post-save reload arrives.
+        app2.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# second".chars() {
+            app2.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app2.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(app2.project_config.dirty);
+        app2.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# first\n".into(),
+            revision: Some("rev-1".into()),
+        });
+        assert_eq!(app2.project_config.revision.as_deref(), Some("rev-1"));
+        assert!(app2.project_config.source.contains("# second"));
+
+        // Case 3: External editor save acknowledgment must NOT erase an inline edit made while saving.
+        let _ = app2.apply_editor_outcome(EditorOutcome::Edited {
+            target: EditorTarget::Config {
+                scope: SettingsScope::Project,
+            },
+            label: "project.config.yaml".into(),
+            source: "version: 1\n# from-editor\n".into(),
+            expected_revision: Some("rev-1".into()),
+            local_diagnostics: Vec::new(),
+        });
+        app2.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# concurrent-inline".chars() {
+            app2.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app2.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        app2.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n# from-editor\n".into(),
+        });
+        assert!(
+            app2.project_config.dirty && app2.project_config.source.contains("# concurrent-inline"),
+            "editor save ack must preserve inline edits made while save was in flight"
+        );
     }
 }
