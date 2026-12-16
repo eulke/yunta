@@ -1166,6 +1166,7 @@ nodes:
             scope: Some(SettingsScope::Project),
             source: "version: 1\n".into(),
             revision: Some("cfg-rev-1".into()),
+            req_id: app.project_config.latest_req_id,
         });
         let req = app
             .take_pending_editor_request()
@@ -1707,7 +1708,7 @@ nodes:
             assert_eq!(app.screen, ScreenId::StartForm);
             assert!(after_init
                 .iter()
-                .any(|e| matches!(e, Effect::GetConfig { scope: Some(s) } if s == "project")));
+                .any(|e| matches!(e, Effect::GetConfig { scope: Some(s), .. } if s == "project")));
             assert!(after_init
                 .iter()
                 .any(|e| matches!(e, Effect::ListWorkflows)));
@@ -1834,6 +1835,7 @@ nodes:
                 scope: Some(SettingsScope::Project),
                 source: String::new(),
                 revision: None,
+                req_id: app.project_config.latest_req_id,
             });
             // Non-Admin `e`, `i`, `w`, `I` all stay strictly read-only.
             for key in ['e', 'i', 'w', 'I'] {
@@ -1893,6 +1895,7 @@ nodes:
                 .collect::<Vec<_>>()
                 .join("\n"),
             revision: None,
+            req_id: admin_app.project_config.latest_req_id,
         });
         assert!(cfg_follow
             .iter()

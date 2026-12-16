@@ -219,6 +219,7 @@ pub enum Effect {
     },
     GetConfig {
         scope: Option<String>,
+        req_id: u64,
     },
     GetPolicyStatus,
     CheckConfig {
@@ -529,7 +530,7 @@ impl Effect {
             Self::InitiativePause { id } | Self::InitiativeResume { id } => {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
-            Self::GetConfig { scope } => json!({ "scope": scope }),
+            Self::GetConfig { scope, .. } => json!({ "scope": scope }),
             Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
                 path: None,
                 source: Some(source.clone()),
@@ -701,7 +702,8 @@ impl Effect {
             Self::InitiativePause { .. } | Self::InitiativeResume { .. } => {
                 decode_or_err::<InitiativeView>(val, News::InitiativeUpdated)
             }
-            Self::GetConfig { scope } => {
+            Self::GetConfig { scope, req_id } => {
+                let req_id = *req_id;
                 if let Ok(src) = serde_json::from_value::<ConfigSourceView>(val.clone()) {
                     let parsed_scope = match src.scope.as_str() {
                         "project" => Some(SettingsScope::Project),
@@ -712,6 +714,7 @@ impl Effect {
                         scope: parsed_scope,
                         source: src.source,
                         revision: src.revision,
+                        req_id,
                     }
                 } else {
                     let fallback_scope = scope.as_deref().map(|s| match s {
@@ -723,6 +726,7 @@ impl Effect {
                         scope: fallback_scope,
                         source: serde_json::to_string_pretty(&val).unwrap_or_default(),
                         revision: None,
+                        req_id,
                     }
                 }
             }
@@ -929,6 +933,7 @@ pub enum News {
         scope: Option<SettingsScope>,
         source: String,
         revision: Option<String>,
+        req_id: u64,
     },
     PolicyStatusLoaded(Box<PolicyStatusView>),
     ConfigChecked {
@@ -1346,7 +1351,10 @@ mod tests {
             Effect::ListInitiatives,
             Effect::InitiativePause { id: "in1".into() },
             Effect::InitiativeResume { id: "in1".into() },
-            Effect::GetConfig { scope: None },
+            Effect::GetConfig {
+                scope: None,
+                req_id: 0,
+            },
             Effect::GetPolicyStatus,
             Effect::CheckConfig {
                 scope: SettingsScope::Project,

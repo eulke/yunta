@@ -536,4 +536,88 @@ mod tests {
         );
         server.abort();
     }
+
+    #[tokio::test]
+    async fn post_comment_reconciles_paginated_history_beyond_five_hundred_comments() {
+        use axum::{
+            extract::{Query, State},
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        #[derive(serde::Deserialize)]
+        struct PageQuery {
+            #[serde(rename = "startAt", default)]
+            start_at: usize,
+            #[serde(rename = "maxResults", default)]
+            max_results: usize,
+        }
+
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/rest/api/3/issue/{key}/comment",
+                post(|State(attempts): State<Arc<AtomicUsize>>| async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "ambiguous drop")
+                })
+                .get(|Query(q): Query<PageQuery>| async move {
+                    let total = 550usize;
+                    let page_size = q.max_results.clamp(1, 100);
+                    let end = (q.start_at + page_size).min(total);
+                    let comments: Vec<Value> = (q.start_at..end)
+                        .map(|idx| {
+                            if idx == 540 {
+                                json!({
+                                    "id": idx.to_string(),
+                                    "properties": [{
+                                        "key": JIRA_BRIDGE_PROPERTY_KEY,
+                                        "value": { "run_id": "run-550", "event_position": 42 }
+                                    }]
+                                })
+                            } else {
+                                json!({ "id": idx.to_string(), "properties": [] })
+                            }
+                        })
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "startAt": q.start_at,
+                            "maxResults": page_size,
+                            "total": total,
+                            "comments": comments
+                        })),
+                    )
+                }),
+            )
+            .with_state(Arc::clone(&post_attempts));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = JiraApiClient::new(JiraApiConfig {
+            base_url: format!("http://{addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "tok".into(),
+        })
+        .unwrap();
+        client
+            .post_comment("PAY-550", &json!({ "type": "doc" }), "run-550", Some(42))
+            .await
+            .expect("marker at comment #540 must be found across paginated GET responses");
+        assert_eq!(
+            post_attempts.load(Ordering::SeqCst),
+            1,
+            "must not duplicate POST after finding marker beyond comment 500"
+        );
+        server.abort();
+    }
 }

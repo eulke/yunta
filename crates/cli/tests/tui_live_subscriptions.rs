@@ -447,7 +447,8 @@ nodes:
         assert_eq!(
             step1.effects,
             vec![Effect::GetConfig {
-                scope: Some("project".into())
+                scope: Some("project".into()),
+                req_id: app.project_config.latest_req_id,
             }]
         );
         performer.dispatch_all(step1.effects, &news_tx);

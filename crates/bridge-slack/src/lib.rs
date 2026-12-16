@@ -842,8 +842,50 @@ impl SlackBridgeServer {
                             // without permanently blacklisting in `terminal_runs`.
                             cstate.lock().await.mark_inactive(&ev.run_id);
                         } else if ev.kind == "run_resumed" {
-                            let resumed_ch =
+                            let mut resumed_ch =
                                 r2t.lock().await.get(&ev.run_id).map(|(ch, _)| ch.clone());
+                            if resumed_ch.is_none() {
+                                match c
+                                    .call::<_, RunView>(
+                                        "run.get",
+                                        &RunIdParams {
+                                            run_id: ev.run_id.clone(),
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(run) => {
+                                        if let Some((ch, ts)) = run
+                                            .work_item_fingerprint
+                                            .as_deref()
+                                            .and_then(parse_slack_fingerprint)
+                                        {
+                                            insert_bounded(
+                                                &mut *r2t.lock().await,
+                                                ev.run_id.clone(),
+                                                (ch.clone(), ts.clone()),
+                                                MAX_SLACK_CACHE_ENTRIES,
+                                            );
+                                            if let Some(thread_ts) = ts {
+                                                insert_bounded(
+                                                    &mut *t2r.lock().await,
+                                                    (ch.clone(), thread_ts),
+                                                    ev.run_id.clone(),
+                                                    MAX_SLACK_CACHE_ENTRIES,
+                                                );
+                                            }
+                                            resumed_ch = Some(ch);
+                                        }
+                                    }
+                                    Err(err) if cfg.default_channel.trim().is_empty() => {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if resumed_ch.is_none() && !cfg.default_channel.trim().is_empty() {
+                                resumed_ch = Some(cfg.default_channel.clone());
+                            }
                             let mut st = cstate.lock().await;
                             st.clear_terminal(&ev.run_id);
                             if let Some(ch) = resumed_ch {
