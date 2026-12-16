@@ -43,12 +43,14 @@ export function PacksPage() {
     setAuditResult(null);
   };
 
+  const resetAuditPack = mutations.auditPack.reset;
   useEffect(() => {
     auditGenRef.current += 1;
+    resetAuditPack();
     setAuditResult((prev) =>
       prev && prev.scope === "project" && prev.project !== activeProject ? null : prev,
     );
-  }, [activeProject]);
+  }, [activeProject, resetAuditPack]);
 
   const projectPacks = projectPacksQuery.data?.items ?? [];
   const globalPacks = globalPacksQuery.data?.items ?? [];
@@ -83,6 +85,9 @@ export function PacksPage() {
   };
 
   const closeAddModal = () => {
+    if (mutations.addPack.isPending) {
+      return;
+    }
     setAddOpen(false);
     mutations.addPack.reset();
   };
@@ -202,7 +207,8 @@ export function PacksPage() {
                     variant="ghost"
                     size="sm"
                     disabled={mutations.updatePack.isPending}
-                    onClick={() =>
+                    onClick={() => {
+                      invalidateAuditState();
                       mutations.updatePack.mutate(
                         {
                           name: pack.name,
@@ -212,8 +218,8 @@ export function PacksPage() {
                           ...(!global && activeProject ? { project: activeProject } : {}),
                         },
                         { onSuccess: () => invalidateAuditState() },
-                      )
-                    }
+                      );
+                    }}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     Update
@@ -249,13 +255,18 @@ export function PacksPage() {
         description="Install from a local pack directory path."
         footer={
           <>
-            <Button variant="secondary" onClick={closeAddModal}>
+            <Button
+              variant="secondary"
+              disabled={mutations.addPack.isPending}
+              onClick={closeAddModal}
+            >
               Cancel
             </Button>
             <Button
               variant="primary"
               disabled={!addSource.trim() || mutations.addPack.isPending}
               onClick={() => {
+                invalidateAuditState();
                 mutations.addPack.mutate(
                   {
                     source: addSource.trim(),
@@ -266,7 +277,8 @@ export function PacksPage() {
                   {
                     onSuccess: () => {
                       setAddSource("");
-                      closeAddModal();
+                      setAddOpen(false);
+                      mutations.addPack.reset();
                       invalidateAuditState();
                     },
                   },
@@ -316,6 +328,7 @@ export function PacksPage() {
         busy={mutations.removePack.isPending}
         onConfirm={() => {
           if (!removeTarget) return;
+          invalidateAuditState();
           mutations.removePack.mutate(
             {
               name: removeTarget.name,

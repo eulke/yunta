@@ -449,7 +449,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <ModalDialog
         open={Boolean(runnerTarget)}
         onOpenChange={(open) => {
-          if (!open) {
+          if (!open && !mutations.resumeRun.isPending) {
             setRunnerTarget(null);
             mutations.resumeRun.reset();
           }
@@ -459,6 +459,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           <>
             <Button
               variant="secondary"
+              disabled={mutations.resumeRun.isPending}
               onClick={() => {
                 setRunnerTarget(null);
                 mutations.resumeRun.reset();
@@ -514,7 +515,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <ModalDialog
         open={Boolean(grantTarget)}
         onOpenChange={(open) => {
-          if (!open) {
+          if (!open && !mutations.grantRun.isPending) {
             setGrantTarget(null);
             mutations.grantRun.reset();
           }
@@ -524,6 +525,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           <>
             <Button
               variant="secondary"
+              disabled={mutations.grantRun.isPending}
               onClick={() => {
                 setGrantTarget(null);
                 mutations.grantRun.reset();

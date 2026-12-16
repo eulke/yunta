@@ -140,7 +140,7 @@ describe("buildHealthData arithmetic invariants", () => {
     expect(billingOnly.outcomes.stopped).toBe(1);
   });
 
-  it("clamps summary.delivered <= summary.total even when daemon returns fallback summary only", () => {
+  it("uses summary outcomes without fabricating a default project row when run details are unavailable", () => {
     const data = buildHealthData({
       summary: {
         flow: {
@@ -153,14 +153,15 @@ describe("buildHealthData arithmetic invariants", () => {
         },
       },
       runs: [],
+      runsAvailable: false,
       flakyTests: [],
       range: "30d",
-      repo: null,
+      repo: "payments",
       nowMs,
     });
     expect(data.outcomes.total).toBe(5);
     expect(data.outcomes.delivered).toBe(3);
-    expect(data.byRepo.reduce((acc, r) => acc + r.delivered, 0)).toBe(3);
+    expect(data.byRepo).toEqual([]);
   });
 
   it("reports zero runs (never all-time summary) when all runs fall outside the selected range and excludes stopped from finished", () => {

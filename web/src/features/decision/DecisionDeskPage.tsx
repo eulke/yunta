@@ -58,7 +58,10 @@ const PERMANENT_OPENED_PLACE_ERRORS = new Set([
   "unauthorized",
   "feature_disabled",
 ]);
+/** Bounds transient `decision.mark_opened` retry attempts per place to three exponential-backoff tries (2s, 4s, 8s). */
 const MAX_OPENED_PLACE_RETRIES = 3;
+/** Base delay in milliseconds for transient `decision.mark_opened` backoff before doubling per retry attempt. */
+const OPENED_PLACE_RETRY_BASE_MS = 2_000;
 
 function isTransientOpenedPlaceError(err: unknown): boolean {
   if (err instanceof YuntaRpcError) {
@@ -182,7 +185,8 @@ export function DecisionDeskPage({
   const lastDecisionIdRef = useRef<string | undefined>(undefined);
   const visitedReviewableRef = useRef<Set<string>>(new Set());
   const syncedPlacesRef = useRef<Set<string>>(new Set());
-  const retryAttemptsRef = useRef(0);
+  const terminalFailedPlacesRef = useRef<Set<string>>(new Set());
+  const placeRetriesRef = useRef<Map<string, number>>(new Map());
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
   const prevConnRef = useRef(connectionState);
@@ -190,7 +194,7 @@ export function DecisionDeskPage({
     const prev = prevConnRef.current;
     prevConnRef.current = connectionState;
     if (prev !== "connected" && connectionState === "connected") {
-      retryAttemptsRef.current = 0;
+      placeRetriesRef.current.clear();
       setOpenedSyncNonce((n) => n + 1);
     }
   }, [connectionState]);
@@ -210,7 +214,8 @@ export function DecisionDeskPage({
       lastDecisionIdRef.current = decisionIdLoaded;
       visitedReviewableRef.current.clear();
       syncedPlacesRef.current.clear();
-      retryAttemptsRef.current = 0;
+      terminalFailedPlacesRef.current.clear();
+      placeRetriesRef.current.clear();
     }
     if (!activePlaceId || !decisionIdLoaded || !actorId) {
       return;
@@ -228,12 +233,17 @@ export function DecisionDeskPage({
         pendingPlaces.add(draftPlace);
       }
     }
-    const scheduleTransientRetry = () => {
-      if (retryTimerRef.current !== null || retryAttemptsRef.current >= MAX_OPENED_PLACE_RETRIES) {
+    const scheduleTransientRetry = (syncKey: string) => {
+      const priorAttempts = placeRetriesRef.current.get(syncKey) ?? 0;
+      if (priorAttempts >= MAX_OPENED_PLACE_RETRIES) {
+        terminalFailedPlacesRef.current.add(syncKey);
         return;
       }
-      const delayMs = 2_000 * 2 ** retryAttemptsRef.current;
-      retryAttemptsRef.current += 1;
+      const delayMs = OPENED_PLACE_RETRY_BASE_MS * 2 ** priorAttempts;
+      placeRetriesRef.current.set(syncKey, priorAttempts + 1);
+      if (retryTimerRef.current !== null) {
+        return;
+      }
       retryTimerRef.current = setTimeout(() => {
         retryTimerRef.current = null;
         setOpenedSyncNonce((n) => n + 1);
@@ -241,11 +251,12 @@ export function DecisionDeskPage({
     };
     for (const place of pendingPlaces) {
       const syncKey = `${decisionIdLoaded}:${place}`;
-      if (syncedPlacesRef.current.has(syncKey)) {
+      if (syncedPlacesRef.current.has(syncKey) || terminalFailedPlacesRef.current.has(syncKey)) {
         continue;
       }
       if (openedPlacesQuery.data?.includes(place)) {
         syncedPlacesRef.current.add(syncKey);
+        placeRetriesRef.current.delete(syncKey);
         continue;
       }
       syncedPlacesRef.current.add(syncKey);
@@ -256,15 +267,18 @@ export function DecisionDeskPage({
       })
         .then((ack) => {
           if (ack.ok) {
-            retryAttemptsRef.current = 0;
+            placeRetriesRef.current.delete(syncKey);
           } else {
             syncedPlacesRef.current.delete(syncKey);
+            terminalFailedPlacesRef.current.add(syncKey);
           }
         })
         .catch((err: unknown) => {
           syncedPlacesRef.current.delete(syncKey);
           if (isTransientOpenedPlaceError(err)) {
-            scheduleTransientRetry();
+            scheduleTransientRetry(syncKey);
+          } else {
+            terminalFailedPlacesRef.current.add(syncKey);
           }
         });
     }

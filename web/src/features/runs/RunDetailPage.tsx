@@ -64,14 +64,15 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
   const runQuery = useRun(runId, workspaceReady);
   const run = runQuery.data;
   const runProject = run?.project && run.project !== "default" ? run.project : null;
+  const isSecondaryPackWorkflow = Boolean(run && runProject && run.workflow.includes("/"));
   const workflowsQuery = useWorkflows(
     workspaceReady && Boolean(run && !run.workflow.includes("/")),
     runProject,
   );
   const matchedWorkflow = workflowsQuery.data?.items?.find((w) => w.name === run?.workflow);
-  const editorSearch = (() => {
-    if (!run) {
-      return { run: runId };
+  const editorLinkTarget = (() => {
+    if (!run || isSecondaryPackWorkflow) {
+      return null;
     }
     if (run.workflow.includes("/")) {
       return { run: run.id };
@@ -85,8 +86,11 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
       }
       return { run: run.id, place: runProject ? `other:${runProject}` : "project" };
     }
-    // Omit `place` when the summary has not loaded on the default workspace so Studio uses natural lookup.
-    return runProject ? { run: run.id, place: `other:${runProject}` } : { run: run.id };
+    // On secondary projects, wait for the workflow summary so personal workflows are never forced into `other:<project>`.
+    if (runProject) {
+      return null;
+    }
+    return { run: run.id };
   })();
 
   useRunTopicSubscription(workspaceReady ? runId : undefined, tab === "logs", run?.revision);
@@ -182,14 +186,27 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 <Copy className="h-3 w-3 text-ink-muted" />
               )}
             </button>
-            <Link
-              to="/editor/$workflow"
-              params={{ workflow: run.workflow }}
-              search={editorSearch}
-              className="text-label text-ink-body hover:text-tone-accent-fg hover:underline"
-            >
-              {run.workflow}
-            </Link>
+            {editorLinkTarget ? (
+              <Link
+                to="/editor/$workflow"
+                params={{ workflow: run.workflow }}
+                search={editorLinkTarget}
+                className="text-label text-ink-body hover:text-tone-accent-fg hover:underline"
+              >
+                {run.workflow}
+              </Link>
+            ) : (
+              <span
+                className="text-label text-ink-muted"
+                title={
+                  isSecondaryPackWorkflow
+                    ? "Pack-provided workflows can only be opened in Studio from the default workspace."
+                    : "Resolving workflow location…"
+                }
+              >
+                {run.workflow}
+              </span>
+            )}
             {run.branch ? (
               <span className="inline-flex items-center gap-1 font-mono text-caption text-ink-muted">
                 <GitBranch className="h-3 w-3" />

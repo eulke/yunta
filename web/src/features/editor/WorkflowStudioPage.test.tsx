@@ -530,4 +530,62 @@ describe("WorkflowStudioPage", () => {
     // Concurrent edit stays dirty (`unsaved` pill remains visible) instead of being wiped!
     expect(screen.getByText("unsaved")).toBeTruthy();
   });
+
+  it("preserves unsaved edits and raises conflict if background refresh resolves an unqualified workflow to another place", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let workflowGetCalls = 0;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        workflowGetCalls += 1;
+        if (workflowGetCalls === 1) {
+          return {
+            name: "fragua",
+            place: { kind: "person" },
+            revision: "rev-person-1",
+            source: "version: 1\ndescription: Personal copy\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-project-new",
+          source:
+            "version: 1\ndescription: External project copy\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", {}, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
+    });
+
+    // Edit the loaded personal copy.
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "local-edit" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+    expect(screen.getByText("unsaved")).toBeTruthy();
+
+    // Simulate background invalidation that now resolves unqualified `fragua` to a newly created project file.
+    await qc.invalidateQueries({ queryKey: ["workflowSource"] });
+
+    await waitFor(() => {
+      expect(screen.getByText(/workflow changed on disk/i)).toBeTruthy();
+    });
+    expect(screen.getByText("unsaved")).toBeTruthy();
+  });
 });

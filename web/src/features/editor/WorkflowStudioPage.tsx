@@ -55,7 +55,9 @@ export interface EditorSearchParams {
   place?: string;
 }
 
+/** Coalesces rapid YAML typing into one undo snapshot so Cmd+Z undoes bursts rather than single characters. */
 const YAML_UNDO_COALESCE_MS = 400;
+/** Debounces daemon `workflow.check` calls while typing to avoid flooding RPC validation on every keystroke. */
 const DAEMON_CHECK_DEBOUNCE_MS = 450;
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
@@ -222,8 +224,7 @@ export function WorkflowStudioPage({
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
       if (loadedKey === key) return;
-      const sameTarget = Boolean(loadedKey?.startsWith(`${workflowName}:${placeTag}:`));
-      const hasLocalEdits = sameTarget && history.yaml !== loadedSource;
+      const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
       if (hasLocalEdits) {
         setConflictActive(true);
         setConflictSha(sourceQuery.data.revision);
@@ -268,8 +269,8 @@ export function WorkflowStudioPage({
     conflictActive,
   ]);
 
-  // Run debounced authoritative daemon `workflow.check` alongside 0ms WASM checking
-  // so file-backed references, project overrides, and WASM-unavailable fallback all surface errors.
+  // Run debounced authoritative daemon `workflow.check` alongside client-side WASM checking
+  // so project overrides and WASM-unavailable fallback surface errors.
   // biome-ignore lint/correctness/useExhaustiveDependencies: daemonCheckRetryNonce intentionally re-triggers daemon workflow.check
   useEffect(() => {
     setDaemonCheckError(null);
@@ -304,7 +305,7 @@ export function WorkflowStudioPage({
     return () => clearTimeout(timer);
   }, [workspaceReady, yamlText, checkProject, checkWorkflowMutate, daemonCheckRetryNonce]);
 
-  // 0ms client-side parse, graph extraction, and config-aware static check via domain-wasm.
+  // Client-side parse, graph extraction, and config-aware static check via domain-wasm.
   const checkResult: WasmWorkflowCheckResult | null = useMemo(() => {
     if (!wasmEngine || !yamlText) return null;
     return wasmEngine.parseAndCheckWorkflow(yamlText, effectiveConfig);
@@ -369,6 +370,18 @@ export function WorkflowStudioPage({
     checkResult?.ok === true &&
     daemonCheckMatched &&
     daemonCheck.result.ok;
+  // Inline `workflow.check` submits YAML source without a disk path, so external prompt/file refs are verified on save.
+  const hasUncheckedFileRefs = useMemo(
+    () =>
+      Boolean(
+        checkResult?.graph?.nodes.some(
+          (n) =>
+            n.detail?.startsWith("file:") ||
+            n.reads.some((r) => r.startsWith("file:") || r.startsWith("files:")),
+        ),
+      ),
+    [checkResult?.graph],
+  );
   const validationPending =
     Boolean(yamlText.trim()) &&
     diagnostics.length === 0 &&
@@ -699,9 +712,16 @@ export function WorkflowStudioPage({
               <span>Check unavailable</span>
             </span>
           ) : validationConfirmedValid ? (
-            <span className="inline-flex items-center gap-1 text-caption text-tone-success-fg">
+            <span
+              className="inline-flex items-center gap-1 text-caption text-tone-success-fg"
+              title={
+                hasUncheckedFileRefs
+                  ? "Syntax and config names are valid; referenced file paths are verified on save."
+                  : "Validated against effective project configuration."
+              }
+            >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>Valid</span>
+              <span>{hasUncheckedFileRefs ? "Syntax valid (files checked on save)" : "Valid"}</span>
             </span>
           ) : validationPending ? (
             <span className="inline-flex items-center gap-1 text-caption text-ink-muted">
@@ -1092,6 +1112,10 @@ export function WorkflowStudioPage({
                           onClick={() => {
                             setSelectedNodeId(rn.path);
                             requestFocus(rn.path);
+                            const hit = checkResult?.graph?.nodes.find((n) => n.id === rn.path);
+                            if (hit) {
+                              requestYamlScroll(hit.start_line);
+                            }
                           }}
                           className="text-left text-ink-primary hover:text-tone-accent-fg cursor-pointer"
                         >

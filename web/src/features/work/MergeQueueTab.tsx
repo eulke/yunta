@@ -249,6 +249,9 @@ export function MergeQueueTab() {
       <ModalDialog
         open={enqueueOpen}
         onOpenChange={(open) => {
+          if (!open && mutations.enqueue.isPending) {
+            return;
+          }
           setEnqueueOpen(open);
           if (!open) {
             mutations.enqueue.reset();
@@ -259,6 +262,7 @@ export function MergeQueueTab() {
           <>
             <Button
               variant="secondary"
+              disabled={mutations.enqueue.isPending}
               onClick={() => {
                 setEnqueueOpen(false);
                 mutations.enqueue.reset();
@@ -324,7 +328,7 @@ export function MergeQueueTab() {
       <ModalDialog
         open={Boolean(evictTarget)}
         onOpenChange={(open) => {
-          if (!open) {
+          if (!open && !mutations.evictItem.isPending) {
             setEvictTarget(null);
             mutations.evictItem.reset();
           }
@@ -335,6 +339,7 @@ export function MergeQueueTab() {
           <>
             <Button
               variant="secondary"
+              disabled={mutations.evictItem.isPending}
               onClick={() => {
                 setEvictTarget(null);
                 mutations.evictItem.reset();

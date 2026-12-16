@@ -99,6 +99,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
       buildHealthData({
         summary: metricsQuery.data,
         runs: runsQuery.data?.items ?? [],
+        runsAvailable: runsQuery.isSuccess,
         flakyTests: flakyQuery.data?.tests ?? [],
         knownProjects,
         range,
@@ -108,6 +109,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     [
       metricsQuery.data,
       runsQuery.data?.items,
+      runsQuery.isSuccess,
       flakyQuery.data?.tests,
       knownProjects,
       range,
@@ -582,26 +584,33 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             }
           />
         </div>
-      ) : metricsQuery.isLoading && runsQuery.isLoading ? (
+      ) : metricsQuery.isLoading || (runsQuery.isLoading && !metricsQuery.data) ? (
         <LoadingSkeleton rows={4} label="Loading health telemetry" />
       ) : metricsQuery.isError ? (
         <ErrorBanner error={metricsQuery.error} onRetry={() => void metricsQuery.refetch()} />
       ) : data.outcomes.total === 0 && !data.flow ? (
-        <EmptyState
-          title="No telemetry recorded yet"
-          description="Completed runs populate flow, rework, harness health, and token economics here."
-          action={
-            <button
-              type="button"
-              onClick={() => drillToWork("all", selectedProject)}
-              className="text-label text-tone-accent-fg hover:underline cursor-pointer"
-            >
-              Open Work →
-            </button>
-          }
-        />
+        runsQuery.isError ? (
+          <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
+        ) : (
+          <EmptyState
+            title="No telemetry recorded yet"
+            description="Completed runs populate flow, rework, harness health, and token economics here."
+            action={
+              <button
+                type="button"
+                onClick={() => drillToWork("all", selectedProject)}
+                className="text-label text-tone-accent-fg hover:underline cursor-pointer"
+              >
+                Open Work →
+              </button>
+            }
+          />
+        )
       ) : (
         <div className="space-y-7">
+          {runsQuery.isError ? (
+            <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
+          ) : null}
           {/* Clickable Outcome SummaryStrip with explicit denominator */}
           <section aria-label="Outcome summary" className="space-y-3">
             <div className="flex flex-wrap items-baseline justify-between gap-2">

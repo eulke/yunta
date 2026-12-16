@@ -102,6 +102,7 @@ function dayKeyFromMs(epochMs: number): string {
 export function buildHealthData(args: {
   summary: MetricsSummaryView | undefined;
   runs: readonly RunView[];
+  runsAvailable?: boolean;
   flakyTests: readonly FlakyTestRecord[];
   knownProjects?: readonly string[];
   range: HealthRange;
@@ -189,7 +190,8 @@ export function buildHealthData(args: {
 
   const byRepo = Array.from(repoMap.values()).sort((a, b) => b.runs - a.runs);
 
-  const usingRunFilter = Boolean(selectedRepo) || args.runs.length > 0;
+  const runsAvailable = args.runsAvailable ?? true;
+  const usingRunFilter = runsAvailable && (Boolean(selectedRepo) || args.runs.length > 0);
   let outcomes: OutcomeCounts;
   if (usingRunFilter) {
     let delivered = 0;
@@ -234,19 +236,7 @@ export function buildHealthData(args: {
       failed: failedFinished,
       finished,
     };
-    if (f.total_runs > 0) {
-      byRepo.push({
-        repo: selectedRepo ?? "default",
-        runs: outcomes.total,
-        delivered: outcomes.delivered,
-        waiting: outcomes.waiting,
-        running: outcomes.running,
-        stopped: outcomes.stopped,
-        failed: outcomes.failed,
-        reroutes: args.summary.quality_rework?.total_reroutes ?? 0,
-        weightedTokens: args.summary.economics?.total_weighted_tokens ?? 0,
-      });
-    }
+    // Omit per-project breakdown when run details are unavailable rather than fabricating a project bucket.
   } else {
     outcomes = {
       total: 0,
