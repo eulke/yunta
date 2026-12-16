@@ -120,6 +120,40 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `packs/fragua/workflows/fragua.yaml`
+#[test]
+fn preview_pins_never_replace_a_required_read_from_the_adviser() {
+    let source = fragua_src().replace("  depth:\n", "  depth:\n    shows: [nodes.sort.files]\n");
+    let plan = check_workflow(
+        parse_workflow(&source).unwrap(),
+        &fixture_config(),
+        &CheckContext::default(),
+    )
+    .unwrap();
+    let sort = NodeId::parse("sort").unwrap();
+    let depth = NodeId::parse("depth").unwrap();
+    assert!(plan.has_required_read(&depth, &sort));
+    let opts = WalkOptions {
+        gates: BTreeMap::from([
+            (
+                NodeId::parse("kind").unwrap(),
+                OptionId::parse("bug").unwrap(),
+            ),
+            (depth, OptionId::parse("quick").unwrap()),
+        ]),
+        ..WalkOptions::default()
+    };
+    let preview = simulate_walk(&plan, &opts);
+    assert_eq!(preview.blocked, None);
+    let steps: Vec<_> = preview
+        .entries
+        .iter()
+        .map(|entry| entry.node.as_str())
+        .collect();
+    assert_eq!(steps, ["sort", "kind", "depth", "change", "ship", "pr"]);
+    assert!(!preview.entries[4].delivery_invariants.is_empty());
+}
+
 #[test]
 fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus() {
     let cfg = fixture_config();
@@ -127,7 +161,7 @@ fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus(
     let checked = check_workflow(wf, &cfg, &CheckContext::default()).unwrap();
 
     // 1. `quick` walk: `change` runs with `plan: self`, `tests` is under ship delivery judgment,
-    //    `ship` does NOT offer `adjust` (only `ship` and `adjust-change`), `sort` is skipped when both gates pinned.
+    //    `ship` does NOT offer `adjust` (only `ship` and `adjust-change`), `sort` still supplies the file count when both gates have answers.
     let mut quick_opts = WalkOptions::default();
     quick_opts.gates.insert(
         NodeId::parse("kind").unwrap(),
@@ -144,7 +178,7 @@ fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus(
         .map(|e| e.node.as_str())
         .collect();
     assert!(quick_nodes.contains(&"change"));
-    assert!(!quick_nodes.contains(&"sort"));
+    assert!(quick_nodes.contains(&"sort"));
     assert!(!quick_nodes.contains(&"plan"));
     assert!(!quick_nodes.contains(&"tests"));
     let ship = quick_trace

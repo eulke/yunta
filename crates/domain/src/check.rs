@@ -2574,6 +2574,8 @@ pub fn check_pack_contents(
 /// Simulation inputs for [`simulate_walk`] (supporting gate answers, simulated outputs, and major findings).
 #[derive(Debug, Clone, Default)]
 pub struct WalkOptions {
+    /// Project approval policy used for determining whether advice can be skipped.
+    pub default_ask: AskPolicy,
     /// Raw workflow inputs, decoded with the same types and defaults as a run.
     pub inputs: BTreeMap<String, String>,
     pub gates: BTreeMap<NodeId, OptionId>,
@@ -2615,41 +2617,6 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
     let mut triggered_finding = false;
     let mut changed_tree = false;
 
-    // A supplied recommendation answer stands in for advice in this simulation.
-    // Explicit simulated outputs still require a visit to their producer.
-    let mut skipped_recommenders = BTreeSet::new();
-    for (nid, node) in &wf.nodes {
-        let NodeKind::Agent(agent) = &node.kind else {
-            continue;
-        };
-        if !agent
-            .outputs
-            .values()
-            .any(|t| *t == OutputType::Document(DocumentKind::Recommendation))
-        {
-            continue;
-        }
-        let mut targets = wf
-            .nodes
-            .iter()
-            .filter_map(|(gid, gate)| match &gate.kind {
-                NodeKind::Gate(g) if g.recommended_by.as_ref().is_some_and(|(_, r)| r == nid) => {
-                    Some(gid)
-                }
-                _ => None,
-            })
-            .peekable();
-        if targets.peek().is_some()
-            && targets.all(|gid| opts.gates.contains_key(gid))
-            && !opts
-                .outputs
-                .keys()
-                .any(|k| k.starts_with(&format!("nodes.{nid}.")))
-        {
-            skipped_recommenders.insert(nid.clone());
-        }
-    }
-
     // Iteratively run the next ready node in topological order, recomputing walk on reopen.
     /// Safety cap on simulation loop iterations.
     const MAX_SIM_STEPS: usize = 256;
@@ -2658,8 +2625,10 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
             env,
             active: active_walk,
             unresolved,
-        } = crate::scheduler::resolve_conditions(checked, facts.clone(), |id, _| {
-            skipped_recommenders.contains(id)
+        } = crate::scheduler::resolve_conditions(checked, facts.clone(), |id, node| {
+            crate::scheduler::can_skip_advice(id, node, checked, opts.default_ask, |gate| {
+                opts.gates.contains_key(gate)
+            })
         });
 
         // Evaluate `fits` on all currently standing gates before starting the next node.

@@ -1074,52 +1074,59 @@ fn is_recommender_skipped(
     state: &RunState,
     plan: &CheckedWorkflow,
 ) -> bool {
-    let NodeKind::Agent(a) = &node.kind else {
+    can_skip_advice(nid, node, plan, state.config.default_ask, |gid| {
+        GateId::parse(gid.as_str())
+            .ok()
+            .is_some_and(|g| state.given_gates.contains_key(&g))
+    })
+}
+
+/// A supplied answer replaces advice alone. Other outputs, required reads and
+/// mandatory approvals keep the producer in the walk.
+pub(crate) fn can_skip_advice(
+    nid: &NodeId,
+    node: &crate::workflow::Node,
+    plan: &CheckedWorkflow,
+    default_ask: crate::config::AskPolicy,
+    has_answer: impl Fn(&NodeId) -> bool,
+) -> bool {
+    use crate::config::AskPolicy;
+    let NodeKind::Agent(agent) = &node.kind else {
         return false;
     };
-    let only_rec = !a.outputs.is_empty()
-        && a.outputs
+    if plan.ignore_given_gates
+        || default_ask == AskPolicy::Always
+        || plan.workflow.defaults.ask == Some(AskPolicy::Always)
+        || agent.outputs.is_empty()
+        || agent
+            .outputs
             .values()
-            .all(|t| *t == OutputType::Document(DocumentKind::Recommendation));
-    if !only_rec {
+            .any(|ty| *ty != OutputType::Document(DocumentKind::Recommendation))
+        || plan
+            .required_reads
+            .values()
+            .any(|reads| reads.contains(nid))
+    {
         return false;
     }
-    let gates: Vec<&NodeId> = plan
-        .workflow
-        .nodes
-        .iter()
-        .filter_map(|(gid, gn)| match &gn.kind {
-            NodeKind::Gate(g) if g.recommended_by.as_ref().is_some_and(|(_, r)| r == nid) => {
-                Some(gid)
-            }
-            _ => None,
-        })
-        .collect();
-    // Supplying a gate choice replaces advice, but cannot supply a required document
-    // or bypass active policy / `ask: always` / explicit approver confirmation.
-    if plan.ignore_given_gates {
-        return false;
-    }
-    !gates.is_empty()
-        && gates.iter().all(|gid| {
-            let Some(NodeKind::Gate(g)) = plan.workflow.nodes.get(*gid).map(|n| &n.kind) else {
-                return false;
-            };
-            if !g.approvers.is_empty()
-                || g.ask == Some(crate::config::AskPolicy::Always)
-                || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
-                || state.config.default_ask == crate::config::AskPolicy::Always
+    let mut recommends = false;
+    for (id, candidate) in &plan.workflow.nodes {
+        let NodeKind::Gate(gate) = &candidate.kind else {
+            continue;
+        };
+        if gate
+            .recommended_by
+            .as_ref()
+            .is_some_and(|(_, producer)| producer == nid)
+        {
+            if !gate.approvers.is_empty() || gate.ask == Some(AskPolicy::Always) || !has_answer(id)
             {
                 return false;
             }
-            GateId::parse(gid.as_str())
-                .ok()
-                .is_some_and(|g| state.given_gates.contains_key(&g))
-        })
-        && !plan
-            .forward_deps
-            .iter()
-            .any(|(reader, deps)| deps.contains(nid) && plan.has_required_read(reader, nid))
+            recommends = true;
+        }
+    }
+    recommends
 }
 
 /// Nodes blocked by unfinished work have no entry. Skipped nodes carry the
@@ -2840,6 +2847,7 @@ nodes:
         assert_eq!(visits, ["suggest", "approve", "publish"]);
     }
 
+    /// Reached by: `crates/domain/src/check.rs`
     #[test]
     fn given_gate_skips_recommendation_but_waits_for_its_review() {
         let workflow = parse_workflow(
@@ -2865,6 +2873,31 @@ nodes:
         )
         .unwrap();
         let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        for policy in [
+            crate::config::AskPolicy::WhenNeeded,
+            crate::config::AskPolicy::Always,
+        ] {
+            let options = crate::check::WalkOptions {
+                default_ask: policy,
+                gates: BTreeMap::from([(
+                    NodeId::parse("ship").unwrap(),
+                    OptionId::parse("ship").unwrap(),
+                )]),
+                ..Default::default()
+            };
+            let preview = crate::check::simulate_walk(&plan, &options);
+            let steps: Vec<_> = preview
+                .entries
+                .iter()
+                .map(|entry| entry.node.as_str())
+                .collect();
+            match policy {
+                crate::config::AskPolicy::WhenNeeded => assert_eq!(steps, ["review", "ship"]),
+                crate::config::AskPolicy::Always => {
+                    assert_eq!(steps, ["review", "suggest", "ship"])
+                }
+            }
+        }
         let mut state = replay(&[mk_ev(1, base_created())]);
         state.given_gates.insert(
             GateId::parse("ship").unwrap(),

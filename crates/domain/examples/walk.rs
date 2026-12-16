@@ -101,6 +101,7 @@ fn main() -> ExitCode {
         None => yunta_domain::config::Config::default(),
     };
 
+    opts.default_ask = config.default_ask;
     let checked = match check_workflow(workflow, &config, &CheckContext::default()) {
         Ok(c) => c,
         Err(diags) => {
