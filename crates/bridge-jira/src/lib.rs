@@ -87,8 +87,11 @@ const EPOCH_MILLIS_THRESHOLD: i64 = 10_000_000_000;
 /// Maximum entries retained in bounded in-memory Jira correlation and replay caches (`4096`).
 const MAX_JIRA_CACHE_ENTRIES: usize = 4_096;
 
-/// Maximum pages scanned during one `recover_jira_issue_mappings` pass (`100` runs/page = `2,000` runs).
+/// Maximum pages scanned during bounded best-effort terminal Jira history backfill (`20` pages = `2,000` runs).
 const MAX_JIRA_RECOVERY_PAGES: usize = 20;
+
+/// Single-request snapshot size for non-terminal `run.list(all: false)` Jira recovery (`2,000` live runs).
+const MAX_JIRA_NONTERMINAL_SNAPSHOT: usize = 2_000;
 
 /// Injected millisecond wall-clock function used by [`JiraBridgeServer`] for deterministic testing.
 pub type JiraClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -751,11 +754,56 @@ async fn recover_jira_issue_mappings(
     run_to_issue: &Mutex<BTreeMap<RunId, String>>,
 ) -> Result<(), ProtocolError> {
     let prefix = format!("jira:{}:", config.site_id);
+
+    // 1. Recover all live non-terminal runs (`all: false`) first in a single bounded snapshot so
+    // large terminal history (>2,000 finished runs) never blocks active or stopped Jira commands.
+    let nonterminal_page = client
+        .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
+            "run.list",
+            &json!({
+                "cursor": Value::Null,
+                "limit": MAX_JIRA_NONTERMINAL_SNAPSHOT,
+                "all": false,
+            }),
+        )
+        .await?;
+    if nonterminal_page.next_cursor.is_some() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("jira_recovery_truncated"),
+            format!(
+                "Jira non-terminal issue mapping recovery exceeded {MAX_JIRA_NONTERMINAL_SNAPSHOT} live runs"
+            ),
+        ));
+    }
+    let mut nonterminal_discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
+    for run in nonterminal_page.items {
+        if let Some(fp) = run.work_item_fingerprint.as_deref() {
+            if let Some(issue_key) = fp.strip_prefix(&prefix) {
+                if !issue_key.is_empty() {
+                    nonterminal_discovered.push((
+                        issue_key.to_string(),
+                        run.id,
+                        jira_run_priority(run.status),
+                    ));
+                }
+            }
+        }
+    }
+    if !nonterminal_discovered.is_empty() {
+        let mut r2i = run_to_issue.lock().await;
+        let mut i2r = issue_to_run.lock().await;
+        merge_recovered_jira_mappings(nonterminal_discovered, &mut r2i, &mut i2r);
+    }
+
+    // 2. Bounded best-effort backfill for historical terminal runs (`all: true`) so finished-run
+    // correlation stays warm without ever failing or rejecting active/stopped mappings when
+    // historical volume exceeds 2,000 runs.
     let mut cursor: Option<String> = None;
+    let mut terminal_discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
     let mut exhausted = false;
-    let mut discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
     for _ in 0..MAX_JIRA_RECOVERY_PAGES {
-        let page = client
+        let Ok(page) = client
             .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
                 "run.list",
                 &json!({
@@ -764,12 +812,15 @@ async fn recover_jira_issue_mappings(
                     "all": true,
                 }),
             )
-            .await?;
+            .await
+        else {
+            break;
+        };
         for run in page.items {
             if let Some(fp) = run.work_item_fingerprint.as_deref() {
                 if let Some(issue_key) = fp.strip_prefix(&prefix) {
                     if !issue_key.is_empty() {
-                        discovered.push((
+                        terminal_discovered.push((
                             issue_key.to_string(),
                             run.id,
                             jira_run_priority(run.status),
@@ -785,18 +836,16 @@ async fn recover_jira_issue_mappings(
         cursor = page.next_cursor;
     }
     if !exhausted {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("jira_recovery_truncated"),
-            format!(
-                "Jira issue mapping recovery exceeded {MAX_JIRA_RECOVERY_PAGES} pages before scanning all runs"
-            ),
-        ));
+        tracing::warn!(
+            site_id = %config.site_id,
+            max_pages = MAX_JIRA_RECOVERY_PAGES,
+            "Jira historical terminal run backfill hit page cap; active/stopped mappings remain intact"
+        );
     }
-    if !discovered.is_empty() {
+    if !terminal_discovered.is_empty() {
         let mut r2i = run_to_issue.lock().await;
         let mut i2r = issue_to_run.lock().await;
-        merge_recovered_jira_mappings(discovered, &mut r2i, &mut i2r);
+        merge_recovered_jira_mappings(terminal_discovered, &mut r2i, &mut i2r);
     }
     Ok(())
 }
@@ -2229,18 +2278,41 @@ mod tests {
                                     .into_response()
                             }
                         }
-                        "run.list" => (
-                            StatusCode::OK,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "items": [act_j, fin_j],
-                                    "next_cursor": null
-                                }
-                            })),
-                        )
-                            .into_response(),
+                        "run.list" => {
+                            let include_all = body
+                                .pointer("/params/all")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            // Simulate >2,000 historical terminal runs truncating `all: true`,
+                            // while `all: false` returns the live active run cleanly in one shot.
+                            if include_all {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [act_j, fin_j],
+                                            "next_cursor": "history-overflow"
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [act_j],
+                                            "next_cursor": null
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                        }
                         "run.stop" => {
                             let rid = body
                                 .pointer("/params/run_id")

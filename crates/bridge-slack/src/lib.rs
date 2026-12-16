@@ -81,8 +81,8 @@ const MAX_PENDING_SLACK_CONFIRMS: usize = 1_024;
 /// Maximum entries retained in bounded in-memory Slack correlation and debounce maps (`4096`).
 const MAX_SLACK_CACHE_ENTRIES: usize = 4_096;
 
-/// Maximum pages scanned when recovering Slack correlation from `run.list` (`20` pages = `2000` runs).
-const MAX_SLACK_RECOVERY_PAGES: usize = 20;
+/// Single-request snapshot size for non-terminal `run.list(all: false)` Slack recovery (`2000` live runs).
+const MAX_SLACK_NONTERMINAL_SNAPSHOT: usize = 2_000;
 
 /// Milliseconds per second used to derive Unix seconds from the bridge millisecond clock (`1000`).
 const MILLIS_PER_SECOND: i64 = 1_000;
@@ -681,44 +681,37 @@ async fn recover_slack_mappings(
     channel_state: &Mutex<ChannelRunState>,
 ) -> Result<(), ProtocolError> {
     let started_epoch = { channel_state.lock().await.recovery_epoch };
-    let mut cursor: Option<String> = None;
-    let mut discovered: Vec<(String, Option<String>, RunId, bool)> = Vec::new();
-    let mut exhausted = false;
-    for _ in 0..MAX_SLACK_RECOVERY_PAGES {
-        let page = client
-            .call::<_, Page<RunView>>(
-                "run.list",
-                &json!({
-                    "cursor": cursor,
-                    "limit": 100,
-                    "all": true,
-                }),
-            )
-            .await?;
-        for run in page.items {
-            if let Some((ch, ts)) = run
-                .work_item_fingerprint
-                .as_deref()
-                .and_then(parse_slack_fingerprint)
-            {
-                let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
-                discovered.push((ch, ts, run.id, is_active));
-            }
-        }
-        if page.next_cursor.is_none() {
-            exhausted = true;
-            break;
-        }
-        cursor = page.next_cursor;
-    }
-    if !exhausted {
+    // Fetch live non-terminal runs (`all: false`) in a single bounded snapshot so large terminal
+    // history (>2,000 finished runs) never blocks active Slack channel or thread recovery.
+    let page = client
+        .call::<_, Page<RunView>>(
+            "run.list",
+            &json!({
+                "cursor": Value::Null,
+                "limit": MAX_SLACK_NONTERMINAL_SNAPSHOT,
+                "all": false,
+            }),
+        )
+        .await?;
+    if page.next_cursor.is_some() {
         return Err(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("slack_recovery_truncated"),
             format!(
-                "Slack run recovery exceeded {MAX_SLACK_RECOVERY_PAGES} pages before scanning all runs"
+                "Slack non-terminal run recovery exceeded {MAX_SLACK_NONTERMINAL_SNAPSHOT} live runs"
             ),
         ));
+    }
+    let mut discovered: Vec<(String, Option<String>, RunId, bool)> = Vec::new();
+    for run in page.items {
+        if let Some((ch, ts)) = run
+            .work_item_fingerprint
+            .as_deref()
+            .and_then(parse_slack_fingerprint)
+        {
+            let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+            discovered.push((ch, ts, run.id, is_active));
+        }
     }
     let mut r2t = run_to_thread.lock().await;
     let mut t2r = thread_to_run.lock().await;
@@ -2751,23 +2744,27 @@ mod tests {
                         )
                             .into_response(),
                         "run.list" => {
-                            let cursor = body.pointer("/params/cursor").and_then(Value::as_str);
-                            if cursor.is_none() {
-                                (
-                                    StatusCode::OK,
-                                    Json(json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": {
-                                            "items": [run_a_json],
-                                            "next_cursor": "page-2"
-                                        }
-                                    })),
-                                )
-                                    .into_response()
-                            } else {
-                                (StatusCode::SERVICE_UNAVAILABLE, "page 2 failed").into_response()
-                            }
+                            let include_all = body
+                                .pointer("/params/all")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            assert!(
+                                !include_all,
+                                "Slack recovery must query non-terminal runs (`all: false`) so large terminal history never blocks active routing"
+                            );
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        // Simulate >2,000 live runs truncating the snapshot.
+                                        "items": [run_a_json],
+                                        "next_cursor": "page-2"
+                                    }
+                                })),
+                            )
+                                .into_response()
                         }
                         "run.get" => {
                             let rid = body
