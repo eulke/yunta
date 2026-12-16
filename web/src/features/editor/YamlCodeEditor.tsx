@@ -93,6 +93,7 @@ export interface YamlCodeEditorProps {
   readOnly?: boolean;
   visible?: boolean;
   selectedRange?: { fromLine: number; toLine: number } | null;
+  scrollToSelection?: boolean;
   onChange: (nextValue: string) => void;
   onUndo?: () => void;
   onRedo?: () => void;
@@ -104,6 +105,7 @@ export function YamlCodeEditor({
   readOnly = false,
   visible = true,
   selectedRange = null,
+  scrollToSelection = true,
   onChange,
   onUndo,
   onRedo,
@@ -236,14 +238,14 @@ export function YamlCodeEditor({
     view.dispatch({
       effects: setHighlightRange.of(selectedRange),
     });
-    if (selectedRange) {
+    if (selectedRange && scrollToSelection) {
       const clamped = Math.max(1, Math.min(selectedRange.fromLine, view.state.doc.lines));
       const linePos = view.state.doc.line(clamped).from;
       view.dispatch({
         effects: EditorView.scrollIntoView(linePos, { y: "center" }),
       });
     }
-  }, [selectedRange]);
+  }, [selectedRange, scrollToSelection]);
 
   return (
     <section

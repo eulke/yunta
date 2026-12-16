@@ -1,6 +1,6 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { BarChart3, Table2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -24,6 +24,7 @@ import {
 import { EChartsBox, type EChartsOption } from "./EChartsBox";
 import {
   buildHealthData,
+  computeCleanDeliveryPct,
   formatDurationMs,
   formatUsdFromCents,
   HEALTH_RANGE_DAYS,
@@ -38,21 +39,32 @@ export interface HealthSearchParams {
 
 const RANGES: readonly HealthRange[] = ["7d", "30d", "90d"];
 const MINUTE_MS = 60_000;
+const ALL_PROJECTS_SENTINEL = "*";
 
 export function HealthPage({ search }: { search: HealthSearchParams }) {
   const navigate = useNavigate();
   const { tokens } = useTheme();
-  const { activeProject } = useActiveProject();
+  const { activeProject, setActiveProject } = useActiveProject();
   const [tableView, setTableView] = useState(false);
 
   const range: HealthRange = search.range ?? "30d";
-  const selectedProject = search.project ?? search.repo ?? activeProject ?? null;
+  const rawProjectParam = search.project ?? search.repo;
+  const selectedProject =
+    rawProjectParam === ALL_PROJECTS_SENTINEL ? null : (rawProjectParam ?? activeProject ?? null);
 
-  // Anchor `since_ms` to the current minute bucket so query keys stay stable across re-renders.
-  const [mountMinuteMs] = useState(() => Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS);
+  // Anchor `since_ms` to the current minute bucket and refresh every minute so rolling windows stay current.
+  const [nowMinuteMs, setNowMinuteMs] = useState(
+    () => Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS,
+  );
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMinuteMs(Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS);
+    }, MINUTE_MS);
+    return () => clearInterval(timer);
+  }, []);
   const sinceMs = useMemo(
-    () => mountMinuteMs - HEALTH_RANGE_DAYS[range] * 24 * 60 * 60 * 1000,
-    [mountMinuteMs, range],
+    () => nowMinuteMs - HEALTH_RANGE_DAYS[range] * 24 * 60 * 60 * 1000,
+    [nowMinuteMs, range],
   );
 
   const { maintenanceReason, workspaceReady } = useMaintenanceState();
@@ -91,7 +103,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
         knownProjects,
         range,
         repo: selectedProject,
-        nowMs: mountMinuteMs,
+        nowMs: nowMinuteMs,
       }),
     [
       metricsQuery.data,
@@ -100,30 +112,42 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
       knownProjects,
       range,
       selectedProject,
-      mountMinuteMs,
+      nowMinuteMs,
     ],
   );
 
   const setSearchParams = (next: { range?: HealthRange; project?: string | null }) => {
     const resolvedRange = next.range ?? range;
-    const resolvedProject = next.project === undefined ? selectedProject : next.project;
+    let projectSearch: string | undefined;
+    if (next.project === undefined) {
+      projectSearch =
+        rawProjectParam === ALL_PROJECTS_SENTINEL
+          ? ALL_PROJECTS_SENTINEL
+          : (selectedProject ?? undefined);
+    } else if (next.project === null) {
+      projectSearch = activeProject ? ALL_PROJECTS_SENTINEL : undefined;
+    } else {
+      projectSearch = next.project;
+    }
     void navigate({
       to: "/health",
       search: {
         range: resolvedRange,
-        ...(resolvedProject ? { project: resolvedProject } : {}),
+        ...(projectSearch ? { project: projectSearch } : {}),
       },
       replace: true,
     });
   };
 
   const drillToWork = (status: "active" | "waiting" | "stopped" | "all", project?: string) => {
+    if (project) {
+      setActiveProject(project === "default" ? null : project);
+    }
     void navigate({
       to: "/work",
       search: {
         tab: "runs",
         status,
-        ...(project ? { q: project } : {}),
       },
     });
   };
@@ -228,13 +252,13 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   }, [data, tokens]);
 
   const hasFinishedRuns = data.outcomes.finished > 0;
+  const cleanPctVal = useMemo(() => {
+    const pct = computeCleanDeliveryPct(data);
+    return pct === null ? null : Number(pct.toFixed(1));
+  }, [data]);
+  const cleanPct = cleanPctVal !== null ? cleanPctVal.toFixed(1) : null;
 
   const qualityOption = useMemo<EChartsOption>(() => {
-    const cleanPctVal = hasFinishedRuns
-      ? data.quality
-        ? Number((data.quality.clean_delivery_rate_bps / 100).toFixed(1))
-        : Number(((data.outcomes.delivered / data.outcomes.finished) * 100).toFixed(1))
-      : null;
     const categories = hasFinishedRuns
       ? ["Clean delivery %", "Reroutes", "Open findings", "Quarantined flaky"]
       : ["Reroutes", "Open findings", "Quarantined flaky"];
@@ -291,7 +315,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
         },
       ],
     };
-  }, [data, tokens, hasFinishedRuns]);
+  }, [data, tokens, hasFinishedRuns, cleanPctVal]);
 
   const harnessOption = useMemo<EChartsOption>(() => {
     const categories = ["Confined runs", "Untrusted gated", "Policy refusals", "Engine faults"];
@@ -410,12 +434,6 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     };
   }, [data, tokens]);
 
-  const cleanPct = hasFinishedRuns
-    ? data.quality
-      ? (data.quality.clean_delivery_rate_bps / 100).toFixed(1)
-      : ((data.outcomes.delivered / data.outcomes.finished) * 100).toFixed(1)
-    : null;
-
   const hasRecordedQuality =
     hasFinishedRuns ||
     (data.quality?.total_reroutes ?? 0) > 0 ||
@@ -428,6 +446,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     (data.economics?.total_weighted_tokens ?? 0) > 0 ||
     (data.economics?.estimated_cost_cents ?? 0) > 0 ||
     data.byRepo.some((r) => r.weightedTokens > 0);
+  const runWeightedTokensTotal = data.byRepo.reduce((sum, r) => sum + r.weightedTokens, 0);
 
   const outcomeSegments = [
     {
@@ -633,7 +652,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   <>
                     Median run duration{" "}
                     <span className="tabular-nums">
-                      {formatDurationMs(data.flow?.median_duration_ms ?? 0)}
+                      {data.flow ? formatDurationMs(data.flow.median_duration_ms) : "—"}
                     </span>
                   </>
                 ) : (
@@ -684,8 +703,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 ) : (
                   <span>No finished runs yet</span>
                 )}{" "}
-                · <span className="tabular-nums">{data.quality?.open_findings ?? 0}</span> open
-                findings
+                ·{" "}
+                <span className="tabular-nums">
+                  {data.quality ? data.quality.open_findings : "—"}
+                </span>{" "}
+                open findings
               </h2>
 
               {tableView ? (
@@ -694,14 +716,28 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   headers={["Metric", "Value"]}
                   rows={[
                     ["Clean delivery rate", cleanPct !== null ? `${cleanPct}%` : "—"],
-                    ["Total reroutes", String(data.quality?.total_reroutes ?? 0)],
-                    ["Open findings", String(data.quality?.open_findings ?? 0)],
-                    ["Quarantined flaky tests", String(data.quality?.quarantined_flaky_tests ?? 0)],
+                    [
+                      "Total reroutes",
+                      data.quality
+                        ? String(data.quality.total_reroutes)
+                        : data.usingRunFilter
+                          ? String(data.byRepo.reduce((acc, r) => acc + r.reroutes, 0))
+                          : "—",
+                    ],
+                    ["Open findings", data.quality ? String(data.quality.open_findings) : "—"],
+                    [
+                      "Quarantined flaky tests",
+                      data.quality
+                        ? String(data.quality.quarantined_flaky_tests)
+                        : String(data.flakyTests.filter((t) => t.quarantined).length),
+                    ],
                   ]}
                 />
               ) : !hasRecordedQuality ? (
                 <p className="py-10 text-body text-ink-muted">
-                  No quality or rework events recorded in this range.
+                  {data.quality
+                    ? "No quality or rework events recorded in this range."
+                    : "Quality summary metrics are unavailable for this view."}
                 </p>
               ) : (
                 <EChartsBox
@@ -722,9 +758,14 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 Harness health
               </p>
               <h2 className="text-title3 text-ink-primary">
-                <span className="tabular-nums">{data.harness?.confined_runs ?? 0}</span> confined ·{" "}
-                <span className="tabular-nums">{data.harness?.engine_faults ?? 0}</span> engine
-                faults
+                {data.harness ? (
+                  <>
+                    <span className="tabular-nums">{data.harness.confined_runs}</span> confined ·{" "}
+                    <span className="tabular-nums">{data.harness.engine_faults}</span> engine faults
+                  </>
+                ) : (
+                  <span>Harness telemetry unavailable</span>
+                )}
               </h2>
 
               {tableView ? (
@@ -732,12 +773,19 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   caption="Harness health counters"
                   headers={["Signal", "Count"]}
                   rows={[
-                    ["Confined runs", String(data.harness?.confined_runs ?? 0)],
-                    ["Untrusted gated runs", String(data.harness?.untrusted_gated_runs ?? 0)],
-                    ["Policy refusals", String(data.harness?.policy_refusals ?? 0)],
-                    ["Engine faults", String(data.harness?.engine_faults ?? 0)],
+                    ["Confined runs", data.harness ? String(data.harness.confined_runs) : "—"],
+                    [
+                      "Untrusted gated runs",
+                      data.harness ? String(data.harness.untrusted_gated_runs) : "—",
+                    ],
+                    ["Policy refusals", data.harness ? String(data.harness.policy_refusals) : "—"],
+                    ["Engine faults", data.harness ? String(data.harness.engine_faults) : "—"],
                   ]}
                 />
+              ) : !data.harness ? (
+                <p className="py-10 text-body text-ink-muted">
+                  Harness health metrics are unavailable or suppressed by policy.
+                </p>
               ) : (
                 <EChartsBox
                   option={harnessOption}
@@ -761,14 +809,25 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 Cost & economics
               </p>
               <h2 className="text-title3 text-ink-primary">
-                <span className="tabular-nums">
-                  {formatUsdFromCents(data.economics?.estimated_cost_cents ?? 0)}
-                </span>{" "}
-                estimated ·{" "}
-                <span className="tabular-nums">
-                  {formatTokens(data.economics?.total_weighted_tokens ?? 0)}
-                </span>{" "}
-                weighted tokens
+                {data.economics ? (
+                  <>
+                    <span className="tabular-nums">
+                      {formatUsdFromCents(data.economics.estimated_cost_cents)}
+                    </span>{" "}
+                    estimated ·{" "}
+                    <span className="tabular-nums">
+                      {formatTokens(data.economics.total_weighted_tokens)}
+                    </span>{" "}
+                    weighted tokens
+                  </>
+                ) : runWeightedTokensTotal > 0 ? (
+                  <>
+                    <span className="tabular-nums">{formatTokens(runWeightedTokensTotal)}</span>{" "}
+                    weighted tokens · cost unavailable
+                  </>
+                ) : (
+                  <span>Cost telemetry unavailable</span>
+                )}
               </h2>
 
               {tableView ? (
@@ -788,14 +847,18 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                             "Workspace total",
                             String(data.outcomes.total),
                             String(data.outcomes.delivered),
-                            formatTokens(data.economics?.total_weighted_tokens ?? 0),
+                            data.economics
+                              ? formatTokens(data.economics.total_weighted_tokens)
+                              : "—",
                           ],
                         ]
                   }
                 />
               ) : !hasRecordedCost ? (
                 <p className="py-10 text-body text-ink-muted">
-                  No token usage or cost recorded in this range.
+                  {data.economics
+                    ? "No token usage or cost recorded in this range."
+                    : "Cost and token telemetry are unavailable or suppressed by policy."}
                 </p>
               ) : (
                 <EChartsBox
@@ -812,11 +875,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
               <p className="text-caption text-ink-muted">
                 Avg per run:{" "}
                 <span className="font-mono tabular-nums">
-                  {formatTokens(data.economics?.avg_weighted_tokens_per_run ?? 0)}
+                  {data.economics ? formatTokens(data.economics.avg_weighted_tokens_per_run) : "—"}
                 </span>{" "}
                 · cache reads:{" "}
                 <span className="font-mono tabular-nums">
-                  {formatTokens(data.economics?.total_cache_read_tokens ?? 0)}
+                  {data.economics ? formatTokens(data.economics.total_cache_read_tokens) : "—"}
                 </span>
               </p>
             </section>

@@ -205,12 +205,11 @@ describe("AppShell maintenance gating and auth retry", () => {
     );
     expect(invalidatedKeys).toContain(JSON.stringify(["initialize"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["migrationPlan"]));
-    expect(invalidatedKeys).toContain(JSON.stringify(["runs", { all: false }]));
-    expect(invalidatedKeys).toContain(JSON.stringify(["runs", { all: true }]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["runs"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["run"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["decision"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["workflows"]));
-    expect(invalidatedKeys).toContain(JSON.stringify(["config", "effective"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["config"]));
 
     await waitFor(() => {
       expect(callSpy).toHaveBeenCalledWith("run.list", { all: false });

@@ -159,7 +159,14 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
             <Link
               to="/editor/$workflow"
               params={{ workflow: run.workflow }}
-              search={{ run: run.id }}
+              search={{
+                run: run.id,
+                ...(run.workflow.includes("/")
+                  ? {}
+                  : run.project && run.project !== "default"
+                    ? { place: `other:${run.project}` }
+                    : { place: "project" }),
+              }}
               className="text-label text-ink-body hover:text-tone-accent-fg hover:underline"
             >
               {run.workflow}

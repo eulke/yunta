@@ -313,11 +313,21 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
     const keysAfterChange = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
     expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runReceipt(runA.id)));
     expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runVerify(runA.id)));
-    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.metricsSummary));
+    expect(keysAfterChange).toContain(JSON.stringify(["metricsSummary"]));
     expect(keysAfterChange).toContain(JSON.stringify(queryKeys.daemonStatus));
+    expect(keysAfterChange).toContain(JSON.stringify(["packs"]));
+    expect(keysAfterChange).toContain(JSON.stringify(["config"]));
 
-    // run_deleted immediately evicts the run from cached runs lists.
+    // run_deleted immediately evicts the run from cached runs lists and clears its voice buffer.
     queryClient.setQueryData(queryKeys.runs(true), { items: [runA] });
+    voiceBufferStore.push(runA.id, {
+      run_id: runA.id,
+      session_id: "s1",
+      seq: 1,
+      text: "hello",
+      kind: "voice",
+    });
+    expect(voiceBufferStore.get(runA.id)).toHaveLength(1);
     act(() => {
       sock?.receive({
         jsonrpc: "2.0",
@@ -333,6 +343,25 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
       queryKeys.runs(true),
     );
     expect(allRunsAfterDelete?.items).toEqual([]);
+    expect(voiceBufferStore.get(runA.id)).toEqual([]);
+
+    // resync_required invalidates workflowSource and preflight alongside workspace caches.
+    invalidateSpy.mockClear();
+    act(() => {
+      sock?.receive({
+        jsonrpc: "2.0",
+        method: "subscription.event",
+        params: {
+          kind: "resync_required",
+          topic: "runs",
+        },
+      });
+    });
+    const keysAfterResync = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
+    expect(keysAfterResync).toContain(JSON.stringify(["workflowSource"]));
+    expect(keysAfterResync).toContain(JSON.stringify(["preflight"]));
+    expect(keysAfterResync).toContain(JSON.stringify(["packs"]));
+    expect(keysAfterResync).toContain(JSON.stringify(["config"]));
   });
 
   it("records opened places via typed decision.mark_opened JSON-RPC", async () => {

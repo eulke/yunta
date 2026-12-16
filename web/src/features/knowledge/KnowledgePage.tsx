@@ -19,6 +19,7 @@ import {
 } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
 import { formatRelativeAge } from "../../lib/format";
+import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole, isFeatureDisabledError } from "../../protocol/client";
 import type { KnowledgeSearchHit, LearningProposal } from "../../protocol/generated";
 import {
@@ -70,6 +71,7 @@ function proposalTone(
 export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
   const navigate = useNavigate();
   const activeTab: KnowledgeTab = search.tab ?? "sources";
+  const { activeProject } = useActiveProject();
 
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
@@ -97,7 +99,12 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
   const [dismissTarget, setDismissTarget] = useState<LearningProposal | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
-  const searchQuery = useKnowledgeSearch(submittedQuery, sourceFilter || undefined, workspaceReady);
+  const searchQuery = useKnowledgeSearch(
+    submittedQuery,
+    sourceFilter || undefined,
+    workspaceReady,
+    activeProject,
+  );
   const docQuery = useKnowledgeDoc(
     drawerHit
       ? {
@@ -105,6 +112,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
           path: drawerHit.path,
           start_line: 1,
           max_lines: docLineLimit,
+          ...(activeProject ? { project_id: activeProject } : {}),
         }
       : null,
     workspaceReady,
@@ -516,18 +524,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
                 Lines {docQuery.data.start_line}–{docQuery.data.end_line} of{" "}
                 {docQuery.data.total_lines}
               </span>
-              <div className="flex items-center gap-2">
-                {docQuery.data.end_line < docQuery.data.total_lines ? (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setDocLineLimit(docQuery.data.total_lines)}
-                  >
-                    Load all ({docQuery.data.total_lines} lines)
-                  </Button>
-                ) : null}
-                {docQuery.data.pinned_sha ? <span>sha {docQuery.data.pinned_sha}</span> : null}
-              </div>
+              {docQuery.data.pinned_sha ? <span>sha {docQuery.data.pinned_sha}</span> : null}
             </div>
             <pre className="overflow-x-auto rounded-sm border border-border-subtle bg-surface-subtle p-3.5 font-mono text-code text-ink-body whitespace-pre-wrap">
               {docQuery.data.content}
@@ -548,7 +545,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
                   size="sm"
                   onClick={() => setDocLineLimit(docQuery.data.total_lines)}
                 >
-                  Show all {docQuery.data.total_lines} lines
+                  Load all ({docQuery.data.total_lines} lines)
                 </Button>
               </div>
             ) : null}

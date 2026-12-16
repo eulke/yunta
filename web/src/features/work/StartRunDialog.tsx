@@ -117,7 +117,12 @@ export function StartRunDialog({
   const closeAndOpenWorkflow = (workflowName: string, exists: boolean) => {
     onOpenChange(false);
     if (exists) {
-      void navigate({ to: "/editor/$workflow", params: { workflow: workflowName } });
+      const search = workflowName.includes("/")
+        ? {}
+        : activeProject
+          ? { place: `other:${activeProject}` }
+          : { place: "project" };
+      void navigate({ to: "/editor/$workflow", params: { workflow: workflowName }, search });
     } else {
       void navigate({ to: "/editor" });
     }

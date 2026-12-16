@@ -36,6 +36,7 @@ import {
   useRealtime,
   useRuns,
 } from "../protocol/queries";
+import { ConfirmModal } from "./ConfirmModal";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
@@ -70,7 +71,11 @@ export function AppShell({ children }: { children: ReactNode }) {
       ? (daemonStatusQuery.data.maintenance_reason ?? null)
       : (initQuery.data?.maintenance_reason ?? null);
   const workspaceReady = initQuery.isSuccess && !authError && !maintenanceReason;
-  const { activeProject, setActiveProject } = useActiveProject();
+  const { activeProject, setActiveProject, checkSwitchGuard } = useActiveProject();
+  const [pendingProjectSwitch, setPendingProjectSwitch] = useState<{
+    next: string | null;
+    message: string;
+  } | null>(null);
   const projectsQuery = useProjects(workspaceReady);
   const registeredProjects = useMemo(
     () =>
@@ -92,20 +97,26 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (prev !== null && maintenanceReason === null) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
       void queryClient.invalidateQueries({ queryKey: ["migrationPlan"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.runs(false) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.runs(true) });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
       void queryClient.invalidateQueries({ queryKey: ["run"] });
       void queryClient.invalidateQueries({ queryKey: ["decision"] });
       void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
       void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
       void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
       void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflowSource"] });
+      void queryClient.invalidateQueries({ queryKey: ["preflight"] });
       void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
       void queryClient.invalidateQueries({ queryKey: ["knowledgeSearch"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.config(undefined) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.config("project") });
+      void queryClient.invalidateQueries({ queryKey: ["knowledgeDoc"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+      void queryClient.invalidateQueries({ queryKey: ["config"] });
+      void queryClient.invalidateQueries({ queryKey: ["adoptionStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["packs"] });
+      void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
+      void queryClient.invalidateQueries({ queryKey: ["metricsFlaky"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
@@ -237,7 +248,18 @@ export function AppShell({ children }: { children: ReactNode }) {
             <select
               aria-label="Active project"
               value={activeProject ?? ""}
-              onChange={(e) => setActiveProject(e.target.value || null)}
+              onChange={(e) => {
+                const next = e.target.value || null;
+                if (next === activeProject) {
+                  return;
+                }
+                const warning = checkSwitchGuard();
+                if (warning) {
+                  setPendingProjectSwitch({ next, message: warning });
+                } else {
+                  setActiveProject(next);
+                }
+              }}
               className="max-w-[140px] sm:max-w-[180px] rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
             >
               <option value="">Default workspace</option>
@@ -421,6 +443,28 @@ export function AppShell({ children }: { children: ReactNode }) {
           <LazyStartRunDialog open={startRunOpen} onOpenChange={setStartRunOpen} />
         </Suspense>
       ) : null}
+
+      <ConfirmModal
+        open={pendingProjectSwitch !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingProjectSwitch(null);
+          }
+        }}
+        title="Discard unsaved changes?"
+        description={
+          pendingProjectSwitch?.message ??
+          "Switching projects discards your unsaved edits on this page."
+        }
+        confirmLabel="Discard and switch"
+        confirmTone="danger"
+        onConfirm={() => {
+          if (pendingProjectSwitch) {
+            setActiveProject(pendingProjectSwitch.next);
+            setPendingProjectSwitch(null);
+          }
+        }}
+      />
 
       <ModalDialog
         open={shortcutsOpen}

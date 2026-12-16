@@ -15,6 +15,7 @@ import {
   useDecisionMutations,
   useMaintenanceState,
   useOpenedPlaces,
+  useOptionalRealtimeConnectionState,
   useRecordOpenedPlace,
   useRun,
   useRunEvents,
@@ -67,6 +68,7 @@ export function DecisionDeskPage({
   search: DecisionSearchParams;
 }) {
   const navigate = useNavigate();
+  const connectionState = useOptionalRealtimeConnectionState();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const runQuery = useRun(runId, workspaceReady);
   const decisionQuery = useDecision({ run_id: runId, decision_id: decisionId }, workspaceReady);
@@ -143,24 +145,45 @@ export function DecisionDeskPage({
     setSelectedRange(parseLinesParam(search.lines));
   }, [search.lines]);
 
-  // Reset reading scroll whenever the active place changes.
+  // Reset reading scroll whenever the active place changes unless an explicit line range is targeted.
+  const hasExplicitRangeRef = useRef(Boolean(search.lines));
+  hasExplicitRangeRef.current = Boolean(search.lines) || selectedRange !== null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional scroll reset on place transition
   useEffect(() => {
-    if (cardScrollRef.current) {
+    if (cardScrollRef.current && !hasExplicitRangeRef.current) {
       cardScrollRef.current.scrollTop = 0;
     }
   }, [activePlaceId]);
 
-  // Mark active place opened in persistent actor draft state and synchronize it
-  // with `/internal/opened-places` (deduplicated per decision visit) for cross-surface
-  // parity with Slack modals and browser reloads.
+  // Mark active place opened in persistent actor draft state and synchronize all
+  // actor-scoped opened places via `decision.mark_opened` JSON-RPC, retrying after
+  // transient failures or WebSocket reconnects.
   const decisionIdLoaded = decision?.id;
   const markPlaceOpened = draft.markPlaceOpened;
   const lastDecisionIdRef = useRef<string | undefined>(undefined);
   const visitedReviewableRef = useRef<Set<string>>(new Set());
   const syncedPlacesRef = useRef<Set<string>>(new Set());
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
+  const prevConnRef = useRef(connectionState);
+  useEffect(() => {
+    const prev = prevConnRef.current;
+    prevConnRef.current = connectionState;
+    if (prev !== "connected" && connectionState === "connected") {
+      setOpenedSyncNonce((n) => n + 1);
+    }
+  }, [connectionState]);
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, []);
   const recordOpenedPlaceMutateAsync = recordOpenedPlace.mutateAsync;
   const openedPlacesFetched = openedPlacesQuery.isFetched;
+  const draftOpenedPlaces = draft.state.openedPlaces;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: openedSyncNonce intentionally triggers retry reconciliation
   useEffect(() => {
     if (lastDecisionIdRef.current !== decisionIdLoaded) {
       lastDecisionIdRef.current = decisionIdLoaded;
@@ -177,7 +200,22 @@ export function DecisionDeskPage({
     if (!openedPlacesFetched) {
       return;
     }
-    for (const place of visitedReviewableRef.current) {
+    const pendingPlaces = new Set<string>(visitedReviewableRef.current);
+    for (const draftPlace of draftOpenedPlaces) {
+      if (isReviewablePlace({ id: draftPlace })) {
+        pendingPlaces.add(draftPlace);
+      }
+    }
+    const scheduleRetry = () => {
+      if (retryTimerRef.current !== null) {
+        return;
+      }
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        setOpenedSyncNonce((n) => n + 1);
+      }, 3_000);
+    };
+    for (const place of pendingPlaces) {
       const syncKey = `${decisionIdLoaded}:${place}`;
       if (syncedPlacesRef.current.has(syncKey)) {
         continue;
@@ -195,10 +233,12 @@ export function DecisionDeskPage({
         .then((ack) => {
           if (!ack.ok) {
             syncedPlacesRef.current.delete(syncKey);
+            scheduleRetry();
           }
         })
         .catch(() => {
           syncedPlacesRef.current.delete(syncKey);
+          scheduleRetry();
         });
     }
   }, [
@@ -207,18 +247,20 @@ export function DecisionDeskPage({
     decisionIdLoaded,
     actorId,
     markPlaceOpened,
+    draftOpenedPlaces,
     openedPlacesFetched,
     openedPlacesQuery.data,
+    openedSyncNonce,
     recordOpenedPlaceMutateAsync,
   ]);
 
   const selectPlace = useCallback(
     (nextPlaceId: string, preserveLines?: Passage | null, targetBlockKey?: string | null) => {
-      // Clear stale selection and orphaned inline composers; reset reading scroll.
+      // Clear stale selection and orphaned inline composers; reset reading scroll unless jumping to lines.
       setSelectedBlockKey(targetBlockKey ?? null);
       setSelectedRange(preserveLines ?? null);
       setMobileShowPlaces(false);
-      if (cardScrollRef.current) {
+      if (cardScrollRef.current && !preserveLines) {
         cardScrollRef.current.scrollTop = 0;
       }
       const nextLines = formatLinesParam(preserveLines);
@@ -511,6 +553,9 @@ export function DecisionDeskPage({
             className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
           >
             <div className="mx-auto w-full max-w-[76ch] space-y-5">
+              {runQuery.isError ? (
+                <ErrorBanner error={runQuery.error} onRetry={() => void runQuery.refetch()} />
+              ) : null}
               {mutations.addNote.isError ? <ErrorBanner error={mutations.addNote.error} /> : null}
 
               {activePlaceId === "overview" ? (
@@ -626,7 +671,7 @@ export function DecisionDeskPage({
         openedPlaces={mergedOpenedPlaces}
         missingQuestions={missingReq}
         answerText={draft.state.answerText}
-        canResolve={canApprove}
+        canResolve={canApprove && run?.revision !== undefined}
         otherDecisions={remaining.length}
         resolving={mutations.resolveDecision.isPending}
         resolveError={
@@ -639,6 +684,9 @@ export function DecisionDeskPage({
         onJumpToPlace={(id) => selectPlace(id)}
         onConfirmOpenChange={handleConfirmOpenChange}
         onResolve={(option, text) => {
+          if (run?.revision === undefined) {
+            return;
+          }
           const answersPayload =
             questions.length > 0
               ? buildSubmitAnswers(questions, draft.state.questionAnswers)
@@ -649,7 +697,7 @@ export function DecisionDeskPage({
               decision_id: decisionId,
               option,
               text,
-              ...(run?.revision !== undefined ? { expected_revision: run.revision } : {}),
+              expected_revision: run.revision,
               ...(answersPayload ? { answers: answersPayload } : {}),
             },
             {

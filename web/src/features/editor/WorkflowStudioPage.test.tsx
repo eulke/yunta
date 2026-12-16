@@ -410,4 +410,47 @@ describe("WorkflowStudioPage", () => {
     const savesAfterOpen = callSpy.mock.calls.filter(([m]) => m === "workflow.save").length;
     expect(savesAfterOpen).toBe(savesBeforeConfirm);
   });
+
+  it("opens pack-qualified workflows without place (read-only) and refuses Valid badge when daemon workflow.check fails", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") {
+        throw new Error("daemon check unavailable");
+      }
+      if (method === "workflow.get") {
+        return {
+          name: "acme/fragua",
+          place: { kind: "project" },
+          revision: "rev-pack-1",
+          source: "version: 1\ndescription: Pack flow\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("acme/fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("workflow.get", { name: "acme/fragua" });
+    });
+    expect(screen.getByText(/pack-provided workflows are read-only/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^save$/i })).toBeNull();
+
+    // Debounced daemon check fails -> shows Check unavailable, NEVER green Valid!
+    await waitFor(
+      () => {
+        expect(screen.getByText("Check unavailable")).toBeTruthy();
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.queryByText(/^valid$/i)).toBeNull();
+  });
 });

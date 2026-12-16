@@ -165,11 +165,13 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             <Button
               variant="secondary"
               size="sm"
-              disabled={immutableRetention}
+              disabled={immutableRetention || Boolean(activeProject)}
               title={
                 immutableRetention
                   ? "Disabled by organization immutable run retention policy"
-                  : "Preview and clean up closed or finished runs"
+                  : activeProject
+                    ? "Cleanup operates workspace-wide; switch Active project to Default workspace to clean up runs"
+                    : "Preview and clean up closed or finished runs across the workspace"
               }
               onClick={() => openPruneDialog(false)}
             >
@@ -506,7 +508,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <ModalDialog
         open={Boolean(grantTarget)}
         onOpenChange={(open) => {
-          if (!open) setGrantTarget(null);
+          if (!open) {
+            setGrantTarget(null);
+            mutations.grantRun.reset();
+          }
         }}
         title={grantTarget ? `Grant cap for ${shortRunId(grantTarget.id)}` : "Grant cap"}
         footer={
@@ -563,9 +568,14 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
       <ConfirmModal
         open={pruneOpen}
-        onOpenChange={setPruneOpen}
-        title="Clean up runs"
-        description="Previewed directly from the daemon before deleting any run records, worktrees, or blobs."
+        onOpenChange={(open) => {
+          setPruneOpen(open);
+          if (!open) {
+            mutations.pruneRuns.reset();
+          }
+        }}
+        title="Clean up runs (workspace-wide)"
+        description="Workspace-wide operation: previewed directly from the daemon before deleting eligible run records, worktrees, or blobs across your accessible workspace scope."
         confirmLabel={
           prunePreview
             ? `Delete ${prunePreview.deleted_runs.length} ${prunePreview.deleted_runs.length === 1 ? "run" : "runs"}`

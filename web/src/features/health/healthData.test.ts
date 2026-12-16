@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunView } from "../../protocol/generated";
-import { buildHealthData, decodeUlidTimestampMs } from "./healthData";
+import { buildHealthData, computeCleanDeliveryPct, decodeUlidTimestampMs } from "./healthData";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -218,5 +218,40 @@ describe("buildHealthData arithmetic invariants", () => {
     expect(withStopped.outcomes.stopped).toBe(2);
     expect(withStopped.outcomes.failed).toBe(0);
     expect(withStopped.outcomes.finished).toBe(0);
+    expect(computeCleanDeliveryPct(withStopped)).toBeNull();
+  });
+
+  it("derives clean delivery rate from the same filtered population and never exceeds 100%", () => {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const finishedDelivered = makeRun({
+      id: ulidFromMs(nowMs - 1 * dayMs, "FIN001"),
+      status: "finished",
+      outcome: "delivered",
+      project: "payments",
+    });
+    const closedDelivered = makeRun({
+      id: ulidFromMs(nowMs - 2 * dayMs, "CLS002"),
+      status: "closed",
+      outcome: "delivered",
+      project: "payments",
+    });
+    const data = buildHealthData({
+      summary: {
+        quality_rework: {
+          clean_delivery_rate_bps: 20_000,
+          total_reroutes: 0,
+          open_findings: 0,
+          quarantined_flaky_tests: 0,
+        },
+      },
+      runs: [finishedDelivered, closedDelivered],
+      flakyTests: [],
+      range: "7d",
+      repo: "payments",
+      nowMs,
+    });
+    expect(data.outcomes.finished).toBe(2);
+    expect(data.outcomes.delivered).toBe(2);
+    expect(computeCleanDeliveryPct(data)).toBe(100);
   });
 });

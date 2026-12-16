@@ -248,7 +248,12 @@ export function MergeQueueTab() {
 
       <ModalDialog
         open={enqueueOpen}
-        onOpenChange={setEnqueueOpen}
+        onOpenChange={(open) => {
+          setEnqueueOpen(open);
+          if (!open) {
+            mutations.enqueue.reset();
+          }
+        }}
         title="Enqueue pull request"
         footer={
           <>
@@ -272,6 +277,7 @@ export function MergeQueueTab() {
                     run_id: enqRun.trim(),
                     branch_name: enqBranch.trim(),
                     pr_head_sha: enqSha.trim(),
+                    ...(activeProject ? { project_id: activeProject } : {}),
                   },
                   {
                     onSuccess: () => {

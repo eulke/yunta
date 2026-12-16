@@ -304,6 +304,19 @@ export function buildHealthData(args: {
   };
 }
 
+export function computeCleanDeliveryPct(data: HealthDerivedData): number | null {
+  if (data.outcomes.finished <= 0) {
+    return null;
+  }
+  if (data.usingRunFilter) {
+    return Math.min(100, (data.outcomes.delivered / data.outcomes.finished) * 100);
+  }
+  if (data.quality) {
+    return Math.min(100, data.quality.clean_delivery_rate_bps / 100);
+  }
+  return Math.min(100, (data.outcomes.delivered / data.outcomes.finished) * 100);
+}
+
 export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) {
     return "0 s";

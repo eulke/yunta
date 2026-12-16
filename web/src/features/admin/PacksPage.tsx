@@ -1,5 +1,5 @@
 import { Boxes, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import {
   EmptyState,
@@ -31,10 +31,17 @@ export function PacksPage() {
   const [addGlobal, setAddGlobal] = useState(false);
   const [auditResult, setAuditResult] = useState<{
     scope: "project" | "global";
+    project: string | null;
     ok: boolean;
     detail: string;
   } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<{ name: string; global: boolean } | null>(null);
+
+  useEffect(() => {
+    setAuditResult((prev) =>
+      prev && prev.scope === "project" && prev.project !== activeProject ? null : prev,
+    );
+  }, [activeProject]);
 
   const projectPacks = projectPacksQuery.data?.items ?? [];
   const globalPacks = globalPacksQuery.data?.items ?? [];
@@ -45,15 +52,17 @@ export function PacksPage() {
   const isLoading = projectPacksQuery.isLoading || globalPacksQuery.isLoading;
 
   const runScopeAudit = (global: boolean) => {
+    const auditedProject = global ? null : activeProject;
     mutations.auditPack.mutate(
       {
         global,
-        ...(!global && activeProject ? { project: activeProject } : {}),
+        ...(auditedProject ? { project: auditedProject } : {}),
       },
       {
         onSuccess: (res) =>
           setAuditResult({
             scope: global ? "global" : "project",
+            project: auditedProject,
             ok: res.ok,
             detail: res.detail ?? (res.ok ? "clean" : "findings reported"),
           }),
@@ -172,13 +181,16 @@ export function PacksPage() {
                     size="sm"
                     disabled={mutations.updatePack.isPending}
                     onClick={() =>
-                      mutations.updatePack.mutate({
-                        name: pack.name,
-                        source: pack.source,
-                        global,
-                        yes: true,
-                        ...(!global && activeProject ? { project: activeProject } : {}),
-                      })
+                      mutations.updatePack.mutate(
+                        {
+                          name: pack.name,
+                          source: pack.source,
+                          global,
+                          yes: true,
+                          ...(!global && activeProject ? { project: activeProject } : {}),
+                        },
+                        { onSuccess: () => setAuditResult(null) },
+                      )
                     }
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -230,6 +242,7 @@ export function PacksPage() {
                     onSuccess: () => {
                       setAddSource("");
                       setAddOpen(false);
+                      setAuditResult(null);
                     },
                   },
                 );
@@ -285,7 +298,12 @@ export function PacksPage() {
               yes: true,
               ...(!removeTarget.global && activeProject ? { project: activeProject } : {}),
             },
-            { onSuccess: () => setRemoveTarget(null) },
+            {
+              onSuccess: () => {
+                setRemoveTarget(null);
+                setAuditResult(null);
+              },
+            },
           );
         }}
       >

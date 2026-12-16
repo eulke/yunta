@@ -19,7 +19,7 @@ import { Button, TonePill } from "../../components/ui";
 import { loadDomainWasm } from "../../lib/domainWasm";
 import { formatTokens } from "../../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
-import { useActiveProject } from "../../lib/project";
+import { useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
 import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../protocol/client";
 import type {
@@ -219,7 +219,11 @@ function ConfigYamlEditorCard({
 }) {
   const effectiveProject = scope === "project" ? project : null;
   const configQuery = useConfig(scope, workspaceReady, effectiveProject);
-  const migrationPlanQuery = useMigrationPlan("config_yaml", workspaceReady);
+  const migrationsApplyToTarget = scope === "person" || effectiveProject === null;
+  const migrationPlanQuery = useMigrationPlan(
+    "config_yaml",
+    workspaceReady && migrationsApplyToTarget,
+  );
   const mutations = useSettingsMutations();
   const initProjectMutation = useProjectInitMutation();
   const applyMigrationMutation = useMigrationApplyMutation();
@@ -232,13 +236,17 @@ function ConfigYamlEditorCard({
   const initPreviewQuery = useProjectInitPreview(showEmptyProjectInit && canEdit, effectiveProject);
 
   const scopePrefix = scope === "project" ? "config.project." : "config.person.";
-  const scopeMigrations: PendingMigrationView[] = (migrationPlanQuery.data?.items ?? []).filter(
-    (item) => item.domain === "config_yaml" && item.id.startsWith(scopePrefix),
-  );
+  const scopeMigrations: PendingMigrationView[] = migrationsApplyToTarget
+    ? (migrationPlanQuery.data?.items ?? []).filter(
+        (item) => item.domain === "config_yaml" && item.id.startsWith(scopePrefix),
+      )
+    : [];
 
   const [draft, setDraft] = useState<string>("");
   const [loadedSource, setLoadedSource] = useState<string>("");
+  const [loadedRevision, setLoadedRevision] = useState<string | null>(null);
   const [initializedFor, setInitializedFor] = useState<string | null>(null);
+  const [awaitingSavedRevision, setAwaitingSavedRevision] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [conflictSha, setConflictSha] = useState<string | null>(null);
@@ -248,6 +256,12 @@ function ConfigYamlEditorCard({
   const loadKey = `${scope}:${effectiveProject ?? "default"}:${savedRevision ?? "absent"}:${savedSource.length}`;
   useEffect(() => {
     if (!sourceView || initializedFor === loadKey) return;
+    if (awaitingSavedRevision && savedSource === loadedSource) {
+      setLoadedRevision(savedRevision);
+      setInitializedFor(loadKey);
+      setAwaitingSavedRevision(false);
+      return;
+    }
     const sameTarget = Boolean(
       initializedFor?.startsWith(`${scope}:${effectiveProject ?? "default"}:`),
     );
@@ -260,13 +274,16 @@ function ConfigYamlEditorCard({
     if (!conflictActive) {
       setDraft(savedSource);
       setLoadedSource(savedSource);
+      setLoadedRevision(savedRevision);
       setInitializedFor(loadKey);
+      setAwaitingSavedRevision(false);
     }
   }, [
     sourceView,
     scope,
     effectiveProject,
     initializedFor,
+    awaitingSavedRevision,
     loadKey,
     savedSource,
     savedRevision,
@@ -275,7 +292,7 @@ function ConfigYamlEditorCard({
     conflictActive,
   ]);
 
-  const isDirty = sourceView !== null && draft !== savedSource;
+  const isDirty = sourceView !== null && draft !== loadedSource;
   useEffect(() => {
     onDirtyChange(isDirty);
     return () => onDirtyChange(false);
@@ -294,6 +311,7 @@ function ConfigYamlEditorCard({
       {
         onSuccess: () => {
           setLoadedSource(savingText);
+          setAwaitingSavedRevision(true);
           setConflictActive(false);
           setConflictSha(null);
           setOverwriteConfirmOpen(false);
@@ -404,10 +422,17 @@ function ConfigYamlEditorCard({
             <Button
               variant="primary"
               size="sm"
-              disabled={!isDirty || mutations.saveConfig.isPending}
+              disabled={
+                !isDirty ||
+                conflictActive ||
+                (awaitingSavedRevision && configQuery.isFetching) ||
+                mutations.saveConfig.isPending
+              }
               onClick={() =>
                 performSave(
-                  savedRevision ? { kind: "revision", sha256: savedRevision } : { kind: "absent" },
+                  loadedRevision
+                    ? { kind: "revision", sha256: loadedRevision }
+                    : { kind: "absent" },
                 )
               }
             >
@@ -1215,10 +1240,14 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const effectiveConfigQuery = useConfig(undefined, workspaceReady, activeProject);
   const policyQuery = usePolicyStatus(workspaceReady);
-  const adoptionQuery = useAdoptionStatus(undefined, workspaceReady);
+  const adoptionQuery = useAdoptionStatus(undefined, workspaceReady, activeProject);
   const settingsMutations = useSettingsMutations();
 
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
+  useProjectSwitchGuard(
+    hasUnsavedDraft && scope === "project",
+    "You have unsaved project configuration edits that will be discarded if you switch projects.",
+  );
   const [pendingScopeSwitch, setPendingScopeSwitch] = useState<SettingsScope | null>(null);
   const [promoteConfirm, setPromoteConfirm] = useState<{
     pack_ref: string;
@@ -1344,6 +1373,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
             <MaintenanceNotice reason={maintenanceReason} />
           ) : (
             <ConfigYamlEditorCard
+              key="person"
               scope="person"
               project={null}
               title="Personal configuration"
@@ -1507,6 +1537,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
             />
 
             <ConfigYamlEditorCard
+              key={`project:${activeProject ?? "default"}`}
               scope="project"
               project={activeProject}
               title="Project configuration (.yunta/config.yaml)"

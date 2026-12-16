@@ -72,7 +72,7 @@ export function InitiativesTab() {
       {mutations.start.isError ? <ErrorBanner error={mutations.start.error} /> : null}
       {mutations.pause.isError ? <ErrorBanner error={mutations.pause.error} /> : null}
       {mutations.resume.isError ? <ErrorBanner error={mutations.resume.error} /> : null}
-      {mutations.abort.isError ? <ErrorBanner error={mutations.abort.error} /> : null}
+      {!abortId && mutations.abort.isError ? <ErrorBanner error={mutations.abort.error} /> : null}
 
       {initiatives.map((init) => (
         <section
@@ -173,7 +173,10 @@ export function InitiativesTab() {
       <ConfirmModal
         open={Boolean(abortId)}
         onOpenChange={(open) => {
-          if (!open) setAbortId(null);
+          if (!open) {
+            setAbortId(null);
+            mutations.abort.reset();
+          }
         }}
         title={`Abort initiative ${abortId ?? ""}`}
         description="Aborts active stages and prepares compensation reverts for already-delivered stages."
@@ -185,6 +188,7 @@ export function InitiativesTab() {
           mutations.abort.mutate(abortId, { onSuccess: () => setAbortId(null) });
         }}
       >
+        {mutations.abort.isError ? <ErrorBanner error={mutations.abort.error} /> : null}
         <p>This action stops every in-flight stage under this initiative.</p>
       </ConfirmModal>
     </div>

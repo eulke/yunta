@@ -25,7 +25,7 @@ import {
   type WorkflowEditOp,
 } from "../../lib/domainWasm";
 import { shortRunId } from "../../lib/format";
-import { parseProjectEntry, useActiveProject } from "../../lib/project";
+import { parseProjectEntry, useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../protocol/client";
 import type {
   Config,
@@ -110,9 +110,10 @@ export function WorkflowStudioPage({
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { activeProject } = useActiveProject();
+  const isPackWorkflow = workflowName.includes("/");
   const requestedPlace = useMemo(
-    () => (search.place ? decodeSavePlace(search.place) : undefined),
-    [search.place],
+    () => (isPackWorkflow ? undefined : search.place ? decodeSavePlace(search.place) : undefined),
+    [isPackWorkflow, search.place],
   );
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const sourceQuery = useWorkflowSource(workflowName, requestedPlace, workspaceReady);
@@ -121,7 +122,7 @@ export function WorkflowStudioPage({
   const overlayRunQuery = useRun(search.run ?? "", workspaceReady);
   const mutations = useWorkflowMutations();
 
-  const canEdit = hasMinimumRole(initQuery.data?.role, "runner");
+  const canEdit = hasMinimumRole(initQuery.data?.role, "runner") && !isPackWorkflow;
 
   const [wasmEngine, setWasmEngine] = useState<DomainWasmEngine | null>(null);
   const [wasmError, setWasmError] = useState<string | null>(null);
@@ -146,21 +147,33 @@ export function WorkflowStudioPage({
         : { kind: "project" },
   );
 
-  const checkProject = savePlace.kind === "other_project" ? savePlace.project : activeProject;
+  // Pin config and daemon workflow.check to the exact project represented by the workflow target.
+  const checkProject =
+    savePlace.kind === "other_project"
+      ? savePlace.project
+      : requestedPlace?.kind === "other_project"
+        ? requestedPlace.project
+        : savePlace.kind === "project"
+          ? null
+          : activeProject;
   const effectiveConfigQuery = useConfig(undefined, workspaceReady, checkProject);
   const effectiveConfig: Config | null =
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
       ? effectiveConfigQuery.data
       : null;
 
+  const checkKey = `${checkProject ?? "default"}:${yamlText}`;
   const [daemonCheck, setDaemonCheck] = useState<{
-    yaml: string;
+    key: string;
     result: WorkflowCheckView;
   } | null>(null);
+  const [daemonCheckError, setDaemonCheckError] = useState<string | null>(null);
+  const [daemonCheckRetryNonce, setDaemonCheckRetryNonce] = useState(0);
   const daemonCheckSeqRef = useRef(0);
   const checkWorkflowMutate = mutations.checkWorkflow.mutate;
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [scrollYamlToSelection, setScrollYamlToSelection] = useState(true);
   const [focusRequest, setFocusRequest] = useState<CanvasFocusRequest | null>(null);
   const focusNonceRef = useRef(0);
   const requestFocus = useCallback((id: string) => {
@@ -222,7 +235,7 @@ export function WorkflowStudioPage({
         setSavePlace(sourceQuery.data.place);
         setLoadedKey(key);
       }
-    } else if (sourceQuery.isError && loadedKey === null) {
+    } else if (sourceQuery.isError && loadedKey === null && !isPackWorkflow) {
       // Allow authoring a brand-new workflow only before any version has been loaded or saved.
       const err = sourceQuery.error as { code?: string };
       if (err?.code === "not_found") {
@@ -243,6 +256,7 @@ export function WorkflowStudioPage({
     sourceQuery.isError,
     sourceQuery.error,
     workflowName,
+    isPackWorkflow,
     requestedPlace,
     activeProject,
     loadedKey,
@@ -253,11 +267,15 @@ export function WorkflowStudioPage({
 
   // Run debounced authoritative daemon `workflow.check` alongside 0ms WASM checking
   // so file-backed references, project overrides, and WASM-unavailable fallback all surface errors.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: daemonCheckRetryNonce intentionally re-triggers daemon workflow.check
   useEffect(() => {
+    setDaemonCheckError(null);
     if (!workspaceReady || !yamlText.trim()) {
+      setDaemonCheck(null);
       return;
     }
     const seq = ++daemonCheckSeqRef.current;
+    const expectedKey = `${checkProject ?? "default"}:${yamlText}`;
     const timer = setTimeout(() => {
       checkWorkflowMutate(
         {
@@ -267,14 +285,21 @@ export function WorkflowStudioPage({
         {
           onSuccess: (res) => {
             if (daemonCheckSeqRef.current === seq) {
-              setDaemonCheck({ yaml: yamlText, result: res });
+              setDaemonCheckError(null);
+              setDaemonCheck({ key: expectedKey, result: res });
+            }
+          },
+          onError: (err) => {
+            if (daemonCheckSeqRef.current === seq) {
+              setDaemonCheck(null);
+              setDaemonCheckError(err instanceof Error ? err.message : String(err));
             }
           },
         },
       );
     }, DAEMON_CHECK_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [workspaceReady, yamlText, checkProject, checkWorkflowMutate]);
+  }, [workspaceReady, yamlText, checkProject, checkWorkflowMutate, daemonCheckRetryNonce]);
 
   // 0ms client-side parse, graph extraction, and config-aware static check via domain-wasm.
   const checkResult: WasmWorkflowCheckResult | null = useMemo(() => {
@@ -282,26 +307,31 @@ export function WorkflowStudioPage({
     return wasmEngine.parseAndCheckWorkflow(yamlText, effectiveConfig);
   }, [wasmEngine, yamlText, effectiveConfig]);
 
+  const daemonCheckMatched = daemonCheck !== null && daemonCheck.key === checkKey;
+
   // Surface ALL diagnostics truthfully (including `known-names`), merging instant config-aware
   // WASM diagnostics with authoritative daemon `workflow.check` diagnostics.
   const diagnostics: WasmDiagnostic[] = useMemo(() => {
     const wasmDiags = (checkResult?.diagnostics ?? []).filter((d) => {
-      // Wait for effective config load before flagging known-names against an empty default config.
-      if (d.rule === "known-names" && !effectiveConfig && effectiveConfigQuery.isLoading) {
+      // Wait for effective config load or avoid false empty-config known-names diagnostics when config fetch fails.
+      if (
+        d.rule === "known-names" &&
+        !effectiveConfig &&
+        (effectiveConfigQuery.isLoading || effectiveConfigQuery.isError)
+      ) {
         return false;
       }
       return true;
     });
-    const serverDiags: WasmDiagnostic[] =
-      daemonCheck && daemonCheck.yaml === yamlText
-        ? daemonCheck.result.diagnostics.map((d) => ({
-            rule: d.rule,
-            start_line: Math.max(1, d.line ?? 1),
-            start_col: Math.max(1, d.column ?? 1),
-            message: d.message,
-            fix: d.fix,
-          }))
-        : [];
+    const serverDiags: WasmDiagnostic[] = daemonCheckMatched
+      ? daemonCheck.result.diagnostics.map((d) => ({
+          rule: d.rule,
+          start_line: Math.max(1, d.line ?? 1),
+          start_col: Math.max(1, d.column ?? 1),
+          message: d.message,
+          fix: d.fix,
+        }))
+      : [];
 
     const merged: WasmDiagnostic[] = [];
     const seen = new Set<string>();
@@ -313,10 +343,31 @@ export function WorkflowStudioPage({
       }
     }
     return merged;
-  }, [checkResult, effectiveConfig, effectiveConfigQuery.isLoading, daemonCheck, yamlText]);
+  }, [
+    checkResult,
+    effectiveConfig,
+    effectiveConfigQuery.isLoading,
+    effectiveConfigQuery.isError,
+    daemonCheck,
+    daemonCheckMatched,
+  ]);
 
-  const hasValidationResult =
-    Boolean(checkResult) || Boolean(daemonCheck && daemonCheck.yaml === yamlText);
+  const validationUnavailableReason = effectiveConfigQuery.isError
+    ? "Effective configuration could not be loaded."
+    : daemonCheckError
+      ? `Daemon workflow check failed: ${daemonCheckError}`
+      : null;
+  const validationConfirmedValid =
+    diagnostics.length === 0 &&
+    validationUnavailableReason === null &&
+    daemonCheckMatched &&
+    daemonCheck.result.ok &&
+    (!checkResult || checkResult.ok);
+  const validationPending =
+    Boolean(yamlText.trim()) &&
+    diagnostics.length === 0 &&
+    validationUnavailableReason === null &&
+    !validationConfirmedValid;
 
   const flow = useMemo(
     () =>
@@ -414,10 +465,13 @@ export function WorkflowStudioPage({
     });
   }, []);
 
-  // Keyboard shortcuts: Cmd/Ctrl+Z undo, Cmd/Ctrl+Shift+Z redo.
+  // Keyboard shortcuts: Cmd/Ctrl+Z undo, Cmd/Ctrl+Shift+Z or Ctrl+Y redo.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "z") return;
+      const key = e.key.toLowerCase();
+      const isUndoRedoZ = (e.metaKey || e.ctrlKey) && key === "z";
+      const isCtrlYRedo = e.ctrlKey && !e.metaKey && !e.shiftKey && key === "y";
+      if (!isUndoRedoZ && !isCtrlYRedo) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -426,7 +480,7 @@ export function WorkflowStudioPage({
         return;
       }
       e.preventDefault();
-      if (e.shiftKey) {
+      if (isCtrlYRedo || e.shiftKey) {
         handleRedo();
       } else {
         handleUndo();
@@ -437,8 +491,15 @@ export function WorkflowStudioPage({
   }, [handleUndo, handleRedo]);
 
   const isDirty = yamlText !== loadedSource;
+  useProjectSwitchGuard(
+    isDirty,
+    "You have unsaved workflow edits. Switching projects may affect validation and save defaults.",
+  );
 
   const performSave = (expectedOverride?: ExpectedRevision) => {
+    if (isPackWorkflow) {
+      return;
+    }
     setSaveNotice(null);
     const samePlace =
       originPlace !== null && encodeSavePlace(originPlace) === encodeSavePlace(savePlace);
@@ -468,25 +529,26 @@ export function WorkflowStudioPage({
             queryKeys.workflowSource(workflowName, res.place),
             buildView,
           );
-          if (requestedPlace) {
-            qc.setQueryData<WorkflowSourceView>(
-              queryKeys.workflowSource(workflowName, requestedPlace),
-              buildView,
-            );
-          } else {
+          const placeTag = encodeSavePlace(res.place);
+          if (!requestedPlace && placeTag === "project") {
             qc.setQueryData<WorkflowSourceView>(
               queryKeys.workflowSource(workflowName, null),
               buildView,
             );
           }
-          const placeTag = encodeSavePlace(res.place);
           setRevision(res.revision);
           setOriginPlace(res.place);
           setSavePlace(res.place);
           setLoadedSource(savedYaml);
           setLoadedKey(`${workflowName}:${placeTag}:${res.revision}`);
-          lastEditSourceRef.current = null;
-          setHistory({ yaml: savedYaml, undo: [], redo: [] });
+          // Preserve any edits typed while the save request was in flight.
+          setHistory((prev) => {
+            if (prev.yaml === savedYaml) {
+              lastEditSourceRef.current = null;
+              return { yaml: savedYaml, undo: [], redo: [] };
+            }
+            return prev;
+          });
           setConflictActive(false);
           setConflictSha(null);
           setOverwriteConfirmOpen(false);
@@ -533,6 +595,25 @@ export function WorkflowStudioPage({
     );
   }
 
+  const sourceFetchFailed =
+    sourceQuery.isError &&
+    !yamlText &&
+    (isPackWorkflow || (sourceQuery.error as { code?: string })?.code !== "not_found");
+  if (sourceFetchFailed) {
+    return (
+      <main className="mx-auto w-full max-w-5xl px-4 py-8 space-y-4">
+        <Link
+          to="/editor"
+          className="inline-flex items-center gap-1 text-caption text-ink-muted hover:text-ink-primary"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          <span>Back to workflows</span>
+        </Link>
+        <ErrorBanner error={sourceQuery.error} onRetry={() => void sourceQuery.refetch()} />
+      </main>
+    );
+  }
+
   const allNodeIds = (checkResult?.graph?.nodes ?? []).map((n) => n.id);
   const matchingRuns = (runsQuery.data?.items ?? []).filter(
     (r) => r.workflow === workflowName || r.workflow.endsWith(`/${workflowName}`),
@@ -557,60 +638,68 @@ export function WorkflowStudioPage({
           <h1 className="font-mono text-title3 text-ink-primary truncate">{workflowName}</h1>
           {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
 
-          {/* Config-aware domain-wasm + daemon workflow.check validation popover */}
-          {hasValidationResult ? (
-            diagnostics.length === 0 ? (
-              <span className="inline-flex items-center gap-1 text-caption text-tone-success-fg">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>Valid</span>
-              </span>
-            ) : (
-              <Popover.Root>
-                <Popover.Trigger asChild>
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 rounded-full border border-tone-danger-border bg-tone-danger-bg px-2 py-0.5 text-caption font-medium text-tone-danger-fg cursor-pointer"
-                  >
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                    <span>
-                      {diagnostics.length} {diagnostics.length === 1 ? "issue" : "issues"}
-                    </span>
-                  </button>
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Content
-                    align="start"
-                    sideOffset={6}
-                    className="z-50 max-w-[26rem] rounded-md border border-border-default bg-surface-overlay p-3 shadow-md space-y-2"
-                  >
-                    <p className="text-caption font-medium text-ink-primary">Static check issues</p>
-                    <ul className="max-h-60 overflow-y-auto divide-y divide-border-subtle text-caption">
-                      {diagnostics.map((d) => (
-                        <li key={`${d.rule}:${d.start_line}:${d.message}`} className="py-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (d.node) {
-                                setSelectedNodeId(d.node);
-                                requestFocus(d.node);
-                              } else {
-                                setInspectorTab("yaml");
-                              }
-                            }}
-                            className="w-full text-left hover:text-tone-accent-fg cursor-pointer"
-                          >
-                            <span className="font-mono text-tone-danger-fg">
-                              L{d.start_line} [{d.rule}]
-                            </span>{" "}
-                            {d.message}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </Popover.Content>
-                </Popover.Portal>
-              </Popover.Root>
-            )
+          {/* Config-aware domain-wasm + daemon workflow.check validation status */}
+          {diagnostics.length > 0 ? (
+            <Popover.Root>
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-full border border-tone-danger-border bg-tone-danger-bg px-2 py-0.5 text-caption font-medium text-tone-danger-fg cursor-pointer"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  <span>
+                    {diagnostics.length} {diagnostics.length === 1 ? "issue" : "issues"}
+                  </span>
+                </button>
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content
+                  align="start"
+                  sideOffset={6}
+                  className="z-50 max-w-[26rem] rounded-md border border-border-default bg-surface-overlay p-3 shadow-md space-y-2"
+                >
+                  <p className="text-caption font-medium text-ink-primary">Static check issues</p>
+                  <ul className="max-h-60 overflow-y-auto divide-y divide-border-subtle text-caption">
+                    {diagnostics.map((d) => (
+                      <li key={`${d.rule}:${d.start_line}:${d.message}`} className="py-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (d.node) {
+                              setScrollYamlToSelection(true);
+                              setSelectedNodeId(d.node);
+                              requestFocus(d.node);
+                            } else {
+                              setInspectorTab("yaml");
+                            }
+                          }}
+                          className="w-full text-left hover:text-tone-accent-fg cursor-pointer"
+                        >
+                          <span className="font-mono text-tone-danger-fg">
+                            L{d.start_line} [{d.rule}]
+                          </span>{" "}
+                          {d.message}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          ) : validationUnavailableReason ? (
+            <span className="inline-flex items-center gap-1 text-caption text-tone-warning-fg">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              <span>Check unavailable</span>
+            </span>
+          ) : validationConfirmedValid ? (
+            <span className="inline-flex items-center gap-1 text-caption text-tone-success-fg">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>Valid</span>
+            </span>
+          ) : validationPending ? (
+            <span className="inline-flex items-center gap-1 text-caption text-ink-muted">
+              <span>Checking…</span>
+            </span>
           ) : null}
         </div>
 
@@ -757,7 +846,7 @@ export function WorkflowStudioPage({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={mutations.saveWorkflow.isPending || !yamlText.trim()}
+                disabled={mutations.saveWorkflow.isPending || conflictActive || !yamlText.trim()}
                 onClick={() => performSave()}
               >
                 <Save className="h-3.5 w-3.5" />
@@ -767,6 +856,38 @@ export function WorkflowStudioPage({
           ) : null}
         </div>
       </div>
+
+      {isPackWorkflow ? (
+        <div
+          role="status"
+          className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
+        >
+          Pack-provided workflows are read-only in Studio. Copy the YAML into a new project or
+          personal workflow to customize it.
+        </div>
+      ) : null}
+
+      {validationUnavailableReason ? (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-tone-warning-border bg-tone-warning-bg/50 px-4 py-2 text-caption text-tone-warning-fg"
+        >
+          <span>{validationUnavailableReason}</span>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              if (effectiveConfigQuery.isError) {
+                void effectiveConfigQuery.refetch();
+              }
+              setDaemonCheckRetryNonce((prev) => prev + 1);
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Retry check</span>
+          </Button>
+        </div>
+      ) : null}
 
       {/* Notices & Conflict Banner */}
       {wasmError ? (
@@ -847,7 +968,10 @@ export function WorkflowStudioPage({
             edges={flow.edges}
             focusRequest={focusRequest}
             readOnly={!canEdit}
-            onSelectNode={(id) => setSelectedNodeId(id)}
+            onSelectNode={(id) => {
+              setScrollYamlToSelection(true);
+              setSelectedNodeId(id);
+            }}
             onConnectNodes={(from, to, sourceHandle) => {
               if (sourceHandle?.startsWith("opt:")) {
                 const optionId = sourceHandle.slice(4);
@@ -918,6 +1042,7 @@ export function WorkflowStudioPage({
                 readOnly={!canEdit}
                 visible={inspectorTab === "yaml"}
                 selectedRange={selectedNodeRange}
+                scrollToSelection={scrollYamlToSelection}
                 onChange={handleYamlChange}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
@@ -926,6 +1051,7 @@ export function WorkflowStudioPage({
                     (n) => lineNo >= n.start_line && lineNo <= n.end_line,
                   );
                   if (hit && hit.id !== selectedNodeId) {
+                    setScrollYamlToSelection(false);
                     setSelectedNodeId(hit.id);
                   }
                 }}

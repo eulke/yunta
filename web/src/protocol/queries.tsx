@@ -93,7 +93,10 @@ export const queryKeys = {
   projectInitPreviewFor: (project?: string | null) =>
     project ? (["projectInitPreview", { project }] as const) : (["projectInitPreview"] as const),
   migrationPlan: (domain?: MigrationDomain) => ["migrationPlan", domain ?? "all"] as const,
-  adoptionStatus: (packRef?: string) => ["adoptionStatus", packRef ?? null] as const,
+  adoptionStatus: (packRef?: string, projectId?: string | null) =>
+    projectId
+      ? (["adoptionStatus", packRef ?? null, { project: projectId }] as const)
+      : (["adoptionStatus", packRef ?? null] as const),
   metricsSummary: ["metricsSummary"] as const,
   metricsSummaryFor: (params?: MetricsSummaryParams) =>
     params && (params.since_ms != null || params.project)
@@ -104,10 +107,20 @@ export const queryKeys = {
       : (["metricsSummary"] as const),
   metricsFlaky: ["metricsFlaky"] as const,
   knowledgeSources: ["knowledgeSources"] as const,
-  knowledgeSearch: (query: string, sourceId?: string) =>
-    ["knowledgeSearch", { query, sourceId: sourceId ?? null }] as const,
-  knowledgeDoc: (sourceId: string, path: string, startLine?: number, maxLines?: number) =>
-    ["knowledgeDoc", sourceId, path, startLine ?? 1, maxLines ?? null] as const,
+  knowledgeSearch: (query: string, sourceId?: string, projectId?: string | null) =>
+    projectId
+      ? (["knowledgeSearch", { query, sourceId: sourceId ?? null, projectId }] as const)
+      : (["knowledgeSearch", { query, sourceId: sourceId ?? null }] as const),
+  knowledgeDoc: (
+    sourceId: string,
+    path: string,
+    startLine?: number,
+    maxLines?: number,
+    projectId?: string | null,
+  ) =>
+    projectId
+      ? (["knowledgeDoc", sourceId, path, startLine ?? 1, maxLines ?? null, { projectId }] as const)
+      : (["knowledgeDoc", sourceId, path, startLine ?? 1, maxLines ?? null] as const),
   learningProposals: ["learningProposals"] as const,
   learningSignals: ["learningSignals"] as const,
 };
@@ -140,6 +153,15 @@ class VoiceBufferStore {
       next.splice(0, next.length - MAX_VOICE_MESSAGES_PER_RUN);
     }
     this.buffers.set(runId, next);
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  clear(runId: string): void {
+    if (!this.buffers.delete(runId)) {
+      return;
+    }
     for (const listener of this.listeners) {
       listener();
     }
@@ -208,6 +230,42 @@ function mergeProjectQueueIntoGlobal(
   };
 }
 
+function invalidateAllRealtimeCaches(
+  queryClient: ReturnType<typeof useQueryClient>,
+  includeInitialize: boolean,
+): void {
+  if (includeInitialize) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
+  }
+  void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
+  void queryClient.invalidateQueries({ queryKey: ["runs"] });
+  void queryClient.invalidateQueries({ queryKey: ["run"] });
+  void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
+  void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
+  void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
+  void queryClient.invalidateQueries({ queryKey: ["decision"] });
+  void queryClient.invalidateQueries({ queryKey: ["openedPlaces"] });
+  void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+  void queryClient.invalidateQueries({ queryKey: ["workflowSource"] });
+  void queryClient.invalidateQueries({ queryKey: ["preflight"] });
+  void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+  void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
+  void queryClient.invalidateQueries({ queryKey: ["mergeQueueVerify"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
+  void queryClient.invalidateQueries({ queryKey: ["initiative"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
+  void queryClient.invalidateQueries({ queryKey: ["adoptionStatus"] });
+  void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
+  void queryClient.invalidateQueries({ queryKey: ["packs"] });
+  void queryClient.invalidateQueries({ queryKey: ["config"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeSources });
+  void queryClient.invalidateQueries({ queryKey: ["knowledgeSearch"] });
+  void queryClient.invalidateQueries({ queryKey: ["knowledgeDoc"] });
+}
+
 export function RealtimeProvider({
   children,
   wsFactory,
@@ -253,9 +311,11 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.runReceipt(run_id) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.runVerify(run_id) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+          void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
           void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
+          void queryClient.invalidateQueries({ queryKey: ["packs"] });
+          void queryClient.invalidateQueries({ queryKey: ["config"] });
           if (revisionGap) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
             void queryClient.invalidateQueries({ queryKey: ["decision", run_id] });
@@ -295,6 +355,7 @@ export function RealtimeProvider({
           break;
         }
         case "run_deleted": {
+          voiceBufferStore.clear(event.run_id);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
             queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
               query.queryKey,
@@ -302,13 +363,22 @@ export function RealtimeProvider({
                 old ? { ...old, items: old.items.filter((item) => item.id !== event.run_id) } : old,
             );
           }
-          queryClient.removeQueries({ queryKey: queryKeys.run(event.run_id) });
+          // Evict inactive run caches and force any mounted run/decision observers to reconcile.
+          queryClient.removeQueries({ queryKey: queryKeys.run(event.run_id), type: "inactive" });
           queryClient.removeQueries({ queryKey: queryKeys.runEvents(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runReceipt(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runVerify(event.run_id) });
-          queryClient.removeQueries({ queryKey: ["decision", event.run_id] });
+          queryClient.removeQueries({ queryKey: ["decision", event.run_id], type: "inactive" });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.run(event.run_id),
+            refetchType: "active",
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ["decision", event.run_id],
+            refetchType: "active",
+          });
           void queryClient.invalidateQueries({ queryKey: ["runs"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+          void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
           void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
           void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
@@ -316,29 +386,7 @@ export function RealtimeProvider({
           break;
         }
         case "resync_required": {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
-          void queryClient.invalidateQueries({ queryKey: ["runs"] });
-          void queryClient.invalidateQueries({ queryKey: ["run"] });
-          void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
-          void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
-          void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
-          void queryClient.invalidateQueries({ queryKey: ["decision"] });
-          void queryClient.invalidateQueries({ queryKey: ["openedPlaces"] });
-          void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
-          void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
-          void queryClient.invalidateQueries({ queryKey: ["mergeQueueVerify"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
-          void queryClient.invalidateQueries({ queryKey: ["initiative"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
-          void queryClient.invalidateQueries({ queryKey: ["adoptionStatus"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
-          void queryClient.invalidateQueries({ queryKey: ["packs"] });
-          void queryClient.invalidateQueries({ queryKey: ["config"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeSources });
+          invalidateAllRealtimeCaches(queryClient, false);
           break;
         }
       }
@@ -362,25 +410,7 @@ export function RealtimeProvider({
           }
         },
         onReconnected: () => {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
-          void queryClient.invalidateQueries({ queryKey: ["runs"] });
-          void queryClient.invalidateQueries({ queryKey: ["run"] });
-          void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
-          void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
-          void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
-          void queryClient.invalidateQueries({ queryKey: ["decision"] });
-          void queryClient.invalidateQueries({ queryKey: ["openedPlaces"] });
-          void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
-          void queryClient.invalidateQueries({ queryKey: ["packs"] });
-          void queryClient.invalidateQueries({ queryKey: ["config"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
-          void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+          invalidateAllRealtimeCaches(queryClient, true);
         },
         onAuthProbeNeeded: () => {
           void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
@@ -458,6 +488,11 @@ export function useRealtime(): RealtimeContextValue {
     throw new Error("useRealtime must be used inside RealtimeProvider");
   }
   return ctx;
+}
+
+export function useOptionalRealtimeConnectionState(): WsConnectionState {
+  const ctx = useContext(RealtimeContext);
+  return ctx?.connectionState ?? "disconnected";
 }
 
 function useOptionalAuthError(): YuntaRpcError | null {
@@ -814,13 +849,12 @@ export function useMigrationApplyMutation() {
       void qc.invalidateQueries({ queryKey: queryKeys.initialize });
       void qc.invalidateQueries({ queryKey: queryKeys.daemonStatus });
       void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
-      void qc.invalidateQueries({ queryKey: queryKeys.config("project") });
-      void qc.invalidateQueries({ queryKey: queryKeys.config("person") });
-      void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
-      void qc.invalidateQueries({ queryKey: queryKeys.runs(true) });
-      void qc.invalidateQueries({ queryKey: queryKeys.runs(false) });
-      void qc.invalidateQueries({ queryKey: queryKeys.workflows });
+      void qc.invalidateQueries({ queryKey: ["config"] });
+      void qc.invalidateQueries({ queryKey: ["runs"] });
+      void qc.invalidateQueries({ queryKey: ["workflows"] });
+      void qc.invalidateQueries({ queryKey: ["workflowSource"] });
       void qc.invalidateQueries({ queryKey: ["preflight"] });
+      void qc.invalidateQueries({ queryKey: ["adoptionStatus"] });
     },
   });
 }
@@ -863,10 +897,19 @@ export function useWorkflowSource(name: string, place?: WorkflowPlace | null, en
   });
 }
 
-export function useAdoptionStatus(packRef?: string, enabled = true) {
+export function useAdoptionStatus(packRef?: string, enabled = true, projectId?: string | null) {
   return useQuery({
-    queryKey: queryKeys.adoptionStatus(packRef),
-    queryFn: () => yuntaClient.call("adoption.status", packRef ? { pack_ref: packRef } : {}),
+    queryKey: queryKeys.adoptionStatus(packRef, projectId),
+    queryFn: () => {
+      const params: { pack_ref?: string; project_id?: string } = {};
+      if (packRef) {
+        params.pack_ref = packRef;
+      }
+      if (projectId) {
+        params.project_id = projectId;
+      }
+      return yuntaClient.call("adoption.status", params);
+    },
     enabled,
     staleTime: 30_000,
     retry: false,
@@ -882,15 +925,21 @@ export function useKnowledgeSources(enabled = true) {
   });
 }
 
-export function useKnowledgeSearch(query: string, sourceId?: string, enabled = true) {
+export function useKnowledgeSearch(
+  query: string,
+  sourceId?: string,
+  enabled = true,
+  projectId?: string | null,
+) {
   const trimmed = query.trim();
   return useQuery({
-    queryKey: queryKeys.knowledgeSearch(trimmed, sourceId),
+    queryKey: queryKeys.knowledgeSearch(trimmed, sourceId, projectId),
     queryFn: () => {
       const params: KnowledgeSearchParams = {
         query: trimmed,
         limit: 25,
         ...(sourceId ? { source_id: sourceId } : {}),
+        ...(projectId ? { project_id: projectId } : {}),
       };
       return yuntaClient.call("knowledge.search", params);
     },
@@ -906,6 +955,7 @@ export function useKnowledgeDoc(params: KnowledgeGetParams | null, enabled = tru
       params?.path ?? "",
       params?.start_line ?? undefined,
       params?.max_lines ?? undefined,
+      params?.project_id ?? null,
     ),
     queryFn: () => yuntaClient.call("knowledge.get", params ?? { source_id: "", path: "" }),
     enabled: enabled && Boolean(params && params.source_id.length > 0 && params.path.length > 0),

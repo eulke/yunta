@@ -68,8 +68,12 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
     let mut cfg = Config::default();
 
     if let Some(commands) = json_obj(obj, "commands") {
-        for key in commands.keys() {
+        for (key, cv) in commands {
             if let Ok(name) = CommandName::parse(key) {
+                let environment = cv
+                    .as_object()
+                    .and_then(|o| json_str(o, "environment"))
+                    .and_then(|e| EnvName::parse(e).ok());
                 cfg.commands.insert(
                     name,
                     CommandSpec {
@@ -79,7 +83,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                         repeatable: false,
                         flake_sensitive: false,
                         report: CommandReportFormat::default(),
-                        environment: None,
+                        environment,
                     },
                 );
             }
@@ -120,12 +124,10 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
     if let Some(providers) = json_obj(obj, "providers") {
         for (key, pv) in providers {
             if let Ok(id) = ProviderId::parse(key) {
-                let cli = match pv.as_object().and_then(|o| json_str(o, "cli")) {
-                    Some("claude") => Some(KnownCli::Claude),
-                    Some("codex") => Some(KnownCli::Codex),
-                    Some("antigravity") => Some(KnownCli::Antigravity),
-                    _ => None,
-                };
+                let cli = pv
+                    .as_object()
+                    .and_then(|o| json_str(o, "cli"))
+                    .and_then(KnownCli::from_id);
                 cfg.providers.insert(
                     id,
                     ProviderConfig {
@@ -1118,5 +1120,50 @@ nodes:
             .diagnostics
             .iter()
             .any(|d| d.rule == "config-json"));
+
+        // Inherited command.environment must be validated against workspace.environments.
+        let mut env_cfg = Config::default();
+        env_cfg.commands.insert(
+            CommandName::parse("undeclared-cmd").unwrap(),
+            CommandSpec {
+                cmd: "echo ok".to_string(),
+                network: Vec::new(),
+                secrets: Vec::new(),
+                repeatable: false,
+                flake_sensitive: false,
+                report: CommandReportFormat::default(),
+                environment: Some(EnvName::parse("postgres").unwrap()),
+            },
+        );
+        let missing_env_json = serde_json::to_string(&env_cfg).unwrap();
+        let missing_env =
+            parse_and_check_workflow_with_config_impl(FAULT_WF, Some(&missing_env_json));
+        assert!(
+            !missing_env.ok
+                && missing_env
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule == "known-names" && d.message.contains("postgres")),
+            "unknown inherited command.environment must report known-names diagnostic: {:?}",
+            missing_env.diagnostics
+        );
+
+        env_cfg.workspace.environments.insert(
+            EnvName::parse("postgres").unwrap(),
+            EnvironmentSpec {
+                name: "postgres".to_string(),
+                max_total_ttl_secs: 60,
+                reset_strategy: EnvResetStrategy::default(),
+                seed_command: None,
+                services: BTreeMap::new(),
+            },
+        );
+        let with_env_json = serde_json::to_string(&env_cfg).unwrap();
+        let with_env = parse_and_check_workflow_with_config_impl(FAULT_WF, Some(&with_env_json));
+        assert!(
+            with_env.ok && with_env.diagnostics.is_empty(),
+            "declared inherited command.environment must pass check: {:?}",
+            with_env.diagnostics
+        );
     }
 }
