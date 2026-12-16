@@ -1030,16 +1030,17 @@ impl PostgresStore {
         })
     }
 
-    /// Inserts or updates a SHA-256-hashed browser web session row in `web_sessions`.
-    pub fn upsert_web_session(
+    /// Persists hashed browser sessions atomically, including the maintenance handoff.
+    pub fn upsert_web_sessions(
         &self,
-        row: &crate::server_state::PersistedWebSessionRow,
+        rows: &[crate::server_state::PersistedWebSessionRow],
     ) -> Result<(), StoreError> {
         let pool = self.pool();
-        let r = row.clone();
+        let rows = rows.to_vec();
         self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let stmt = tx
                 .prepare_cached(
                     "INSERT INTO web_sessions
                      (session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms)
@@ -1051,8 +1052,8 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            client
-                .execute(
+            for r in rows {
+                tx.execute(
                     &stmt,
                     &[
                         &r.session_hash,
@@ -1064,6 +1065,8 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
+            }
+            tx.commit().await.map_err(pg_err)?;
             Ok(())
         })
     }

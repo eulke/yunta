@@ -272,22 +272,26 @@ impl ControlStore {
         )
     }
 
-    pub fn append_checked_batch_and_enqueue_worker_run(
+    /// An answer, its route, admission of newly runnable work and any
+    /// authorized retry all commit at the same observed revision.
+    pub fn append_decision_batch(
         &self,
         run: &RunId,
         expected_last_seq: u64,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
-        enqueue_row: crate::traits::WorkerQueueRow,
+        enqueue: Option<WorkerQueueRow>,
+        parallel_runs: Option<u32>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         dispatch_store!(
             self,
-            append_checked_batch_and_enqueue_worker_run(
+            append_batch_internal(
                 run,
-                expected_last_seq,
+                Some(expected_last_seq),
                 at,
                 items,
-                enqueue_row
+                enqueue,
+                parallel_runs
             )
         )
     }
@@ -1334,11 +1338,11 @@ impl ControlStore {
         dispatch_store!(self, opened_places_for_actor(actor_key, decision_id))
     }
 
-    pub fn upsert_web_session(
+    pub fn upsert_web_sessions(
         &self,
-        row: &crate::server_state::PersistedWebSessionRow,
+        rows: &[crate::server_state::PersistedWebSessionRow],
     ) -> Result<(), StoreError> {
-        dispatch_store!(self, upsert_web_session(row))
+        dispatch_store!(self, upsert_web_sessions(rows))
     }
 
     pub fn get_web_session(

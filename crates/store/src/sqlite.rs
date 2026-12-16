@@ -685,27 +685,6 @@ impl SqliteStore {
         self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None)
     }
 
-    /// Atomically verifies `expected_last_seq`, appends `items`, and enqueues `enqueue_row`
-    /// onto `worker_queue` (only when `worker_leases` holds no active lease) inside one immediate
-    /// SQLite transaction so worker retry authorization and re-enqueue cannot diverge or race.
-    pub fn append_checked_batch_and_enqueue_worker_run(
-        &self,
-        run: &RunId,
-        expected_last_seq: u64,
-        at: Timestamp,
-        items: Vec<(Actor, EventBody)>,
-        enqueue_row: crate::traits::WorkerQueueRow,
-    ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(
-            run,
-            Some(expected_last_seq),
-            at,
-            items,
-            Some(enqueue_row),
-            None,
-        )
-    }
-
     pub(crate) fn append_batch_internal(
         &self,
         run: &RunId,

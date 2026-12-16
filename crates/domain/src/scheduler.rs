@@ -109,6 +109,26 @@ pub enum Step {
     },
 }
 
+/// Expiry can select only an offered option on a gate with no outstanding notes.
+#[must_use]
+pub fn expiry_option<'a>(
+    open: &crate::fold::OpenDecision,
+    plan: &'a CheckedWorkflow,
+) -> Option<&'a OptionId> {
+    if !open.notes.is_empty() || open.kind != DecisionKind::Gate {
+        return None;
+    }
+    let id = NodeId::parse(open.node.as_str()).ok()?;
+    let NodeKind::Gate(gate) = &plan.workflow.nodes.get(&id)?.kind else {
+        return None;
+    };
+    let (_, option) = gate.on_expiry.as_ref()?;
+    open.menu
+        .iter()
+        .any(|m| m.id == *option && m.offered)
+        .then_some(option)
+}
+
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     if state.status.is_final() || state.status == RunStatus::Stopped || state.has_unknown_event {
@@ -117,28 +137,19 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
 
     // 1. Handle any expired open decisions whose `on_expiry` option is still offered and hold no notes.
     for open in state.open_decisions.values() {
-        if state.expired_decisions.contains(&open.decision) && open.notes.is_empty() {
-            if let Ok(nid) = NodeId::parse(open.node.as_str()) {
-                if let Some(node) = plan.workflow.nodes.get(&nid) {
-                    if let NodeKind::Gate(g) = &node.kind {
-                        if let Some((_, exp_opt)) = &g.on_expiry {
-                            let offered = open.menu.iter().any(|m| m.id == *exp_opt && m.offered);
-                            if offered {
-                                return vec![Step::ResolveExpiredDecision {
-                                    step: StepId::derive(
-                                        &open.node,
-                                        1,
-                                        None,
-                                        StepKind::Decision,
-                                        u32::try_from(state.last_seq).unwrap_or(1),
-                                    ),
-                                    decision: open.decision.clone(),
-                                    option: exp_opt.clone(),
-                                }];
-                            }
-                        }
-                    }
-                }
+        if state.expired_decisions.contains(&open.decision) {
+            if let Some(exp_opt) = expiry_option(open, plan) {
+                return vec![Step::ResolveExpiredDecision {
+                    step: StepId::derive(
+                        &open.node,
+                        1,
+                        None,
+                        StepKind::Decision,
+                        u32::try_from(state.last_seq).unwrap_or(1),
+                    ),
+                    decision: open.decision.clone(),
+                    option: exp_opt.clone(),
+                }];
             }
         }
     }

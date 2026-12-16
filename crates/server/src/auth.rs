@@ -608,7 +608,7 @@ impl Drop for WebSocketSessionGuard {
                 sess.last_active_ms = now_ms;
             }
         }
-        if let Some(db) = self.store.attached_store() {
+        if let Some(db) = self.store.attached_store().as_ref() {
             let new_expires_at_ms = now_ms.saturating_add(self.store.idle_timeout_ms());
             // best-effort: refresh durable web session activity timestamp after WS disconnect.
             let _ = db.touch_web_session(&self.session_hash, now_ms, new_expires_at_ms);
@@ -662,39 +662,39 @@ impl WebSessionStore {
     /// Attaches a durable [`ControlStore`] once the daemon is Ready and flushes any
     /// live sessions minted during Maintenance Mode so browser cookies survive transition
     /// and multi-pod deployments without a `401`.
-    pub fn attach_store(&self, store: Arc<ControlStore>) {
-        if let Ok(mut slot) = self.store.write() {
-            *slot = Some(Arc::clone(&store));
+    pub fn attach_store(&self, store: Arc<ControlStore>) -> Result<(), ProtocolError> {
+        let mut slot = self.store.write().map_err(|_| lock_err())?;
+        if slot.is_some() {
+            return Ok(());
         }
         let timeout_ms = self.idle_timeout_ms();
-        let snapshot: Vec<(String, AuthContext, i64)> = self
-            .sessions
-            .lock()
-            .map(|guard| {
-                guard
-                    .iter()
-                    .map(|(h, s)| (h.clone(), s.auth.clone(), s.last_active_ms))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (hash, auth, last_active_ms) in snapshot {
-            if let Ok(auth_json) = serde_json::to_string(&auth) {
-                let expires_at_ms = last_active_ms.saturating_add(timeout_ms);
-                let row = PersistedWebSessionRow {
-                    session_hash: hash,
-                    auth_json,
-                    created_at_ms: last_active_ms,
-                    last_active_ms,
-                    expires_at_ms,
-                };
-                // best-effort: persist live Maintenance session into ready store.
-                let _ = store.upsert_web_session(&row);
-            }
+        let sessions = self.sessions.lock().map_err(|_| lock_err())?;
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (hash, session) in sessions.iter() {
+            let auth_json = serde_json::to_string(&session.auth).map_err(|err| {
+                ProtocolError::new(ErrorCode::Internal, Some("serde"), err.to_string())
+            })?;
+            rows.push(PersistedWebSessionRow {
+                session_hash: hash.clone(),
+                auth_json,
+                created_at_ms: session.last_active_ms,
+                last_active_ms: session.last_active_ms,
+                expires_at_ms: session.last_active_ms.saturating_add(timeout_ms),
+            });
         }
+        if !rows.is_empty() {
+            store.upsert_web_sessions(&rows).map_err(store_err)?;
+        }
+        *slot = Some(store);
+        Ok(())
     }
 
-    fn attached_store(&self) -> Option<Arc<ControlStore>> {
-        self.store.read().ok().and_then(|g| g.clone())
+    // Hold this guard across memory and database access. Attachment cannot
+    // split a logout or authentication between the two modes.
+    fn attached_store(&self) -> std::sync::RwLockReadGuard<'_, Option<Arc<ControlStore>>> {
+        self.store
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Overrides the inactivity timeout in milliseconds (primarily for integration tests).
@@ -713,6 +713,7 @@ impl WebSessionStore {
     /// Creates a new browser session for `auth`, pruning expired sessions and enforcing
     /// a hard in-memory capacity cap so long-running remote daemons never leak memory.
     pub fn create_session(&self, auth: AuthContext, now_ms: i64) -> Result<String, ProtocolError> {
+        let attached = self.attached_store();
         let secret = format!("yws_{}", csprng_hex()?);
         let hash = sha256_hex(secret.as_bytes());
         let timeout_ms = self.idle_timeout_ms();
@@ -743,7 +744,7 @@ impl WebSessionStore {
             },
         );
         drop(guard);
-        if let Some(db) = self.attached_store() {
+        if let Some(db) = attached.as_ref() {
             let auth_json = serde_json::to_string(&auth).map_err(|err| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -759,7 +760,7 @@ impl WebSessionStore {
                 last_active_ms: now_ms,
                 expires_at_ms,
             };
-            if let Err(err) = db.upsert_web_session(&row) {
+            if let Err(err) = db.upsert_web_sessions(&[row]) {
                 if let Ok(mut guard) = self.sessions.lock() {
                     guard.remove(&hash);
                 }
@@ -834,7 +835,7 @@ impl WebSessionStore {
                     "web session cookie is not valid for this listener mode",
                 ));
             }
-            if let Some(ref db) = attached_db {
+            if let Some(db) = attached_db.as_ref() {
                 // Always validate against the durable store so logout/revocation on a peer pod
                 // takes effect immediately and sliding `expires_at_ms` advances atomically.
                 let still_valid = db
@@ -857,7 +858,7 @@ impl WebSessionStore {
             return Ok((hash, auth));
         }
 
-        if let Some(ref db) = attached_db {
+        if let Some(db) = attached_db.as_ref() {
             if let Some(row) = db.get_web_session(&hash).map_err(store_err)? {
                 if now_ms >= row.expires_at_ms
                     || now_ms.saturating_sub(row.last_active_ms) >= timeout_ms
@@ -940,9 +941,10 @@ impl WebSessionStore {
         session_hash: &str,
         now_ms: i64,
     ) -> Result<bool, ProtocolError> {
+        let attached = self.attached_store();
         let timeout_ms = self.idle_timeout_ms();
         let new_expires_at_ms = now_ms.saturating_add(timeout_ms);
-        if let Some(db) = self.attached_store() {
+        if let Some(db) = attached.as_ref() {
             let still_valid = db
                 .touch_web_session(session_hash, now_ms, new_expires_at_ms)
                 .map_err(store_err)?;
@@ -976,11 +978,12 @@ impl WebSessionStore {
     /// from memory and terminates active WebSockets on this process. Propagates durable store
     /// errors so logout never reports success while the persisted row remains usable.
     pub fn revoke_session_id(&self, raw_sid: &str) -> Result<Option<String>, ProtocolError> {
+        let attached = self.attached_store();
         if raw_sid.is_empty() {
             return Ok(None);
         }
         let hash = sha256_hex(raw_sid.as_bytes());
-        if let Some(db) = self.attached_store() {
+        if let Some(db) = attached.as_ref() {
             db.delete_web_session(&hash).map_err(store_err)?;
         }
         self.evict_session_hash_local(&hash);
@@ -1006,8 +1009,9 @@ impl WebSessionStore {
     /// active WebSocket tabs are not deleted during HTTP-idle intervals.
     #[must_use]
     pub fn prune_and_count(&self, now_ms: i64) -> usize {
+        let attached = self.attached_store();
         let timeout_ms = self.idle_timeout_ms();
-        if let Some(db) = self.attached_store() {
+        if let Some(db) = attached.as_ref() {
             let active_ws_hashes: Vec<String> = self
                 .sessions
                 .lock()

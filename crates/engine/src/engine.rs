@@ -5739,6 +5739,117 @@ impl Engine {
         Ok(state)
     }
 
+    // Commit the answer with the visit and route, so no driver sees a half-applied choice.
+    fn gate_completion(
+        state: &RunState,
+        open: &yunta_domain::fold::OpenDecision,
+        option: &OptionId,
+        rule: &str,
+    ) -> Vec<(Actor, EventBody)> {
+        let visit = state.nodes.get(&open.node).map_or(1, |n| n.visits.max(1));
+        let mut batch = vec![(
+            Actor::engine(),
+            EventBody::NodeFinished {
+                node: open.node.clone(),
+                visit,
+                outputs: BTreeMap::new(),
+            },
+        )];
+        if let Some(target) = open
+            .menu
+            .iter()
+            .find(|o| o.id == *option)
+            .and_then(|o| o.to.as_ref())
+        {
+            let round = state
+                .nodes
+                .get(target)
+                .map_or(1, |n| n.route_rounds.saturating_add(1));
+            batch.push((
+                Actor::engine(),
+                EventBody::NodeRouted {
+                    from: open.node.clone(),
+                    to: target.clone(),
+                    round,
+                    rule: format!("{rule}:{option}"),
+                },
+            ));
+        }
+        batch
+    }
+
+    fn decision_admission(&self, state: &RunState, batch: &[(Actor, EventBody)]) -> Option<u32> {
+        (state.status == RunStatus::Waiting && state.open_decisions.len() == 1 &&
+        batch.iter().any(|(_,body)| matches!(body,EventBody::DecisionResolved{decision,..} if state.open_decisions.contains_key(decision)))
+        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..})))
+            .then(||self.load_config().limits.parallel_runs)
+    }
+
+    fn commit_automatic_decision(
+        &self,
+        run: &RunId,
+        state: &RunState,
+        batch: Vec<(Actor, EventBody)>,
+    ) -> Result<bool, ProtocolError> {
+        let admission = self.decision_admission(state, &batch);
+        match self.store.append_decision_batch(
+            run,
+            state.last_seq,
+            (self.clock)(),
+            batch,
+            None,
+            admission,
+        ) {
+            Ok(Some(_)) => {
+                self.emit_run_event(run);
+                Ok(true)
+            }
+            Ok(None)
+            | Err(
+                StoreError::SequenceMismatch { .. }
+                | StoreError::RunFinalized { .. }
+                | StoreError::ParallelRuns,
+            ) => Ok(false),
+            Err(err) => Err(store_err(err)),
+        }
+    }
+
+    fn commit_expiry(
+        &self,
+        run: &RunId,
+        state: &RunState,
+        open: &yunta_domain::fold::OpenDecision,
+        option: Option<&OptionId>,
+    ) -> Result<bool, ProtocolError> {
+        let mut batch = Vec::new();
+        if !open.expiry_spent {
+            batch.push((
+                Actor::engine(),
+                EventBody::DeadlineReached {
+                    source_seq: open.opened_at_seq,
+                    deadline_kind: yunta_domain::event::DeadlineKind::DecisionExpiry,
+                },
+            ));
+        }
+        if let Some(option) = option {
+            self.validate_run_continuation_policy(run, state)?;
+            batch.push((
+                Actor::engine(),
+                EventBody::DecisionResolved {
+                    decision: open.decision.clone(),
+                    option: option.clone(),
+                    text: None,
+                    how: DecisionResolutionHow::Expiry,
+                },
+            ));
+            batch.extend(Self::gate_completion(state, open, option, "gate_expiry"));
+        }
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        self.commit_automatic_decision(run, state, batch)
+    }
+
     /// Drives a run forward through deterministic scheduler steps until it finishes,
     /// stops, or waits for a decision.
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
@@ -5910,38 +6021,9 @@ impl Engine {
                     Step::ResolveExpiredDecision {
                         decision, option, ..
                     } => {
-                        let open_opt = state.open_decisions.get(&decision).cloned();
-                        self.append_next_event(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::DecisionResolved {
-                                decision,
-                                option: option.clone(),
-                                text: None,
-                                how: DecisionResolutionHow::Expiry,
-                            },
-                        )?;
-                        if let Some(open_dec) = open_opt {
-                            if let Some(target) = open_dec
-                                .menu
-                                .iter()
-                                .find(|o| o.id == option)
-                                .and_then(|o| o.to.clone())
-                            {
-                                let round = state
-                                    .nodes
-                                    .get(&target)
-                                    .map_or(1, |n| n.route_rounds.saturating_add(1));
-                                self.append_next_event(
-                                    run_id,
-                                    Actor::engine(),
-                                    EventBody::NodeRouted {
-                                        from: open_dec.node,
-                                        to: target,
-                                        round,
-                                        rule: format!("gate_expiry:{option}"),
-                                    },
-                                )?;
+                        if let Some(open) = state.open_decisions.get(&decision) {
+                            if !self.commit_expiry(run_id, &state, open, Some(&option))? {
+                                return Ok(());
                             }
                         }
                     }
@@ -5957,8 +6039,7 @@ impl Engine {
                         let np =
                             NodePath::parse(gate.as_str()).unwrap_or_else(|_| NodePath::example());
                         let gate_approvers = gate_approvers_for_node(&checked.workflow, &np);
-                        self.append_next_event(
-                            run_id,
+                        let mut batch = vec![(
                             Actor::engine(),
                             EventBody::DecisionOpened {
                                 decision: dec_id.clone(),
@@ -5971,10 +6052,9 @@ impl Engine {
                                 discarded_auto: None,
                                 allowed_approvers: Some(gate_approvers),
                             },
-                        )?;
+                        )];
                         if auto_by_fit {
-                            self.append_next_event(
-                                run_id,
+                            batch.push((
                                 Actor::engine(),
                                 EventBody::DecisionResolved {
                                     decision: dec_id,
@@ -5982,9 +6062,12 @@ impl Engine {
                                     text: None,
                                     how: DecisionResolutionHow::Fit,
                                 },
-                            )?;
+                            ));
                         } else {
                             waited = true;
+                        }
+                        if !self.commit_automatic_decision(run_id, &state, batch)? {
+                            return Ok(());
                         }
                     }
                     Step::RouteFailure {
@@ -6602,18 +6685,14 @@ impl Engine {
             .await
     }
 
-    /// Resolves a decision enforcing `GateNode.approvers` against `actor` and `actor_groups`,
-    /// an optional atomic `expected_revision` CAS fence, and merge-repair re-approval wiring.
-    pub async fn resolve_decision_checked_with_groups(
+    fn already_resolved(
         &self,
         params: &DecisionResolveParams,
         expected_revision: Option<u64>,
-        actor: Actor,
-        actor_groups: &[String],
-    ) -> Result<RunView, ProtocolError> {
-        let events = self.events_for_run(&params.run_id)?;
+        events: &[Event],
+    ) -> Result<bool, ProtocolError> {
         let mut opened_kind: Option<DecisionKind> = None;
-        for ev in &events {
+        for ev in events {
             match &ev.body {
                 EventBody::DecisionOpened {
                     decision,
@@ -6634,7 +6713,7 @@ impl Engine {
                         let candidate_answers = if let Some(qdoc) =
                             load_questions_document_for_decision(
                                 self.blobs.as_ref(),
-                                &events,
+                                events,
                                 &params.decision_id,
                             ) {
                             resolve_question_answers(&qdoc, &params.answers).ok()
@@ -6675,7 +6754,7 @@ impl Engine {
                         }
                     }
                     if same_answer {
-                        return self.get_run(&params.run_id);
+                        return Ok(true);
                     }
                     return Err(ProtocolError::conflict(
                         "decision_already_resolved",
@@ -6690,6 +6769,22 @@ impl Engine {
             }
         }
 
+        Ok(false)
+    }
+
+    /// Resolves a decision enforcing `GateNode.approvers` against `actor` and `actor_groups`,
+    /// an optional atomic `expected_revision` CAS fence, and merge-repair re-approval wiring.
+    pub async fn resolve_decision_checked_with_groups(
+        &self,
+        params: &DecisionResolveParams,
+        expected_revision: Option<u64>,
+        actor: Actor,
+        actor_groups: &[String],
+    ) -> Result<RunView, ProtocolError> {
+        let events = self.events_for_run(&params.run_id)?;
+        if self.already_resolved(params, expected_revision, &events)? {
+            return self.get_run(&params.run_id);
+        }
         let mut state = RunState::default();
         for ev in &events {
             state = fold(state, ev);
@@ -6819,6 +6914,47 @@ impl Engine {
         // in the same transaction so another driver cannot observe half a reply.
         let mut batch = vec![(actor.clone(), resolved_body)];
         match open_dec.kind {
+            DecisionKind::Gate => {
+                let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
+                let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
+
+                // When a gate showing `findings` resolves to an option without `to`,
+                // settle every currently open finding cleanly in the event log.
+                if !chosen_routes_back && !state.open_findings.is_empty() {
+                    let shows_findings = self
+                        .checked_workflow_for_run(&params.run_id)
+                        .and_then(|checked| {
+                            NodeId::parse(open_dec.node.as_str())
+                                .ok()
+                                .and_then(|nid| checked.workflow.nodes.get(&nid).cloned())
+                        })
+                        .is_some_and(|wf_node| match wf_node.kind {
+                            yunta_domain::workflow::NodeKind::Gate(g) => g
+                                .shows
+                                .iter()
+                                .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
+                            _ => false,
+                        });
+                    if shows_findings {
+                        for fid in state.open_findings.keys() {
+                            batch.push((
+                                actor.clone(),
+                                EventBody::FindingSettled {
+                                    id: fid.clone(),
+                                    how: format!("gate:{}:{}", open_dec.node, params.option),
+                                },
+                            ));
+                        }
+                    }
+                }
+
+                batch.extend(Self::gate_completion(
+                    &state,
+                    &open_dec,
+                    &params.option,
+                    "gate",
+                ));
+            }
             DecisionKind::Scope => {
                 let sess = open_dec
                     .parked_session
@@ -6897,7 +7033,7 @@ impl Engine {
                 digest,
             ));
         }
-        if interruption.is_some() || expected_revision.is_some() || batch.len() > 1 {
+        {
             let expected_rev = state.last_seq;
             let at = (self.clock)();
             let enqueue = if let Some(binding) = interruption.filter(|_| {
@@ -6940,23 +7076,31 @@ impl Engine {
             } else {
                 None
             };
-            // A concurrent claimant may already have consumed the decision by
-            // the time the lease lookup returns. Both branches compare the log.
-            let appended = match enqueue {
-                Some(row) => self.store.append_checked_batch_and_enqueue_worker_run(
-                    &params.run_id,
-                    expected_rev,
-                    at,
-                    batch,
-                    row,
-                ),
-                None => self
-                    .store
-                    .append_checked_batch(&params.run_id, expected_rev, at, batch),
+            let admission = if will_stop_run {
+                None
+            } else {
+                self.decision_admission(&state, &batch)
             };
+            let appended = self.store.append_decision_batch(
+                &params.run_id,
+                expected_rev,
+                at,
+                batch,
+                enqueue,
+                admission,
+            );
             match appended {
                 Ok(Some(_)) => self.emit_run_event(&params.run_id),
                 Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
+                Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
+                    if self.already_resolved(
+                        params,
+                        expected_revision,
+                        &self.events_for_run(&params.run_id)?,
+                    )? =>
+                {
+                    return self.get_run(&params.run_id);
+                }
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
                     return Err(ProtocolError::conflict(
@@ -6972,77 +7116,10 @@ impl Engine {
                 }
                 Err(err) => return Err(store_err(err)),
             }
-        } else {
-            self.append_next_batch_raw(&params.run_id, batch)?;
         }
 
         match open_dec.kind {
             DecisionKind::Gate => {
-                let visit = state
-                    .nodes
-                    .get(&open_dec.node)
-                    .map_or(1, |n| n.visits.max(1));
-                let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
-                let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
-
-                // When a gate showing `findings` resolves to an option without `to`,
-                // settle every currently open finding cleanly in the event log.
-                if !chosen_routes_back && !state.open_findings.is_empty() {
-                    let shows_findings = self
-                        .checked_workflow_for_run(&params.run_id)
-                        .and_then(|checked| {
-                            NodeId::parse(open_dec.node.as_str())
-                                .ok()
-                                .and_then(|nid| checked.workflow.nodes.get(&nid).cloned())
-                        })
-                        .is_some_and(|wf_node| match wf_node.kind {
-                            yunta_domain::workflow::NodeKind::Gate(g) => g
-                                .shows
-                                .iter()
-                                .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
-                            _ => false,
-                        });
-                    if shows_findings {
-                        for fid in state.open_findings.keys() {
-                            self.append_next(
-                                &params.run_id,
-                                actor.clone(),
-                                EventBody::FindingSettled {
-                                    id: fid.clone(),
-                                    how: format!("gate:{}:{}", open_dec.node, params.option),
-                                },
-                            )?;
-                        }
-                    }
-                }
-
-                self.append_next(
-                    &params.run_id,
-                    Actor::engine(),
-                    EventBody::NodeFinished {
-                        node: open_dec.node.clone(),
-                        visit,
-                        outputs: BTreeMap::new(),
-                    },
-                )?;
-                if let Some(opt) = chosen_opt {
-                    if let Some(target) = &opt.to {
-                        let round = state
-                            .nodes
-                            .get(target)
-                            .map_or(1, |n| n.route_rounds.saturating_add(1));
-                        self.append_next(
-                            &params.run_id,
-                            Actor::engine(),
-                            EventBody::NodeRouted {
-                                from: open_dec.node.clone(),
-                                to: target.clone(),
-                                round,
-                                rule: format!("gate:{}", params.option),
-                            },
-                        )?;
-                    }
-                }
                 if open_dec.node.as_str() == "approve-repair" && params.option.as_str() == "approve"
                 {
                     if let Some(item_id) = state.merge_repair_item_id.as_deref() {
@@ -7205,60 +7282,34 @@ impl Engine {
                         let chosen = d
                             .menu
                             .iter()
-                            .find(|o| o.offered && o.id.as_str() == opt_name)?
-                            .clone();
-                        Some((d.clone(), chosen))
+                            .find(|o| o.offered && o.id.as_str() == opt_name)?;
+                        Some((d, &chosen.id))
                     });
-                    if let Some((dec, chosen_opt)) = matching_gate {
-                        let opt_id = OptionId::parse(opt_name)
-                            .map_err(|e| ProtocolError::invalid("option", e.to_string()))?;
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::PullRequestChanged {
-                                number: num,
-                                state: opt_name.to_string(),
-                                receipt: None,
-                                reviewer: None,
-                            },
-                        )?;
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::DecisionResolved {
-                                decision: dec.decision.clone(),
-                                option: opt_id,
-                                text: None,
-                                how: DecisionResolutionHow::Forge,
-                            },
-                        )?;
-                        let visit = state.nodes.get(&dec.node).map_or(1, |n| n.visits.max(1));
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeFinished {
-                                node: dec.node.clone(),
-                                visit,
-                                outputs: BTreeMap::new(),
-                            },
-                        )?;
-                        if let Some(target) = &chosen_opt.to {
-                            let round = state
-                                .nodes
-                                .get(target)
-                                .map_or(1, |n| n.route_rounds.saturating_add(1));
-                            self.append_next(
-                                run_id,
+                    if let Some((dec, option)) = matching_gate {
+                        let mut batch = vec![
+                            (
                                 Actor::engine(),
-                                EventBody::NodeRouted {
-                                    from: dec.node,
-                                    to: target.clone(),
-                                    round,
-                                    rule: format!("gate:{opt_name}"),
+                                EventBody::PullRequestChanged {
+                                    number: num,
+                                    state: opt_name.to_string(),
+                                    receipt: None,
+                                    reviewer: None,
                                 },
-                            )?;
+                            ),
+                            (
+                                Actor::engine(),
+                                EventBody::DecisionResolved {
+                                    decision: dec.decision.clone(),
+                                    option: option.clone(),
+                                    text: None,
+                                    how: DecisionResolutionHow::Forge,
+                                },
+                            ),
+                        ];
+                        batch.extend(Self::gate_completion(&state, dec, option, "gate"));
+                        if self.commit_automatic_decision(run_id, &state, batch)? {
+                            self.drive_run(run_id, actor).await?;
                         }
-                        self.drive_run(run_id, actor).await?;
                     }
                 }
             }
@@ -7757,10 +7808,7 @@ impl Engine {
         self.get_run(run_id)
     }
 
-    /// Scans open decisions whose `expires_at` deadline has passed, records `DeadlineReached`,
-    /// and drives each affected run so `GateNode.on_expiry` resolves deterministically.
-    /// Scans open decisions past `expires_at` using the engine clock, appends `DeadlineReached`,
-    /// and drives each affected run through its `on_expiry` action.
+    /// Applies due gate expiries using the engine clock.
     pub async fn tick_expired_decisions(&self) -> Result<usize, ProtocolError> {
         self.tick_expired_decisions_at((self.clock)().as_millis(), None)
             .await
@@ -7794,26 +7842,26 @@ impl Engine {
             let Some(open) = state.open_decisions.get(&row.decision) else {
                 continue;
             };
-            if open.expiry_spent || !open.notes.is_empty() {
+            if !matches!(state.status, RunStatus::Waiting | RunStatus::Running)
+                || state.has_unknown_event
+                || !open.notes.is_empty()
+                || (!open.expiry_spent && !state.deadlines.contains_key(&open.opened_at_seq))
+            {
                 continue;
             }
-            if !state.deadlines.contains_key(&open.opened_at_seq) {
+            let Some(plan) = self.checked_workflow_for_run(&row.run) else {
                 continue;
+            };
+            let option = yunta_domain::scheduler::expiry_option(open, &plan);
+            if self.commit_expiry(&row.run, &state, open, option)? {
+                if option.is_some() {
+                    touched_runs.insert(row.run);
+                }
+                processed = processed.saturating_add(1);
             }
-            self.append_next(
-                &row.run,
-                Actor::engine(),
-                EventBody::DeadlineReached {
-                    source_seq: open.opened_at_seq,
-                    deadline_kind: yunta_domain::event::DeadlineKind::DecisionExpiry,
-                },
-            )?;
-            touched_runs.insert(row.run);
-            processed = processed.saturating_add(1);
         }
         for run_id in touched_runs {
-            // best-effort: advance each run whose gate deadline just triggered.
-            let _ = self.drive_run(&run_id, Actor::engine()).await;
+            self.drive_run(&run_id, Actor::engine()).await?;
         }
         Ok(processed)
     }
@@ -8843,28 +8891,6 @@ impl Engine {
             )?;
         }
         self.drive_run(run_id, actor).await
-    }
-
-    /// Resumes any runs left in [`RunStatus::Running`] from a prior crash or restart,
-    /// returning the identifiers of runs successfully driven forward.
-    pub async fn resume_interrupted_runs(&self, actor: Actor) -> Vec<RunId> {
-        let Ok(runs) = self.list_runs() else {
-            return Vec::new();
-        };
-        let mut resumed = Vec::new();
-        for run in runs {
-            if run.status != RunStatus::Running {
-                continue;
-            }
-            if self
-                .resume_interrupted_run(&run.id, actor.clone())
-                .await
-                .is_ok()
-            {
-                resumed.push(run.id);
-            }
-        }
-        resumed
     }
 
     /// Rebuilds all derived projections from the append-only event log.

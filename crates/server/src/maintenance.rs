@@ -1526,7 +1526,7 @@ impl DaemonService {
                 if let Some(factory) = forge_factory {
                     engine.set_forge_factory(factory);
                 }
-                let disp = Arc::new(Dispatcher::with_policy_manager_and_shared_state(
+                let disp = Arc::new(Dispatcher::prepare_with_shared_state(
                     Arc::clone(&engine),
                     socket_path,
                     actor_id,
@@ -1562,14 +1562,21 @@ impl DaemonService {
             }
         };
 
-        if let Ok(mut guard) = self.worker_handles.lock() {
-            guard.extend(handles);
-        }
-
-        // Atomically swap Maintenance -> Ready strictly AFTER workers are running.
-        match self.runtime.write() {
-            Ok(mut guard) => *guard = DaemonRuntime::Ready(Arc::clone(&dispatcher)),
-            Err(poisoned) => *poisoned.into_inner() = DaemonRuntime::Ready(Arc::clone(&dispatcher)),
+        // Publish the durable sessions and Ready dispatcher under the same
+        // runtime write lock, after all other fallible setup succeeds.
+        {
+            let mut runtime = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = self.shared.web_sessions.attach_store(engine.store_arc()) {
+                for handle in handles {
+                    handle.abort();
+                }
+                return Err(err);
+            }
+            *runtime = DaemonRuntime::Ready(Arc::clone(&dispatcher));
+            self.worker_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(handles);
         }
 
         // Spawn run resumption asynchronously strictly AFTER the atomic swap so `migration.apply`

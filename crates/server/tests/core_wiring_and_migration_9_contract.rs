@@ -931,8 +931,25 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
     let maint_cookie = web_store
         .create_session(AuthContext::local_admin("web-maint".into()), FIXED_NOW_MS)
         .unwrap();
+    let revoked = web_store
+        .create_session(AuthContext::local_admin("revoked".into()), FIXED_NOW_MS)
+        .unwrap();
+    let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_flush BEFORE INSERT ON web_sessions WHEN (SELECT count(*) FROM web_sessions)>0 BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    assert!(web_store.attach_store(engine2.store_arc()).is_err());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM web_sessions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    web_store
+        .authenticate_session_id(&maint_cookie, FIXED_NOW_MS)
+        .unwrap();
+    web_store.revoke_session_id(&revoked).unwrap();
+    conn.execute_batch("DROP TRIGGER fail_flush").unwrap();
     // Attach ControlStore (simulating Maintenance -> Ready transition).
-    web_store.attach_store(engine2.store_arc());
+    web_store.attach_store(engine2.store_arc()).unwrap();
     let (_, authed) = web_store
         .authenticate_session_id(&maint_cookie, FIXED_NOW_MS + 1000)
         .expect("maintenance cookie must remain valid after store attach");
@@ -940,7 +957,12 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
 
     // A brand-new `WebSessionStore` attached to the same ControlStore authenticates the persisted cookie.
     let restarted_web_store = WebSessionStore::new(WEB_SESSION_IDLE_MS);
-    restarted_web_store.attach_store(engine2.store_arc());
+    restarted_web_store
+        .attach_store(engine2.store_arc())
+        .unwrap();
+    assert!(restarted_web_store
+        .authenticate_session_id(&revoked, FIXED_NOW_MS)
+        .is_err());
     let (_, authed_after_restart) = restarted_web_store
         .authenticate_session_id_for_listener(&maint_cookie, FIXED_NOW_MS + 2000, false)
         .expect("persisted local web session cookie must survive daemon restart");
@@ -2724,6 +2746,25 @@ nodes:
             .iter()
             .any(|e| matches!(e.body, EventBody::DeadlineReached { .. })),
         "expiry ticker must emit DeadlineReached"
+    );
+
+    assert_eq!(
+        after_exp_events
+            .iter()
+            .filter(|e| matches!(&e.body, EventBody::DecisionResolved {
+        decision,option, how:yunta_domain::event::DecisionResolutionHow::Expiry, ..
+    } if decision == &gate_dec_id && option.as_str()=="reject"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        engine.get_run(&gate_run.id).unwrap().status,
+        RunStatus::Finished
+    );
+    assert_eq!(
+        disp.tick_expired_decisions_at(FIXED_NOW_MS + (SECS_PER_MINUTE + 6) * MS_PER_SEC)
+            .await,
+        0
     );
 
     // 7. `permissions.commands.deny` blocks `box.run`.
@@ -9541,6 +9582,32 @@ nodes:
         )
         .await;
         let occ_dec_id = occ_decs.items[0].id.clone();
+        let waiting = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let dec = engine
+            .fold_run_state(&waiting.id)
+            .unwrap()
+            .open_decisions
+            .into_keys()
+            .next()
+            .unwrap();
+        let answer = DecisionResolveParams {
+            run_id: waiting.id.clone(),
+            decision_id: dec.clone(),
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        };
         let occ_events = engine.events_for_run(&occupying.id).unwrap();
         let occ_next_seq = occ_events.last().unwrap().seq.next();
         engine
@@ -9562,6 +9629,17 @@ nodes:
             engine.get_run(&occupying.id).unwrap().status,
             RunStatus::Running
         );
+
+        let err = engine
+            .resolve_decision(&answer, Actor::engine())
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("parallel_runs"));
+        assert!(engine
+            .fold_run_state(&waiting.id)
+            .unwrap()
+            .open_decisions
+            .contains_key(&dec));
 
         let _: ScheduleEntry = rpc_ok(
             &disp,
@@ -9639,6 +9717,18 @@ nodes:
             .unwrap();
         assert_eq!(
             engine.get_run(&occupying.id).unwrap().status,
+            RunStatus::Finished
+        );
+
+        let (first, second) = tokio::join!(
+            engine.resolve_decision(&answer, Actor::engine()),
+            engine.resolve_decision(&answer, Actor::engine())
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(engine.events_for_run(&waiting.id).unwrap().iter().filter(|e|matches!(&e.body,EventBody::DecisionResolved{decision,..} if decision == &dec)).count(),1);
+        assert_eq!(
+            engine.get_run(&waiting.id).unwrap().status,
             RunStatus::Finished
         );
 

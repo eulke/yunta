@@ -1918,10 +1918,11 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// Inserts or updates a SHA-256-hashed browser web session row in `web_sessions`.
-    pub fn upsert_web_session(&self, row: &PersistedWebSessionRow) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        conn.prepare_cached(
+    /// Persists hashed browser sessions atomically, including the maintenance handoff.
+    pub fn upsert_web_sessions(&self, rows: &[PersistedWebSessionRow]) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO web_sessions
              (session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1929,14 +1930,18 @@ impl SqliteStore {
                auth_json = excluded.auth_json,
                last_active_ms = MAX(web_sessions.last_active_ms, excluded.last_active_ms),
                expires_at_ms = excluded.expires_at_ms",
-        )?
-        .execute(params![
-            row.session_hash,
-            row.auth_json,
-            row.created_at_ms,
-            row.last_active_ms,
-            row.expires_at_ms,
-        ])?;
+        )?;
+        for row in rows {
+            stmt.execute(params![
+                row.session_hash,
+                row.auth_json,
+                row.created_at_ms,
+                row.last_active_ms,
+                row.expires_at_ms,
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
         Ok(())
     }
 

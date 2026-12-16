@@ -364,6 +364,18 @@ impl Dispatcher {
         policy: Arc<PolicyManager>,
         shared: Arc<SharedDaemonState>,
     ) -> Result<Self, ProtocolError> {
+        let disp = Self::prepare_with_shared_state(engine, socket_path, actor_id, policy, shared)?;
+        disp.web_sessions().attach_store(disp.engine.store_arc())?;
+        Ok(disp)
+    }
+
+    pub(crate) fn prepare_with_shared_state(
+        engine: Arc<yunta_engine::engine::Engine>,
+        socket_path: PathBuf,
+        actor_id: String,
+        policy: Arc<PolicyManager>,
+        shared: Arc<SharedDaemonState>,
+    ) -> Result<Self, ProtocolError> {
         let store = engine.store_arc();
         store.set_pg_dump_executor(pg_dump_executor());
         policy.attach_store(Arc::clone(&store))?;
@@ -511,7 +523,6 @@ impl Dispatcher {
             }));
         }
 
-        shared.web_sessions.attach_store(engine.store_arc());
         let gateway = Arc::new(GatewayState::new());
         gateway.attach_store(engine.store_arc());
         let last_published_rev: Arc<Mutex<PublishedRunState>> =
@@ -718,13 +729,16 @@ impl Dispatcher {
 
     /// Auto-resumes every run still marked `Running` after a daemon crash or restart,
     /// dispatching each run strictly to its owning project's engine and forge with
-    /// concurrent per-project tasks so one slow repository never stalls another.
+    /// bounded concurrency across projects and within each repository.
     pub async fn resume_interrupted_runs(&self) -> Vec<RunId> {
         let Ok(runs) = self.engine.list_runs() else {
             return Vec::new();
         };
-        let mut by_project: BTreeMap<String, Vec<(RunId, Arc<yunta_engine::engine::Engine>)>> =
-            BTreeMap::new();
+        let mut join_set = tokio::task::JoinSet::new();
+        let global = Arc::new(tokio::sync::Semaphore::new(
+            self.engine.load_config().limits.parallel_runs.max(1) as usize,
+        ));
+        let mut project_slots = BTreeMap::new();
         for run in runs {
             if run.status != RunStatus::Running {
                 continue;
@@ -743,40 +757,33 @@ impl Dispatcher {
             let key = self
                 .resolve_run_spend_project(&run.id)
                 .unwrap_or_else(|| "default".to_string());
-            by_project
-                .entry(key)
-                .or_default()
-                .push((run.id.clone(), target_engine));
-        }
-
-        let mut join_set: tokio::task::JoinSet<
-            Vec<(RunId, Option<yunta_protocol::views::RunView>)>,
-        > = tokio::task::JoinSet::new();
-        for (_, proj_runs) in by_project {
+            let project = Arc::clone(project_slots.entry(key).or_insert_with(|| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    target_engine
+                        .load_config()
+                        .limits
+                        .max_concurrent_runs_per_repo
+                        .max(1) as usize,
+                ))
+            }));
+            let global = Arc::clone(&global);
             join_set.spawn(async move {
-                let mut proj_resumed = Vec::new();
-                for (run_id, target_engine) in proj_runs {
-                    if target_engine
-                        .resume_interrupted_run(&run_id, Actor::engine())
-                        .await
-                        .is_ok()
-                    {
-                        let updated = target_engine.get_run(&run_id).ok();
-                        proj_resumed.push((run_id, updated));
-                    }
-                }
-                proj_resumed
+                let _project = project.acquire().await.ok()?;
+                let _global = global.acquire().await.ok()?;
+                target_engine
+                    .resume_interrupted_run(&run.id, Actor::engine())
+                    .await
+                    .ok()?;
+                let view = target_engine.get_run(&run.id).ok();
+                Some((run.id, view))
             });
         }
-
         let mut resumed = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok(entries) = joined {
-                for (run_id, updated) in entries {
-                    resumed.push(run_id);
-                    if let Some(run_view) = updated {
-                        self.publish_run_change(&run_view);
-                    }
+            if let Ok(Some((run_id, updated))) = joined {
+                resumed.push(run_id);
+                if let Some(view) = updated {
+                    self.publish_run_change(&view);
                 }
             }
         }
