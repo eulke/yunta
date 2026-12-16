@@ -471,34 +471,147 @@ pub fn parse_and_check_workflow_with_config_impl(
     }
 }
 
+fn req_str(obj: &serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
+    match obj.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(join2("expected string for field ", key)),
+        None => Err(join2("missing field ", key)),
+    }
+}
+
+fn opt_str(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(join2("expected string or null for field ", key)),
+    }
+}
+
+fn opt_u32(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u32>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| join2("expected u32 or null for field ", key)),
+    }
+}
+
+fn req_usize(obj: &serde_json::Map<String, Value>, key: &str) -> Result<usize, String> {
+    match obj.get(key) {
+        None => Err(join2("missing field ", key)),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| join2("expected usize for field ", key)),
+    }
+}
+
+fn parse_workflow_edit_value(value: &Value) -> Result<WorkflowEdit, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("expected a JSON object".to_string());
+    };
+    let op = match obj.get("op") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err("expected string for field op".to_string()),
+        None => return Err("missing field op".to_string()),
+    };
+    match op {
+        "add_node" => Ok(WorkflowEdit::AddNode {
+            id: req_str(obj, "id")?,
+            kind: req_str(obj, "kind")?,
+            detail: req_str(obj, "detail")?,
+        }),
+        "remove_node" => Ok(WorkflowEdit::RemoveNode {
+            id: req_str(obj, "id")?,
+        }),
+        "rename_node" => Ok(WorkflowEdit::RenameNode {
+            from: req_str(obj, "from")?,
+            to: req_str(obj, "to")?,
+        }),
+        "set_key" => Ok(WorkflowEdit::SetKey {
+            node: opt_str(obj, "node")?,
+            key: req_str(obj, "key")?,
+            value: req_str(obj, "value")?,
+        }),
+        "remove_key" => Ok(WorkflowEdit::RemoveKey {
+            node: opt_str(obj, "node")?,
+            key: req_str(obj, "key")?,
+        }),
+        "connect" => Ok(WorkflowEdit::Connect {
+            from: req_str(obj, "from")?,
+            to: req_str(obj, "to")?,
+        }),
+        "disconnect" => Ok(WorkflowEdit::Disconnect {
+            from: req_str(obj, "from")?,
+            to: req_str(obj, "to")?,
+        }),
+        "add_option" => Ok(WorkflowEdit::AddOption {
+            gate: req_str(obj, "gate")?,
+            id: req_str(obj, "id")?,
+            label: req_str(obj, "label")?,
+            to: opt_str(obj, "to")?,
+            max: opt_u32(obj, "max")?,
+        }),
+        "remove_option" => Ok(WorkflowEdit::RemoveOption {
+            gate: req_str(obj, "gate")?,
+            id: req_str(obj, "id")?,
+        }),
+        "move_option" => Ok(WorkflowEdit::MoveOption {
+            gate: req_str(obj, "gate")?,
+            id: req_str(obj, "id")?,
+            index: req_usize(obj, "index")?,
+        }),
+        "set_route" => Ok(WorkflowEdit::SetRoute {
+            node: req_str(obj, "node")?,
+            option_or_failure: req_str(obj, "option_or_failure")?,
+            to: req_str(obj, "to")?,
+        }),
+        "remove_route" => Ok(WorkflowEdit::RemoveRoute {
+            node: req_str(obj, "node")?,
+            option_or_failure: req_str(obj, "option_or_failure")?,
+        }),
+        other => Err(join2("unknown op: ", other)),
+    }
+}
+
 /// Pure Rust entry point for lossless structural workflow edits.
 #[must_use]
 pub fn apply_workflow_edit_impl(yaml: &str, edit_json: &str) -> WasmWorkflowEditResult {
     let outcome = if edit_json.trim_start().starts_with('[') {
-        match serde_json::from_str::<Vec<WorkflowEdit>>(edit_json) {
+        let parsed = serde_json::from_str::<Value>(edit_json)
+            .map_err(|err| err.to_string())
+            .and_then(|val| {
+                let Some(items) = val.as_array() else {
+                    return Err("expected a JSON array".to_string());
+                };
+                items
+                    .iter()
+                    .map(parse_workflow_edit_value)
+                    .collect::<Result<Vec<_>, _>>()
+            });
+        match parsed {
             Ok(batch) => apply_edits(yaml, &batch),
             Err(err) => {
                 return WasmWorkflowEditResult {
                     ok: false,
                     source: None,
-                    error: Some(join2(
-                        "invalid WorkflowEdit batch JSON payload: ",
-                        &err.to_string(),
-                    )),
+                    error: Some(join2("invalid WorkflowEdit batch JSON payload: ", &err)),
                 };
             }
         }
     } else {
-        match serde_json::from_str::<WorkflowEdit>(edit_json) {
+        let parsed = serde_json::from_str::<Value>(edit_json)
+            .map_err(|err| err.to_string())
+            .and_then(|val| parse_workflow_edit_value(&val));
+        match parsed {
             Ok(single) => apply_edit(yaml, &single),
             Err(err) => {
                 return WasmWorkflowEditResult {
                     ok: false,
                     source: None,
-                    error: Some(join2(
-                        "invalid WorkflowEdit JSON payload: ",
-                        &err.to_string(),
-                    )),
+                    error: Some(join2("invalid WorkflowEdit JSON payload: ", &err)),
                 };
             }
         }
@@ -1165,5 +1278,130 @@ nodes:
             "declared inherited command.environment must pass check: {:?}",
             with_env.diagnostics
         );
+    }
+
+    #[test]
+    fn workflow_edit_value_parser_matches_serde_for_every_variant() {
+        let cases = vec![
+            WorkflowEdit::AddNode {
+                id: "n1".to_string(),
+                kind: "agent".to_string(),
+                detail: "Prompt".to_string(),
+            },
+            WorkflowEdit::RemoveNode {
+                id: "n1".to_string(),
+            },
+            WorkflowEdit::RenameNode {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+            },
+            WorkflowEdit::SetKey {
+                node: None,
+                key: "description".to_string(),
+                value: "Updated".to_string(),
+            },
+            WorkflowEdit::SetKey {
+                node: Some("n2".to_string()),
+                key: "runner".to_string(),
+                value: "fast".to_string(),
+            },
+            WorkflowEdit::RemoveKey {
+                node: None,
+                key: "description".to_string(),
+            },
+            WorkflowEdit::RemoveKey {
+                node: Some("n2".to_string()),
+                key: "runner".to_string(),
+            },
+            WorkflowEdit::Connect {
+                from: "a".to_string(),
+                to: "b".to_string(),
+            },
+            WorkflowEdit::Disconnect {
+                from: "a".to_string(),
+                to: "b".to_string(),
+            },
+            WorkflowEdit::AddOption {
+                gate: "g".to_string(),
+                id: "ok".to_string(),
+                label: "Approve".to_string(),
+                to: Some("ship".to_string()),
+                max: Some(3),
+            },
+            WorkflowEdit::AddOption {
+                gate: "g".to_string(),
+                id: "stop".to_string(),
+                label: "Stop".to_string(),
+                to: None,
+                max: None,
+            },
+            WorkflowEdit::RemoveOption {
+                gate: "g".to_string(),
+                id: "ok".to_string(),
+            },
+            WorkflowEdit::MoveOption {
+                gate: "g".to_string(),
+                id: "ok".to_string(),
+                index: 2,
+            },
+            WorkflowEdit::SetRoute {
+                node: "g".to_string(),
+                option_or_failure: "ok".to_string(),
+                to: "ship".to_string(),
+            },
+            WorkflowEdit::RemoveRoute {
+                node: "g".to_string(),
+                option_or_failure: "ok".to_string(),
+            },
+        ];
+
+        for expected in cases {
+            let val = serde_json::to_value(&expected).unwrap();
+            let parsed = parse_workflow_edit_value(&val).unwrap_or_else(|e| {
+                panic!("failed to parse serialized {expected:?}: {e}");
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        // Omitted optional fields match serde defaults.
+        let omitted_opt = serde_json::json!({
+            "op": "add_option",
+            "gate": "g",
+            "id": "go",
+            "label": "Go"
+        });
+        assert_eq!(
+            parse_workflow_edit_value(&omitted_opt).unwrap(),
+            WorkflowEdit::AddOption {
+                gate: "g".to_string(),
+                id: "go".to_string(),
+                label: "Go".to_string(),
+                to: None,
+                max: None,
+            }
+        );
+
+        // Wrong types and unknown ops fail cleanly.
+        assert!(parse_workflow_edit_value(&serde_json::json!({"op": "bogus"})).is_err());
+        assert!(parse_workflow_edit_value(&serde_json::json!({
+            "op": "move_option",
+            "gate": "g",
+            "id": "ok",
+            "index": -1
+        }))
+        .is_err());
+        assert!(parse_workflow_edit_value(&serde_json::json!({
+            "op": "set_key",
+            "node": 42,
+            "key": "k",
+            "value": "v"
+        }))
+        .is_err());
+        let bad_batch = apply_workflow_edit_impl(VALID_WF, "[{\"op\":\"bogus\"}]");
+        assert!(!bad_batch.ok);
+        assert!(bad_batch
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid WorkflowEdit batch JSON payload:")));
     }
 }

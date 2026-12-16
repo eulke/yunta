@@ -163,25 +163,7 @@ impl CheckedWorkflow {
     }
     /// Returns all transitive forward ancestors of `node`.
     pub fn ancestors(&self, node: &NodeId) -> BTreeSet<NodeId> {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<NodeId> = self
-            .forward_deps
-            .get(node)
-            .into_iter()
-            .flat_map(|s| s.iter().cloned())
-            .collect();
-        while let Some(curr) = stack.pop() {
-            if seen.insert(curr.clone()) {
-                if let Some(parents) = self.forward_deps.get(&curr) {
-                    for p in parents {
-                        if !seen.contains(p) {
-                            stack.push(p.clone());
-                        }
-                    }
-                }
-            }
-        }
-        seen
+        ancestors_in(&self.forward_deps, node)
     }
 
     /// Returns whether `node` has a required read of `producer`.
@@ -190,6 +172,30 @@ impl CheckedWorkflow {
             .get(node)
             .is_some_and(|reqs| reqs.contains(producer))
     }
+}
+
+fn ancestors_in(
+    forward_deps: &IndexMap<NodeId, BTreeSet<NodeId>>,
+    node: &NodeId,
+) -> BTreeSet<NodeId> {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<NodeId> = forward_deps
+        .get(node)
+        .into_iter()
+        .flat_map(|s| s.iter().cloned())
+        .collect();
+    while let Some(curr) = stack.pop() {
+        if seen.insert(curr.clone()) {
+            if let Some(parents) = forward_deps.get(&curr) {
+                for p in parents {
+                    if !seen.contains(p) {
+                        stack.push(p.clone());
+                    }
+                }
+            }
+        }
+    }
+    seen
 }
 
 /// Prompt file validation metadata for a workflow: `(known_prompt_files, prompt_file_contents)`.
@@ -237,11 +243,108 @@ pub fn check_workflow(
     config: &Config,
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
-    let output_memo = std::cell::RefCell::new(BTreeMap::new());
-    let checked_memo = std::cell::RefCell::new(BTreeMap::new());
+    let output_memo = std::cell::RefCell::new(MemoTable::default());
+    let checked_memo = std::cell::RefCell::new(MemoTable::default());
+    let frame = CallFrame {
+        call_depth: ctx.call_depth,
+        current_workflow: ctx.current_workflow.as_deref(),
+        call_stack: &ctx.call_stack,
+        call_path_prefix: ctx.call_path_prefix.as_ref(),
+        known_prompt_files: ctx.known_prompt_files.as_ref(),
+        prompt_file_contents: &ctx.prompt_file_contents,
+    };
     let (res, _reachable, _cycle_targets) =
-        check_workflow_inner(workflow, config, ctx, &output_memo, &checked_memo);
-    res
+        check_workflow_inner(&workflow, config, ctx, &frame, &output_memo, &checked_memo);
+    res.map(|analysis| CheckedWorkflow {
+        workflow,
+        forward_deps: analysis.forward_deps,
+        topo_order: analysis.topo_order,
+        invariants: analysis.invariants,
+        required_reads: analysis.required_reads,
+        ignore_given_gates: false,
+        call_outputs: analysis.call_outputs,
+    })
+}
+
+struct WorkflowAnalysis {
+    forward_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
+    topo_order: Vec<NodeId>,
+    invariants: Vec<NodeId>,
+    required_reads: IndexMap<NodeId, BTreeSet<NodeId>>,
+    call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>>,
+}
+
+impl WorkflowAnalysis {
+    fn declared_outputs_for(
+        &self,
+        workflow: &Workflow,
+        id: &NodeId,
+    ) -> IndexMap<OutputName, OutputType> {
+        if let Some(call_outs) = self.call_outputs.get(id) {
+            return call_outs.clone();
+        }
+        workflow
+            .nodes
+            .get(id)
+            .map(Node::declared_outputs)
+            .unwrap_or_default()
+    }
+
+    fn ancestors(&self, node: &NodeId) -> BTreeSet<NodeId> {
+        ancestors_in(&self.forward_deps, node)
+    }
+}
+
+struct CallFrame<'a> {
+    call_depth: u32,
+    current_workflow: Option<&'a str>,
+    call_stack: &'a [String],
+    call_path_prefix: Option<&'a NodePath>,
+    known_prompt_files: Option<&'a BTreeSet<String>>,
+    prompt_file_contents: &'a BTreeMap<String, String>,
+}
+
+/// String-keyed bucketed memo table sharing a single `BTreeMap<String, usize>` index across
+/// all memoized value types to avoid redundant `BTreeMap` monomorphization in `wasm32`.
+struct MemoTable<V> {
+    index: BTreeMap<String, usize>,
+    buckets: Vec<Vec<V>>,
+}
+
+impl<V> Default for MemoTable<V> {
+    fn default() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            buckets: Vec::new(),
+        }
+    }
+}
+
+impl<V> MemoTable<V> {
+    fn get(&self, key: &str) -> Option<&[V]> {
+        let &slot = self.index.get(key)?;
+        self.buckets.get(slot).map(Vec::as_slice)
+    }
+
+    fn bucket_mut(&mut self, key: String) -> &mut Vec<V> {
+        let slot = if let Some(&slot) = self.index.get(&key) {
+            slot
+        } else {
+            let slot = self.buckets.len();
+            self.buckets.push(Vec::new());
+            self.index.insert(key, slot);
+            slot
+        };
+        match self.buckets.get_mut(slot) {
+            Some(bucket) => bucket,
+            None => unreachable!(),
+        }
+    }
+}
+
+fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
+    let p = path.map_or("", NodePath::as_str);
+    format!("{depth}\0{p}\0{target}")
 }
 
 #[derive(Clone)]
@@ -250,7 +353,7 @@ struct CachedCallCheck {
     required_ancestors: BTreeSet<String>,
 }
 
-type CheckedCallMemo = BTreeMap<(Option<NodePath>, String, u32), Vec<CachedCallCheck>>;
+type CheckedCallMemo = MemoTable<CachedCallCheck>;
 
 fn has_path_specific_called_workflow(
     child_path: &NodePath,
@@ -286,13 +389,14 @@ fn has_path_specific_call_context(child_path: &NodePath, ctx: &CheckContext) -> 
 }
 
 fn check_workflow_inner(
-    workflow: Workflow,
+    workflow: &Workflow,
     config: &Config,
     ctx: &CheckContext,
+    frame: &CallFrame<'_>,
     output_memo: &std::cell::RefCell<OutputInferenceMemo>,
     checked_memo: &std::cell::RefCell<CheckedCallMemo>,
 ) -> (
-    Result<CheckedWorkflow, Vec<CheckDiagnostic>>,
+    Result<WorkflowAnalysis, Vec<CheckDiagnostic>>,
     BTreeSet<String>,
     BTreeSet<String>,
 ) {
@@ -342,7 +446,7 @@ fn check_workflow_inner(
             }
             deps.insert(target.clone());
         }
-        for (span, target, opt) in referenced_node_reads(node, &ctx.prompt_file_contents) {
+        for (span, target, opt) in referenced_node_reads(node, frame.prompt_file_contents) {
             if !workflow.nodes.contains_key(&target) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::ReadsResolve,
@@ -391,7 +495,7 @@ fn check_workflow_inner(
     }
 
     // 2. Forward acyclicity (Kahn's algorithm) & topological order.
-    let topo_order = match topo_sort(&workflow, &forward_deps) {
+    let topo_order = match topo_sort(workflow, &forward_deps) {
         Ok(order) => order,
         Err(cycle_nodes) => {
             let first = cycle_nodes.first().cloned();
@@ -418,15 +522,15 @@ fn check_workflow_inner(
         }
     };
 
-    let mut base_visited: BTreeSet<String> = ctx.call_stack.iter().cloned().collect();
-    if let Some(cur) = &ctx.current_workflow {
-        base_visited.insert(cur.clone());
+    let mut base_visited: BTreeSet<String> = frame.call_stack.iter().cloned().collect();
+    if let Some(cur) = frame.current_workflow {
+        base_visited.insert(cur.to_string());
     }
-    let remaining_depth = config.limits.call_depth.saturating_sub(ctx.call_depth);
+    let remaining_depth = config.limits.call_depth.saturating_sub(frame.call_depth);
     let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         if matches!(node.kind, NodeKind::Call(_)) {
-            let child_path = match &ctx.call_path_prefix {
+            let child_path = match frame.call_path_prefix {
                 Some(prefix) => prefix.join(id),
                 None => NodePath::from_node(id),
             };
@@ -449,57 +553,47 @@ fn check_workflow_inner(
         }
     }
 
-    let checked_stub = CheckedWorkflow {
-        workflow: workflow.clone(),
-        forward_deps: forward_deps.clone(),
-        topo_order: topo_order.clone(),
-        invariants: invariants.clone(),
-        required_reads: required_reads.clone(),
-        ignore_given_gates: false,
-        call_outputs: call_outputs.clone(),
+    let checked_stub = WorkflowAnalysis {
+        forward_deps,
+        topo_order,
+        invariants,
+        required_reads,
+        call_outputs,
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
     let type_env = WorkflowTypeEnv::new(
-        &workflow,
+        workflow,
         &ctx.called_workflows,
         &ctx.called_workflows_by_path,
-        ctx.call_path_prefix.as_ref(),
+        frame.call_path_prefix,
         base_visited,
         remaining_depth,
         output_memo,
     );
     for (id, node) in &workflow.nodes {
-        check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
+        check_node_expressions(id, node, &type_env, &checked_stub, frame, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
         check_known_names(
             id,
             node,
-            &workflow,
+            workflow,
             &checked_stub,
             config,
             ctx,
+            frame,
             output_memo,
             checked_memo,
             &mut subtree_reachable,
             &mut cycle_targets,
             &mut diags,
         );
-        check_gate_rules(id, node, &workflow, &checked_stub, ctx, &mut diags);
-        check_failure_routed(id, node, &workflow, ctx, &mut diags);
+        check_gate_rules(id, node, workflow, &checked_stub, ctx, &mut diags);
+        check_failure_routed(id, node, workflow, ctx, frame, &mut diags);
     }
-    check_workflow_outputs(&workflow, &checked_stub, &type_env, &mut diags);
+    check_workflow_outputs(workflow, &checked_stub, &type_env, &mut diags);
 
     // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
-    let structural_stub = CheckedWorkflow {
-        workflow: workflow.clone(),
-        forward_deps: structural_deps,
-        topo_order: topo_order.clone(),
-        invariants: invariants.clone(),
-        required_reads,
-        ignore_given_gates: false,
-        call_outputs,
-    };
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {
             let mut refs = Vec::new();
@@ -540,7 +634,7 @@ fn check_workflow_inner(
                                         fix: "standby nodes only run when routed to; remove the read from `when`"
                                             .to_string(),
                                     });
-                                } else if structural_stub.ancestors(&target).contains(id) {
+                                } else if ancestors_in(&structural_deps, &target).contains(id) {
                                     diags.push(CheckDiagnostic {
                                         rule: CheckRule::WhenReadsEarlier,
                                         span: *span,
@@ -561,15 +655,22 @@ fn check_workflow_inner(
     }
 
     // 4. Enumerate gate combinations (bounded at MAX_GATE_COMBINATIONS).
-    let gate_combos = enumerate_gate_combinations(&workflow, &mut diags);
+    let gate_combos = enumerate_gate_combinations(workflow, &mut diags);
 
     // 5. Route checks: route-target-valid, route-target-builds, standby-ready, bounded-routes.
-    let standby_routes = check_routes(&workflow, &checked_stub, ctx, &gate_combos, &mut diags);
+    let standby_routes = check_routes(
+        workflow,
+        &checked_stub,
+        ctx,
+        frame,
+        &gate_combos,
+        &mut diags,
+    );
 
     // 6. Walk-level checks across every gate combination:
     //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
     check_walks(
-        &workflow,
+        workflow,
         &checked_stub,
         config,
         ctx,
@@ -579,14 +680,14 @@ fn check_workflow_inner(
     );
 
     // 7. Call depth cap.
-    if ctx.call_depth > config.limits.call_depth {
+    if frame.call_depth > config.limits.call_depth {
         diags.push(CheckDiagnostic {
             rule: CheckRule::CapsDeclared,
             span: SourceSpan::default(),
             node: None,
             message: format!(
                 "workflow `call` depth {} exceeds `limits.call_depth` ({})",
-                ctx.call_depth, config.limits.call_depth
+                frame.call_depth, config.limits.call_depth
             ),
             fix: "flatten nested `call` workflows or raise `limits.call_depth`".to_string(),
         });
@@ -602,7 +703,7 @@ fn check_workflow_inner(
 
 fn check_workflow_outputs(
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    checked: &WorkflowAnalysis,
     type_env: &WorkflowTypeEnv<'_>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
@@ -629,7 +730,9 @@ fn check_workflow_outputs(
                         .ok()
                         .zip(OutputName::parse(out_s).ok())
                         .is_some_and(|(nid, on)| {
-                            checked.declared_outputs_for(&nid).contains_key(&on)
+                            checked
+                                .declared_outputs_for(workflow, &nid)
+                                .contains_key(&on)
                         })
                 });
                 if !valid {
@@ -817,7 +920,7 @@ struct CachedOutputInference {
     required_ancestors: BTreeSet<String>,
 }
 
-type OutputInferenceMemo = BTreeMap<(Option<NodePath>, String, u32), Vec<CachedOutputInference>>;
+type OutputInferenceMemo = MemoTable<CachedOutputInference>;
 
 /// Resolves declared outputs of `node`, inferring `NodeKind::Call` outputs from preloaded
 /// called workflows while guarding against static cycles via `visited`.
@@ -827,7 +930,7 @@ pub fn resolve_node_outputs(
 ) -> IndexMap<OutputName, OutputType> {
     let mut visited = BTreeSet::new();
     let empty_by_path = BTreeMap::new();
-    let memo = std::cell::RefCell::new(BTreeMap::new());
+    let memo = std::cell::RefCell::new(MemoTable::default());
     let mut reachable = BTreeSet::new();
     let mut cycle_targets = BTreeSet::new();
     resolve_node_outputs_for_path(
@@ -857,7 +960,7 @@ pub fn resolve_node_outputs_in_context(
         visited.insert(cur.clone());
     }
     let remaining_depth = max_call_depth.saturating_sub(ctx.call_depth);
-    let memo = std::cell::RefCell::new(BTreeMap::new());
+    let memo = std::cell::RefCell::new(MemoTable::default());
     let mut reachable = BTreeSet::new();
     let mut cycle_targets = BTreeSet::new();
     resolve_node_outputs_for_path(
@@ -897,9 +1000,8 @@ fn resolve_node_outputs_for_path(
                 return IndexMap::new();
             }
             let path_key = call_path
-                .filter(|cp| has_path_specific_called_workflow(cp, called_workflows_by_path))
-                .cloned();
-            let cache_key = (path_key, wf_name.clone(), remaining_depth);
+                .filter(|cp| has_path_specific_called_workflow(cp, called_workflows_by_path));
+            let cache_key = call_memo_key(path_key, &wf_name, remaining_depth);
             if let Some(cached_entries) = memo.borrow().get(&cache_key) {
                 if let Some(cached) = cached_entries.iter().find(|entry| {
                     entry.required_ancestors.is_subset(visited)
@@ -947,7 +1049,7 @@ fn resolve_node_outputs_for_path(
                 }
             }
             let mut memo_guard = memo.borrow_mut();
-            let entries = memo_guard.entry(cache_key).or_default();
+            let entries = memo_guard.bucket_mut(cache_key);
             if !entries.iter().any(|e| {
                 e.required_ancestors == required_ancestors && e.reachable == local_reachable
             }) {
@@ -1187,8 +1289,8 @@ fn check_node_expressions(
     id: &NodeId,
     node: &Node,
     base_env: &WorkflowTypeEnv<'_>,
-    _checked: &CheckedWorkflow,
-    ctx: &CheckContext,
+    _checked: &WorkflowAnalysis,
+    frame: &CallFrame<'_>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     if let Some((span, expr, _)) = &node.common.when {
@@ -1216,7 +1318,7 @@ fn check_node_expressions(
                     check_prompt_templates(txt, &env, *pspan, id, diags);
                 }
                 Some((pspan, PromptSource::File(rel))) => {
-                    if let Some(txt) = ctx.prompt_file_contents.get(rel) {
+                    if let Some(txt) = frame.prompt_file_contents.get(rel) {
                         check_prompt_templates(txt, &env, *pspan, id, diags);
                     }
                 }
@@ -1257,7 +1359,7 @@ fn check_node_expressions(
                     check_prompt_templates(txt, &env, *pspan, id, diags);
                 }
                 Some((pspan, PromptSource::File(rel))) => {
-                    if let Some(txt) = ctx.prompt_file_contents.get(rel) {
+                    if let Some(txt) = frame.prompt_file_contents.get(rel) {
                         check_prompt_templates(txt, &env, *pspan, id, diags);
                     }
                 }
@@ -1412,9 +1514,10 @@ fn check_known_names(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    checked: &WorkflowAnalysis,
     config: &Config,
     ctx: &CheckContext,
+    frame: &CallFrame<'_>,
     output_memo: &std::cell::RefCell<OutputInferenceMemo>,
     checked_memo: &std::cell::RefCell<CheckedCallMemo>,
     subtree_reachable: &mut BTreeSet<String>,
@@ -1465,13 +1568,39 @@ fn check_known_names(
             }
         };
 
+    let (call_default_runner_override, call_node_runner_override) =
+        if let Some(prefix) = frame.call_path_prefix {
+            if !ctx.runner_overrides.is_empty() {
+                let target_path = format!("{}/{}", prefix.as_str(), id.as_str());
+                let mut def_ov = None;
+                let mut node_ov = None;
+                for (node_key, runner_name) in &ctx.runner_overrides {
+                    let trimmed = node_key.trim();
+                    if trimmed == "*" || trimmed == "default" {
+                        def_ov = Some(runner_name);
+                    } else if trimmed == target_path {
+                        node_ov = Some(runner_name);
+                    }
+                }
+                (def_ov, node_ov)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+    let effective_default_runner =
+        call_default_runner_override.or(workflow.defaults.runner.as_ref());
+
     match &node.kind {
         NodeKind::Agent(a) => {
-            if !a.runners.is_empty() {
+            if let Some(r) = call_node_runner_override {
+                check_runner(r, node.common.span, diags);
+            } else if !a.runners.is_empty() {
                 for r in &a.runners {
                     check_runner(r, node.common.span, diags);
                 }
-            } else if let Some(r) = a.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
+            } else if let Some(r) = a.runner.as_ref().or(effective_default_runner) {
                 check_runner(r, node.common.span, diags);
             } else {
                 diags.push(CheckDiagnostic {
@@ -1534,7 +1663,7 @@ fn check_known_names(
                 }
             }
             if let Some((pspan, PromptSource::File(pfile))) = &a.prompt {
-                if let Some(known) = &ctx.known_prompt_files {
+                if let Some(known) = frame.known_prompt_files {
                     if !known.contains(pfile) {
                         diags.push(CheckDiagnostic {
                             rule: CheckRule::KnownNames,
@@ -1696,7 +1825,10 @@ fn check_known_names(
             }
         }
         NodeKind::Tasks(t) => {
-            if let Some(r) = t.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
+            if let Some(r) = call_node_runner_override
+                .or(t.runner.as_ref())
+                .or(effective_default_runner)
+            {
                 check_runner(r, node.common.span, diags);
             } else {
                 diags.push(CheckDiagnostic {
@@ -1785,7 +1917,10 @@ fn check_known_names(
                         output,
                         ..
                     } => {
-                        let valid = checked.declared_outputs_for(snode).get(output).copied()
+                        let valid = checked
+                            .declared_outputs_for(workflow, snode)
+                            .get(output)
+                            .copied()
                             == Some(OutputType::Document(DocumentKind::Spec));
                         if !valid {
                             diags.push(CheckDiagnostic {
@@ -1828,7 +1963,7 @@ fn check_known_names(
                 }
             }
             if let Some((pspan, PromptSource::File(pfile))) = &t.prompt {
-                if let Some(known) = &ctx.known_prompt_files {
+                if let Some(known) = frame.known_prompt_files {
                     if !known.contains(pfile) {
                         diags.push(CheckDiagnostic {
                             rule: CheckRule::KnownNames,
@@ -1847,7 +1982,10 @@ fn check_known_names(
                         output,
                         ..
                     }) => {
-                        let valid = checked.declared_outputs_for(&pnode).get(&output).copied()
+                        let valid = checked
+                            .declared_outputs_for(workflow, &pnode)
+                            .get(&output)
+                            .copied()
                             == Some(OutputType::Document(DocumentKind::Tasks));
                         if !valid {
                             diags.push(CheckDiagnostic {
@@ -1887,10 +2025,10 @@ fn check_known_names(
         NodeKind::Call(c) => {
             let target = c.workflow.as_str();
             subtree_reachable.insert(target.to_string());
-            let mut active_stack = ctx.call_stack.clone();
-            if let Some(cur) = &ctx.current_workflow {
+            let mut active_stack = frame.call_stack.to_vec();
+            if let Some(cur) = frame.current_workflow {
                 if !active_stack.iter().any(|w| w == cur) {
-                    active_stack.push(cur.clone());
+                    active_stack.push(cur.to_string());
                 }
             }
             if active_stack.iter().any(|w| w == target) {
@@ -1919,7 +2057,7 @@ fn check_known_names(
                 });
                 return;
             }
-            let next_depth = ctx.call_depth.saturating_add(1);
+            let next_depth = frame.call_depth.saturating_add(1);
             if next_depth > config.limits.call_depth {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::CapsDeclared,
@@ -1943,7 +2081,7 @@ fn check_known_names(
                 });
                 return;
             }
-            let child_path = match &ctx.call_path_prefix {
+            let child_path = match frame.call_path_prefix {
                 Some(prefix) => prefix.join(id),
                 None => NodePath::from_node(id),
             };
@@ -1968,7 +2106,7 @@ fn check_known_names(
                         continue;
                     };
                     if !raw_val.contains("${") {
-                        if let Err(expected) = crate::scheduler::input_value(in_def, raw_val) {
+                        if let Err(expected) = validate_static_call_input_literal(in_def, raw_val) {
                             diags.push(CheckDiagnostic {
                                 rule: CheckRule::ExprType,
                                 span: node.common.span,
@@ -2038,11 +2176,11 @@ fn check_known_names(
                 }
 
                 let cache_path_key = if has_path_specific_call_context(&child_path, ctx) {
-                    Some(child_path.clone())
+                    Some(&child_path)
                 } else {
                     None
                 };
-                let cache_key = (cache_path_key, target.to_string(), next_depth);
+                let cache_key = call_memo_key(cache_path_key, target, next_depth);
                 let cached_hit = checked_memo.borrow().get(&cache_key).and_then(|entries| {
                     entries
                         .iter()
@@ -2068,66 +2206,27 @@ fn check_known_names(
                     return;
                 }
 
+                let empty_prompts: BTreeMap<String, String> = BTreeMap::new();
                 let (child_known_prompts, child_prompt_contents) = ctx
                     .called_workflow_prompts_by_path
                     .get(&child_path)
                     .or_else(|| ctx.called_workflow_prompts.get(target))
-                    .cloned()
-                    .unwrap_or_default();
+                    .map_or((None, &empty_prompts), |(k, c)| (k.as_ref(), c));
                 let mut child_stack = active_stack.clone();
                 child_stack.push(target.to_string());
-                let mut effective_callee = callee.clone();
-                if !ctx.runner_overrides.is_empty() {
-                    let path_prefix = format!("{}/", child_path.as_str());
-                    for (node_key, runner_name) in &ctx.runner_overrides {
-                        let trimmed = node_key.trim();
-                        if trimmed == "*" || trimmed == "default" {
-                            effective_callee.defaults.runner = Some(runner_name.clone());
-                            continue;
-                        }
-                        if let Some(rel) = trimmed.strip_prefix(&path_prefix) {
-                            if !rel.contains('/') {
-                                if let Ok(leaf_id) = NodeId::parse(rel) {
-                                    if let Some(child_node) =
-                                        effective_callee.nodes.get_mut(&leaf_id)
-                                    {
-                                        match &mut child_node.kind {
-                                            NodeKind::Agent(a) => {
-                                                a.runner = Some(runner_name.clone());
-                                                a.runners.clear();
-                                            }
-                                            NodeKind::Tasks(t) => {
-                                                t.runner = Some(runner_name.clone());
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let child_ctx = CheckContext {
-                    profile: ctx.profile,
-                    known_workflows: ctx.known_workflows.clone(),
-                    known_workflows_authoritative: ctx.known_workflows_authoritative,
+                let child_frame = CallFrame {
+                    call_depth: next_depth,
+                    current_workflow: Some(target),
+                    call_stack: &child_stack,
+                    call_path_prefix: Some(&child_path),
                     known_prompt_files: child_known_prompts,
                     prompt_file_contents: child_prompt_contents,
-                    call_depth: next_depth,
-                    current_workflow: Some(target.to_string()),
-                    call_stack: child_stack,
-                    called_workflows: ctx.called_workflows.clone(),
-                    called_workflow_prompts: ctx.called_workflow_prompts.clone(),
-                    called_workflow_errors: ctx.called_workflow_errors.clone(),
-                    call_path_prefix: Some(child_path),
-                    runner_overrides: ctx.runner_overrides.clone(),
-                    called_workflows_by_path: ctx.called_workflows_by_path.clone(),
-                    called_workflow_prompts_by_path: ctx.called_workflow_prompts_by_path.clone(),
                 };
                 let (child_res, mut child_reachable, child_cycle_targets) = check_workflow_inner(
-                    effective_callee,
+                    callee,
                     config,
-                    &child_ctx,
+                    ctx,
+                    &child_frame,
                     output_memo,
                     checked_memo,
                 );
@@ -2146,7 +2245,7 @@ fn check_known_names(
                 }
                 {
                     let mut memo_guard = checked_memo.borrow_mut();
-                    let entries = memo_guard.entry(cache_key).or_default();
+                    let entries = memo_guard.bucket_mut(cache_key);
                     if !entries.iter().any(|e| {
                         e.required_ancestors == required_ancestors && e.reachable == child_reachable
                     }) {
@@ -2174,11 +2273,66 @@ fn check_known_names(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_static_call_input_literal(
+    input: &crate::workflow::WorkflowInput,
+    raw: &str,
+) -> Result<(), &'static str> {
+    crate::scheduler::input_value(input, raw).map(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn validate_static_call_input_literal(
+    input: &crate::workflow::WorkflowInput,
+    raw: &str,
+) -> Result<(), &'static str> {
+    match input.kind {
+        InputType::Bool => raw
+            .trim()
+            .parse::<bool>()
+            .map(|_| ())
+            .map_err(|_| "true or false"),
+        InputType::Int => raw
+            .trim()
+            .parse::<i64>()
+            .map(|_| ())
+            .map_err(|_| "an integer"),
+        InputType::Document(DocumentKind::Tasks) => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .filter(|v| {
+                v.as_object().is_some_and(|o| {
+                    o.get("summary").is_some_and(serde_json::Value::is_string)
+                        && o.get("tasks")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
+                })
+            })
+            .map(|_| ())
+            .ok_or("a tasks document in JSON"),
+        InputType::Document(DocumentKind::Findings) => {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .filter(|v| {
+                    v.as_object()
+                        .and_then(|o| o.get("findings"))
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
+                })
+                .map(|_| ())
+                .ok_or("a findings document in JSON")
+        }
+        InputType::Enum if !input.values.iter().any(|value| value == raw) => {
+            Err("one of the declared enum values")
+        }
+        InputType::Text | InputType::Enum | InputType::Document(_) => Ok(()),
+    }
+}
+
 fn check_gate_rules(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    checked: &WorkflowAnalysis,
     _ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
@@ -2259,7 +2413,7 @@ fn check_gate_rules(
                 });
             } else {
                 let has_rec_output = checked
-                    .declared_outputs_for(rec_id)
+                    .declared_outputs_for(workflow, rec_id)
                     .values()
                     .any(|ty| *ty == OutputType::Document(DocumentKind::Recommendation));
                 let is_earlier = checked.ancestors(id).contains(rec_id);
@@ -2330,9 +2484,10 @@ fn check_failure_routed(
     node: &Node,
     workflow: &Workflow,
     ctx: &CheckContext,
+    frame: &CallFrame<'_>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
-    let possible = possible_workflow_failures(id, node, ctx);
+    let possible = possible_workflow_failures(id, node, ctx, frame);
     for kind in possible {
         if !kind.requires_workflow_route() {
             continue;
@@ -2356,7 +2511,12 @@ fn check_failure_routed(
     }
 }
 
-fn possible_workflow_failures(id: &NodeId, node: &Node, ctx: &CheckContext) -> Vec<FailureKind> {
+fn possible_workflow_failures(
+    id: &NodeId,
+    node: &Node,
+    ctx: &CheckContext,
+    frame: &CallFrame<'_>,
+) -> Vec<FailureKind> {
     match &node.kind {
         NodeKind::Agent(a) => {
             let mut out = vec![FailureKind::Session];
@@ -2416,7 +2576,7 @@ fn possible_workflow_failures(id: &NodeId, node: &Node, ctx: &CheckContext) -> V
         }
         NodeKind::PullRequest(_) => vec![FailureKind::Forge],
         NodeKind::Call(c) => {
-            let full_path = match &ctx.call_path_prefix {
+            let full_path = match frame.call_path_prefix {
                 Some(prefix) => prefix.join(id),
                 None => NodePath::from_node(id),
             };
@@ -2499,7 +2659,8 @@ fn enumerate_gate_combinations(
 
 fn compute_walk_for_assignment(
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    topo_order: &[NodeId],
+    required_reads: &IndexMap<NodeId, BTreeSet<NodeId>>,
     assignment: &GateAssignment,
 ) -> BTreeSet<NodeId> {
     let mut env = MapValueEnv::default();
@@ -2511,7 +2672,7 @@ fn compute_walk_for_assignment(
     }
 
     let mut in_walk = BTreeSet::new();
-    for id in &checked.topo_order {
+    for id in topo_order {
         let Some(node) = workflow.nodes.get(id) else {
             continue;
         };
@@ -2524,7 +2685,7 @@ fn compute_walk_for_assignment(
             }
         }
         // Inherit exclusion through required reads.
-        if let Some(reqs) = checked.required_reads.get(id) {
+        if let Some(reqs) = required_reads.get(id) {
             if reqs.iter().any(|dep| !in_walk.contains(dep)) {
                 continue;
             }
@@ -2552,8 +2713,9 @@ type StandbyRoutes = BTreeMap<NodeId, BTreeSet<NodeId>>;
 
 fn check_routes(
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    checked: &WorkflowAnalysis,
     ctx: &CheckContext,
+    frame: &CallFrame<'_>,
     gate_combos: &[GateAssignment],
     diags: &mut Vec<CheckDiagnostic>,
 ) -> StandbyRoutes {
@@ -2564,7 +2726,7 @@ fn check_routes(
 
         // Node-specific rules, including a wildcard, take priority over defaults.
         let local = &node.common.on_failure;
-        let mut possible = possible_workflow_failures(id, node, ctx);
+        let mut possible = possible_workflow_failures(id, node, ctx, frame);
         if !possible.is_empty() {
             possible.extend([
                 FailureKind::Cap,
@@ -2701,7 +2863,7 @@ fn validate_route_target(
     span: SourceSpan,
     source: RouteSource<'_>,
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    checked: &WorkflowAnalysis,
     sender_ancestors: &BTreeSet<NodeId>,
     gate_combos: &[GateAssignment],
     standby_senders: &mut BTreeMap<NodeId, Vec<(NodeId, bool)>>,
@@ -2783,7 +2945,12 @@ fn validate_route_target(
     let mut sender_walks = 0usize;
     let mut target_present_walks = 0usize;
     for combo in gate_combos {
-        let walk = compute_walk_for_assignment(workflow, checked, combo);
+        let walk = compute_walk_for_assignment(
+            workflow,
+            &checked.topo_order,
+            &checked.required_reads,
+            combo,
+        );
         if walk.contains(sender) {
             sender_walks += 1;
             if walk.contains(target) {
@@ -2837,7 +3004,7 @@ fn known_gate_condition(expr: &Expr, known: &MapValueEnv) -> Option<bool> {
 
 fn check_walks(
     workflow: &Workflow,
-    checked: &CheckedWorkflow,
+    checked: &WorkflowAnalysis,
     config: &Config,
     ctx: &CheckContext,
     gate_combos: &[GateAssignment],
@@ -2881,7 +3048,12 @@ fn check_walks(
     let mut max_walk_visits: u32 = 0;
 
     for combo in gate_combos {
-        let walk = compute_walk_for_assignment(workflow, checked, combo);
+        let walk = compute_walk_for_assignment(
+            workflow,
+            &checked.topo_order,
+            &checked.required_reads,
+            combo,
+        );
 
         // 1. `findings-are-settled`: every read-only agent node with no outputs (or reviewer)
         //    that can post findings must be followed by either an `open(...)` criterion with a
@@ -3571,7 +3743,8 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
         }
 
         // Compute active walk for current gates.
-        let active_walk = compute_walk_for_assignment(wf, checked, &gates);
+        let active_walk =
+            compute_walk_for_assignment(wf, &checked.topo_order, &checked.required_reads, &gates);
 
         // Skip recommender-only nodes when all gates referencing them are already pinned.
         let mut skipped_recommenders = BTreeSet::new();

@@ -7,7 +7,21 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use yaml_edit::{Mapping, ScalarValue, Sequence, YamlFile, YamlNode};
+use yaml_edit::{AsYaml, Mapping, ScalarValue, Sequence, YamlFile, YamlNode};
+
+/// Routes all `Mapping::set` calls through one `&dyn AsYaml` monomorphization so
+/// `yaml-edit` does not duplicate `MappingEntry::build` for every `(K, V)` pair in `wasm32`.
+fn map_set(map: &Mapping, key: &dyn AsYaml, value: &dyn AsYaml) {
+    map.set(key, value);
+}
+
+fn seq_push(seq: &Sequence, value: &dyn AsYaml) {
+    seq.push(value);
+}
+
+fn seq_insert(seq: &Sequence, index: usize, value: &dyn AsYaml) {
+    seq.insert(index, value);
+}
 
 use crate::yaml::parse_yaml;
 
@@ -222,7 +236,7 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                 return Err(EditError::NodeAlreadyExists(id.clone()));
             }
             let new_node = build_new_node_mapping(kind, detail, nodes_map.is_flow_style());
-            nodes_map.set(id.as_str(), new_node);
+            map_set(&nodes_map, &id.as_str(), &new_node);
             Ok(yaml_file.to_string())
         }
         WorkflowEdit::RemoveNode { id } => {
@@ -276,11 +290,11 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                 {
                     return Ok(source.to_string());
                 }
-                after_seq.push(from.as_str());
+                seq_push(&after_seq, &from.as_str());
             } else {
                 let seq = Sequence::new_flow();
-                seq.push(from.as_str());
-                node_map.set("after", seq);
+                seq_push(&seq, &from.as_str());
+                map_set(&node_map, &"after", &seq);
             }
             Ok(yaml_file.to_string())
         }
@@ -310,24 +324,24 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
         } => {
             let node_map = find_node_mapping(&root_map, gate)?;
             let opt_map = Mapping::new_flow();
-            opt_map.set("id", id.as_str());
-            opt_map.set("label", label.as_str());
+            map_set(&opt_map, &"id", &id.as_str());
+            map_set(&opt_map, &"label", &label.as_str());
             if let Some(target) = to {
-                opt_map.set("to", target.as_str());
+                map_set(&opt_map, &"to", &target.as_str());
             }
             if let Some(m) = max {
-                opt_map.set("max", i64::from(*m));
+                map_set(&opt_map, &"max", &i64::from(*m));
             }
             if let Some(opts_seq) = node_map.get_sequence("options") {
-                opts_seq.push(opt_map);
+                seq_push(&opts_seq, &opt_map);
             } else if node_map.is_flow_style() {
                 let opts_seq = Sequence::new_flow();
-                opts_seq.push(opt_map);
-                node_map.set("options", opts_seq);
+                seq_push(&opts_seq, &opt_map);
+                map_set(&node_map, &"options", &opts_seq);
             } else {
                 let opts_seq = Sequence::new();
-                opts_seq.push(opt_map);
-                node_map.set("options", opts_seq);
+                seq_push(&opts_seq, &opt_map);
+                map_set(&node_map, &"options", &opts_seq);
             }
             Ok(yaml_file.to_string())
         }
@@ -378,11 +392,11 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                         Mapping::new()
                     };
                     for (k, v) in map.iter() {
-                        rebuilt.set(k, v);
+                        map_set(&rebuilt, &k, &v);
                     }
-                    opts_seq.insert(target, rebuilt);
+                    seq_insert(&opts_seq, target, &rebuilt);
                 } else {
-                    opts_seq.insert(target, moved);
+                    seq_insert(&opts_seq, target, &moved);
                 }
             }
             Ok(yaml_file.to_string())
@@ -397,22 +411,22 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                 if let Some(pos) = find_option_index(&opts_seq, option_or_failure) {
                     if let Some(opt_node) = opts_seq.get(pos) {
                         if let Some(opt_map) = opt_node.as_mapping() {
-                            opt_map.set("to", to.as_str());
+                            map_set(opt_map, &"to", &to.as_str());
                             return Ok(yaml_file.to_string());
                         }
                     }
                 }
             }
             let route_map = Mapping::new_flow();
-            route_map.set("to", to.as_str());
-            route_map.set("max", 1i64);
+            map_set(&route_map, &"to", &to.as_str());
+            map_set(&route_map, &"max", &1i64);
             if let Some(fail_map) = node_map.get_mapping("on_failure") {
-                fail_map.set(option_or_failure.as_str(), route_map);
+                map_set(&fail_map, &option_or_failure.as_str(), &route_map);
             } else {
                 let fail_map = Mapping::new_flow();
-                fail_map.set(option_or_failure.as_str(), route_map);
-                fail_map.set(ScalarValue::double_quoted("*"), "ask");
-                node_map.set("on_failure", fail_map);
+                map_set(&fail_map, &option_or_failure.as_str(), &route_map);
+                map_set(&fail_map, &ScalarValue::double_quoted("*"), &"ask");
+                map_set(&node_map, &"on_failure", &fail_map);
             }
             Ok(yaml_file.to_string())
         }
@@ -474,29 +488,29 @@ fn build_new_node_mapping(kind: &str, detail: &str, flow: bool) -> Mapping {
     } else {
         Mapping::new()
     };
-    map.set("kind", kind);
+    map_set(&map, &"kind", &kind);
     match kind {
-        "command" => map.set("run", detail),
+        "command" => map_set(&map, &"run", &detail),
         "gate" => {
-            map.set("message", detail);
+            map_set(&map, &"message", &detail);
             let default_opt = Mapping::new_flow();
-            default_opt.set("id", "approve");
-            default_opt.set("label", "Approve");
+            map_set(&default_opt, &"id", &"approve");
+            map_set(&default_opt, &"label", &"Approve");
             let opts = if flow {
                 Sequence::new_flow()
             } else {
                 Sequence::new()
             };
-            opts.push(default_opt);
-            map.set("options", opts);
+            seq_push(&opts, &default_opt);
+            map_set(&map, &"options", &opts);
         }
-        "pull_request" => map.set("title", detail),
-        "call" => map.set("workflow", detail),
+        "pull_request" => map_set(&map, &"title", &detail),
+        "call" => map_set(&map, &"workflow", &detail),
         "tasks" => {
-            map.set("plan", "self");
-            map.set("prompt", detail);
+            map_set(&map, &"plan", &"self");
+            map_set(&map, &"prompt", &detail);
         }
-        _ => map.set("prompt", detail),
+        _ => map_set(&map, &"prompt", &detail),
     }
     map
 }
@@ -540,17 +554,17 @@ fn set_key_value(target: &Mapping, key: &str, value: &str) {
             if let Some(doc) = parsed.tree().document() {
                 if let Some(map) = doc.as_mapping() {
                     if map.get("file").is_some() {
-                        target.set(key, map);
+                        map_set(target, &key, &map);
                         return;
                     }
                 }
             }
         }
-        target.set(key, value);
+        map_set(target, &key, &value);
         return;
     }
     if STRING_TYPED_WORKFLOW_KEYS.contains(&key) {
-        target.set(key, value);
+        map_set(target, &key, &value);
         return;
     }
     let looks_structured = (trimmed.starts_with('{') && trimmed.ends_with('}'))
@@ -560,24 +574,24 @@ fn set_key_value(target: &Mapping, key: &str, value: &str) {
         if parsed.errors().is_empty() && crate::yaml::parse_yaml(trimmed).is_ok() {
             if let Some(doc) = parsed.tree().document() {
                 if let Some(map) = doc.as_mapping() {
-                    target.set(key, map);
+                    map_set(target, &key, &map);
                     return;
                 }
                 if let Some(seq) = doc.as_sequence() {
-                    target.set(key, seq);
+                    map_set(target, &key, &seq);
                     return;
                 }
             }
         }
     }
     if trimmed == "true" {
-        target.set(key, true);
+        map_set(target, &key, &true);
     } else if trimmed == "false" {
-        target.set(key, false);
+        map_set(target, &key, &false);
     } else if let Ok(int_val) = trimmed.parse::<i64>() {
-        target.set(key, int_val);
+        map_set(target, &key, &int_val);
     } else {
-        target.set(key, value);
+        map_set(target, &key, &value);
     }
 }
 
@@ -721,7 +735,7 @@ fn rewrite_node_references(root_map: &Mapping, from: &str, to: &str) {
                         .get("to")
                         .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == from))
                     {
-                        rmap.set("to", to);
+                        map_set(rmap, &"to", &to);
                     }
                 }
             }
@@ -752,7 +766,7 @@ fn rewrite_node_references(root_map: &Mapping, from: &str, to: &str) {
             .get("recommended_by")
             .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == from))
         {
-            nmap.set("recommended_by", to);
+            map_set(nmap, &"recommended_by", &to);
         }
         if let Some(opts_seq) = nmap.get_sequence("options") {
             for opt in opts_seq.values() {
@@ -761,7 +775,7 @@ fn rewrite_node_references(root_map: &Mapping, from: &str, to: &str) {
                         .get("to")
                         .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == from))
                     {
-                        omap.set("to", to);
+                        map_set(omap, &"to", &to);
                     }
                     for expr_key in ["requires", "fits"] {
                         rewrite_mapping_entry_refs(omap, expr_key, from, to);
@@ -776,7 +790,7 @@ fn rewrite_node_references(root_map: &Mapping, from: &str, to: &str) {
                         .get("to")
                         .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == from))
                     {
-                        rmap.set("to", to);
+                        map_set(rmap, &"to", &to);
                     }
                 }
             }
@@ -813,7 +827,7 @@ fn rewrite_mapping_entry_refs(map: &Mapping, key: &str, from: &str, to: &str) {
     if let Some(scalar) = child.as_scalar() {
         let cur = scalar.as_string();
         if let Some(updated) = rewrite_expr_text(&cur, from, to) {
-            map.set(key, updated.as_str());
+            map_set(map, &key, &updated.as_str());
         }
     } else if let Some(seq) = child.as_sequence() {
         rewrite_prefix_in_sequence(seq, from, to);
@@ -838,7 +852,7 @@ fn rewrite_prefix_in_mapping(map: &Mapping, from: &str, to: &str) {
         }
     }
     for (k, updated) in updates {
-        map.set(k.as_str(), updated.as_str());
+        map_set(map, &k.as_str(), &updated.as_str());
     }
     for node in sub_nodes {
         if let Some(sub) = node.as_mapping() {
