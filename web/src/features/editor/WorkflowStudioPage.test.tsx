@@ -63,9 +63,7 @@ const SAMPLE_CONFIG = {
 } as unknown as Config;
 
 function renderStudio(workflowName: string, search: EditorSearchParams, queryClient: QueryClient) {
-  const rootRoute = createRootRoute({
-    component: () => <WorkflowStudioPage workflowName={workflowName} search={search} />,
-  });
+  const rootRoute = createRootRoute({});
   const editorRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/editor",
@@ -74,11 +72,23 @@ function renderStudio(workflowName: string, search: EditorSearchParams, queryCli
   const studioRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/editor/$workflow",
-    component: () => null,
+    validateSearch: (raw: Record<string, unknown>): EditorSearchParams => ({
+      ...(typeof raw.place === "string" ? { place: raw.place } : {}),
+      ...(typeof raw.run === "string" ? { run: raw.run } : {}),
+    }),
+    component: function StudioRouteComponent() {
+      const { workflow } = studioRoute.useParams();
+      const routeSearch = studioRoute.useSearch();
+      return <WorkflowStudioPage key={workflow} workflowName={workflow} search={routeSearch} />;
+    },
   });
+  const searchStr = new URLSearchParams(
+    Object.entries(search).filter(([, v]) => typeof v === "string") as Array<[string, string]>,
+  ).toString();
+  const initialEntry = `/editor/${encodeURIComponent(workflowName)}${searchStr ? `?${searchStr}` : ""}`;
   const router = createRouter({
     routeTree: rootRoute.addChildren([editorRoute, studioRoute]),
-    history: createMemoryHistory({ initialEntries: [`/editor/${workflowName}`] }),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
 
   return render(
@@ -452,5 +462,72 @@ describe("WorkflowStudioPage", () => {
       { timeout: 2_000 },
     );
     expect(screen.queryByText(/^valid$/i)).toBeNull();
+  });
+
+  it("preserves concurrent edits and save notice when saving to a different destination place", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let resolveSave!: (val: unknown) => void;
+    const savePromise = new Promise((res) => {
+      resolveSave = res;
+    });
+    const savedPayloads: Array<{ source: string; place: { kind: string } }> = [];
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-1",
+          source: "version: 1\ndescription: Project flow\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        savedPayloads.push(params as { source: string; place: { kind: string } });
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+
+    // Switch destination from project -> personal layer, then start saving.
+    fireEvent.change(screen.getByLabelText("Save destination"), { target: { value: "person" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(1);
+    });
+
+    // Make a concurrent edit while the save to `person` is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "concurrent" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+
+    // Complete the deferred save; URL updates to ?place=person WITHOUT remounting or losing the concurrent edit.
+    resolveSave({
+      name: "fragua",
+      place: { kind: "person" },
+      revision: "rev-person-1",
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/saved fragua/i)).toBeTruthy();
+    });
+    // Concurrent edit stays dirty (`unsaved` pill remains visible) instead of being wiped!
+    expect(screen.getByText("unsaved")).toBeTruthy();
   });
 });

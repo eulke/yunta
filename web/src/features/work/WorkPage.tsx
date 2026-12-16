@@ -457,7 +457,13 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         title={runnerTarget ? `Switch runner for ${shortRunId(runnerTarget.id)}` : "Switch runner"}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setRunnerTarget(null)}>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setRunnerTarget(null);
+                mutations.resumeRun.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -516,7 +522,13 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         title={grantTarget ? `Grant cap for ${shortRunId(grantTarget.id)}` : "Grant cap"}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setGrantTarget(null)}>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setGrantTarget(null);
+                mutations.grantRun.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button

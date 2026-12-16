@@ -1,5 +1,5 @@
 import { Boxes, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import {
   EmptyState,
@@ -36,8 +36,15 @@ export function PacksPage() {
     detail: string;
   } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<{ name: string; global: boolean } | null>(null);
+  const auditGenRef = useRef(0);
+
+  const invalidateAuditState = () => {
+    auditGenRef.current += 1;
+    setAuditResult(null);
+  };
 
   useEffect(() => {
+    auditGenRef.current += 1;
     setAuditResult((prev) =>
       prev && prev.scope === "project" && prev.project !== activeProject ? null : prev,
     );
@@ -53,22 +60,37 @@ export function PacksPage() {
 
   const runScopeAudit = (global: boolean) => {
     const auditedProject = global ? null : activeProject;
+    const gen = ++auditGenRef.current;
     mutations.auditPack.mutate(
       {
         global,
         ...(auditedProject ? { project: auditedProject } : {}),
       },
       {
-        onSuccess: (res) =>
+        onSuccess: (res) => {
+          if (auditGenRef.current !== gen) {
+            return;
+          }
           setAuditResult({
             scope: global ? "global" : "project",
             project: auditedProject,
             ok: res.ok,
             detail: res.detail ?? (res.ok ? "clean" : "findings reported"),
-          }),
+          });
+        },
       },
     );
   };
+
+  const closeAddModal = () => {
+    setAddOpen(false);
+    mutations.addPack.reset();
+  };
+
+  const visibleAuditResult =
+    auditResult && (auditResult.scope === "global" || auditResult.project === activeProject)
+      ? auditResult
+      : null;
 
   return (
     <main className="mx-auto w-full max-w-4xl px-4 py-7 md:px-9 md:py-9 space-y-5">
@@ -129,16 +151,16 @@ export function PacksPage() {
       {mutations.auditPack.isError ? <ErrorBanner error={mutations.auditPack.error} /> : null}
       {mutations.updatePack.isError ? <ErrorBanner error={mutations.updatePack.error} /> : null}
 
-      {auditResult ? (
+      {visibleAuditResult ? (
         <div
           role="status"
           className={`rounded-md border px-4 py-3 text-body ${
-            auditResult.ok
+            visibleAuditResult.ok
               ? "border-tone-success-border bg-tone-success-bg text-tone-success-fg"
               : "border-tone-warning-border bg-tone-warning-bg text-tone-warning-fg"
           }`}
         >
-          <strong>Audit ({auditResult.scope} scope):</strong> {auditResult.detail}
+          <strong>Audit ({visibleAuditResult.scope} scope):</strong> {visibleAuditResult.detail}
         </div>
       ) : null}
 
@@ -189,7 +211,7 @@ export function PacksPage() {
                           yes: true,
                           ...(!global && activeProject ? { project: activeProject } : {}),
                         },
-                        { onSuccess: () => setAuditResult(null) },
+                        { onSuccess: () => invalidateAuditState() },
                       )
                     }
                   >
@@ -217,14 +239,17 @@ export function PacksPage() {
       <ModalDialog
         open={addOpen}
         onOpenChange={(open) => {
-          setAddOpen(open);
-          if (!open) mutations.addPack.reset();
+          if (open) {
+            setAddOpen(true);
+          } else {
+            closeAddModal();
+          }
         }}
         title="Add workflow pack"
         description="Install from a local pack directory path."
         footer={
           <>
-            <Button variant="secondary" onClick={() => setAddOpen(false)}>
+            <Button variant="secondary" onClick={closeAddModal}>
               Cancel
             </Button>
             <Button
@@ -241,8 +266,8 @@ export function PacksPage() {
                   {
                     onSuccess: () => {
                       setAddSource("");
-                      setAddOpen(false);
-                      setAuditResult(null);
+                      closeAddModal();
+                      invalidateAuditState();
                     },
                   },
                 );
@@ -301,7 +326,7 @@ export function PacksPage() {
             {
               onSuccess: () => {
                 setRemoveTarget(null);
-                setAuditResult(null);
+                invalidateAuditState();
               },
             },
           );

@@ -36,6 +36,7 @@ import {
   useRunVerify,
   useVoiceMessages,
   useWorkflowGraph,
+  useWorkflows,
 } from "../../protocol/queries";
 
 export type RunDetailTab = "map" | "logs" | "receipt" | "events";
@@ -62,6 +63,31 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const runQuery = useRun(runId, workspaceReady);
   const run = runQuery.data;
+  const runProject = run?.project && run.project !== "default" ? run.project : null;
+  const workflowsQuery = useWorkflows(
+    workspaceReady && Boolean(run && !run.workflow.includes("/")),
+    runProject,
+  );
+  const matchedWorkflow = workflowsQuery.data?.items?.find((w) => w.name === run?.workflow);
+  const editorSearch = (() => {
+    if (!run) {
+      return { run: runId };
+    }
+    if (run.workflow.includes("/")) {
+      return { run: run.id };
+    }
+    if (matchedWorkflow) {
+      if (matchedWorkflow.place.kind === "other_project") {
+        return { run: run.id, place: `other:${matchedWorkflow.place.project}` };
+      }
+      if (matchedWorkflow.place.kind === "person") {
+        return { run: run.id, place: "person" };
+      }
+      return { run: run.id, place: runProject ? `other:${runProject}` : "project" };
+    }
+    // Omit `place` when the summary has not loaded on the default workspace so Studio uses natural lookup.
+    return runProject ? { run: run.id, place: `other:${runProject}` } : { run: run.id };
+  })();
 
   useRunTopicSubscription(workspaceReady ? runId : undefined, tab === "logs", run?.revision);
 
@@ -159,14 +185,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
             <Link
               to="/editor/$workflow"
               params={{ workflow: run.workflow }}
-              search={{
-                run: run.id,
-                ...(run.workflow.includes("/")
-                  ? {}
-                  : run.project && run.project !== "default"
-                    ? { place: `other:${run.project}` }
-                    : { place: "project" }),
-              }}
+              search={editorSearch}
               className="text-label text-ink-body hover:text-tone-accent-fg hover:underline"
             >
               {run.workflow}

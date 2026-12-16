@@ -257,7 +257,13 @@ export function MergeQueueTab() {
         title="Enqueue pull request"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setEnqueueOpen(false)}>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setEnqueueOpen(false);
+                mutations.enqueue.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -327,7 +333,13 @@ export function MergeQueueTab() {
         description="Provide a concise reason recorded in the queue audit log."
         footer={
           <>
-            <Button variant="secondary" onClick={() => setEvictTarget(null)}>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setEvictTarget(null);
+                mutations.evictItem.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button

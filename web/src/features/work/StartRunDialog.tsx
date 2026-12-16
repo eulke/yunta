@@ -117,12 +117,34 @@ export function StartRunDialog({
   const closeAndOpenWorkflow = (workflowName: string, exists: boolean) => {
     onOpenChange(false);
     if (exists) {
-      const search = workflowName.includes("/")
-        ? {}
-        : activeProject
-          ? { place: `other:${activeProject}` }
-          : { place: "project" };
-      void navigate({ to: "/editor/$workflow", params: { workflow: workflowName }, search });
+      if (workflowName.includes("/")) {
+        if (activeProject) {
+          void navigate({ to: "/editor" });
+          return;
+        }
+        void navigate({ to: "/editor/$workflow", params: { workflow: workflowName }, search: {} });
+        return;
+      }
+      const summary = workflows.find((w) => w.name === workflowName);
+      let placeParam: string | undefined;
+      if (summary) {
+        if (summary.place.kind === "other_project") {
+          placeParam = `other:${summary.place.project}`;
+        } else if (summary.place.kind === "person") {
+          placeParam = "person";
+        } else if (activeProject) {
+          placeParam = `other:${activeProject}`;
+        } else {
+          placeParam = "project";
+        }
+      } else if (activeProject) {
+        placeParam = `other:${activeProject}`;
+      }
+      void navigate({
+        to: "/editor/$workflow",
+        params: { workflow: workflowName },
+        search: placeParam ? { place: placeParam } : {},
+      });
     } else {
       void navigate({ to: "/editor" });
     }

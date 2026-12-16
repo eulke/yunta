@@ -343,11 +343,7 @@ const editorWorkflowRoute = createRoute({
     const search = editorWorkflowRoute.useSearch();
     return (
       <Suspense fallback={<RouteFallback label={`Loading workflow ${workflow}`} />}>
-        <LazyWorkflowStudioPage
-          key={`${workflow}:${search.place ?? (workflow.includes("/") ? "pack" : "project")}`}
-          workflowName={workflow}
-          search={search}
-        />
+        <LazyWorkflowStudioPage key={workflow} workflowName={workflow} search={search} />
       </Suspense>
     );
   },

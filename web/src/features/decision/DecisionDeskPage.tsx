@@ -8,7 +8,7 @@ import { splitNumberedLines } from "../../lib/diff";
 import { useDecisionDraft } from "../../lib/drafts";
 import { formatLinesParam, parseLinesParam, partKey, shortRunId } from "../../lib/format";
 import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
-import { hasMinimumRole } from "../../protocol/client";
+import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
 import type { NoteView, Part, Passage } from "../../protocol/generated";
 import {
   useDecision,
@@ -46,6 +46,25 @@ import { PlaceRailList } from "./PlaceRailList";
 export interface DecisionSearchParams {
   place?: string;
   lines?: string;
+}
+
+const PERMANENT_OPENED_PLACE_ERRORS = new Set([
+  "invalid",
+  "forbidden",
+  "not_found",
+  "refused",
+  "conflict",
+  "unauthenticated",
+  "unauthorized",
+  "feature_disabled",
+]);
+const MAX_OPENED_PLACE_RETRIES = 3;
+
+function isTransientOpenedPlaceError(err: unknown): boolean {
+  if (err instanceof YuntaRpcError) {
+    return !PERMANENT_OPENED_PLACE_ERRORS.has(err.code);
+  }
+  return true;
 }
 
 function isProofPart(part: Part): boolean {
@@ -163,6 +182,7 @@ export function DecisionDeskPage({
   const lastDecisionIdRef = useRef<string | undefined>(undefined);
   const visitedReviewableRef = useRef<Set<string>>(new Set());
   const syncedPlacesRef = useRef<Set<string>>(new Set());
+  const retryAttemptsRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
   const prevConnRef = useRef(connectionState);
@@ -170,6 +190,7 @@ export function DecisionDeskPage({
     const prev = prevConnRef.current;
     prevConnRef.current = connectionState;
     if (prev !== "connected" && connectionState === "connected") {
+      retryAttemptsRef.current = 0;
       setOpenedSyncNonce((n) => n + 1);
     }
   }, [connectionState]);
@@ -189,6 +210,7 @@ export function DecisionDeskPage({
       lastDecisionIdRef.current = decisionIdLoaded;
       visitedReviewableRef.current.clear();
       syncedPlacesRef.current.clear();
+      retryAttemptsRef.current = 0;
     }
     if (!activePlaceId || !decisionIdLoaded || !actorId) {
       return;
@@ -206,14 +228,16 @@ export function DecisionDeskPage({
         pendingPlaces.add(draftPlace);
       }
     }
-    const scheduleRetry = () => {
-      if (retryTimerRef.current !== null) {
+    const scheduleTransientRetry = () => {
+      if (retryTimerRef.current !== null || retryAttemptsRef.current >= MAX_OPENED_PLACE_RETRIES) {
         return;
       }
+      const delayMs = 2_000 * 2 ** retryAttemptsRef.current;
+      retryAttemptsRef.current += 1;
       retryTimerRef.current = setTimeout(() => {
         retryTimerRef.current = null;
         setOpenedSyncNonce((n) => n + 1);
-      }, 3_000);
+      }, delayMs);
     };
     for (const place of pendingPlaces) {
       const syncKey = `${decisionIdLoaded}:${place}`;
@@ -231,14 +255,17 @@ export function DecisionDeskPage({
         place,
       })
         .then((ack) => {
-          if (!ack.ok) {
+          if (ack.ok) {
+            retryAttemptsRef.current = 0;
+          } else {
             syncedPlacesRef.current.delete(syncKey);
-            scheduleRetry();
           }
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           syncedPlacesRef.current.delete(syncKey);
-          scheduleRetry();
+          if (isTransientOpenedPlaceError(err)) {
+            scheduleTransientRetry();
+          }
         });
     }
   }, [
@@ -671,7 +698,7 @@ export function DecisionDeskPage({
         openedPlaces={mergedOpenedPlaces}
         missingQuestions={missingReq}
         answerText={draft.state.answerText}
-        canResolve={canApprove && run?.revision !== undefined}
+        canResolve={canApprove}
         otherDecisions={remaining.length}
         resolving={mutations.resolveDecision.isPending}
         resolveError={

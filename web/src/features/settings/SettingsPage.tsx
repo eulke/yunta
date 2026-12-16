@@ -12,7 +12,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { Switch } from "radix-ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
@@ -293,6 +293,8 @@ function ConfigYamlEditorCard({
   ]);
 
   const isDirty = sourceView !== null && draft !== loadedSource;
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
   useEffect(() => {
     onDirtyChange(isDirty);
     return () => onDirtyChange(false);
@@ -329,15 +331,19 @@ function ConfigYamlEditorCard({
   };
 
   const handleInitProject = () => {
+    if (isDirty) return;
     setSavedNotice(null);
+    const preInitDraft = draft;
     initProjectMutation.mutate(
       effectiveProject ? { dry_run: false, project: effectiveProject } : { dry_run: false },
       {
         onSuccess: (view) => {
-          setInitializedFor(null);
-          setConflictActive(false);
-          setConflictSha(null);
-          setShowDiff(false);
+          if (latestDraftRef.current === preInitDraft) {
+            setInitializedFor(null);
+            setConflictActive(false);
+            setConflictSha(null);
+            setShowDiff(false);
+          }
           setSavedNotice(
             view.wrote_config
               ? "Initialized .yunta/config.yaml."
@@ -349,7 +355,9 @@ function ConfigYamlEditorCard({
   };
 
   const handleApplyMigration = (item: PendingMigrationView) => {
+    if (isDirty) return;
     setSavedNotice(null);
+    const preMigrationDraft = draft;
     applyMigrationMutation.mutate(
       {
         ids: [item.id],
@@ -360,10 +368,12 @@ function ConfigYamlEditorCard({
       },
       {
         onSuccess: () => {
-          setInitializedFor(null);
-          setConflictActive(false);
-          setConflictSha(null);
-          setShowDiff(false);
+          if (latestDraftRef.current === preMigrationDraft) {
+            setInitializedFor(null);
+            setConflictActive(false);
+            setConflictSha(null);
+            setShowDiff(false);
+          }
           setSavedNotice("Configuration migration applied.");
         },
         onError: (err) => {
@@ -520,7 +530,12 @@ function ConfigYamlEditorCard({
                     <Button
                       variant="primary"
                       size="sm"
-                      disabled={initProjectMutation.isPending}
+                      disabled={initProjectMutation.isPending || isDirty}
+                      title={
+                        isDirty
+                          ? "Save or discard unsaved YAML edits before initializing starter config"
+                          : "Initialize starter config"
+                      }
                       onClick={handleInitProject}
                     >
                       {initProjectMutation.isPending

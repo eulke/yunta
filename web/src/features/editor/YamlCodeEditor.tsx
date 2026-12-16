@@ -88,12 +88,17 @@ const surcoEditorTheme = EditorView.theme({
   },
 });
 
+export interface YamlScrollRequest {
+  fromLine: number;
+  nonce: number;
+}
+
 export interface YamlCodeEditorProps {
   value: string;
   readOnly?: boolean;
   visible?: boolean;
   selectedRange?: { fromLine: number; toLine: number } | null;
-  scrollToSelection?: boolean;
+  scrollRequest?: YamlScrollRequest | null;
   onChange: (nextValue: string) => void;
   onUndo?: () => void;
   onRedo?: () => void;
@@ -105,7 +110,7 @@ export function YamlCodeEditor({
   readOnly = false,
   visible = true,
   selectedRange = null,
-  scrollToSelection = true,
+  scrollRequest = null,
   onChange,
   onUndo,
   onRedo,
@@ -231,21 +236,25 @@ export function YamlCodeEditor({
     }
   }, [visible]);
 
-  // Highlight and scroll to the selected node's line range when selection comes from the canvas.
+  // Highlight the selected node's line range without moving the viewport.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: setHighlightRange.of(selectedRange),
     });
-    if (selectedRange && scrollToSelection) {
-      const clamped = Math.max(1, Math.min(selectedRange.fromLine, view.state.doc.lines));
-      const linePos = view.state.doc.line(clamped).from;
-      view.dispatch({
-        effects: EditorView.scrollIntoView(linePos, { y: "center" }),
-      });
-    }
-  }, [selectedRange, scrollToSelection]);
+  }, [selectedRange]);
+
+  // Scroll once per explicit external selection request (canvas, diagnostic, or run tab).
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !scrollRequest) return;
+    const clamped = Math.max(1, Math.min(scrollRequest.fromLine, view.state.doc.lines));
+    const linePos = view.state.doc.line(clamped).from;
+    view.dispatch({
+      effects: EditorView.scrollIntoView(linePos, { y: "center" }),
+    });
+  }, [scrollRequest]);
 
   return (
     <section

@@ -1,4 +1,4 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import { BarChart3, Table2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -139,10 +139,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     });
   };
 
-  const drillToWork = (status: "active" | "waiting" | "stopped" | "all", project?: string) => {
-    if (project) {
-      setActiveProject(project === "default" ? null : project);
-    }
+  const drillToWork = (
+    status: "active" | "waiting" | "stopped" | "all",
+    project?: string | null,
+  ) => {
+    setActiveProject(project ? project : null);
     void navigate({
       to: "/work",
       search: {
@@ -259,23 +260,36 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   const cleanPct = cleanPctVal !== null ? cleanPctVal.toFixed(1) : null;
 
   const qualityOption = useMemo<EChartsOption>(() => {
-    const categories = hasFinishedRuns
-      ? ["Clean delivery %", "Reroutes", "Open findings", "Quarantined flaky"]
-      : ["Reroutes", "Open findings", "Quarantined flaky"];
-    const values = [
-      ...(cleanPctVal !== null ? [cleanPctVal] : []),
-      data.quality?.total_reroutes ?? data.byRepo.reduce((acc, r) => acc + r.reroutes, 0),
-      data.quality?.open_findings ?? 0,
-      data.quality?.quarantined_flaky_tests ?? data.flakyTests.filter((t) => t.quarantined).length,
-    ];
-    const barColors = hasFinishedRuns
-      ? [
-          tokens.dataviz.series[0],
-          tokens.dataviz.series[2],
-          tokens.dataviz.series[3],
-          tokens.dataviz.series[4],
-        ]
-      : [tokens.dataviz.series[2], tokens.dataviz.series[3], tokens.dataviz.series[4]];
+    const items: Array<{ label: string; value: number; color: string }> = [];
+    if (hasFinishedRuns && cleanPctVal !== null) {
+      items.push({
+        label: "Clean delivery %",
+        value: cleanPctVal,
+        color: tokens.dataviz.series[0] ?? "#2563eb",
+      });
+    }
+    items.push({
+      label: "Reroutes",
+      value: data.quality?.total_reroutes ?? data.byRepo.reduce((acc, r) => acc + r.reroutes, 0),
+      color: tokens.dataviz.series[2] ?? "#d97706",
+    });
+    if (data.quality) {
+      items.push({
+        label: "Open findings",
+        value: data.quality.open_findings,
+        color: tokens.dataviz.series[3] ?? "#dc2626",
+      });
+    }
+    items.push({
+      label: "Quarantined flaky",
+      value:
+        data.quality?.quarantined_flaky_tests ??
+        data.flakyTests.filter((t) => t.quarantined).length,
+      color: tokens.dataviz.series[4] ?? "#7c3aed",
+    });
+    const categories = items.map((item) => item.label);
+    const values = items.map((item) => item.value);
+    const barColors = items.map((item) => item.color);
     return {
       animation: false,
       grid: { left: 132, right: 36, top: 12, bottom: 20 },
@@ -577,13 +591,13 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
           title="No telemetry recorded yet"
           description="Completed runs populate flow, rework, harness health, and token economics here."
           action={
-            <Link
-              to="/work"
-              search={{ status: "all" }}
-              className="text-label text-tone-accent-fg hover:underline"
+            <button
+              type="button"
+              onClick={() => drillToWork("all", selectedProject)}
+              className="text-label text-tone-accent-fg hover:underline cursor-pointer"
             >
               Open Work →
-            </Link>
+            </button>
           }
         />
       ) : (
@@ -890,13 +904,13 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             <section className="space-y-2 border-t border-border-subtle pt-6">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-title3 text-ink-primary">By project</h2>
-                <Link
-                  to="/work"
-                  search={{ status: "all" }}
-                  className="text-label text-tone-accent-fg hover:underline"
+                <button
+                  type="button"
+                  onClick={() => drillToWork("all", null)}
+                  className="text-label text-tone-accent-fg hover:underline cursor-pointer"
                 >
                   Open all runs in Work →
-                </Link>
+                </button>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-body">

@@ -303,10 +303,14 @@ export function RealtimeProvider({
               | undefined;
             const includeAll = Boolean(keyParams?.all);
             const projectFilter = keyParams?.project ?? null;
-            queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
-              query.queryKey,
-              (old) => upsertRunInList(old, snapshot, includeAll, projectFilter),
-            );
+            const old = query.state.data as
+              | { items: RunView[]; next_cursor?: string | null }
+              | undefined;
+            const next = upsertRunInList(old, snapshot, includeAll, projectFilter);
+            // Skip no-op cache writes so unrelated project queries retain pending invalidations.
+            if (next !== old) {
+              queryClient.setQueryData(query.queryKey, next);
+            }
           }
           void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
           void queryClient.invalidateQueries({ queryKey: queryKeys.runReceipt(run_id) });
@@ -357,11 +361,15 @@ export function RealtimeProvider({
         case "run_deleted": {
           voiceBufferStore.clear(event.run_id);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
-            queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
-              query.queryKey,
-              (old) =>
-                old ? { ...old, items: old.items.filter((item) => item.id !== event.run_id) } : old,
-            );
+            const old = query.state.data as
+              | { items: RunView[]; next_cursor?: string | null }
+              | undefined;
+            if (old?.items.some((item) => item.id === event.run_id)) {
+              queryClient.setQueryData(query.queryKey, {
+                ...old,
+                items: old.items.filter((item) => item.id !== event.run_id),
+              });
+            }
           }
           // Evict inactive run caches and force any mounted run/decision observers to reconcile.
           queryClient.removeQueries({ queryKey: queryKeys.run(event.run_id), type: "inactive" });

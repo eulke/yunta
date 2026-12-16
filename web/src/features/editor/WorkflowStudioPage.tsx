@@ -48,7 +48,7 @@ import {
 import { NodeInspector } from "./NodeInspector";
 import { buildStudioFlowElements } from "./studioLayout";
 import { type CanvasFocusRequest, WorkflowCanvas } from "./WorkflowCanvas";
-import { YamlCodeEditor } from "./YamlCodeEditor";
+import { YamlCodeEditor, type YamlScrollRequest } from "./YamlCodeEditor";
 
 export interface EditorSearchParams {
   run?: string;
@@ -147,15 +147,13 @@ export function WorkflowStudioPage({
         : { kind: "project" },
   );
 
-  // Pin config and daemon workflow.check to the exact project represented by the workflow target.
+  // Pin config and daemon workflow.check to the exact project represented by the current save destination.
   const checkProject =
     savePlace.kind === "other_project"
       ? savePlace.project
-      : requestedPlace?.kind === "other_project"
-        ? requestedPlace.project
-        : savePlace.kind === "project"
-          ? null
-          : activeProject;
+      : savePlace.kind === "project"
+        ? null
+        : activeProject;
   const effectiveConfigQuery = useConfig(undefined, workspaceReady, checkProject);
   const effectiveConfig: Config | null =
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
@@ -173,7 +171,12 @@ export function WorkflowStudioPage({
   const checkWorkflowMutate = mutations.checkWorkflow.mutate;
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [scrollYamlToSelection, setScrollYamlToSelection] = useState(true);
+  const [yamlScrollRequest, setYamlScrollRequest] = useState<YamlScrollRequest | null>(null);
+  const yamlScrollNonceRef = useRef(0);
+  const requestYamlScroll = useCallback((fromLine: number) => {
+    yamlScrollNonceRef.current += 1;
+    setYamlScrollRequest({ fromLine, nonce: yamlScrollNonceRef.current });
+  }, []);
   const [focusRequest, setFocusRequest] = useState<CanvasFocusRequest | null>(null);
   const focusNonceRef = useRef(0);
   const requestFocus = useCallback((id: string) => {
@@ -219,8 +222,8 @@ export function WorkflowStudioPage({
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
       if (loadedKey === key) return;
-      const sameWorkflow = Boolean(loadedKey?.startsWith(`${workflowName}:`));
-      const hasLocalEdits = sameWorkflow && history.yaml !== loadedSource;
+      const sameTarget = Boolean(loadedKey?.startsWith(`${workflowName}:${placeTag}:`));
+      const hasLocalEdits = sameTarget && history.yaml !== loadedSource;
       if (hasLocalEdits) {
         setConflictActive(true);
         setConflictSha(sourceQuery.data.revision);
@@ -356,13 +359,16 @@ export function WorkflowStudioPage({
     ? "Effective configuration could not be loaded."
     : daemonCheckError
       ? `Daemon workflow check failed: ${daemonCheckError}`
-      : null;
+      : wasmError
+        ? `Workflow engine unavailable: ${wasmError}`
+        : null;
   const validationConfirmedValid =
     diagnostics.length === 0 &&
     validationUnavailableReason === null &&
+    effectiveConfig !== null &&
+    checkResult?.ok === true &&
     daemonCheckMatched &&
-    daemonCheck.result.ok &&
-    (!checkResult || checkResult.ok);
+    daemonCheck.result.ok;
   const validationPending =
     Boolean(yamlText.trim()) &&
     diagnostics.length === 0 &&
@@ -666,11 +672,12 @@ export function WorkflowStudioPage({
                           type="button"
                           onClick={() => {
                             if (d.node) {
-                              setScrollYamlToSelection(true);
                               setSelectedNodeId(d.node);
                               requestFocus(d.node);
+                              requestYamlScroll(d.start_line);
                             } else {
                               setInspectorTab("yaml");
+                              requestYamlScroll(d.start_line);
                             }
                           }}
                           className="w-full text-left hover:text-tone-accent-fg cursor-pointer"
@@ -862,17 +869,22 @@ export function WorkflowStudioPage({
           role="status"
           className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
         >
-          Pack-provided workflows are read-only in Studio. Copy the YAML into a new project or
-          personal workflow to customize it.
+          Pack-provided workflows are read-only in Studio
+          {activeProject ? " and resolve from the default workspace" : ""}. Copy the YAML into a new
+          project or personal workflow to customize it.
         </div>
       ) : null}
 
-      {validationUnavailableReason ? (
+      {effectiveConfigQuery.isError || daemonCheckError ? (
         <div
           role="alert"
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-tone-warning-border bg-tone-warning-bg/50 px-4 py-2 text-caption text-tone-warning-fg"
         >
-          <span>{validationUnavailableReason}</span>
+          <span>
+            {effectiveConfigQuery.isError
+              ? "Effective configuration could not be loaded."
+              : `Daemon workflow check failed: ${daemonCheckError}`}
+          </span>
           <Button
             variant="secondary"
             size="sm"
@@ -969,8 +981,11 @@ export function WorkflowStudioPage({
             focusRequest={focusRequest}
             readOnly={!canEdit}
             onSelectNode={(id) => {
-              setScrollYamlToSelection(true);
               setSelectedNodeId(id);
+              const hit = checkResult?.graph?.nodes.find((n) => n.id === id);
+              if (hit) {
+                requestYamlScroll(hit.start_line);
+              }
             }}
             onConnectNodes={(from, to, sourceHandle) => {
               if (sourceHandle?.startsWith("opt:")) {
@@ -1042,7 +1057,7 @@ export function WorkflowStudioPage({
                 readOnly={!canEdit}
                 visible={inspectorTab === "yaml"}
                 selectedRange={selectedNodeRange}
-                scrollToSelection={scrollYamlToSelection}
+                scrollRequest={yamlScrollRequest}
                 onChange={handleYamlChange}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
@@ -1051,7 +1066,6 @@ export function WorkflowStudioPage({
                     (n) => lineNo >= n.start_line && lineNo <= n.end_line,
                   );
                   if (hit && hit.id !== selectedNodeId) {
-                    setScrollYamlToSelection(false);
                     setSelectedNodeId(hit.id);
                   }
                 }}
