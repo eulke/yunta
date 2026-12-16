@@ -36,6 +36,8 @@ import type {
   WorkflowSourceView,
 } from "../../protocol/generated";
 import {
+  currentWorkflowSourceFetchSeq,
+  getWorkflowSourceSettledSeq,
   queryKeys,
   useConfig,
   useMaintenanceState,
@@ -194,16 +196,24 @@ export function WorkflowStudioPage({
   const [conflictSha, setConflictSha] = useState<string | null>(null);
   const [conflictPlace, setConflictPlace] = useState<WorkflowPlace | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
+  const conflictFloorSeqRef = useRef<number>(0);
   const conflictBaselineUpdateCountRef = useRef<number>(0);
+  const conflictBaselineErrorCountRef = useRef<number>(0);
   const latestSourceUpdateCountRef = useRef<number>(0);
-  const sourceQueryKey = queryKeys.workflowSource(workflowName, requestedPlace);
-  // Read both isFetching and dataUpdatedAt so TanStack Query re-renders even when
-  // a refetch resolves with byte-identical data within the same millisecond.
-  const sourceUpdateCount =
-    Number(sourceQuery.isFetching) + sourceQuery.dataUpdatedAt >= 0
-      ? (qc.getQueryState(sourceQueryKey)?.dataUpdateCount ?? 0)
-      : 0;
+  const latestSourceErrorCountRef = useRef<number>(0);
+  const sourceQueryKey = useMemo(
+    () => queryKeys.workflowSource(workflowName, requestedPlace),
+    [workflowName, requestedPlace],
+  );
+  // Read isFetching, dataUpdatedAt, and errorUpdatedAt so TanStack Query re-renders even when
+  // a refetch resolves with identical data or fails with cached data within the same millisecond.
+  const sourceQueryState = qc.getQueryState(sourceQueryKey);
+  const sourceObserved =
+    Number(sourceQuery.isFetching) + sourceQuery.dataUpdatedAt + sourceQuery.errorUpdatedAt >= 0;
+  const sourceUpdateCount = sourceObserved ? (sourceQueryState?.dataUpdateCount ?? 0) : 0;
+  const sourceErrorCount = sourceObserved ? (sourceQueryState?.errorUpdateCount ?? 0) : 0;
   latestSourceUpdateCountRef.current = sourceUpdateCount;
+  latestSourceErrorCountRef.current = sourceErrorCount;
   const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
   // Lazy-load domain-wasm strictly on the Studio route, supporting clean retry after transient errors.
@@ -229,38 +239,74 @@ export function WorkflowStudioPage({
     };
   }, [wasmRetryNonce]);
 
-  // Hydrate YAML when workflow loads from daemon; never overwrite unsaved local edits or a newly saved workflow.
+  // Hydrate YAML when workflow loads from daemon; never overwrite pending saves, unsaved local edits,
+  // or a newly saved workflow, and reconcile authoritative post-conflict refreshes.
   useEffect(() => {
-    if (sourceQuery.data) {
-      const placeTag = encodeSavePlace(sourceQuery.data.place);
-      const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
-      // While a conflict is active, only reconcile fresher source fetches targeting the same conflicted destination.
-      if (conflictActive) {
-        if (
-          sourceUpdateCount > conflictBaselineUpdateCountRef.current &&
-          (conflictPlace === null || encodeSavePlace(conflictPlace) === placeTag)
-        ) {
-          setConflictSha(sourceQuery.data.revision);
-          setConflictPlace(sourceQuery.data.place);
-          conflictBaselineUpdateCountRef.current = sourceUpdateCount;
+    if (mutations.saveWorkflow.isPending) {
+      return;
+    }
+    if (conflictActive) {
+      const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
+      const hasFreshData =
+        sourceQuery.data !== undefined &&
+        sourceUpdateCount > conflictBaselineUpdateCountRef.current &&
+        settled.dataSeq > conflictFloorSeqRef.current;
+      const hasFreshNotFound =
+        sourceQuery.isError &&
+        (sourceQuery.error as { code?: string } | null)?.code === "not_found" &&
+        sourceErrorCount > conflictBaselineErrorCountRef.current &&
+        settled.errorSeq > conflictFloorSeqRef.current;
+
+      if (hasFreshNotFound && (!hasFreshData || settled.errorSeq >= settled.dataSeq)) {
+        const matchesPlace =
+          conflictPlace === null ||
+          (requestedPlace
+            ? encodeSavePlace(requestedPlace) === encodeSavePlace(conflictPlace)
+            : conflictPlace.kind === "project" || conflictPlace.kind === "person");
+        conflictBaselineErrorCountRef.current = sourceErrorCount;
+        if (matchesPlace) {
+          setConflictSha(null);
         }
         return;
       }
+      if (hasFreshData && sourceQuery.data) {
+        const placeTag = encodeSavePlace(sourceQuery.data.place);
+        conflictBaselineUpdateCountRef.current = sourceUpdateCount;
+        if (conflictPlace === null || encodeSavePlace(conflictPlace) === placeTag) {
+          setConflictSha(sourceQuery.data.revision);
+          setConflictPlace(sourceQuery.data.place);
+        }
+        return;
+      }
+      return;
+    }
+
+    if (sourceQuery.data) {
+      const placeTag = encodeSavePlace(sourceQuery.data.place);
+      const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
       if (loadedKey === key) return;
       const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
       if (hasLocalEdits) {
         setConflictActive(true);
         setConflictSha(sourceQuery.data.revision);
         setConflictPlace(sourceQuery.data.place);
+        conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
         conflictBaselineUpdateCountRef.current = sourceUpdateCount;
+        conflictBaselineErrorCountRef.current = sourceErrorCount;
         return;
       }
+      const nextPlace = sourceQuery.data.place;
       setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(sourceQuery.data.source);
       setRevision(sourceQuery.data.revision);
-      setOriginPlace(sourceQuery.data.place);
-      setSavePlace(sourceQuery.data.place);
+      setOriginPlace(nextPlace);
+      setSavePlace((prev) =>
+        loadedKey === null ||
+        (originPlace !== null && encodeSavePlace(prev) === encodeSavePlace(originPlace))
+          ? nextPlace
+          : prev,
+      );
       setLoadedKey(key);
     } else if (sourceQuery.isError && loadedKey === null && !isPackWorkflow) {
       // Allow authoring a brand-new workflow only before any version has been loaded or saved.
@@ -279,8 +325,11 @@ export function WorkflowStudioPage({
       }
     }
   }, [
+    mutations.saveWorkflow.isPending,
+    sourceQueryKey,
     sourceQuery.data,
     sourceUpdateCount,
+    sourceErrorCount,
     sourceQuery.isError,
     sourceQuery.error,
     workflowName,
@@ -289,6 +338,7 @@ export function WorkflowStudioPage({
     activeProject,
     loadedKey,
     loadedSource,
+    originPlace,
     history.yaml,
     conflictActive,
     conflictPlace,
@@ -616,10 +666,13 @@ export function WorkflowStudioPage({
         },
         onError: (err) => {
           if (isConflictError(err)) {
-            const liveUpdateCount =
-              qc.getQueryState(queryKeys.workflowSource(workflowName, requestedPlace))
-                ?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
-            conflictBaselineUpdateCountRef.current = liveUpdateCount;
+            const liveState = qc.getQueryState(sourceQueryKey);
+            conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
+            conflictBaselineUpdateCountRef.current =
+              liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
+            conflictBaselineErrorCountRef.current =
+              liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
+            void qc.cancelQueries({ queryKey: sourceQueryKey });
             setConflictActive(true);
             setConflictSha(extractConflictFoundSha(err));
             setConflictPlace(savePlace);
@@ -891,8 +944,9 @@ export function WorkflowStudioPage({
               <select
                 aria-label="Save destination"
                 value={encodeSavePlace(savePlace)}
+                disabled={mutations.saveWorkflow.isPending}
                 onChange={(e) => setSavePlace(decodeSavePlace(e.target.value))}
-                className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary"
+                className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
               >
                 <option value="project">This project</option>
                 <option value="person">Personal layer</option>

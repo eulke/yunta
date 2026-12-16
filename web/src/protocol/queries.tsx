@@ -896,10 +896,50 @@ export function useProjects(enabled = true) {
   });
 }
 
+let workflowSourceFetchSeq = 0;
+const workflowSourceSettledSeq = new Map<string, { dataSeq: number; errorSeq: number }>();
+
+/** Returns the latest monotonic sequence assigned to any started `workflow.get` fetch. */
+export function currentWorkflowSourceFetchSeq(): number {
+  return workflowSourceFetchSeq;
+}
+
+/** Returns the latest fetch start sequences that settled as data or error for a workflow source key. */
+export function getWorkflowSourceSettledSeq(queryKey: readonly unknown[]): {
+  dataSeq: number;
+  errorSeq: number;
+} {
+  return workflowSourceSettledSeq.get(JSON.stringify(queryKey)) ?? { dataSeq: 0, errorSeq: 0 };
+}
+
 export function useWorkflowSource(name: string, place?: WorkflowPlace | null, enabled = true) {
+  const queryKey = queryKeys.workflowSource(name, place);
+  const keyId = JSON.stringify(queryKey);
   return useQuery({
-    queryKey: queryKeys.workflowSource(name, place),
-    queryFn: () => yuntaClient.call("workflow.get", place ? { name, place } : { name }),
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const seq = ++workflowSourceFetchSeq;
+      try {
+        const result = await yuntaClient.call("workflow.get", place ? { name, place } : { name });
+        if (!signal.aborted) {
+          const prev = workflowSourceSettledSeq.get(keyId);
+          workflowSourceSettledSeq.set(keyId, {
+            dataSeq: Math.max(prev?.dataSeq ?? 0, seq),
+            errorSeq: prev?.errorSeq ?? 0,
+          });
+        }
+        return result;
+      } catch (err) {
+        if (!signal.aborted) {
+          const prev = workflowSourceSettledSeq.get(keyId);
+          workflowSourceSettledSeq.set(keyId, {
+            dataSeq: prev?.dataSeq ?? 0,
+            errorSeq: Math.max(prev?.errorSeq ?? 0, seq),
+          });
+        }
+        throw err;
+      }
+    },
     enabled: enabled && name.length > 0,
     staleTime: 10_000,
   });

@@ -7,7 +7,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type DomainWasmEngine,
@@ -759,11 +759,278 @@ describe("WorkflowStudioPage", () => {
     );
     expect(screen.getByText(/disk revision: rev-person-99/i)).toBeTruthy();
 
-    await qc.refetchQueries({ queryKey: ["workflowSource"] });
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
     expect(screen.getByText(/disk revision: rev-person-99/i)).toBeTruthy();
     expect(
       (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
     ).toBe(false);
+  });
+
+  it("ignores a delayed pre-conflict workflow.get response that resolves after a deletion conflict", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let getCount = 0;
+    let resolveDelayedGet!: (val: unknown) => void;
+    const delayedGetPromise = new Promise((res) => {
+      resolveDelayedGet = res;
+    });
+    let rejectSave!: (err: unknown) => void;
+    const savePromise = new Promise((_, rej) => {
+      rejectSave = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        getCount += 1;
+        if (getCount === 1) {
+          return {
+            name: "fragua",
+            place: { kind: "project" },
+            revision: "rev-original-A",
+            source: "version: 1\ndescription: Initial\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return (await delayedGetPromise) as never;
+      }
+      if (method === "workflow.save") {
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // Start a workflow.get refetch BEFORE workflow.save rejects, leaving it in flight.
+    const inflightRefetch = qc.refetchQueries({ queryKey: ["workflowSource"] });
+    await waitFor(() => {
+      expect(getCount).toBe(2);
+    });
+
+    // Save rejects with deletion conflict (found: null) while GET #2 is still in flight.
+    rejectSave(
+      new YuntaRpcError({
+        code: "conflict",
+        rule: "stale_revision",
+        data: { found: null },
+        fix: "Workflow file is absent on disk.",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+
+    // Now the delayed pre-conflict GET resolves with the stale pre-deletion revision.
+    await act(async () => {
+      resolveDelayedGet({
+        name: "fragua",
+        place: { kind: "project" },
+        revision: "rev-original-A",
+        source: "version: 1\ndescription: Initial\nnodes:\n  plan:\n    kind: gate\n",
+        gates: {},
+        inputs: [],
+      });
+      await inflightRefetch;
+      await Promise.resolve();
+    });
+
+    // Conflict must remain absent (not overwritten by the pre-conflict GET).
+    expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    expect(screen.queryByText(/rev rev-orig/i)).toBeNull();
+  });
+
+  it("preserves selected destination and submitted YAML when a background refresh arrives during a pending save", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let getCount = 0;
+    let saveCalls = 0;
+    const savedPayloads: Array<{ place?: unknown; source?: string }> = [];
+    let rejectSave!: (err: unknown) => void;
+    const savePromise = new Promise((_, rej) => {
+      rejectSave = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        getCount += 1;
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: getCount === 1 ? "rev-proj-A" : "rev-proj-B",
+          source:
+            getCount === 1
+              ? "version: 1\ndescription: Project A\nnodes:\n  plan:\n    kind: gate\n"
+              : "version: 1\ndescription: Project B\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        saveCalls += 1;
+        savedPayloads.push((params ?? {}) as { place?: unknown; source?: string });
+        if (saveCalls === 1) {
+          return (await savePromise) as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "person" },
+          revision: "rev-person-43",
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+
+    // Switch destination to Personal without editing YAML and submit Save.
+    fireEvent.change(screen.getByLabelText("Save destination"), { target: { value: "person" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // A background refresh returns Project B while the Personal save is still pending.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
+
+    // Save rejects with a Personal-layer conflict.
+    rejectSave(
+      new YuntaRpcError({
+        code: "conflict",
+        rule: "stale_revision",
+        data: { found: "rev-person-42" },
+        fix: "Personal workflow already exists.",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-person/i)).toBeTruthy();
+    });
+
+    // Destination must still be Personal (not reset to Project) and Overwrite must submit Project A to Personal.
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByText(/disk revision: rev-person-42/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /overwrite file/i }));
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(2);
+    });
+    expect(savedPayloads[1]?.place).toEqual({ kind: "person" });
+    expect(savedPayloads[1]?.source).toContain("description: Project A");
+  });
+
+  it("invalidates an open revision-conflict Overwrite modal when an explicit refresh reports not_found", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let deletedOnDisk = false;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (deletedOnDisk) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "workflow_not_found",
+            fix: "Workflow file is absent.",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-original-A",
+          source: "version: 1\ndescription: Initial\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-disk-B" },
+          fix: "Workflow changed on disk.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-disk-B/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByText(/disk revision: rev-disk-B/i)).toBeTruthy();
+
+    // Now the file is deleted on disk and the explicit-place source query refreshes with not_found.
+    deletedOnDisk = true;
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/underlying state changed while this confirmation was open/i),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText(/disk revision: absent/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 
   it("reads live query update count on deferred deletion conflict so pre-conflict refetches do not overwrite absent", async () => {
