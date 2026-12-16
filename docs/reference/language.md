@@ -60,6 +60,8 @@ A read-only agent with `runners` records each completed report against the revie
 
 A restart preserves open questions and unconfirmed charges. A message that the provider explicitly declines before dispatch remains queued for the same assignment. Dependent tasks read the changes committed on their own checkout. If planning repeats after implementation, the base proof for an integrated assignment runs against the original baseline.
 
+An integration repair uses the original session allowance. If the session reaches its limit before the repair or exceeds it during the repair, Yunta follows `on_failure.cap`. A retry configured only for merge conflicts cannot authorize a fresh session.
+
 After a budget or infrastructure interruption, a task with a saved edit on the same base can finish through the usual checks before another model turn. An outstanding question, reviewer note or undelivered steering message requires another turn. Proofs selected when an assignment begins remain mandatory at delivery even if the edit changes the condition that selected them. A check that exits with shell status `126` or `127` supplies no proof. An inconclusive check skips the remaining commands in that phase. Restore the command and retry.
 
 The run detail and `yunta status --json` show completed session totals separately from reported usage in progress. Reasoning counts toward output once. Providers may omit the reasoning breakdown. Prompt bytes measure text sent by Yunta, excluding the provider's own context. Tool counts measure reported activity. Older sessions can lack these details.

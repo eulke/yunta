@@ -1838,6 +1838,7 @@ nodes:
     assert_eq!(quoted, vec![(2, "    assert_eq!(2 + 2, 4);".to_string())]);
 }
 
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
 async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let tmp = TempDir::new().unwrap();
@@ -1929,6 +1930,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
         PauseBoth,
         PauseFirst,
         PauseRepair,
+        RefuseRepair,
         Regress,
     }
     #[derive(Default)]
@@ -2023,6 +2025,21 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "plan submit failed: {resp}"
                                 );
                             }
+                        } else if scenario == Scenario::RefuseRepair
+                            && turn.prompt.starts_with("Integration failed")
+                        {
+                            use yunta_providers::port::{
+                                SessionEnd, SessionEvent, SessionFailureCause,
+                            };
+                            events_tx
+                                .send(SessionEvent::Ended(SessionEnd::Failed(
+                                    SessionFailureCause::QuotaExhausted {
+                                        message: "quota reached".into(),
+                                    },
+                                )))
+                                .await
+                                .unwrap();
+                            return;
                         } else if scenario == Scenario::PauseRepair
                             && spec.tree.join("src/poison.txt").exists()
                         {
@@ -2116,7 +2133,10 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "done-b\n"
                                 );
                             }
-                            if matches!(scenario, Scenario::Regress | Scenario::PauseRepair) {
+                            if matches!(
+                                scenario,
+                                Scenario::Regress | Scenario::PauseRepair | Scenario::RefuseRepair
+                            ) {
                                 // Add a disjoint file so git cherry-pick succeeds cleanly,
                                 // then judged integration catches that t1's criterion regressed
                                 // and rolls `run_tree` back so `src/poison.txt` never lands!
@@ -2564,6 +2584,7 @@ nodes:
         true,
     )
     .unwrap();
+    let refused_plan = plan_reg.clone();
     engine2.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
             race: None,
@@ -2616,6 +2637,96 @@ nodes:
         std::fs::read_to_string(run_tree.join("src/a.txt")).unwrap(),
         "done-a\n"
     );
+
+    // Each turn spends 35. Exhaustion can prevent the repair from starting
+    // or be reported at its end. Neither grants an automatic merge retry.
+    for (limit, used, turns) in [(35, 35, 3), (50, 70, 4)] {
+        let name = format!("repair-limit-{limit}");
+        let workflow = wf_real_parallel.replace(
+            "    concurrency: 2",
+            &format!("    concurrency: 2\n    max_weighted_tokens: {limit}\n    on_failure: {{ merge: {{ retry: 1 }}, \"*\": ask }}"),
+        );
+        engine2
+            .workflows()
+            .save(
+                &name,
+                &WorkflowPlace::Project,
+                &workflow,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let run = engine2
+            .start_run(
+                &RunRequest {
+                    workflow: name,
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let history = engine2.events_for_run(&run.id).unwrap();
+        assert!(
+            run.decisions.iter().any(|d| d.open
+                && d.node.as_str() == "implement"
+                && d.kind == yunta_domain::event::DecisionKind::Cap),
+            "{:?}",
+            run.decisions
+        );
+        let failures: Vec<_> = history
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::NodeFailed { failure, .. } => Some(failure),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [&yunta_domain::event::Failure::Cap {
+                cap: yunta_domain::event::CapKind::SessionTokens,
+                used,
+                allowed: limit
+            }]
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TurnStarted { .. }))
+                .count(),
+            turns
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::SessionOpened { .. }))
+                .count(),
+            3
+        );
+    }
+
+    engine2.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: None,
+            plan: refused_plan.clone(),
+            scenario: Scenario::RefuseRepair,
+        })
+    }));
+    let refused = engine2
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.stop_reason, Some(StopReason::QuotaExhausted));
+    assert!(!engine2
+        .events_for_run(&refused.id)
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event.body, EventBody::NodeFailed { .. })));
 }
 
 #[tokio::test]

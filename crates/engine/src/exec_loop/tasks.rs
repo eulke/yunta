@@ -751,7 +751,7 @@ pub async fn execute_run_tasks(
                                         };
 
                                         let mut regressed = Vec::new();
-                                        let mut infrastructure = None;
+                                        let mut blocking_failure = None;
                                         if conflict_detail.is_none() {
                                             let fresh_events =
                                                 engine.events_for_run(run_id).unwrap_or_default();
@@ -775,7 +775,7 @@ pub async fn execute_run_tasks(
                                                     regressed = r
                                                 }
                                                 Ok(IntegrationJudgment::Inconclusive(failure)) => {
-                                                    infrastructure = Some(failure);
+                                                    blocking_failure = Some(failure);
                                                 }
                                                 Err(err) => {
                                                     if integrated != prev_head {
@@ -811,7 +811,7 @@ pub async fn execute_run_tasks(
                                         }
                                         if conflict_detail.is_none()
                                             && regressed.is_empty()
-                                            && infrastructure.is_none()
+                                            && blocking_failure.is_none()
                                         {
                                             if let Some(open) = live_session.take() {
                                                 if let Err(err) = open.close(engine).await {
@@ -851,7 +851,7 @@ pub async fn execute_run_tasks(
                                         }
 
                                         // Attempt warm in-session repair before failing with `Failure::Merge`.
-                                        if infrastructure.is_none()
+                                        if blocking_failure.is_none()
                                             && repair_round < MAX_INTEGRATION_REPAIRS
                                         {
                                             if let Some(sess) = live_session.as_mut() {
@@ -922,29 +922,35 @@ pub async fn execute_run_tasks(
                                                     }
                                                 }
                                                 match sess
-                                                    .drive_turns(engine, repair_prompt, 1)
+                                                    .repair_integration(engine, repair_prompt)
                                                     .await
                                                 {
-                                                    Ok((
-                                                        None,
-                                                        Some(VisitOutcome::Finished {
-                                                            commit_sha,
-                                                            ..
-                                                        }),
-                                                    )) => {
+                                                    Ok(VisitOutcome::Finished {
+                                                        commit_sha,
+                                                        ..
+                                                    }) => {
                                                         commit = commit_sha
                                                             .unwrap_or_else(|| prev_head.clone());
                                                         continue;
                                                     }
-                                                    Ok((
-                                                        None,
-                                                        Some(VisitOutcome::Failed(
-                                                            failure @ Failure::Infra { .. },
-                                                        )),
-                                                    )) => {
-                                                        infrastructure = Some(failure);
+                                                    // A failed correctness check leaves the integration
+                                                    // broken. Other failures must follow their own route.
+                                                    Ok(VisitOutcome::Failed(
+                                                        Failure::Criteria { .. }
+                                                        | Failure::Guards { .. },
+                                                    )) => {}
+                                                    Ok(VisitOutcome::Failed(failure)) => {
+                                                        blocking_failure = Some(failure);
                                                     }
-                                                    Ok((None, Some(VisitOutcome::Parked))) => {
+                                                    Err(error) => {
+                                                        if let Some(open) = live_session.take() {
+                                                            open.teardown_without_event(engine)
+                                                                .await;
+                                                        }
+                                                        early_return = Some(Err(error));
+                                                        break;
+                                                    }
+                                                    Ok(VisitOutcome::Parked) => {
                                                         if let Some(open) = live_session.take() {
                                                             // best-effort: close parked repair session.
                                                             let _ = open
@@ -955,10 +961,7 @@ pub async fn execute_run_tasks(
                                                         early_return = Some(Ok(true));
                                                         break;
                                                     }
-                                                    Ok((
-                                                        None,
-                                                        Some(VisitOutcome::Stopped(reason)),
-                                                    )) => {
+                                                    Ok(VisitOutcome::Stopped(reason)) => {
                                                         if let Some(open) = live_session.take() {
                                                             // best-effort: close stopped repair session.
                                                             let _ = open.close(engine).await;
@@ -971,7 +974,6 @@ pub async fn execute_run_tasks(
                                                         );
                                                         break;
                                                     }
-                                                    _ => {}
                                                 }
                                             }
                                         }
@@ -988,7 +990,7 @@ pub async fn execute_run_tasks(
                                                     EventBody::NodeFailed {
                                                         node: node.clone(),
                                                         visit,
-                                                        failure: infrastructure.unwrap_or_else(
+                                                        failure: blocking_failure.unwrap_or_else(
                                                             || Failure::Merge {
                                                                 conflicts: conflict_detail
                                                                     .into_iter()

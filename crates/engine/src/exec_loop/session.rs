@@ -1000,6 +1000,13 @@ pub(crate) struct OpenTaskSession {
     degraded_caps_logged: BTreeSet<String>,
 }
 
+/// A driver returns either a workflow outcome or a request for another runner.
+/// Only quota and authentication refusals allow a handover.
+enum SessionExit {
+    Visit(VisitOutcome),
+    Handover { stop: RunStopReason, detail: String },
+}
+
 impl OpenTaskSession {
     fn check_token_caps(
         &self,
@@ -1027,14 +1034,27 @@ impl OpenTaskSession {
         )
     }
 
+    /// A warm repair belongs to this session. Only the runner chain can
+    /// hand work to another provider, so a refusal here stops the run.
+    pub(super) async fn repair_integration(
+        &mut self,
+        engine: &Engine,
+        prompt: String,
+    ) -> Result<VisitOutcome, ProtocolError> {
+        match self.drive_turns(engine, prompt, 1).await? {
+            SessionExit::Visit(outcome) => Ok(outcome),
+            SessionExit::Handover { stop, .. } => Ok(VisitOutcome::Stopped(stop)),
+        }
+    }
+
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
     /// the session parks, attempts exhaust, or a fallback-eligible failure occurs.
-    pub(crate) async fn drive_turns(
+    async fn drive_turns(
         &mut self,
         engine: &Engine,
         initial_prompt: String,
         max_closing_attempts: u32,
-    ) -> Result<(Option<SessionFailureCause>, Option<VisitOutcome>), ProtocolError> {
+    ) -> Result<SessionExit, ProtocolError> {
         let mut next_turn_prompt = initial_prompt;
         let mut local_attempts = 0u32;
         let deadline = self
@@ -1045,14 +1065,14 @@ impl OpenTaskSession {
         loop {
             // Stop immediately during graceful daemon shutdown without writing failure or stop events.
             if engine.is_shutting_down() {
-                return Ok((None, Some(VisitOutcome::Parked)));
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
             // Stop immediately if the run was externally stopped, finished, or closed.
             if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
                 if latest.status == yunta_domain::event::RunStatus::Stopped
                     || latest.status.is_final()
                 {
-                    return Ok((None, Some(VisitOutcome::Parked)));
+                    return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
             let project_id = self
@@ -1065,24 +1085,20 @@ impl OpenTaskSession {
                 .check_turn_spend_ceiling(&self.inv.run_id, project_id)
                 .is_err()
             {
-                return Ok((
-                    None,
-                    Some(VisitOutcome::Stopped(RunStopReason::Cap {
+                return Ok(SessionExit::Visit(VisitOutcome::Stopped(
+                    RunStopReason::Cap {
                         cap: yunta_domain::event::CapKind::Tokens,
-                    })),
-                ));
+                    },
+                )));
             }
             if self.session_token_cap > 0
                 && self.session_usage.weighted_tokens >= self.session_token_cap
             {
-                return Ok((
-                    None,
-                    Some(VisitOutcome::Failed(Failure::Cap {
-                        cap: yunta_domain::event::CapKind::SessionTokens,
-                        used: self.session_usage.weighted_tokens,
-                        allowed: self.session_token_cap,
-                    })),
-                ));
+                return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap {
+                    cap: yunta_domain::event::CapKind::SessionTokens,
+                    used: self.session_usage.weighted_tokens,
+                    allowed: self.session_token_cap,
+                })));
             }
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
             let drained_steers: Vec<(String, Digest)> = self
@@ -1132,7 +1148,7 @@ impl OpenTaskSession {
                 allocation,
             )? {
                 Ok(active) => active,
-                Err(failure) => return Ok((None, Some(VisitOutcome::Failed(failure)))),
+                Err(failure) => return Ok(SessionExit::Visit(VisitOutcome::Failed(failure))),
             };
             let mut metrics = yunta_domain::event::TurnMetrics {
                 start: Some(active.start),
@@ -1157,7 +1173,7 @@ impl OpenTaskSession {
                 .await
             {
                 if engine.is_shutting_down() {
-                    return Ok((None, Some(VisitOutcome::Parked)));
+                    return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 let message = self
                     .redactor
@@ -1172,12 +1188,9 @@ impl OpenTaskSession {
                             metrics: Some(metrics),
                         },
                     )?;
-                    return Ok((
-                        None,
-                        Some(VisitOutcome::Failed(Failure::Session {
-                            cause: DomainSessionFailureCause::RefusedFinal { detail: message },
-                        })),
-                    ));
+                    return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Session {
+                        cause: DomainSessionFailureCause::RefusedFinal { detail: message },
+                    })));
                 }
                 // A failed acknowledgement can follow delivery. Reconcile queued counters
                 // through the same path as a normal stream and retain any unresolved balance.
@@ -1435,7 +1448,7 @@ impl OpenTaskSession {
             // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
             // `NodeFailed`, `SessionLost`, or loops into a steering turn.
             if engine.is_shutting_down() {
-                return Ok((None, Some(VisitOutcome::Parked)));
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
             // Re-check run status right after the turn stream ends so an external
@@ -1443,7 +1456,7 @@ impl OpenTaskSession {
             // never loops on `ProviderStopReason::Interrupted`, and never runs closing judgment.
             if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
                 if latest.status.is_final() {
-                    return Ok((None, Some(VisitOutcome::Parked)));
+                    return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 if latest.status == yunta_domain::event::RunStatus::Stopped {
                     let stop_str = match &turn_stop {
@@ -1473,7 +1486,7 @@ impl OpenTaskSession {
                         turn_usage.weighted_tokens,
                         (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
                     );
-                    return Ok((None, Some(VisitOutcome::Parked)));
+                    return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
 
@@ -1506,9 +1519,17 @@ impl OpenTaskSession {
 
             if let Some(cause) = terminal_fail {
                 match cause {
-                    SessionFailureCause::QuotaExhausted { .. }
-                    | SessionFailureCause::RefusedAuthentication { .. } => {
-                        return Ok((Some(cause), None));
+                    SessionFailureCause::QuotaExhausted { message } => {
+                        return Ok(SessionExit::Handover {
+                            stop: RunStopReason::QuotaExhausted,
+                            detail: format!("quota_exhausted: {message}"),
+                        });
+                    }
+                    SessionFailureCause::RefusedAuthentication { message } => {
+                        return Ok(SessionExit::Handover {
+                            stop: RunStopReason::Authentication,
+                            detail: format!("authentication: {message}"),
+                        });
                     }
                     SessionFailureCause::Limit { come_back_at, .. } => {
                         let now = engine.now();
@@ -1516,12 +1537,9 @@ impl OpenTaskSession {
                             .as_deref()
                             .map(|s| parse_retry_after_timestamp(s, now))
                             .unwrap_or(now);
-                        return Ok((
-                            None,
-                            Some(VisitOutcome::Stopped(RunStopReason::ProviderLimit {
-                                come_back_at: ts,
-                            })),
-                        ));
+                        return Ok(SessionExit::Visit(VisitOutcome::Stopped(
+                            RunStopReason::ProviderLimit { come_back_at: ts },
+                        )));
                     }
                     SessionFailureCause::CapExceeded { cap, used, limit } => {
                         let kind = match cap.as_str() {
@@ -1534,14 +1552,11 @@ impl OpenTaskSession {
                             "depth" => yunta_domain::event::CapKind::Depth,
                             _ => yunta_domain::event::CapKind::Tokens,
                         };
-                        return Ok((
-                            None,
-                            Some(VisitOutcome::Failed(Failure::Cap {
-                                cap: kind,
-                                used,
-                                allowed: limit,
-                            })),
-                        ));
+                        return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Cap {
+                            cap: kind,
+                            used,
+                            allowed: limit,
+                        })));
                     }
                     other => {
                         let domain_cause = match other {
@@ -1567,12 +1582,9 @@ impl OpenTaskSession {
                             }
                             _ => DomainSessionFailureCause::Died,
                         };
-                        return Ok((
-                            None,
-                            Some(VisitOutcome::Failed(Failure::Session {
-                                cause: domain_cause,
-                            })),
-                        ));
+                        return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Session {
+                            cause: domain_cause,
+                        })));
                     }
                 }
             }
@@ -1584,17 +1596,17 @@ impl OpenTaskSession {
                 .and_then(|g| g.parked_decision.clone())
                 .is_some()
             {
-                return Ok((None, Some(VisitOutcome::Parked)));
+                return Ok(SessionExit::Visit(VisitOutcome::Parked));
             }
 
             if unsettled
                 && (matches!(turn_stop, Some(ProviderStopReason::Interrupted))
                     || self.steer_inbox.lock().is_ok_and(|q| !q.is_empty()))
             {
-                return Ok((None, Some(VisitOutcome::Failed(Failure::Infra {
+                return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Infra {
                     detail: "Provider usage remains unconfirmed. The reservation and undelivered instructions are saved for retry.".into(),
                     retries: 0,
-                }))));
+                })));
             }
             let has_queued_steer = self
                 .steer_inbox
@@ -1624,16 +1636,13 @@ impl OpenTaskSession {
                     next_turn_prompt = "Your previous turn was truncated at `max_tokens`. Continue and finish the remaining work before ending your turn.".to_string();
                     continue;
                 }
-                return Ok((
-                    None,
-                    Some(VisitOutcome::Failed(Failure::Session {
-                        cause: DomainSessionFailureCause::RefusedFinal {
-                            detail:
-                                "provider turn truncated at `max_tokens` limit before completing work"
-                                    .to_string(),
-                        },
-                    })),
-                ));
+                return Ok(SessionExit::Visit(VisitOutcome::Failed(Failure::Session {
+                    cause: DomainSessionFailureCause::RefusedFinal {
+                        detail:
+                            "provider turn truncated at `max_tokens` limit before completing work"
+                                .to_string(),
+                    },
+                })));
             }
 
             self.attempt = self.attempt.saturating_add(1);
@@ -1662,13 +1671,12 @@ impl OpenTaskSession {
                                     next_turn_prompt = err.to_string();
                                     continue;
                                 }
-                                return Ok((
-                                    None,
-                                    Some(VisitOutcome::Failed(Failure::Merge {
+                                return Ok(SessionExit::Visit(VisitOutcome::Failed(
+                                    Failure::Merge {
                                         conflicts: vec![err.to_string()],
                                         broken_criteria: Vec::new(),
-                                    })),
-                                ));
+                                    },
+                                )));
                             }
                             Err(err) => {
                                 return Err(ProtocolError::new(
@@ -1686,24 +1694,21 @@ impl OpenTaskSession {
                         .lock()
                         .map(|g| g.accepted_outputs.clone())
                         .unwrap_or_default();
-                    return Ok((
-                        None,
-                        Some(VisitOutcome::Finished {
-                            outputs,
-                            commit_sha,
-                            live_session: None,
-                        }),
-                    ));
+                    return Ok(SessionExit::Visit(VisitOutcome::Finished {
+                        outputs,
+                        commit_sha,
+                        live_session: None,
+                    }));
                 }
                 ClosingVerdict::Retryable { feedback, failure } => {
                     if local_attempts < max_closing_attempts {
                         next_turn_prompt = feedback;
                         continue;
                     }
-                    return Ok((None, Some(VisitOutcome::Failed(failure))));
+                    return Ok(SessionExit::Visit(VisitOutcome::Failed(failure)));
                 }
                 ClosingVerdict::Terminal(failure) => {
-                    return Ok((None, Some(VisitOutcome::Failed(failure))));
+                    return Ok(SessionExit::Visit(VisitOutcome::Failed(failure)));
                 }
             }
         }
@@ -3181,7 +3186,7 @@ async fn run_assigned_session(
                 degraded_caps_logged,
             };
 
-            let (fallback_cause, session_result) =
+            let exit =
                 match Box::pin(open.drive_turns(engine, initial_prompt, inv.max_attempts)).await {
                     Ok(res) => res,
                     Err(err) => {
@@ -3220,6 +3225,24 @@ async fn run_assigned_session(
                 }
             }
 
+            let session_result = match exit {
+                SessionExit::Visit(outcome) => outcome,
+                SessionExit::Handover { stop, detail } => {
+                    last_stop_reason = stop;
+                    handover = Some(build_handover_digest(
+                        engine,
+                        &open.inv,
+                        &runner.name,
+                        &detail,
+                        &open.last_green_criteria,
+                        &open.last_red_criteria,
+                        &open.last_response_text,
+                    ));
+                    open.close_lost(engine, detail).await?;
+                    break;
+                }
+            };
+
             // If native resume failed immediately on turn 1 before any progress (for example,
             // a CLI rejected `--resume <handle>`), degrade cleanly and retry as a fresh session
             // over the intact worktree with all resolved decision answers intact.
@@ -3228,11 +3251,11 @@ async fn run_assigned_session(
                 && open.attempt == 0
                 && matches!(
                     session_result,
-                    Some(VisitOutcome::Failed(Failure::Session { .. }))
+                    VisitOutcome::Failed(Failure::Session { .. })
                 )
             {
                 let err_detail = match &session_result {
-                    Some(VisitOutcome::Failed(Failure::Session { cause })) => match cause {
+                    VisitOutcome::Failed(Failure::Session { cause }) => match cause {
                         DomainSessionFailureCause::Died => "provider process exited".to_string(),
                         DomainSessionFailureCause::Silent => {
                             "provider stopped responding".to_string()
@@ -3271,44 +3294,12 @@ async fn run_assigned_session(
                 continue;
             }
 
-            if let Some(cause) = fallback_cause {
-                let cause_label = match &cause {
-                    SessionFailureCause::QuotaExhausted { message } => {
-                        last_stop_reason = RunStopReason::QuotaExhausted;
-                        format!("quota_exhausted: {message}")
-                    }
-                    SessionFailureCause::RefusedAuthentication { message } => {
-                        last_stop_reason = RunStopReason::Authentication;
-                        format!("authentication: {message}")
-                    }
-                    SessionFailureCause::Limit { message, .. } => format!("limit: {message}"),
-                    SessionFailureCause::ProtocolError { message } => {
-                        format!("protocol_error: {message}")
-                    }
-                    SessionFailureCause::Died { stderr_tail, .. } => format!("died: {stderr_tail}"),
-                    SessionFailureCause::Silent => "silent".to_string(),
-                    SessionFailureCause::CapExceeded { cap, .. } => format!("cap_exceeded: {cap}"),
-                };
-                // Build deterministic HandoverDigest over the intact worktree for the next fallback runner.
-                handover = Some(build_handover_digest(
-                    engine,
-                    &open.inv,
-                    &runner.name,
-                    &cause_label,
-                    &open.last_green_criteria,
-                    &open.last_red_criteria,
-                    &open.last_response_text,
-                ));
-                open.close_lost(engine, cause_label).await?;
-                break;
-            }
-
             if open.inv.keep_open_for_integration {
-                if let Some(VisitOutcome::Finished {
+                if let VisitOutcome::Finished {
                     outputs,
                     commit_sha,
                     ..
-                }) = session_result
+                } = session_result
                 {
                     return Ok(VisitOutcome::Finished {
                         outputs,
@@ -3318,12 +3309,12 @@ async fn run_assigned_session(
                 }
             }
 
-            let close_reason = if matches!(session_result, Some(VisitOutcome::Parked)) {
+            let close_reason = if matches!(session_result, VisitOutcome::Parked) {
                 "parked"
             } else {
                 "completed"
             };
-            let evidence = if let (Some(review), Some(VisitOutcome::Finished { outputs, .. })) =
+            let evidence = if let (Some(review), VisitOutcome::Finished { outputs, .. }) =
                 (&review, &session_result)
             {
                 if !matches_review_checkout(engine, &open.inv.tree, &open.inv.base_commit)
@@ -3369,10 +3360,7 @@ async fn run_assigned_session(
                 return Ok(VisitOutcome::Parked);
             }
 
-            if let Some(res) = session_result {
-                return Ok(res);
-            }
-            break;
+            return Ok(session_result);
         }
     }
 
