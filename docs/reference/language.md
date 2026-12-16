@@ -21,7 +21,7 @@ Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed express
 
 For an `enum` input, the supplied value or its default must match one of the declared `values` exactly. Preflight and run start reject an unknown value.
 
-`${...}` template spans in inline prompts, prompt files, and pull request titles are validated statically by `yunta check` and fail closed on parse or unresolved-reference errors at runtime while permitting optional `?` expressions (such as `${work_item.title?}`) to render empty when absent.
+`${...}` template spans in inline prompts, prompt files, and pull request titles are validated statically by `yunta check` and fail closed on parse or unresolved-reference errors at runtime while permitting optional `?` expressions (such as `${work_item.title?}`) to render empty when absent. If neither the workflow nor the forge configuration supplies a title, Yunta uses the request text literally.
 
 A false `when` skips its branch. If Yunta cannot evaluate the condition after its dependencies finish, it offers to stop the run before downstream work starts.
 

@@ -113,6 +113,23 @@ pub async fn judge_phase(
     confinement: &Confinement,
     opts: &JudgeOptions<'_>,
 ) -> Result<JudgmentReport, ExecError> {
+    judge_phase_with(phase, specs, opts.clone_ms, |idx, spec| {
+        judge_check(idx, spec, confinement, opts)
+    })
+    .await
+}
+
+/// Applies the same check ordering, skips and verdict rules to shared and per-command confinement.
+pub async fn judge_phase_with<'a, E, F, Fut>(
+    phase: JudgmentPhase,
+    specs: &'a [CheckSpec],
+    clone_ms: u64,
+    mut execute: F,
+) -> Result<JudgmentReport, E>
+where
+    F: FnMut(usize, &'a CheckSpec) -> Fut,
+    Fut: std::future::Future<Output = Result<(CheckVerdict, u64), E>>,
+{
     let mut ordered: Vec<&CheckSpec> = specs.iter().collect();
     if matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery) {
         ordered.sort_by_key(|s| !s.is_compile_fast_fail);
@@ -158,134 +175,9 @@ pub async fn judge_phase(
             continue;
         }
 
-        let max_attempts = if spec.repeatable {
-            1u32.saturating_add(MAX_INFRA_FLAKE_RETRIES)
-        } else {
-            1
-        };
-        let mut attempt = 0u32;
-        let mut infra_retries = 0u32;
-        let (status, exit_code, cause, duration_ms, distilled_output, full_output, report_xml) = loop {
-            attempt = attempt.saturating_add(1);
-            let mut check_conf = confinement.clone();
-            let report_path = if spec.report_junit {
-                let base_dir = check_conf
-                    .writable
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| check_conf.tree.clone());
-                let p = base_dir.join(format!("yunta-report-{check_idx}-{attempt}.xml"));
-                // best-effort: clear any prior report file before running the check.
-                let _ = tokio::fs::remove_file(&p).await;
-                check_conf
-                    .env
-                    .insert("YUNTA_REPORT".to_string(), p.to_string_lossy().to_string());
-                Some(p)
-            } else {
-                None
-            };
-
-            let exec_res = run_confined_command(
-                &check_conf,
-                &spec.command,
-                opts.session_mark,
-                opts.timeout,
-                opts.inline_limit,
-                opts.redactor,
-            )
-            .await;
-
-            // A command can emit a complete-looking report before a timeout or
-            // signal. Only a normal exit can supply evidence for flake diagnosis.
-            let report_xml = match (&exec_res, report_path.as_ref()) {
-                (Ok(outcome), Some(p)) if outcome.exit_code.is_some() => {
-                    read_bounded_redacted_report(p, opts.redactor).await
-                }
-                _ => None,
-            };
-            if let Some(ref p) = report_path {
-                // best-effort: clean up temporary JUnit XML report file.
-                let _ = tokio::fs::remove_file(p).await;
-            }
-
-            let outcome_tuple = match exec_res {
-                Ok(outcome) => {
-                    total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
-                    let full = if outcome.stderr.is_empty() {
-                        outcome.stdout
-                    } else if outcome.stdout.is_empty() {
-                        outcome.stderr
-                    } else {
-                        format!("{}\n{}", outcome.stdout, outcome.stderr)
-                    };
-                    match outcome.exit_code {
-                        Some(0) => (
-                            CheckStatus::Green,
-                            Some(0),
-                            None,
-                            outcome.duration_ms,
-                            outcome.distilled,
-                            full,
-                            report_xml,
-                        ),
-                        Some(code) => (
-                            CheckStatus::Red,
-                            Some(code),
-                            None,
-                            outcome.duration_ms,
-                            outcome.distilled,
-                            full,
-                            report_xml,
-                        ),
-                        None => (
-                            CheckStatus::NoResult,
-                            None,
-                            Some("command terminated by signal without an exit code".to_string()),
-                            outcome.duration_ms,
-                            outcome.distilled,
-                            full,
-                            report_xml,
-                        ),
-                    }
-                }
-                Err(ExecError::TimedOut { secs }) => {
-                    // Repeating a command with the same exhausted budget only delays the
-                    // decision. Other transient failures retain the repeatable retry policy.
-                    let elapsed = secs.saturating_mul(1000);
-                    total_command_ms = total_command_ms.saturating_add(elapsed);
-                    let msg = timeout_message(secs);
-                    break (
-                        CheckStatus::NoResult,
-                        None,
-                        Some(msg.clone()),
-                        elapsed,
-                        msg.clone(),
-                        msg,
-                        report_xml,
-                    );
-                }
-                Err(ExecError::Sandbox(err)) => {
-                    let msg = format!("sandbox refused command: {err}");
-                    (
-                        CheckStatus::NoResult,
-                        None,
-                        Some(msg.clone()),
-                        0,
-                        msg.clone(),
-                        msg,
-                        report_xml,
-                    )
-                }
-                Err(other) => return Err(other),
-            };
-
-            if outcome_tuple.0 == CheckStatus::NoResult && attempt < max_attempts {
-                infra_retries = infra_retries.saturating_add(1);
-                continue;
-            }
-            break outcome_tuple;
-        };
-
+        let (verdict, elapsed) = execute(check_idx, spec).await?;
+        total_command_ms = total_command_ms.saturating_add(elapsed);
+        let status = verdict.status;
         let check_ok = match phase {
             JudgmentPhase::Base => {
                 if spec.is_guard {
@@ -314,7 +206,155 @@ pub async fn judge_phase(
             }
         }
 
-        verdicts.push(CheckVerdict {
+        verdicts.push(verdict);
+    }
+    Ok(JudgmentReport {
+        phase,
+        passed: all_ok,
+        verdicts,
+        total_command_ms,
+        clone_ms,
+    })
+}
+
+/// Executes one check and returns its verdict and elapsed command time including retries.
+pub async fn judge_check(
+    check_idx: usize,
+    spec: &CheckSpec,
+    confinement: &Confinement,
+    opts: &JudgeOptions<'_>,
+) -> Result<(CheckVerdict, u64), ExecError> {
+    let mut total_command_ms = 0u64;
+    let max_attempts = if spec.repeatable {
+        1u32.saturating_add(MAX_INFRA_FLAKE_RETRIES)
+    } else {
+        1
+    };
+    let mut attempt = 0u32;
+    let mut infra_retries = 0u32;
+    let (status, exit_code, cause, duration_ms, distilled_output, full_output, report_xml) = loop {
+        attempt = attempt.saturating_add(1);
+        let mut check_conf = confinement.clone();
+        let report_path = if spec.report_junit {
+            let base_dir = check_conf
+                .writable
+                .first()
+                .cloned()
+                .unwrap_or_else(|| check_conf.tree.clone());
+            let p = base_dir.join(format!("yunta-report-{check_idx}-{attempt}.xml"));
+            // best-effort: clear any prior report file before running the check.
+            let _ = tokio::fs::remove_file(&p).await;
+            check_conf
+                .env
+                .insert("YUNTA_REPORT".to_string(), p.to_string_lossy().to_string());
+            Some(p)
+        } else {
+            None
+        };
+
+        let exec_res = run_confined_command(
+            &check_conf,
+            &spec.command,
+            opts.session_mark,
+            opts.timeout,
+            opts.inline_limit,
+            opts.redactor,
+        )
+        .await;
+
+        // A command can emit a complete-looking report before a timeout or
+        // signal. Only a normal exit can supply evidence for flake diagnosis.
+        let report_xml = match (&exec_res, report_path.as_ref()) {
+            (Ok(outcome), Some(p)) if outcome.exit_code.is_some() => {
+                read_bounded_redacted_report(p, opts.redactor).await
+            }
+            _ => None,
+        };
+        if let Some(ref p) = report_path {
+            // best-effort: clean up temporary JUnit XML report file.
+            let _ = tokio::fs::remove_file(p).await;
+        }
+
+        let outcome_tuple = match exec_res {
+            Ok(outcome) => {
+                total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
+                let full = if outcome.stderr.is_empty() {
+                    outcome.stdout
+                } else if outcome.stdout.is_empty() {
+                    outcome.stderr
+                } else {
+                    format!("{}\n{}", outcome.stdout, outcome.stderr)
+                };
+                match outcome.exit_code {
+                    Some(0) => (
+                        CheckStatus::Green,
+                        Some(0),
+                        None,
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                        report_xml,
+                    ),
+                    Some(code) => (
+                        CheckStatus::Red,
+                        Some(code),
+                        None,
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                        report_xml,
+                    ),
+                    None => (
+                        CheckStatus::NoResult,
+                        None,
+                        Some("command terminated by signal without an exit code".to_string()),
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                        report_xml,
+                    ),
+                }
+            }
+            Err(ExecError::TimedOut { secs }) => {
+                // Repeating a command with the same exhausted budget only delays the
+                // decision. Other transient failures retain the repeatable retry policy.
+                let elapsed = secs.saturating_mul(1000);
+                total_command_ms = total_command_ms.saturating_add(elapsed);
+                let msg = timeout_message(secs);
+                break (
+                    CheckStatus::NoResult,
+                    None,
+                    Some(msg.clone()),
+                    elapsed,
+                    msg.clone(),
+                    msg,
+                    report_xml,
+                );
+            }
+            Err(ExecError::Sandbox(err)) => {
+                let msg = format!("sandbox refused command: {err}");
+                (
+                    CheckStatus::NoResult,
+                    None,
+                    Some(msg.clone()),
+                    0,
+                    msg.clone(),
+                    msg,
+                    report_xml,
+                )
+            }
+            Err(other) => return Err(other),
+        };
+
+        if outcome_tuple.0 == CheckStatus::NoResult && attempt < max_attempts {
+            infra_retries = infra_retries.saturating_add(1);
+            continue;
+        }
+        break outcome_tuple;
+    };
+
+    Ok((
+        CheckVerdict {
             id: spec.id.clone(),
             proves: spec.proves.clone(),
             is_guard: spec.is_guard,
@@ -326,16 +366,9 @@ pub async fn judge_phase(
             full_output,
             report_xml,
             infra_retries,
-        });
-    }
-
-    Ok(JudgmentReport {
-        phase,
-        passed: all_ok,
-        verdicts,
+        },
         total_command_ms,
-        clone_ms: opts.clone_ms,
-    })
+    ))
 }
 
 /// Explains the command deadline consistently for interactive and automatic checks.

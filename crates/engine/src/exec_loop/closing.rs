@@ -188,32 +188,10 @@ async fn judge_specs_core(
         .map_err(|e| e.to_string());
     }
 
-    // Preserve tiered compile-fast-fail ordering while isolating each check's declared
-    // `CommandSpec.{network, secrets}` into its own confinement and egress proxy.
-    let (fast_specs, rest_specs): (Vec<&CheckSpec>, Vec<&CheckSpec>) =
-        specs.iter().partition(|s| s.is_compile_fast_fail);
-    let mut all_verdicts = Vec::with_capacity(specs.len());
-    let mut all_passed = true;
-    let mut total_command_ms = 0u64;
-    let mut fast_failed = false;
-
-    for (idx, spec) in fast_specs.into_iter().chain(rest_specs).enumerate() {
-        if fast_failed && !spec.is_compile_fast_fail {
-            all_verdicts.push(yunta_exec::judge::CheckVerdict {
-                id: spec.id.clone(),
-                proves: spec.proves.clone(),
-                is_guard: spec.is_guard,
-                status: CheckStatus::Skipped,
-                exit_code: None,
-                duration_ms: 0,
-                distilled_output: "skipped after compile fast-fail".to_string(),
-                full_output: String::new(),
-                cause: None,
-                report_xml: None,
-                infra_retries: 0,
-            });
-            continue;
-        }
+    let live_upstream_proxy = &live_upstream_proxy;
+    let existing_redaction_secrets = &existing_redaction_secrets;
+    let helper = &helper;
+    yunta_exec::judge::judge_phase_with(phase, specs, clone_ms, |idx, spec| async move {
         let cmd_spec = spec
             .command_name
             .as_deref()
@@ -250,38 +228,23 @@ async fn judge_specs_core(
         if let Some((eps, vars)) = env_bindings {
             super::confinement::apply_env_endpoints(&mut conf, eps, vars);
         }
-        let rep = judge_phase(
-            phase,
-            std::slice::from_ref(spec),
+        let result = yunta_exec::judge::judge_check(
+            idx,
+            spec,
             &conf,
             &JudgeOptions {
                 session_mark: &spec_mark,
                 timeout,
                 inline_limit: effective_inline_limit(config),
                 redactor: &runtime.redactor,
-                clone_ms: if idx == 0 { clone_ms } else { 0 },
+                clone_ms,
             },
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
         drop(runtime.proxy);
-        total_command_ms = total_command_ms.saturating_add(rep.total_command_ms);
-        if !rep.passed {
-            all_passed = false;
-            if spec.is_compile_fast_fail {
-                fast_failed = true;
-            }
-        }
-        all_verdicts.extend(rep.verdicts);
-    }
-
-    Ok(JudgmentReport {
-        phase,
-        passed: all_passed,
-        verdicts: all_verdicts,
-        clone_ms,
-        total_command_ms,
+        result.map_err(|e| e.to_string())
     })
+    .await
 }
 
 fn dir_size_bytes_bounded(root: &Path, limit: u64) -> u64 {

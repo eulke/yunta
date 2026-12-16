@@ -1375,19 +1375,26 @@ pub async fn execute_open_pull_request(
         .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
         .await;
     let draft = pr_node.is_some_and(|p| p.draft);
-    let raw_title = pr_node
-        .and_then(|p| p.title.clone())
-        .or_else(|| state.config.forge.title.clone())
-        .or_else(|| state.inputs.get("request").cloned())
-        .unwrap_or_else(|| format!("Yunta run {}", run_id.as_str()));
-    let title = match crate::exec_loop::prompt::render_prompt_templates_strict(
-        &raw_title,
-        state,
-        checked,
-        Some(&node),
-        None,
-    ) {
-        Ok(rendered) => rendered,
+    let rendered = pr_node
+        .and_then(|p| p.title.as_deref())
+        .or(state.config.forge.title.as_deref())
+        .map(|template| {
+            crate::exec_loop::prompt::render_prompt_templates_strict(
+                template,
+                state,
+                checked,
+                Some(&node),
+                None,
+            )
+        })
+        .transpose();
+    let title = match rendered {
+        Ok(Some(title)) => title,
+        Ok(None) => state
+            .inputs
+            .get("request")
+            .cloned()
+            .unwrap_or_else(|| format!("Yunta run {}", run_id.as_str())),
         Err(err) => {
             engine.append_next_event(
                 run_id,
@@ -2808,6 +2815,51 @@ mod tests {
             environment: None,
             command_name: Some("flaky_suite".to_string()),
         };
+        // A red JUnit compile guard can be cleared by the base comparison below.
+        // A separate command confinement must still run every required guard.
+        let mut isolated = state.config.clone();
+        isolated.commands.insert(
+            yunta_domain::id::CommandName::parse("check").unwrap(),
+            yunta_domain::config::CommandSpec {
+                cmd: spec.command.clone(),
+                secrets: vec![yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap()],
+                network: Vec::new(),
+                repeatable: true,
+                flake_sensitive: true,
+                report: yunta_domain::config::CommandReportFormat::JunitXml,
+                environment: None,
+            },
+        );
+        let checks = [
+            CheckSpec {
+                is_compile_fast_fail: true,
+                command_name: Some("check".into()),
+                ..spec.clone()
+            },
+            CheckSpec {
+                id: "guard:required".into(),
+                command: "exit 9".into(),
+                is_guard: true,
+                ..Default::default()
+            },
+        ];
+        let report = super::super::closing::judge_specs_with_command_specs(
+            &engine,
+            JudgmentPhase::Delivery,
+            &checks,
+            &project,
+            &td.path().join("isolated"),
+            "isolated",
+            None,
+            &isolated,
+            None,
+            isolated.limits.judgment_timeout(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.verdicts[0].status, CheckStatus::Red);
+        assert_eq!(report.verdicts[1].exit_code, Some(9));
         let mut timed = state.clone();
         timed.config.limits.judgment_timeout = yunta_domain::id::DurationSpec(1);
         let partial = CheckSpec {
@@ -2833,7 +2885,7 @@ mod tests {
                 "default",
                 &spec.id,
                 false,
-                &xml_p1,
+                report.verdicts[0].report_xml.as_deref().unwrap(),
                 &[xml_p1.as_str(), xml_p2.as_str()],
             )
             .expect("diagnose guard flakiness");

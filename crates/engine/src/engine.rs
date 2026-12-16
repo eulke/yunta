@@ -14945,7 +14945,6 @@ nodes:
   open-pr:
     kind: pull_request
     after: [apply]
-    title: Ship feature
   wait-pr:
     kind: gate
     after: [open-pr]
@@ -14973,7 +14972,7 @@ nodes:
             .start_run(
                 &RunRequest {
                     workflow: "await-review".into(),
-                    request: Some("Ship feature".into()),
+                    request: Some("Fix ${HOME} and ${inputs.request}".into()),
                     idempotency_key: Some("k-1".into()),
                     ..Default::default()
                 },
@@ -15031,6 +15030,10 @@ nodes:
             .unwrap();
         assert_eq!(after_approve.status, RunStatus::Waiting);
         assert!(after_approve.pull_request.is_some());
+        assert_eq!(
+            engine.forge.get_pull_request(1).unwrap().title,
+            "Fix ${HOME} and ${inputs.request}"
+        );
         let ext_dec = after_approve
             .decisions
             .iter()
