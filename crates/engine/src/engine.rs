@@ -7125,6 +7125,16 @@ impl Engine {
             ));
         }
         let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
+        if open_dec.node.parent().is_some() && wf.is_none() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("missing_call_workflow"),
+                format!(
+                    "cannot validate notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
+                    open_dec.node
+                ),
+            ));
+        }
         let mut shown_count: usize = 0;
         if let Some(w) = &wf {
             if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
@@ -7245,6 +7255,16 @@ impl Engine {
                 ));
             }
             let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
+            if open_dec.node.parent().is_some() && wf.is_none() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("missing_call_workflow"),
+                    format!(
+                        "cannot leave notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
+                        open_dec.node
+                    ),
+                ));
+            }
             let mut shown_count: usize = 0;
             if let Some(w) = &wf {
                 if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {

@@ -360,6 +360,9 @@ pub fn check_workflow(
     if let Some(cur) = &ctx.current_workflow {
         base_visited.insert(cur.clone());
     }
+    let remaining_depth = config.limits.call_depth.saturating_sub(ctx.call_depth);
+    let output_memo: std::cell::RefCell<OutputInferenceMemo> =
+        std::cell::RefCell::new(BTreeMap::new());
     let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         if matches!(node.kind, NodeKind::Call(_)) {
@@ -375,6 +378,8 @@ pub fn check_workflow(
                     &ctx.called_workflows,
                     &ctx.called_workflows_by_path,
                     &mut base_visited.clone(),
+                    remaining_depth,
+                    &output_memo,
                 ),
             );
         }
@@ -397,6 +402,8 @@ pub fn check_workflow(
         &ctx.called_workflows_by_path,
         ctx.call_path_prefix.as_ref(),
         base_visited,
+        remaining_depth,
+        &output_memo,
     );
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
@@ -726,6 +733,8 @@ fn topo_sort(
     Ok(order)
 }
 
+type OutputInferenceMemo = BTreeMap<(Option<NodePath>, String), IndexMap<OutputName, OutputType>>;
+
 /// Resolves declared outputs of `node`, inferring `NodeKind::Call` outputs from preloaded
 /// called workflows while guarding against static cycles via `visited`.
 pub fn resolve_node_outputs(
@@ -734,7 +743,16 @@ pub fn resolve_node_outputs(
 ) -> IndexMap<OutputName, OutputType> {
     let mut visited = BTreeSet::new();
     let empty_by_path = BTreeMap::new();
-    resolve_node_outputs_for_path(node, None, called_workflows, &empty_by_path, &mut visited)
+    let memo = std::cell::RefCell::new(BTreeMap::new());
+    resolve_node_outputs_for_path(
+        node,
+        None,
+        called_workflows,
+        &empty_by_path,
+        &mut visited,
+        crate::config::LimitsConfig::default().call_depth,
+        &memo,
+    )
 }
 
 /// Resolves declared outputs of `node` using per-call-path rehydrated workflows in `ctx`
@@ -748,12 +766,18 @@ pub fn resolve_node_outputs_in_context(
     if let Some(cur) = &ctx.current_workflow {
         visited.insert(cur.clone());
     }
+    let remaining_depth = crate::config::LimitsConfig::default()
+        .call_depth
+        .saturating_sub(ctx.call_depth);
+    let memo = std::cell::RefCell::new(BTreeMap::new());
     resolve_node_outputs_for_path(
         node,
         call_path,
         &ctx.called_workflows,
         &ctx.called_workflows_by_path,
         &mut visited,
+        remaining_depth,
+        &memo,
     )
 }
 
@@ -763,11 +787,20 @@ fn resolve_node_outputs_for_path(
     called_workflows: &BTreeMap<String, Workflow>,
     called_workflows_by_path: &BTreeMap<NodePath, Workflow>,
     visited: &mut BTreeSet<String>,
+    remaining_depth: u32,
+    memo: &std::cell::RefCell<OutputInferenceMemo>,
 ) -> IndexMap<OutputName, OutputType> {
     match &node.kind {
         NodeKind::Call(c) => {
-            let mut out = IndexMap::new();
+            if remaining_depth == 0 {
+                return IndexMap::new();
+            }
             let wf_name = c.workflow.as_str().to_string();
+            let cache_key = (call_path.cloned(), wf_name.clone());
+            if let Some(cached) = memo.borrow().get(&cache_key).cloned() {
+                return cached;
+            }
+            let mut out = IndexMap::new();
             if !visited.insert(wf_name.clone()) {
                 return out;
             }
@@ -775,6 +808,7 @@ fn resolve_node_outputs_for_path(
                 .and_then(|cp| called_workflows_by_path.get(cp))
                 .or_else(|| called_workflows.get(&wf_name));
             if let Some(callee) = callee {
+                let next_depth = remaining_depth - 1;
                 for (out_name, (_, target_ref)) in &callee.outputs {
                     let ty = infer_workflow_output_type(
                         callee,
@@ -783,17 +817,21 @@ fn resolve_node_outputs_for_path(
                         called_workflows,
                         called_workflows_by_path,
                         visited,
+                        next_depth,
+                        memo,
                     );
                     out.insert(out_name.clone(), ty);
                 }
             }
             visited.remove(&wf_name);
+            memo.borrow_mut().insert(cache_key, out.clone());
             out
         }
         _ => node.declared_outputs(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_workflow_output_type(
     wf: &Workflow,
     target_ref: &str,
@@ -801,6 +839,8 @@ fn infer_workflow_output_type(
     called_workflows: &BTreeMap<String, Workflow>,
     called_workflows_by_path: &BTreeMap<NodePath, Workflow>,
     visited: &mut BTreeSet<String>,
+    remaining_depth: u32,
+    memo: &std::cell::RefCell<OutputInferenceMemo>,
 ) -> OutputType {
     let trimmed = target_ref.trim().trim_end_matches('?');
     let is_plain_ref = trimmed
@@ -820,6 +860,8 @@ fn infer_workflow_output_type(
                             called_workflows,
                             called_workflows_by_path,
                             visited,
+                            remaining_depth,
+                            memo,
                         );
                         if let Some(ty) = child_outs.get(&on).copied() {
                             return ty;
@@ -849,6 +891,8 @@ fn infer_workflow_output_type(
             called_workflows_by_path,
             call_path_prefix,
             visited.clone(),
+            remaining_depth,
+            memo,
         );
         if let Ok(expr_ty) = type_check_expr(&expr, &type_env) {
             return match expr_ty.unwrap_optional() {
@@ -871,6 +915,8 @@ struct WorkflowTypeEnv<'a> {
     called_workflows_by_path: &'a BTreeMap<NodePath, Workflow>,
     call_path_prefix: Option<&'a NodePath>,
     visited: std::cell::RefCell<BTreeSet<String>>,
+    remaining_depth: u32,
+    memo: &'a std::cell::RefCell<OutputInferenceMemo>,
     in_tasks_node: bool,
 }
 
@@ -881,6 +927,8 @@ impl<'a> WorkflowTypeEnv<'a> {
         called_workflows_by_path: &'a BTreeMap<NodePath, Workflow>,
         call_path_prefix: Option<&'a NodePath>,
         visited: BTreeSet<String>,
+        remaining_depth: u32,
+        memo: &'a std::cell::RefCell<OutputInferenceMemo>,
     ) -> Self {
         Self {
             workflow,
@@ -888,6 +936,8 @@ impl<'a> WorkflowTypeEnv<'a> {
             called_workflows_by_path,
             call_path_prefix,
             visited: std::cell::RefCell::new(visited),
+            remaining_depth,
+            memo,
             in_tasks_node: false,
         }
     }
@@ -899,6 +949,8 @@ impl<'a> WorkflowTypeEnv<'a> {
             called_workflows_by_path: self.called_workflows_by_path,
             call_path_prefix: self.call_path_prefix,
             visited: std::cell::RefCell::new(self.visited.borrow().clone()),
+            remaining_depth: self.remaining_depth,
+            memo: self.memo,
             in_tasks_node: true,
         }
     }
@@ -935,12 +987,15 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
                     Some(prefix) => prefix.join(&id),
                     None => NodePath::from_node(&id),
                 };
+                let mut local_visited = self.visited.borrow().clone();
                 let outputs = resolve_node_outputs_for_path(
                     node,
                     Some(&child_path),
                     self.called_workflows,
                     self.called_workflows_by_path,
-                    &mut self.visited.borrow_mut(),
+                    &mut local_visited,
+                    self.remaining_depth,
+                    self.memo,
                 );
                 let ty = outputs.get(&out_name)?;
                 Some(match ty {
@@ -998,6 +1053,8 @@ fn check_node_expressions(
             base_env.called_workflows_by_path,
             base_env.call_path_prefix,
             base_env.visited.borrow().clone(),
+            base_env.remaining_depth,
+            base_env.memo,
         )
     };
 
@@ -3808,5 +3865,80 @@ nodes:
         let wf = crate::workflow::parse_workflow(allowed_yaml).unwrap();
         check_workflow(wf, &cfg, &CheckContext::default())
             .expect("command node must permit findings, questions, and text outputs");
+    }
+
+    #[test]
+    fn output_inference_memoizes_wide_call_chains_and_enforces_call_depth() {
+        use std::fmt::Write as _;
+
+        // Build a 4-level nested call chain where every level forwards 40 outputs from the next
+        // level (40^4 = 2.56M resolutions without memoization; linear with memoization).
+        let width = 40usize;
+        let mut leaf_outs = String::new();
+        for i in 0..width {
+            let _ = writeln!(leaf_outs, "      o-{i}: text");
+        }
+        let mut leaf_wf_outs = String::new();
+        for i in 0..width {
+            let _ = writeln!(leaf_wf_outs, "  o-{i}: nodes.w.o-{i}");
+        }
+        let leaf_yaml = format!(
+            "version: 1\ndescription: Leaf\ndefaults:\n  runner: r\n  on_failure: {{ \"*\": ask }}\noutputs:\n{leaf_wf_outs}nodes:\n  w:\n    kind: agent\n    prompt: p\n    outputs:\n{leaf_outs}"
+        );
+        let mk_fwd = |next_wf: &str| {
+            let mut outs = String::new();
+            for i in 0..width {
+                let _ = writeln!(outs, "  o-{i}: nodes.c.o-{i}");
+            }
+            format!(
+                "version: 1\ndescription: Fwd\ndefaults:\n  on_failure: {{ \"*\": ask }}\noutputs:\n{outs}nodes:\n  c:\n    kind: call\n    workflow: {next_wf}\n"
+            )
+        };
+        let mut ctx = CheckContext::default();
+        ctx.called_workflows.insert(
+            "l4".into(),
+            crate::workflow::parse_workflow(&leaf_yaml).unwrap(),
+        );
+        ctx.called_workflows.insert(
+            "l3".into(),
+            crate::workflow::parse_workflow(&mk_fwd("l4")).unwrap(),
+        );
+        ctx.called_workflows.insert(
+            "l2".into(),
+            crate::workflow::parse_workflow(&mk_fwd("l3")).unwrap(),
+        );
+        ctx.called_workflows.insert(
+            "l1".into(),
+            crate::workflow::parse_workflow(&mk_fwd("l2")).unwrap(),
+        );
+
+        let root_wf = crate::workflow::parse_workflow(&mk_fwd("l1")).unwrap();
+        let mut cfg = Config::default();
+        cfg.runners.insert(
+            crate::id::RunnerName::parse("r").unwrap(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: Some("claude-sonnet-4-6".into()),
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        cfg.limits.call_depth = 5;
+        let checked = check_workflow(root_wf.clone(), &cfg, &ctx)
+            .expect("memoized 4-level wide call chain must check quickly within call_depth=5");
+        let root_call_outs = checked
+            .call_outputs
+            .get(&NodeId::parse("c").unwrap())
+            .expect("root call outputs inferred");
+        assert_eq!(root_call_outs.len(), width);
+
+        // Lowering `limits.call_depth` to 2 must bound inference and reject the 4-level chain.
+        cfg.limits.call_depth = 2;
+        let err = check_workflow(root_wf, &cfg, &ctx)
+            .expect_err("4-level chain must fail when limits.call_depth=2");
+        assert!(
+            err.iter().any(|d| d.message.contains("call_depth")),
+            "expected call_depth diagnostic, got: {err:?}"
+        );
     }
 }

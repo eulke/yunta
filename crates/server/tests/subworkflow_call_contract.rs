@@ -5905,3 +5905,119 @@ nodes:
         recorded[4]
     );
 }
+
+#[tokio::test]
+async fn missing_child_workflow_blob_refuses_notes_and_isolates_colliding_root_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let child_wf = r#"version: 1
+description: Child workflow with gate colliding with root gate name
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "child work"
+    outputs:
+      summary: text
+  review:
+    kind: gate
+    ask: always
+    after: [work]
+    options:
+      - { id: approve, label: Approve }
+"#;
+    let root_wf = r#"version: 1
+description: Root workflow with colliding gate name
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child-wf
+  review:
+    kind: gate
+    ask: always
+    after: [sub]
+    options:
+      - { id: done, label: Done }
+"#;
+    init_git_repo(&repo, cfg, &[("child-wf", child_wf), ("root-wf", root_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "sub/review")
+        .expect("open child gate sub/review")
+        .id
+        .clone();
+
+    // Remove the recorded child workflow blob from the content-addressed object store.
+    let events: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let child_wf_digest = events
+        .items
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::CallEntered {
+                node,
+                workflow_digest,
+                ..
+            } if node.as_str() == "sub" => Some(workflow_digest.clone()),
+            _ => None,
+        })
+        .expect("recorded CallEntered for sub");
+    let hex = child_wf_digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(child_wf_digest.as_str());
+    std::fs::remove_file(data.join("objects").join(&hex[..2]).join(hex))
+        .expect("remove child workflow blob");
+
+    // Leaving a note on `sub/review` must fail closed (`Unavailable` / `missing_call_workflow`)
+    // instead of skipping external-gate validation or falling back to root's colliding `review`.
+    let err = rpc_err(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": { "kind": "plan" },
+            "text": "should be refused",
+        }),
+    )
+    .await;
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Unavailable);
+    assert_eq!(err.rule.as_deref(), Some("missing_call_workflow"));
+}

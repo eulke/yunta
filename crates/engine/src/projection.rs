@@ -906,7 +906,13 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         .and_then(|(_, _, d, _)| blobs.get(d).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
-    let effective_workflow = owned_call_workflow.as_ref().or(workflow);
+    // Never fall back to the root workflow when projecting a child call decision (`call_parent.is_some()`):
+    // an unreadable child workflow blob must not silently inherit a colliding root gate's routing or shows.
+    let effective_workflow = if call_parent.is_some() {
+        owned_call_workflow.as_ref()
+    } else {
+        workflow
+    };
 
     let gate_node_def = effective_workflow
         .and_then(|w| w.nodes.get(&node.leaf()))
@@ -4171,5 +4177,111 @@ nodes:
         );
         assert_eq!(slot2_route.target_kind, "node");
         assert_eq!(slot2_route.target_name.as_deref(), Some("sub/local-spec"));
+    }
+
+    #[test]
+    fn child_decision_with_unreadable_call_workflow_never_falls_back_to_colliding_root_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = LocalBlobStore::open(tmp.path().join("objects")).unwrap();
+        let run_id = RunId::from_parts(301, 1);
+        let dec_id = DecisionId::from_parts(301, 2);
+
+        // Root workflow has a colliding gate named `review` that shows a root plan and routes
+        // `revise` to `root-plan`.
+        let root_wf = yunta_domain::workflow::parse_workflow(
+            r#"version: 1
+description: Root workflow with colliding gate name
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  root-plan:
+    kind: agent
+    prompt: "p"
+    outputs:
+      tasks: tasks
+  review:
+    kind: gate
+    ask: always
+    after: [root-plan]
+    shows: [nodes.root-plan.tasks]
+    options:
+      - { id: revise, label: Revise, to: root-plan }
+"#,
+        )
+        .unwrap();
+
+        let note_digest = blobs.put(b"child note", 65_536).unwrap();
+        let ev = |seq: u64, body: EventBody| Event {
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::example(),
+            run: run_id.clone(),
+            actor: Actor::engine(),
+            body,
+        };
+        // Child call `sub` records a missing workflow blob digest, then opens colliding `sub/review`.
+        let events = vec![
+            ev(
+                1,
+                EventBody::CallEntered {
+                    node: NodePath::parse("sub").unwrap(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("sub-wf").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"missing-child-workflow-blob"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            ev(
+                2,
+                EventBody::DecisionOpened {
+                    decision: dec_id.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("sub/review").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("revise").unwrap(),
+                        label: "Revise".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: Some(NodePath::parse("sub/work").unwrap()),
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                3,
+                EventBody::DecisionNoted {
+                    decision: dec_id.clone(),
+                    part: yunta_domain::document::Part::Plan,
+                    passage: None,
+                    text: Some(note_digest),
+                },
+            ),
+        ];
+
+        let (view, slot_ctx) =
+            project_decision_view_with_slots(&run_id, &dec_id, &events, Some(&root_wf), &blobs)
+                .unwrap();
+        assert!(
+            slot_ctx.shown_slots.is_empty(),
+            "missing child workflow blob must NOT inherit colliding root gate's `shows:` slots"
+        );
+        let revise = view
+            .menu
+            .iter()
+            .find(|m| m.option.as_str() == "revise")
+            .expect("revise option");
+        assert!(
+            revise.note_routing.is_empty(),
+            "missing child workflow blob must NOT fall back to colliding root gate's note routing"
+        );
     }
 }

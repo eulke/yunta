@@ -2284,13 +2284,14 @@ pub(crate) fn collect_carried_notes(
             {
                 let anc_parent = anc.parent();
                 for (in_name, raw_val) in &call_node.inputs {
-                    let trimmed = raw_val.trim();
-                    let inner = trimmed
+                    if let Some(inner) = raw_val
+                        .trim()
                         .strip_prefix("${")
                         .and_then(|s| s.strip_suffix('}'))
-                        .unwrap_or(trimmed);
-                    if let Some(ps) = PlanSource::from_plan_ref(anc_parent.as_ref(), inner) {
-                        input_sources.insert(in_name.as_str().to_string(), ps);
+                    {
+                        if let Some(ps) = PlanSource::from_plan_ref(anc_parent.as_ref(), inner) {
+                            input_sources.insert(in_name.as_str().to_string(), ps);
+                        }
                     }
                 }
             }
