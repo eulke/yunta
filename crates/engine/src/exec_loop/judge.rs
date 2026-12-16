@@ -1020,15 +1020,13 @@ pub async fn execute_delivery_judge(
     }
 
     let mut runnable_specs = Vec::new();
-    let mut scoped_to_meta: BTreeMap<String, (Option<super::DocIdentity>, String)> =
+    let mut scoped_to_meta: BTreeMap<String, (Option<super::DocLineageId>, String)> =
         BTreeMap::new();
     for (plan_id, spec_id, scope, raw_id, spec) in specs {
         let contested_ok = !is_non_contestable_criterion(&raw_id, spec.is_guard)
-            && accepted_contested.is_accepted_for_plan(
-                plan_id.as_ref().map(|(d, _)| d),
-                plan_id.as_ref().and_then(|(_, o)| *o),
-                spec_id.as_ref().map(|(d, _)| d),
-                spec_id.as_ref().and_then(|(_, o)| *o),
+            && accepted_contested.is_accepted_for_lineage(
+                plan_id.as_ref().map(|(d, lin)| (d, *lin)),
+                spec_id.as_ref().map(|(d, lin)| (d, *lin)),
                 scope.as_ref(),
                 &raw_id,
             );
@@ -1338,8 +1336,9 @@ pub async fn execute_delivery_judge(
                 },
             };
             let prior_matches = match scoped_to_meta.get(&v.id) {
-                Some((Some((pd, orig)), raw_id)) => {
-                    prior_red_on_base_by_plan.contains(&(Some((pd.clone(), *orig)), raw_id.clone()))
+                Some((Some((pd, lin)), raw_id)) => {
+                    prior_red_on_base_by_plan
+                        .contains(&(Some((pd.clone(), lin.origin_seq())), raw_id.clone()))
                         || prior_red_on_base_by_plan
                             .contains(&(Some((pd.clone(), None)), raw_id.clone()))
                         || prior_red_on_base_by_plan.contains(&(None, raw_id.clone()))
@@ -1373,10 +1372,8 @@ pub async fn execute_delivery_judge(
     // Evaluate `gone` criteria cleanly on the delivered tree, skipping accepted contested deviations
     // scoped to the originating plan lineage.
     for (plan_id, scope, raw_id, id, needle, glob_pat) in gone_criteria {
-        if accepted_contested.is_accepted_for_plan(
-            plan_id.as_ref().map(|(d, _)| d),
-            plan_id.as_ref().and_then(|(_, o)| *o),
-            None,
+        if accepted_contested.is_accepted_for_lineage(
+            plan_id.as_ref().map(|(d, lin)| (d, *lin)),
             None,
             scope.as_ref(),
             &raw_id,
@@ -2676,14 +2673,14 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
 }
 
 type ScopedDeliverySpec = (
-    Option<super::DocIdentity>,
-    Option<super::DocIdentity>,
+    Option<super::DocLineageId>,
+    Option<super::DocLineageId>,
     Option<NodePath>,
     String,
     CheckSpec,
 );
 type ScopedGoneSpec = (
-    Option<super::DocIdentity>,
+    Option<super::DocLineageId>,
     Option<NodePath>,
     String,
     String,
@@ -2848,10 +2845,14 @@ fn collect_delivery_checks(
                     ),
                     ClosedTaskSpecBinding::LegacyFallback => (
                         entry.default_spec.as_ref(),
-                        entry
-                            .default_spec_digest
-                            .as_ref()
-                            .map(|d| (d.clone(), entry.default_spec_origin)),
+                        entry.default_spec_digest.as_ref().map(|d| {
+                            (
+                                d.clone(),
+                                entry
+                                    .default_spec_lineage
+                                    .unwrap_or(super::DocLineage::UniqueHistorical),
+                            )
+                        }),
                     ),
                 };
                 for mut cs in task_check_specs(task, &state.config, spec) {
@@ -2869,7 +2870,7 @@ fn collect_delivery_checks(
                     }
                     cs.id = scoped_id;
                     specs.push((
-                        Some((entry.plan_digest.clone(), entry.plan_origin)),
+                        Some((entry.plan_digest.clone(), entry.plan_lineage)),
                         bound_spec_id.clone(),
                         entry.scope.clone(),
                         raw_id,
@@ -2887,7 +2888,7 @@ fn collect_delivery_checks(
                     &raw_id,
                 );
                 gone.push((
-                    Some((entry.plan_digest.clone(), entry.plan_origin)),
+                    Some((entry.plan_digest.clone(), entry.plan_lineage)),
                     entry.scope.clone(),
                     raw_id,
                     gone_id,
@@ -2901,26 +2902,26 @@ fn collect_delivery_checks(
     (specs, gone, active.evidence_errors)
 }
 
-/// Distinguishes an exact recorded `TaskClosed` `(spec_digest, spec_origin)` binding
+/// Distinguishes an exact recorded `TaskClosed` `(spec_digest, DocLineage)` binding
 /// (including explicit `None`) from an older historical event written without binding metadata.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ClosedTaskSpecBinding {
-    Exact(Option<super::DocIdentity>),
+    Exact(Option<super::DocLineageId>),
     LegacyFallback,
 }
 
 /// Active accepted plan entry reconstructed from the run event log, carrying its exact lineage
-/// `(plan_digest, plan_origin)`, bound closed tasks, and distinct per-closure spec bindings
+/// `(plan_digest, plan_lineage)`, bound closed tasks, and distinct per-closure spec bindings
 /// across root and sibling sub-workflow calls.
 pub(crate) struct ActivePlanEntry {
     pub(crate) plan_digest: Digest,
-    pub(crate) plan_origin: Option<u64>,
+    pub(crate) plan_lineage: super::DocLineage,
     pub(crate) scope: Option<NodePath>,
     pub(crate) plan: TasksDocument,
     pub(crate) closed_task_bindings: BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
     pub(crate) default_spec: Option<SpecDocument>,
     pub(crate) default_spec_digest: Option<Digest>,
-    pub(crate) default_spec_origin: Option<u64>,
+    pub(crate) default_spec_lineage: Option<super::DocLineage>,
 }
 
 /// Canonical active-plan reconstruction shared by delivery judgment, merge-queue rejudgment,
@@ -2946,11 +2947,11 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
     let mut plan_order: Vec<(Option<NodePath>, super::DocIdentity)> = Vec::new();
     let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
     let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
-    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, super::DocIdentity> = BTreeMap::new();
-    let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, (super::DocIdentity, SpecDocument)> =
+    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, super::DocLineageId> = BTreeMap::new();
+    let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, (super::DocLineageId, SpecDocument)> =
         BTreeMap::new();
     let mut closed_bindings_by_plan: BTreeMap<
-        super::DocIdentity,
+        super::DocLineageId,
         BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
     > = BTreeMap::new();
     let mut evidence_errors: Vec<String> = Vec::new();
@@ -2979,24 +2980,27 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
                 for doc_ref in input_documents.values() {
-                    let resolved_origin = doc_ref.origin_seq.or_else(|| match doc_ref.doc_kind {
-                        DocumentKind::Tasks => super::infer_historical_doc_origin(
-                            &doc_ref.digest,
-                            doc_ref.source_session.as_ref(),
-                            plans_by_producer
-                                .values()
-                                .map(|(id, sess)| (id, sess.as_ref())),
-                        ),
-                        DocumentKind::Spec => super::infer_historical_doc_origin(
-                            &doc_ref.digest,
-                            doc_ref.source_session.as_ref(),
-                            specs_by_producer
-                                .values()
-                                .map(|(id, sess)| (id, sess.as_ref())),
-                        ),
-                        _ => None,
-                    });
-                    let id: super::DocIdentity = (doc_ref.digest.clone(), resolved_origin);
+                    let resolved_lineage = match doc_ref.origin_seq {
+                        Some(orig) => super::DocLineage::Exact(orig),
+                        None => match doc_ref.doc_kind {
+                            DocumentKind::Tasks => super::infer_historical_doc_lineage(
+                                &doc_ref.digest,
+                                doc_ref.source_session.as_ref(),
+                                plans_by_producer
+                                    .values()
+                                    .map(|(id, sess)| (id, sess.as_ref())),
+                            ),
+                            DocumentKind::Spec => super::infer_historical_doc_lineage(
+                                &doc_ref.digest,
+                                doc_ref.source_session.as_ref(),
+                                specs_by_producer
+                                    .values()
+                                    .map(|(id, sess)| (id, sess.as_ref())),
+                            ),
+                            _ => super::DocLineage::UniqueHistorical,
+                        },
+                    };
+                    let id: super::DocLineageId = (doc_ref.digest.clone(), resolved_lineage);
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
                             if plan_docs.contains_key(&doc_ref.digest) {
@@ -3021,15 +3025,11 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 }
                 // Producer maps are the single canonical source of truth for document lineage
                 // liveness across `CallEntered`, replacement, and final active selection.
-                let plan_alive = |id: &super::DocIdentity| -> bool {
-                    plans_by_producer
-                        .values()
-                        .any(|(ad, _)| super::doc_identity_matches(&id.0, id.1, ad))
+                let plan_alive = |id: &super::DocLineageId| -> bool {
+                    super::doc_lineage_alive(id, plans_by_producer.values().map(|(ad, _)| ad))
                 };
-                let spec_alive = |id: &super::DocIdentity| -> bool {
-                    specs_by_producer
-                        .values()
-                        .any(|(ad, _)| super::doc_identity_matches(&id.0, id.1, ad))
+                let spec_alive = |id: &super::DocLineageId| -> bool {
+                    super::doc_lineage_alive(id, specs_by_producer.values().map(|(ad, _)| ad))
                 };
                 // Drop dangling parent-scope latest entries whose exported producer was evicted.
                 latest_plan_by_scope.retain(|_, id| plan_alive(id));
@@ -3077,15 +3077,17 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             }
                         }
                     }
-                    let resolved_plan_id = if plan_origin.is_some() {
-                        (pd.clone(), *plan_origin)
+                    let resolved_plan_id = if let Some(orig) = plan_origin {
+                        (pd.clone(), super::DocLineage::Exact(*orig))
                     } else {
                         let inferred = latest_plan_by_scope
                             .get(&scope)
-                            .filter(|(d, o)| d == pd && o.is_some())
-                            .and_then(|(_, o)| *o)
-                            .or_else(|| {
-                                super::infer_historical_doc_origin(
+                            .filter(|(d, lin)| {
+                                d == pd && matches!(lin, super::DocLineage::Exact(_))
+                            })
+                            .map(|(_, lin)| *lin)
+                            .unwrap_or_else(|| {
+                                super::infer_historical_doc_lineage(
                                     pd,
                                     None,
                                     plans_by_producer
@@ -3096,15 +3098,17 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         (pd.clone(), inferred)
                     };
                     let resolved_spec_id = spec_digest.as_ref().map(|sd| {
-                        if spec_origin.is_some() {
-                            (sd.clone(), *spec_origin)
+                        if let Some(orig) = spec_origin {
+                            (sd.clone(), super::DocLineage::Exact(*orig))
                         } else {
                             let inferred = latest_spec_by_scope
                                 .get(&scope)
-                                .filter(|((d, o), _)| d == sd && o.is_some())
-                                .and_then(|((_, o), _)| *o)
-                                .or_else(|| {
-                                    super::infer_historical_doc_origin(
+                                .filter(|((d, lin), _)| {
+                                    d == sd && matches!(lin, super::DocLineage::Exact(_))
+                                })
+                                .map(|((_, lin), _)| *lin)
+                                .unwrap_or_else(|| {
+                                    super::infer_historical_doc_lineage(
                                         sd,
                                         None,
                                         specs_by_producer
@@ -3127,17 +3131,18 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 .get(d)
                                 .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
                         })
-                        .map(|(d, o)| {
-                            let inferred = (*o).or_else(|| {
-                                super::infer_historical_doc_origin(
+                        .map(|(d, lin)| {
+                            let resolved = match lin {
+                                super::DocLineage::Exact(o) => super::DocLineage::Exact(*o),
+                                _ => super::infer_historical_doc_lineage(
                                     d,
                                     None,
                                     plans_by_producer
                                         .values()
                                         .map(|(id, sess)| (id, sess.as_ref())),
-                                )
-                            });
-                            (d.clone(), inferred)
+                                ),
+                            };
+                            (d.clone(), resolved)
                         });
                     (found, ClosedTaskSpecBinding::LegacyFallback)
                 };
@@ -3162,8 +3167,10 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 Ok(bytes) => match serde_json::from_slice::<TasksDocument>(&bytes) {
                     Ok(doc) => {
                         let key = (node.clone(), output.clone());
-                        let new_id: super::DocIdentity =
-                            (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                        let orig = origin_seq.unwrap_or(ev.seq.get());
+                        let new_id: super::DocIdentity = (digest.clone(), Some(orig));
+                        let new_lin_id: super::DocLineageId =
+                            (digest.clone(), super::DocLineage::Exact(orig));
                         let old_id =
                             plans_by_producer.insert(key, (new_id.clone(), session.clone()));
                         if let Some((prev, _)) = old_id {
@@ -3172,9 +3179,15 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             {
                                 let digest_still_alive =
                                     plans_by_producer.values().any(|((d, _), _)| d == &prev.0);
-                                latest_plan_by_scope.retain(|_, id| id != &prev);
+                                latest_plan_by_scope.retain(|_, id| {
+                                    !super::doc_lineage_evicted_by_replacement(
+                                        &prev,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                });
                                 closed_bindings_by_plan.retain(|id, _| {
-                                    !super::doc_identity_evicted_by_replacement(
+                                    !super::doc_lineage_evicted_by_replacement(
                                         &prev,
                                         id,
                                         digest_still_alive,
@@ -3183,7 +3196,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             }
                         }
                         let scope = node.parent();
-                        latest_plan_by_scope.insert(scope.clone(), new_id.clone());
+                        latest_plan_by_scope.insert(scope.clone(), new_lin_id);
                         plan_docs.insert(digest.clone(), doc);
                         if !plan_order.iter().any(|(_, id)| id == &new_id) {
                             plan_order.push((scope, new_id));
@@ -3211,8 +3224,10 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 Ok(bytes) => match serde_json::from_slice::<SpecDocument>(&bytes) {
                     Ok(doc) => {
                         let key = (node.clone(), output.clone());
-                        let new_id: super::DocIdentity =
-                            (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                        let orig = origin_seq.unwrap_or(ev.seq.get());
+                        let new_id: super::DocIdentity = (digest.clone(), Some(orig));
+                        let new_lin_id: super::DocLineageId =
+                            (digest.clone(), super::DocLineage::Exact(orig));
                         let old_spec =
                             specs_by_producer.insert(key, (new_id.clone(), session.clone()));
                         if let Some((prev, _)) = old_spec {
@@ -3221,14 +3236,20 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             {
                                 let digest_still_alive =
                                     specs_by_producer.values().any(|((d, _), _)| d == &prev.0);
-                                latest_spec_by_scope.retain(|_, (id, _)| id != &prev);
+                                latest_spec_by_scope.retain(|_, (id, _)| {
+                                    !super::doc_lineage_evicted_by_replacement(
+                                        &prev,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                });
                                 // Evict obsolete closures bound to the replaced spec lineage so
                                 // revised spec criteria are re-executed and enforced cleanly.
                                 for task_map in closed_bindings_by_plan.values_mut() {
                                     for bindings in task_map.values_mut() {
                                         bindings.retain(|b| match b {
                                             ClosedTaskSpecBinding::Exact(Some(sd)) => {
-                                                !super::doc_identity_evicted_by_replacement(
+                                                !super::doc_lineage_evicted_by_replacement(
                                                     &prev,
                                                     sd,
                                                     digest_still_alive,
@@ -3242,7 +3263,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             }
                         }
                         spec_docs.insert(digest.clone(), doc.clone());
-                        latest_spec_by_scope.insert(node.parent(), (new_id, doc));
+                        latest_spec_by_scope.insert(node.parent(), (new_lin_id, doc));
                     }
                     Err(_) => evidence_errors.push(format!(
                         "corrupt parent spec document blob `{}`",
@@ -3260,6 +3281,8 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
 
     let active_ids: BTreeSet<&super::DocIdentity> =
         plans_by_producer.values().map(|(id, _)| id).collect();
+    let active_origin_counts =
+        super::count_distinct_origins_by_digest(plans_by_producer.values().map(|(id, _)| id));
     let mut emitted_ids: BTreeSet<super::DocIdentity> = BTreeSet::new();
     let mut plans = Vec::new();
     for (scope, plan_id) in plan_order {
@@ -3269,30 +3292,65 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         let Some(plan) = plan_docs.get(&plan_id.0).cloned() else {
             continue;
         };
-        let mut closed_task_bindings = closed_bindings_by_plan.remove(&plan_id).unwrap_or_default();
-        // Attach any historical origin-less `(digest, None)` closures once to a surviving plan.
-        if let Some(legacy_bindings) = closed_bindings_by_plan.remove(&(plan_id.0.clone(), None)) {
-            for (task_id, bset) in legacy_bindings {
-                closed_task_bindings
-                    .entry(task_id)
-                    .or_default()
-                    .extend(bset);
+        let plan_lineage = super::DocLineage::from_opt_origin(plan_id.1);
+        let mut closed_task_bindings = closed_bindings_by_plan
+            .remove(&(plan_id.0.clone(), plan_lineage))
+            .unwrap_or_default();
+        // Attach `UniqueHistorical` closures ONLY when this digest has a single surviving origin;
+        // never attach `Ambiguous` closures to any sibling by iteration order.
+        if active_origin_counts.get(&plan_id.0).copied().unwrap_or(0) == 1 {
+            if let Some(unique_hist) = closed_bindings_by_plan
+                .remove(&(plan_id.0.clone(), super::DocLineage::UniqueHistorical))
+            {
+                for (task_id, bset) in unique_hist {
+                    closed_task_bindings
+                        .entry(task_id)
+                        .or_default()
+                        .extend(bset);
+                }
             }
         }
-        let (default_spec_digest, default_spec_origin, default_spec) =
+        let (default_spec_digest, default_spec_lineage, default_spec) =
             match latest_spec_by_scope.get(&scope) {
-                Some(((sd, orig), sp)) => (Some(sd.clone()), *orig, Some(sp.clone())),
+                Some(((sd, lin), sp)) => (Some(sd.clone()), Some(*lin), Some(sp.clone())),
                 None => (None, None, None),
             };
         plans.push(ActivePlanEntry {
             plan_digest: plan_id.0,
-            plan_origin: plan_id.1,
+            plan_lineage,
             scope,
             plan,
             closed_task_bindings,
             default_spec,
             default_spec_digest,
-            default_spec_origin,
+            default_spec_lineage,
+        });
+    }
+    // Preserve any remaining ambiguous or unattributed closures in their own isolated entries
+    // (`plan_lineage: Ambiguous`) so delivery still enforces their criteria without assigning
+    // them to an unrelated sibling or allowing sibling waivers to skip them.
+    for ((digest, lin), closed_task_bindings) in closed_bindings_by_plan {
+        if closed_task_bindings.is_empty() {
+            continue;
+        }
+        let Some(plan) = plan_docs.get(&digest).cloned() else {
+            continue;
+        };
+        let preserved_lineage = match lin {
+            super::DocLineage::Exact(o) => super::DocLineage::Exact(o),
+            super::DocLineage::UniqueHistorical | super::DocLineage::Ambiguous => {
+                super::DocLineage::Ambiguous
+            }
+        };
+        plans.push(ActivePlanEntry {
+            plan_digest: digest,
+            plan_lineage: preserved_lineage,
+            scope: None,
+            plan,
+            closed_task_bindings,
+            default_spec: None,
+            default_spec_digest: None,
+            default_spec_lineage: None,
         });
     }
 
@@ -4474,20 +4532,155 @@ mod tests {
                 ),
             ];
 
+            use crate::exec_loop::DocLineage;
+            // 1. Before sibling A re-enters (events 1..=7): both A (origin 1) and B (origin 2)
+            //    are live with the same digest.
+            let pre_reentry = &events[..7];
+            let pre_collected = collect_active_plans_and_closed_tasks(&engine, pre_reentry);
+            assert!(pre_collected.evidence_errors.is_empty());
+            let pre_contests = super::collect_accepted_contested_criteria(pre_reentry);
+            let pre_a = pre_collected
+                .plans
+                .iter()
+                .find(|p| p.plan_lineage == DocLineage::Exact(1))
+                .expect("plan A alive before re-entry");
+            let pre_b = pre_collected
+                .plans
+                .iter()
+                .find(|p| p.plan_lineage == DocLineage::Exact(2))
+                .expect("plan B alive before re-entry");
+            assert!(
+                !pre_a.closed_task_bindings.contains_key(task_id.as_str()),
+                "sibling A must never inherit B's or ambiguous closures before re-entry (source_session={use_source_session})"
+            );
+            assert!(
+                !pre_contests.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(1),
+                    None,
+                    None,
+                    Some(&NodePath::parse("exec-b").unwrap()),
+                    "task:edit:c1",
+                ),
+                "sibling A must never receive B's or ambiguous waiver before re-entry (source_session={use_source_session})"
+            );
+            if use_source_session {
+                assert_eq!(pre_collected.plans.len(), 2);
+                assert!(pre_b.closed_task_bindings.contains_key(task_id.as_str()));
+                assert!(pre_contests.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(2),
+                    None,
+                    None,
+                    Some(&NodePath::parse("exec-b").unwrap()),
+                    "task:edit:c1",
+                ));
+            } else {
+                // Ambiguous provenance must stay isolated: neither A nor B receives the closure
+                // or waiver, while delivery still enforces the ambiguous closure in its own entry.
+                assert!(!pre_b.closed_task_bindings.contains_key(task_id.as_str()));
+                let ambig = pre_collected
+                    .plans
+                    .iter()
+                    .find(|p| p.plan_lineage == DocLineage::Ambiguous)
+                    .expect("ambiguous closure preserved in isolated entry before re-entry");
+                assert!(ambig.closed_task_bindings.contains_key(task_id.as_str()));
+                assert!(!pre_contests.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(2),
+                    None,
+                    None,
+                    Some(&NodePath::parse("exec-b").unwrap()),
+                    "task:edit:c1",
+                ));
+                assert!(!pre_contests.is_accepted_for_lineage(
+                    Some((&plan_digest, DocLineage::Ambiguous)),
+                    None,
+                    Some(&NodePath::parse("exec-b").unwrap()),
+                    "task:edit:c1",
+                ));
+            }
+
+            // 2. After sibling A re-enters (event 8): A (origin 1) is evicted while B (origin 2)
+            //    survives.
             let collected = collect_active_plans_and_closed_tasks(&engine, &events);
             assert!(collected.evidence_errors.is_empty());
-            assert_eq!(collected.plans.len(), 1);
-            assert_eq!(collected.plans[0].plan_origin, Some(2));
-            assert!(
-                collected.plans[0]
-                    .closed_task_bindings
-                    .contains_key(task_id.as_str()),
-                "re-entering sibling A must preserve sibling B's closure (source_session={use_source_session})"
-            );
-
             let contests = super::collect_accepted_contested_criteria(&events);
+            let post_b = collected
+                .plans
+                .iter()
+                .find(|p| p.plan_lineage == DocLineage::Exact(2))
+                .expect("plan B alive after A re-enters");
+            if use_source_session {
+                assert_eq!(collected.plans.len(), 1);
+                assert_eq!(post_b.plan_lineage, DocLineage::Exact(2));
+                assert!(post_b.closed_task_bindings.contains_key(task_id.as_str()));
+                assert!(contests.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(2),
+                    None,
+                    None,
+                    Some(&NodePath::parse("exec-b").unwrap()),
+                    "task:edit:c1",
+                ));
+            } else {
+                assert!(!post_b.closed_task_bindings.contains_key(task_id.as_str()));
+                let ambig = collected
+                    .plans
+                    .iter()
+                    .find(|p| p.plan_lineage == DocLineage::Ambiguous)
+                    .expect("ambiguous closure still enforced after A re-enters");
+                assert!(ambig.closed_task_bindings.contains_key(task_id.as_str()));
+                assert!(
+                    !contests.is_accepted_for_plan(
+                        Some(&plan_digest),
+                        Some(2),
+                        None,
+                        None,
+                        Some(&NodePath::parse("exec-b").unwrap()),
+                        "task:edit:c1",
+                    ),
+                    "ambiguous waiver must not retroactively authorize B after A re-enters"
+                );
+            }
+
+            // 3. After another independent byte-identical producer C (origin 9) appears:
+            //    B's resolved waiver stays strictly isolated from C, and ambiguous provenance
+            //    authorizes neither B nor C.
+            let mut events_with_c = events.clone();
+            events_with_c.push(mk_ev(
+                9,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-c").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: Some(yunta_domain::id::SessionId::from_parts(9, 9)),
+                    origin_seq: None,
+                },
+            ));
+            let collected_c = collect_active_plans_and_closed_tasks(&engine, &events_with_c);
+            let contests_c = super::collect_accepted_contested_criteria(&events_with_c);
+            let plan_c = collected_c
+                .plans
+                .iter()
+                .find(|p| p.plan_lineage == DocLineage::Exact(9))
+                .expect("plan C alive");
+            assert!(!plan_c.closed_task_bindings.contains_key(task_id.as_str()));
             assert!(
-                contests.is_accepted_for_plan(
+                !contests_c.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(9),
+                    None,
+                    None,
+                    Some(&NodePath::parse("exec-b").unwrap()),
+                    "task:edit:c1",
+                ),
+                "unrelated producer C must never receive B's or ambiguous waiver (source_session={use_source_session})"
+            );
+            assert_eq!(
+                contests_c.is_accepted_for_plan(
                     Some(&plan_digest),
                     Some(2),
                     None,
@@ -4495,7 +4688,8 @@ mod tests {
                     Some(&NodePath::parse("exec-b").unwrap()),
                     "task:edit:c1",
                 ),
-                "re-entering sibling A must preserve sibling B's contest waiver (source_session={use_source_session})"
+                use_source_session,
+                "sibling B waiver status after producer C appears must match exact resolution"
             );
         }
     }

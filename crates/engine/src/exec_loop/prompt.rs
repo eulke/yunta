@@ -2946,34 +2946,72 @@ pub(crate) fn collect_carried_notes(
                 } else {
                     decision_spec_binding
                 };
-                // Enforce per-note explicit revision routing matching `notes::route_note_for_option`:
-                // `ProofFile` notes route to their owning spec writer node rather than an unrelated
-                // sibling `to: X` target, while all other notes route to `to_node`.
+                // Enforce per-note explicit revision routing via the shared `notes` destination
+                // resolver (`explicit_revision_target`), matching `projection.rs`. When routing
+                // into a `call` exporting multiple plans/specs from distinct child writers,
+                // trace the exported output recursively through recorded `outputs` to the exact
+                // child producer so sibling writers never receive each other's notes.
+                let note_spec_writer = note_spec_binding.and_then(|(src, _)| match src {
+                    PlanSource::NodeOutput(writer_path, _) => Some(writer_path),
+                    PlanSource::CallInput(_) => None,
+                });
                 match &route_origin {
                     NoteRouteOrigin::SameScopeExplicit { to_node } => {
-                        let effective_dest = if is_spec_proof_part {
-                            match note_spec_binding {
-                                Some((PlanSource::NodeOutput(writer_path, _), _)) => writer_path,
-                                _ => to_node,
-                            }
-                        } else {
-                            to_node
-                        };
+                        let effective_dest = crate::notes::explicit_revision_target(
+                            &key.part,
+                            to_node,
+                            note_spec_writer,
+                        );
                         if effective_dest != node {
                             continue;
                         }
                     }
                     NoteRouteOrigin::AncestorExplicit { call_path, to_node } => {
-                        let effective_dest = if is_spec_proof_part {
-                            match note_spec_binding {
-                                Some((PlanSource::NodeOutput(writer_path, _), _)) => writer_path,
-                                _ => to_node,
-                            }
-                        } else {
-                            to_node
-                        };
+                        let effective_dest = crate::notes::explicit_revision_target(
+                            &key.part,
+                            to_node,
+                            note_spec_writer,
+                        );
                         if effective_dest != call_path {
                             continue;
+                        }
+                        let exported_producer = if is_spec_proof_part {
+                            match note_spec_binding {
+                                Some((PlanSource::NodeOutput(src_node, src_out), _))
+                                    if src_node == call_path =>
+                                {
+                                    trace_exported_output_producer(
+                                        engine,
+                                        &full_events,
+                                        call_path,
+                                        src_out,
+                                    )
+                                }
+                                _ => None,
+                            }
+                        } else if is_plan_part {
+                            match note_plan_binding {
+                                Some((PlanSource::NodeOutput(src_node, src_out), _))
+                                    if src_node == call_path =>
+                                {
+                                    trace_exported_output_producer(
+                                        engine,
+                                        &full_events,
+                                        call_path,
+                                        src_out,
+                                    )
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(exact_producer) = exported_producer {
+                            if node != &exact_producer
+                                && node.strip_prefix(&exact_producer).is_none()
+                            {
+                                continue;
+                            }
                         }
                     }
                     NoteRouteOrigin::SameScopeContinuing
@@ -3120,64 +3158,64 @@ pub(crate) fn collect_carried_notes(
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
                     .unwrap_or_default();
-                let slot_plan_override: Option<TasksDocument> = if qualified_idx.is_some() {
+                // Always load decision-time plan/spec bindings for BOTH qualified and unqualified
+                // notes so re-entering a call for revision quotes the exact reviewed passage
+                // rather than an absent or replaced current-invocation document.
+                let decision_plan_override: Option<TasksDocument> =
                     note_plan_binding.and_then(|(_, (d, _))| {
                         engine
                             .blobs()
                             .get(d)
                             .ok()
                             .and_then(|b| serde_json::from_slice(&b).ok())
-                    })
-                } else {
-                    None
-                };
+                    });
                 #[allow(clippy::type_complexity)]
-                let slot_proof_override: Option<(
+                let decision_proof_override: Option<(
                     BTreeMap<String, String>,
                     BTreeMap<(TaskId, String), String>,
-                )> = if qualified_idx.is_some() {
-                    note_spec_binding.and_then(|(_, (d, _))| {
-                        engine
-                            .blobs()
-                            .get(d)
-                            .ok()
-                            .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok())
-                            .map(|s| {
-                                let mut flat = BTreeMap::new();
-                                let mut owned = BTreeMap::new();
-                                for (tid, ts) in s.tasks {
-                                    for f in ts.files {
-                                        flat.insert(f.path.clone(), f.content.clone());
-                                        owned.insert((tid.clone(), f.path), f.content);
-                                    }
+                )> = note_spec_binding.and_then(|(_, (d, _))| {
+                    engine
+                        .blobs()
+                        .get(d)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok())
+                        .map(|s| {
+                            let mut flat = BTreeMap::new();
+                            let mut owned = BTreeMap::new();
+                            for (tid, ts) in s.tasks {
+                                for f in ts.files {
+                                    flat.insert(f.path.clone(), f.content.clone());
+                                    owned.insert((tid.clone(), f.path), f.content);
                                 }
-                                (flat, owned)
-                            })
-                    })
-                } else {
-                    None
-                };
-                let (effective_proofs, effective_task_proofs) = match &slot_proof_override {
+                            }
+                            (flat, owned)
+                        })
+                });
+                let (effective_proofs, effective_task_proofs) = match &decision_proof_override {
                     Some((flat, owned)) => (flat, owned),
                     None => (&proof_files, &task_proof_files),
                 };
-                let excerpt = crate::notes::extract_passage_with_task_proofs(
+                let excerpt = match crate::notes::extract_passage_with_task_proofs(
                     &key.part,
                     key.passage,
-                    slot_plan_override.as_ref().or(plan.as_ref()),
+                    decision_plan_override.as_ref().or(plan.as_ref()),
                     effective_proofs,
                     Some(effective_task_proofs),
                     &diff_files,
-                )
-                .ok()
-                .filter(|lines| !lines.is_empty())
-                .map(|lines| {
-                    lines
-                        .into_iter()
-                        .map(|(n, l)| format!("{n:>4} | {l}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
+                ) {
+                    Ok(lines) if !lines.is_empty() => Some(
+                        lines
+                            .into_iter()
+                            .map(|(n, l)| format!("{n:>4} | {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    Ok(_) => None,
+                    Err(err) if key.passage.is_some() => {
+                        Some(format!("[passage unavailable: {}]", err.fix))
+                    }
+                    Err(_) => None,
+                };
                 idx += 1;
                 out.push(CarriedNoteInfo {
                     index: idx,
@@ -3190,6 +3228,69 @@ pub(crate) fn collect_carried_notes(
         }
     }
     out
+}
+
+/// Traces an exported call output (`call_path.output_name`) recursively through recorded
+/// `CallEntered` workflow `outputs` mappings (`nodes.<child>.<out>`) down to the exact child
+/// producer `NodePath`.
+fn trace_exported_output_producer(
+    engine: &Engine,
+    full_events: &[yunta_domain::event::Event],
+    call_path: &NodePath,
+    output_name: &yunta_domain::id::OutputName,
+) -> Option<NodePath> {
+    let mut cur_call = call_path.clone();
+    let mut cur_out = output_name.clone();
+    let mut visited: BTreeSet<(NodePath, yunta_domain::id::OutputName)> = BTreeSet::new();
+    let mut deepest: Option<NodePath> = None;
+
+    while visited.insert((cur_call.clone(), cur_out.clone())) {
+        let Some(wf_digest) = full_events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::CallEntered {
+                node,
+                workflow_digest,
+                ..
+            } if node == &cur_call => Some(workflow_digest),
+            _ => None,
+        }) else {
+            break;
+        };
+        let Ok(bytes) = engine.blobs().get(wf_digest) else {
+            break;
+        };
+        let Ok(src) = String::from_utf8(bytes) else {
+            break;
+        };
+        let Ok(wf) = yunta_domain::workflow::parse_workflow(&src) else {
+            break;
+        };
+        let Some((_, target_ref)) = wf.outputs.get(&cur_out) else {
+            break;
+        };
+        let trimmed = target_ref.trim().trim_end_matches('?');
+        let Some(rest) = trimmed.strip_prefix("nodes.") else {
+            break;
+        };
+        let Some((nid_s, child_out_s)) = rest.split_once('.') else {
+            break;
+        };
+        let (Ok(nid), Ok(child_out)) = (
+            yunta_domain::id::NodeId::parse(nid_s),
+            yunta_domain::id::OutputName::parse(child_out_s),
+        ) else {
+            break;
+        };
+        let child_path = cur_call.join(&nid);
+        deepest = Some(child_path.clone());
+        match wf.nodes.get(&nid).map(|n| &n.kind) {
+            Some(yunta_domain::workflow::NodeKind::Call(_)) => {
+                cur_call = child_path;
+                cur_out = child_out;
+            }
+            _ => return deepest,
+        }
+    }
+    deepest
 }
 
 pub(crate) fn collect_note_answers_from_log(

@@ -12104,10 +12104,8 @@ impl Engine {
                                         let contested_ok =
                                             !crate::exec_loop::is_non_contestable_criterion(
                                                 &crit_id, *guard,
-                                            ) && accepted_contested.is_accepted_for_plan(
-                                                Some(&entry.plan_digest),
-                                                entry.plan_origin,
-                                                None,
+                                            ) && accepted_contested.is_accepted_for_lineage(
+                                                Some((&entry.plan_digest, entry.plan_lineage)),
                                                 None,
                                                 entry.scope.as_ref(),
                                                 &crit_id,
@@ -12121,19 +12119,24 @@ impl Engine {
                                 }
                                 let multi_binding = bindings.len() > 1;
                                 for (bind_idx, binding) in bindings.iter().enumerate() {
-                                    let (spec, bound_spec_digest, bound_spec_origin) = match binding {
+                                    let (spec, bound_spec) = match binding {
                                         crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(
                                             sd,
                                         ) => (
                                             sd.as_ref()
                                                 .and_then(|(d, _)| active_plans.spec_docs.get(d)),
-                                            sd.as_ref().map(|(d, _)| d.clone()),
-                                            sd.as_ref().and_then(|(_, orig)| *orig),
+                                            sd.as_ref().map(|(d, lin)| (d, *lin)),
                                         ),
                                         crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
                                             entry.default_spec.as_ref(),
-                                            entry.default_spec_digest.clone(),
-                                            entry.default_spec_origin,
+                                            entry.default_spec_digest.as_ref().map(|d| {
+                                                (
+                                                    d,
+                                                    entry.default_spec_lineage.unwrap_or(
+                                                        crate::exec_loop::DocLineage::UniqueHistorical,
+                                                    ),
+                                                )
+                                            }),
                                         ),
                                     };
                                     for mut spec_item in crate::exec_loop::closing::task_check_specs(
@@ -12143,11 +12146,9 @@ impl Engine {
                                         if !crate::exec_loop::is_non_contestable_criterion(
                                             &raw_id,
                                             spec_item.is_guard,
-                                        ) && accepted_contested.is_accepted_for_plan(
-                                            Some(&entry.plan_digest),
-                                            entry.plan_origin,
-                                            bound_spec_digest.as_ref(),
-                                            bound_spec_origin,
+                                        ) && accepted_contested.is_accepted_for_lineage(
+                                            Some((&entry.plan_digest, entry.plan_lineage)),
+                                            bound_spec,
                                             entry.scope.as_ref(),
                                             &raw_id,
                                         ) {
@@ -12172,10 +12173,8 @@ impl Engine {
                                 for (id, needle, in_glob, _) in
                                     crate::exec_loop::closing::task_gone_specs(task)
                                 {
-                                    if accepted_contested.is_accepted_for_plan(
-                                        Some(&entry.plan_digest),
-                                        entry.plan_origin,
-                                        None,
+                                    if accepted_contested.is_accepted_for_lineage(
+                                        Some((&entry.plan_digest, entry.plan_lineage)),
                                         None,
                                         entry.scope.as_ref(),
                                         &id,

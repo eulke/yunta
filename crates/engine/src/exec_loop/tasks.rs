@@ -941,9 +941,15 @@ pub async fn execute_run_tasks(
                                                         super::session::ClosedTaskGuard {
                                                             task: task.clone(),
                                                             plan_digest: Some(plan_digest.clone()),
-                                                            plan_origin,
+                                                            plan_lineage:
+                                                                super::DocLineage::from_opt_origin(
+                                                                    plan_origin,
+                                                                ),
                                                             spec_digest: spec_digest.clone(),
-                                                            spec_origin,
+                                                            spec_lineage:
+                                                                super::DocLineage::from_opt_origin(
+                                                                    spec_origin,
+                                                                ),
                                                             spec: accepted_spec.clone(),
                                                             scope: node.parent(),
                                                         },
@@ -1939,11 +1945,9 @@ async fn verify_integrated_tasks_hold(
     for guard in guards_to_verify {
         for spec in task_check_specs(&guard.task, &state.config, guard.spec.as_ref()) {
             if is_non_contestable_criterion(&spec.id, spec.is_guard)
-                || !accepted_contested.is_accepted_for_plan(
-                    guard.plan_digest.as_ref(),
-                    guard.plan_origin,
-                    guard.spec_digest.as_ref(),
-                    guard.spec_origin,
+                || !accepted_contested.is_accepted_for_lineage(
+                    guard.plan_digest.as_ref().map(|d| (d, guard.plan_lineage)),
+                    guard.spec_digest.as_ref().map(|d| (d, guard.spec_lineage)),
                     guard.scope.as_ref(),
                     &spec.id,
                 )
@@ -1952,10 +1956,8 @@ async fn verify_integrated_tasks_hold(
             }
         }
         for g in task_gone_specs(&guard.task) {
-            if !accepted_contested.is_accepted_for_plan(
-                guard.plan_digest.as_ref(),
-                guard.plan_origin,
-                None,
+            if !accepted_contested.is_accepted_for_lineage(
+                guard.plan_digest.as_ref().map(|d| (d, guard.plan_lineage)),
                 None,
                 guard.scope.as_ref(),
                 &g.0,

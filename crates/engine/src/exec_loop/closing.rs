@@ -585,11 +585,9 @@ pub(crate) async fn evaluate_closing_judgment(
         for guard in &inv.closed_task_guards {
             for mut spec in task_check_specs(&guard.task, &inv.state.config, guard.spec.as_ref()) {
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                    && accepted_contested.is_accepted_for_plan(
-                        guard.plan_digest.as_ref(),
-                        guard.plan_origin,
-                        guard.spec_digest.as_ref(),
-                        guard.spec_origin,
+                    && accepted_contested.is_accepted_for_lineage(
+                        guard.plan_digest.as_ref().map(|d| (d, guard.plan_lineage)),
+                        guard.spec_digest.as_ref().map(|d| (d, guard.spec_lineage)),
                         guard.scope.as_ref(),
                         &spec.id,
                     )
@@ -600,10 +598,8 @@ pub(crate) async fn evaluate_closing_judgment(
                 specs.push(spec);
             }
             for g in task_gone_specs(&guard.task) {
-                if !accepted_contested.is_accepted_for_plan(
-                    guard.plan_digest.as_ref(),
-                    guard.plan_origin,
-                    None,
+                if !accepted_contested.is_accepted_for_lineage(
+                    guard.plan_digest.as_ref().map(|d| (d, guard.plan_lineage)),
                     None,
                     guard.scope.as_ref(),
                     &g.0,
@@ -1620,11 +1616,9 @@ pub(crate) async fn run_live_check(
         for guard in closed_task_guards {
             for mut spec in task_check_specs(&guard.task, config, guard.spec.as_ref()) {
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                    && accepted_contested.is_accepted_for_plan(
-                        guard.plan_digest.as_ref(),
-                        guard.plan_origin,
-                        guard.spec_digest.as_ref(),
-                        guard.spec_origin,
+                    && accepted_contested.is_accepted_for_lineage(
+                        guard.plan_digest.as_ref().map(|d| (d, guard.plan_lineage)),
+                        guard.spec_digest.as_ref().map(|d| (d, guard.spec_lineage)),
                         guard.scope.as_ref(),
                         &spec.id,
                     )
@@ -1635,10 +1629,8 @@ pub(crate) async fn run_live_check(
                 specs.push(spec);
             }
             for g in task_gone_specs(&guard.task) {
-                if !accepted_contested.is_accepted_for_plan(
-                    guard.plan_digest.as_ref(),
-                    guard.plan_origin,
-                    None,
+                if !accepted_contested.is_accepted_for_lineage(
+                    guard.plan_digest.as_ref().map(|d| (d, guard.plan_lineage)),
                     None,
                     guard.scope.as_ref(),
                     &g.0,

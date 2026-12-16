@@ -371,6 +371,23 @@ pub fn task_of_part(part: &Part, plan: Option<&TasksDocument>) -> Option<TaskId>
     }
 }
 
+/// Resolves the canonical explicit-revision destination node for a note under a `to: X` option:
+/// `ProofFile` notes route to their owning `spec_writer_node` when present (never an unrelated
+/// sibling), and fall back to `option_to` when no local spec writer owns the slot (for example,
+/// a forwarded `inputs.*` spec or a non-`ProofFile` note).
+pub(crate) fn explicit_revision_target<'a>(
+    part: &Part,
+    option_to: &'a NodePath,
+    spec_writer_node: Option<&'a NodePath>,
+) -> &'a NodePath {
+    if matches!(unwrap_qualified_shown(part), Part::ProofFile { .. }) {
+        if let Some(writer) = spec_writer_node {
+            return writer;
+        }
+    }
+    option_to
+}
+
 /// Computes where one note goes under a decision option (`option_to` = `Some(X)` for `to: X`,
 /// `None` for a continuing option without `to`), matching the four-row routing table.
 pub fn route_note_for_option(
@@ -385,35 +402,11 @@ pub fn route_note_for_option(
     let is_proof_file = matches!(unwrap_qualified_shown(part), Part::ProofFile { .. });
 
     if let Some(target_path) = option_to {
-        // Row 1: ProofFile routes to the node that re-writes the spec when that node runs again.
-        if is_proof_file {
-            if let Some(spec_node) = spec_writer_node {
-                let is_cmd = workflow
-                    .nodes
-                    .get(&spec_node.leaf())
-                    .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
-                return NoteDestination {
-                    part: part.clone(),
-                    passage,
-                    target_kind: if is_cmd {
-                        "no_session".to_string()
-                    } else {
-                        "node".to_string()
-                    },
-                    target_name: if is_cmd {
-                        None
-                    } else {
-                        Some(spec_node.to_string())
-                    },
-                    builder_cannot_edit_proof: false,
-                };
-            }
-        }
-
-        // Row 2: Anything else routes to X (unless X is a `command` node, which opens no session).
+        // Rows 1 & 2: Explicit revision route shared with `collect_carried_notes`.
+        let effective_target = explicit_revision_target(part, target_path, spec_writer_node);
         let is_cmd = workflow
             .nodes
-            .get(&target_path.leaf())
+            .get(&effective_target.leaf())
             .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
         return NoteDestination {
             part: part.clone(),
@@ -426,7 +419,7 @@ pub fn route_note_for_option(
             target_name: if is_cmd {
                 None
             } else {
-                Some(target_path.to_string())
+                Some(effective_target.to_string())
             },
             builder_cannot_edit_proof: false,
         };

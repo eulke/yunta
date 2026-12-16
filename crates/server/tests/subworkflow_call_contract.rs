@@ -5179,3 +5179,357 @@ nodes:
         "continuation policy must evaluate each recorded call path using its own recorded definition across restart"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_revision_of_call_with_two_spec_writers_isolates_notes_and_quotes_unqualified_passages(
+) {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let specs_call_wf = r#"version: 1
+description: Child call with two distinct spec writers exported separately
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan:
+    type: tasks
+outputs:
+  spec-a: nodes.writer-a.spec
+  spec-b: nodes.writer-b.spec
+nodes:
+  writer-a:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "TAG_WRITER_A"
+    outputs:
+      spec: spec
+  writer-b:
+    kind: agent
+    runner: coder
+    after: [writer-a]
+    permissions: read
+    prompt: "TAG_WRITER_B"
+    outputs:
+      spec: spec
+"#;
+    let single_spec_wf = r#"version: 1
+description: Child call with a single spec writer for unqualified passage revision testing
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan:
+    type: tasks
+outputs:
+  spec: nodes.solo-writer.spec
+nodes:
+  solo-writer:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "TAG_SOLO_WRITER"
+    outputs:
+      spec: spec
+"#;
+    let root_wf = r#"version: 1
+description: Root workflow exercising two-writer call revision and unqualified proof-file quotation
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "TAG_PLAN"
+    outputs:
+      tasks: tasks
+  specs-call:
+    kind: call
+    after: [plan]
+    workflow: specs-call-wf
+    inputs:
+      plan: "${nodes.plan.tasks}"
+  review-dual:
+    kind: gate
+    ask: always
+    after: [specs-call]
+    shows: [nodes.specs-call.spec-a, nodes.specs-call.spec-b]
+    options:
+      - { id: revise, label: Revise both, to: specs-call }
+      - { id: next, label: Next }
+  solo-call:
+    kind: call
+    after: [review-dual]
+    workflow: single-spec-wf
+    inputs:
+      plan: "${nodes.plan.tasks}"
+  review-solo:
+    kind: gate
+    ask: always
+    after: [solo-call]
+    shows: [nodes.solo-call.spec]
+    options:
+      - { id: revise, label: Revise solo, to: solo-call }
+      - { id: done, label: Done }
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("specs-call-wf", specs_call_wf),
+            ("single-spec-wf", single_spec_wf),
+            ("root-wf", root_wf),
+        ],
+    );
+
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let on_turn: scripted_note_provider::TurnSubmitFn = Arc::new(|_tree, prompt| {
+        if prompt.contains("TAG_PLAN") {
+            let doc = json!({
+                "summary": "two-task plan",
+                "tasks": [
+                    {
+                        "id": "alpha",
+                        "title": "Alpha",
+                        "scope": ["src/alpha.rs", "tests/a.txt"],
+                        "criteria": [{ "cmd": "true", "proves": "alpha", "guard": true }],
+                        "unproven": "test"
+                    },
+                    {
+                        "id": "beta",
+                        "title": "Beta",
+                        "scope": ["src/beta.rs", "tests/b.txt"],
+                        "criteria": [{ "cmd": "true", "proves": "beta", "guard": true }],
+                        "unproven": "test"
+                    }
+                ]
+            });
+            vec![("tasks".into(), doc)]
+        } else if prompt.contains("TAG_WRITER_A") {
+            let doc = json!({
+                "tasks": {
+                    "alpha": {
+                        "files": [{ "path": "tests/a.txt", "content": "alpha-line-1\nALPHA_QUOTED_LINE_2\n" }],
+                        "tests": [{ "cmd": "test -f alpha.marker", "proves": "alpha spec" }]
+                    }
+                }
+            });
+            vec![("spec".into(), doc)]
+        } else if prompt.contains("TAG_WRITER_B") {
+            let doc = json!({
+                "tasks": {
+                    "beta": {
+                        "files": [{ "path": "tests/b.txt", "content": "beta-line-1\nBETA_QUOTED_LINE_2\n" }],
+                        "tests": [{ "cmd": "test -f beta.marker", "proves": "beta spec" }]
+                    }
+                }
+            });
+            vec![("spec".into(), doc)]
+        } else if prompt.contains("TAG_SOLO_WRITER") {
+            let doc = json!({
+                "tasks": {
+                    "alpha": {
+                        "files": [{ "path": "tests/a.txt", "content": "solo-line-1\nSOLO_UNQUALIFIED_EXACT_LINE_2\n" }],
+                        "tests": [{ "cmd": "test -f solo.marker", "proves": "solo spec" }]
+                    }
+                }
+            });
+            vec![("spec".into(), doc)]
+        } else {
+            vec![]
+        }
+    });
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine()
+        .set_provider_factory(scripted_note_provider::ScriptedProvider::factory(
+            Arc::clone(&prompts),
+            on_turn,
+        ));
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Start run -> pauses at `review-dual`.
+    let paused_dual: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused_dual.status, RunStatus::Waiting);
+    let dec_dual = paused_dual
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-dual")
+        .expect("open review-dual")
+        .id
+        .clone();
+
+    let note_a = "REVISE_ONLY_WRITER_A_NOTE";
+    let note_b = "REVISE_ONLY_WRITER_B_NOTE";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused_dual.id,
+            "decision_id": dec_dual,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 1,
+                "inner": { "kind": "proof_file", "task": "alpha", "path": "tests/a.txt" }
+            },
+            "passage": { "start": 2, "end": 2 },
+            "text": note_a,
+        }),
+    )
+    .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused_dual.id,
+            "decision_id": dec_dual,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 2,
+                "inner": { "kind": "proof_file", "task": "beta", "path": "tests/b.txt" }
+            },
+            "passage": { "start": 2, "end": 2 },
+            "text": note_b,
+        }),
+    )
+    .await;
+
+    let paused_dual_2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_dual.id.clone(),
+            decision_id: dec_dual,
+            option: OptionId::parse("revise").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_dual_2.status, RunStatus::Waiting);
+
+    {
+        let recorded = prompts.lock().unwrap();
+        // Prompts: 0=plan, 1=writer-a(visit 1), 2=writer-b(visit 1), 3=writer-a(visit 2), 4=writer-b(visit 2).
+        assert!(
+            recorded.len() >= 5,
+            "expected 5 prompts, got {}",
+            recorded.len()
+        );
+        assert!(
+            recorded[3].contains("TAG_WRITER_A")
+                && recorded[3].contains(note_a)
+                && recorded[3].contains("ALPHA_QUOTED_LINE_2")
+                && !recorded[3].contains(note_b),
+            "writer-a must receive ONLY slot 1 note with exact quoted passage"
+        );
+        assert!(
+            recorded[4].contains("TAG_WRITER_B")
+                && recorded[4].contains(note_b)
+                && recorded[4].contains("BETA_QUOTED_LINE_2")
+                && !recorded[4].contains(note_a),
+            "writer-b must receive ONLY slot 2 note with exact quoted passage"
+        );
+    }
+
+    // 2. Continue past `review-dual` to `review-solo`, attach an UNQUALIFIED `proof_file` note
+    //    with a passage, resolve `revise`, and assert the re-entered `solo-writer` receives the
+    //    exact quoted passage from the decision-time spec.
+    let dec_dual_2 = paused_dual_2
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-dual")
+        .expect("open review-dual round 2")
+        .id
+        .clone();
+    let paused_solo: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_dual.id.clone(),
+            decision_id: dec_dual_2,
+            option: OptionId::parse("next").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_solo.status, RunStatus::Waiting);
+    let dec_solo = paused_solo
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-solo")
+        .expect("open review-solo")
+        .id
+        .clone();
+    let note_solo = "REVISE_UNQUALIFIED_SOLO_NOTE";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused_dual.id,
+            "decision_id": dec_solo,
+            "part": { "kind": "proof_file", "task": "alpha", "path": "tests/a.txt" },
+            "passage": { "start": 2, "end": 2 },
+            "text": note_solo,
+        }),
+    )
+    .await;
+    let paused_solo_2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_dual.id.clone(),
+            decision_id: dec_solo,
+            option: OptionId::parse("revise").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_solo_2.status, RunStatus::Waiting);
+
+    let recorded = prompts.lock().unwrap();
+    let last_prompt = recorded.last().expect("re-entered solo-writer prompt");
+    assert!(
+        last_prompt.contains("TAG_SOLO_WRITER")
+            && last_prompt.contains(note_solo)
+            && last_prompt.contains("SOLO_UNQUALIFIED_EXACT_LINE_2"),
+        "unqualified proof-file revision note must quote the exact line from decision-time spec:\n{last_prompt}"
+    );
+}

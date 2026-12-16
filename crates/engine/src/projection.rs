@@ -1061,6 +1061,10 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     let mut explicit_plan_source: Option<SelectedPlanSource> = None;
     let mut latest_spec_deliverer: Option<DocumentDelivererView> = None;
     let mut explicit_spec_deliverer: Option<DocumentDelivererView> = None;
+    let mut latest_spec_seq: u64 = invocation_start_seq;
+    let mut explicit_spec_seq: Option<u64> = None;
+    let mut latest_spec_source: Option<SelectedPlanSource> = None;
+    let mut explicit_spec_source: Option<SelectedPlanSource> = None;
 
     for (seq, doc_node, doc_visit, doc_out, doc_kind, digest, doc_session) in &accepted_docs_history
     {
@@ -1097,10 +1101,20 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 latest_spec_digest = Some(digest.clone());
                 spec_writer_node = Some(doc_node.clone());
                 latest_spec_deliverer = Some(deliverer.clone());
+                latest_spec_seq = *seq;
+                latest_spec_source = Some(SelectedPlanSource::NodeOutput(
+                    doc_node.clone(),
+                    doc_out.clone(),
+                ));
                 if is_explicit_show {
                     explicit_spec_digest = Some(digest.clone());
                     explicit_spec_writer = Some(doc_node.clone());
                     explicit_spec_deliverer = Some(deliverer);
+                    explicit_spec_seq = Some(*seq);
+                    explicit_spec_source = Some(SelectedPlanSource::NodeOutput(
+                        doc_node.clone(),
+                        doc_out.clone(),
+                    ));
                 }
             }
             DocumentKind::Recommendation => {
@@ -1127,6 +1141,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     DocumentKind::Spec if explicit_spec_digest.is_none() => {
                         explicit_spec_digest = Some(doc_ref.digest.clone());
                         explicit_spec_deliverer = resolve_input_deliverer(doc_ref);
+                        explicit_spec_seq = Some(invocation_start_seq);
+                        explicit_spec_source = Some(SelectedPlanSource::CallInput(in_name.clone()));
                     }
                     _ => {}
                 }
@@ -1144,12 +1160,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             }
         }
         if explicit_spec_digest.is_none() && latest_spec_digest.is_none() {
-            if let Some(doc_ref) = input_docs
-                .values()
-                .find(|d| d.doc_kind == DocumentKind::Spec)
+            if let Some((in_name, doc_ref)) = input_docs
+                .iter()
+                .find(|(_, d)| d.doc_kind == DocumentKind::Spec)
             {
                 latest_spec_digest = Some(doc_ref.digest.clone());
                 latest_spec_deliverer = resolve_input_deliverer(doc_ref);
+                latest_spec_seq = invocation_start_seq;
+                latest_spec_source = Some(SelectedPlanSource::CallInput(in_name.clone()));
             }
         }
     }
@@ -1164,6 +1182,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         latest_spec_digest = explicit_spec_digest;
         spec_writer_node = explicit_spec_writer;
         latest_spec_deliverer = explicit_spec_deliverer;
+        latest_spec_seq = explicit_spec_seq.unwrap_or(invocation_start_seq);
+        latest_spec_source = explicit_spec_source;
     }
     // Contest decisions bind explicitly to the contested task's recorded plan/spec digests and
     // originating sessions so reviewing a contest never attributes unrelated sibling evidence.
@@ -1775,9 +1795,23 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
 
     let mut proof_files: BTreeMap<String, String> = BTreeMap::new();
     let mut task_proof_files: BTreeMap<(TaskId, String), String> = BTreeMap::new();
+    let mut unstarted_spec_tasks: Option<BTreeSet<TaskId>> = None;
     if let Some(spec_digest) = &latest_spec_digest {
         if let Ok(bytes) = blobs.get(spec_digest) {
             if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                let started_for_spec = latest_spec_source
+                    .as_ref()
+                    .map(|src| {
+                        started_tasks_for_spec(target_opened_seq, latest_spec_seq, spec_digest, src)
+                    })
+                    .unwrap_or_default();
+                unstarted_spec_tasks = Some(
+                    spec.tasks
+                        .keys()
+                        .filter(|id| !started_for_spec.contains(*id))
+                        .cloned()
+                        .collect(),
+                );
                 for (tid, task_spec) in &spec.tasks {
                     for file in &task_spec.files {
                         proof_files.insert(file.path.clone(), file.content.clone());
@@ -1916,15 +1950,23 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 .and_then(|n| n.checked_sub(1))
                                 .and_then(|i| shown_slots.get(i))
                             {
+                                // Preserve `slot.spec_writer_node` as-is (including `None` for
+                                // forwarded call-input slots) so an input spec never steals an
+                                // unrelated local spec writer node.
                                 (
                                     slot.plan.as_ref(),
-                                    slot.spec_writer_node.as_ref().or(spec_writer_node.as_ref()),
+                                    slot.spec_writer_node.as_ref(),
                                     slot.unstarted_tasks.as_ref().unwrap_or(&unstarted_tasks),
                                 )
                             } else {
                                 (plan.as_ref(), spec_writer_node.as_ref(), &unstarted_tasks)
                             }
                         }
+                        yunta_domain::document::Part::ProofFile { .. } => (
+                            plan.as_ref(),
+                            spec_writer_node.as_ref(),
+                            unstarted_spec_tasks.as_ref().unwrap_or(&unstarted_tasks),
+                        ),
                         _ => (plan.as_ref(), spec_writer_node.as_ref(), &unstarted_tasks),
                     };
                     let mut dest = route_note_for_option(
@@ -3700,5 +3742,347 @@ nodes:
         assert_eq!(alpha_dest.target_kind, "task");
         assert_eq!(alpha_dest.target_name.as_deref(), Some("alpha"));
         assert!(alpha_dest.builder_cannot_edit_proof);
+    }
+
+    #[test]
+    fn unqualified_spec_only_gate_routes_by_spec_tasks_and_input_spec_slot_preserves_none_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = LocalBlobStore::open(tmp.path().join("objects")).unwrap();
+        let run_id = RunId::from_parts(100, 1);
+        let dec_unqual = DecisionId::from_parts(100, 2);
+        let dec_sub = DecisionId::from_parts(100, 3);
+
+        let make_plan = |tid: &str| {
+            let doc = TasksDocument {
+                summary: format!("plan {tid}"),
+                description: None,
+                design: None,
+                tasks: vec![yunta_domain::document::TaskItem {
+                    id: TaskId::parse(tid).unwrap(),
+                    title: format!("Task {tid}"),
+                    scope: vec!["src/**".into()],
+                    criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
+                        cmd: "true".into(),
+                        proves: "ok".into(),
+                        proof: Vec::new(),
+                        guard: true,
+                        environment: None,
+                    }],
+                    changes: vec![],
+                    uses: vec![],
+                    depends_on: vec![],
+                    invariants: vec![],
+                    notes: None,
+                    unproven: Some("test".into()),
+                }],
+                shapes: vec![],
+                choices: vec![],
+                risks: vec![],
+                out_of_scope: vec![],
+            };
+            blobs
+                .put(&serde_json::to_vec(&doc).unwrap(), 65_536)
+                .unwrap()
+        };
+        let make_spec = |tid: &str, path: &str, content: &str| {
+            let mut tasks = BTreeMap::new();
+            tasks.insert(
+                TaskId::parse(tid).unwrap(),
+                yunta_domain::document::TaskSpec {
+                    files: vec![yunta_domain::document::SpecFile {
+                        path: path.into(),
+                        content: content.into(),
+                    }],
+                    tests: vec![],
+                },
+            );
+            let doc = SpecDocument { tasks };
+            blobs
+                .put(&serde_json::to_vec(&doc).unwrap(), 65_536)
+                .unwrap()
+        };
+
+        let plan_b_digest = make_plan("beta");
+        let spec_a_digest = make_spec("alpha", "tests/a.rs", "line1\nline2");
+        let spec_local_digest = make_spec("local", "tests/local.rs", "loc1\nloc2");
+        let note_digest = blobs.put(b"check proof", 65_536).unwrap();
+
+        let root_wf = yunta_domain::workflow::parse_workflow(
+            r#"version: 1
+description: Root workflow with spec-only gate after disjoint plan
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  plan-b:
+    kind: agent
+    permissions: read
+    prompt: "plan b"
+    outputs:
+      tasks: tasks
+  spec-a:
+    kind: agent
+    permissions: read
+    prompt: "spec a"
+    outputs:
+      spec: spec
+  review-spec-a:
+    kind: gate
+    ask: always
+    after: [plan-b, spec-a]
+    shows: [nodes.spec-a.spec]
+    options:
+      - { id: approve, label: Approve }
+"#,
+        )
+        .unwrap();
+
+        let sub_wf_src = r#"version: 1
+description: Child workflow showing forwarded input spec alongside local spec
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  parent-spec:
+    type: spec
+nodes:
+  local-plan:
+    kind: agent
+    permissions: read
+    prompt: "local plan"
+    outputs:
+      tasks: tasks
+  local-spec:
+    kind: agent
+    permissions: read
+    after: [local-plan]
+    prompt: "local spec"
+    outputs:
+      spec: spec
+  review-mixed:
+    kind: gate
+    ask: always
+    after: [local-spec]
+    shows: [inputs.parent-spec, nodes.local-spec.spec]
+    options:
+      - { id: revise, label: Revise, to: local-plan }
+"#;
+        let _ = yunta_domain::workflow::parse_workflow(sub_wf_src).unwrap();
+        let sub_wf_digest = blobs.put(sub_wf_src.as_bytes(), 65_536).unwrap();
+
+        let ev = |seq: u64, body: EventBody| Event {
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::example(),
+            run: run_id.clone(),
+            actor: Actor::engine(),
+            body,
+        };
+
+        // 1. Unqualified continuing `Part::ProofFile` on a single-spec gate (`shows: [nodes.spec-a.spec]`)
+        //    when disjoint `plan-b` (`beta`) is the latest plan must route to `task: alpha`.
+        let unqual_part = yunta_domain::document::Part::ProofFile {
+            task: TaskId::parse("alpha").unwrap(),
+            path: "tests/a.rs".into(),
+        };
+        let events_unqual = vec![
+            ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_b_digest,
+                    session: None,
+                    origin_seq: Some(1),
+                },
+            ),
+            ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_a_digest.clone(),
+                    session: None,
+                    origin_seq: Some(2),
+                },
+            ),
+            ev(
+                3,
+                EventBody::DecisionOpened {
+                    decision: dec_unqual.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("review-spec-a").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("approve").unwrap(),
+                        label: "Approve".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                4,
+                EventBody::DecisionNoted {
+                    decision: dec_unqual.clone(),
+                    part: unqual_part.clone(),
+                    passage: None,
+                    text: Some(note_digest.clone()),
+                },
+            ),
+        ];
+        let (view_unqual, _) = project_decision_view_with_slots(
+            &run_id,
+            &dec_unqual,
+            &events_unqual,
+            Some(&root_wf),
+            &blobs,
+        )
+        .unwrap();
+        let approve = view_unqual
+            .menu
+            .iter()
+            .find(|m| m.option.as_str() == "approve")
+            .expect("approve option");
+        let dest = approve
+            .note_routing
+            .iter()
+            .find(|r| r.part == unqual_part)
+            .expect("unqualified proof-file route");
+        assert_eq!(dest.target_kind, "task");
+        assert_eq!(dest.target_name.as_deref(), Some("alpha"));
+        assert!(dest.builder_cannot_edit_proof);
+
+        // 2. Qualified `CallInput` spec slot in a child workflow alongside a local spec must NOT
+        //    inherit `local-spec` as its writer under `revise: { to: local-plan }`.
+        let mut input_docs = BTreeMap::new();
+        input_docs.insert(
+            "parent-spec".to_string(),
+            yunta_domain::event::CallInputDocument {
+                doc_kind: DocumentKind::Spec,
+                digest: spec_a_digest,
+                source_session: None,
+                origin_seq: Some(2),
+            },
+        );
+        let slot1_input_part = yunta_domain::document::Part::QualifiedShown {
+            index: 1,
+            inner: Box::new(yunta_domain::document::Part::ProofFile {
+                task: TaskId::parse("alpha").unwrap(),
+                path: "tests/a.rs".into(),
+            }),
+        };
+        let slot2_local_part = yunta_domain::document::Part::QualifiedShown {
+            index: 2,
+            inner: Box::new(yunta_domain::document::Part::ProofFile {
+                task: TaskId::parse("local").unwrap(),
+                path: "tests/local.rs".into(),
+            }),
+        };
+        let events_sub = vec![
+            ev(
+                1,
+                EventBody::CallEntered {
+                    node: NodePath::parse("sub").unwrap(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("sub-wf").unwrap(),
+                    workflow_digest: sub_wf_digest,
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: input_docs,
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("sub/local-spec").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_local_digest,
+                    session: None,
+                    origin_seq: Some(2),
+                },
+            ),
+            ev(
+                3,
+                EventBody::DecisionOpened {
+                    decision: dec_sub.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("sub/review-mixed").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("revise").unwrap(),
+                        label: "Revise".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: Some(NodePath::parse("sub/local-plan").unwrap()),
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                4,
+                EventBody::DecisionNoted {
+                    decision: dec_sub.clone(),
+                    part: slot1_input_part.clone(),
+                    passage: None,
+                    text: Some(note_digest.clone()),
+                },
+            ),
+            ev(
+                5,
+                EventBody::DecisionNoted {
+                    decision: dec_sub.clone(),
+                    part: slot2_local_part.clone(),
+                    passage: None,
+                    text: Some(note_digest),
+                },
+            ),
+        ];
+        let (view_sub, _) = project_decision_view_with_slots(
+            &run_id,
+            &dec_sub,
+            &events_sub,
+            Some(&root_wf),
+            &blobs,
+        )
+        .unwrap();
+        let revise = view_sub
+            .menu
+            .iter()
+            .find(|m| m.option.as_str() == "revise")
+            .expect("revise option");
+        let slot1_route = revise
+            .note_routing
+            .iter()
+            .find(|r| r.part == slot1_input_part)
+            .expect("slot 1 input spec route");
+        let slot2_route = revise
+            .note_routing
+            .iter()
+            .find(|r| r.part == slot2_local_part)
+            .expect("slot 2 local spec route");
+        assert_eq!(slot1_route.target_kind, "node");
+        assert_eq!(
+            slot1_route.target_name.as_deref(),
+            Some("sub/local-plan"),
+            "forwarded input spec slot must route to option `to`, not steal unrelated `sub/local-spec`"
+        );
+        assert_eq!(slot2_route.target_kind, "node");
+        assert_eq!(slot2_route.target_name.as_deref(), Some("sub/local-spec"));
     }
 }

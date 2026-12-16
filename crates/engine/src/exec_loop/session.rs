@@ -532,9 +532,9 @@ pub async fn execute_run_agent(
 pub(crate) struct ClosedTaskGuard {
     pub(crate) task: TaskItem,
     pub(crate) plan_digest: Option<Digest>,
-    pub(crate) plan_origin: Option<u64>,
+    pub(crate) plan_lineage: super::DocLineage,
     pub(crate) spec_digest: Option<Digest>,
-    pub(crate) spec_origin: Option<u64>,
+    pub(crate) spec_lineage: super::DocLineage,
     pub(crate) spec: Option<SpecDocument>,
     pub(crate) scope: Option<NodePath>,
 }
@@ -618,25 +618,28 @@ pub(crate) fn collect_closed_task_guards(
                 continue;
             };
             for binding in closures {
-                let (spec, spec_digest, spec_origin) = match binding {
+                let (spec, spec_digest, spec_lineage) = match binding {
                     crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(sd) => (
                         sd.as_ref()
                             .and_then(|(d, _)| active.spec_docs.get(d).cloned()),
                         sd.as_ref().map(|(d, _)| d.clone()),
-                        sd.as_ref().and_then(|(_, orig)| *orig),
+                        sd.as_ref()
+                            .map_or(super::DocLineage::UniqueHistorical, |(_, lin)| *lin),
                     ),
                     crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
                         entry.default_spec.clone(),
                         entry.default_spec_digest.clone(),
-                        entry.default_spec_origin,
+                        entry
+                            .default_spec_lineage
+                            .unwrap_or(super::DocLineage::UniqueHistorical),
                     ),
                 };
                 guards.push(ClosedTaskGuard {
                     task: task.clone(),
                     plan_digest: Some(entry.plan_digest.clone()),
-                    plan_origin: entry.plan_origin,
+                    plan_lineage: entry.plan_lineage,
                     spec_digest,
-                    spec_origin,
+                    spec_lineage,
                     spec,
                     scope: entry.scope.clone(),
                 });

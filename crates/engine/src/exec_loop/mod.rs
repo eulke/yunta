@@ -65,6 +65,39 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
     s.get(s.len().saturating_sub(10)..).unwrap_or(s)
 }
 
+/// Explicit lineage provenance for a document reference.
+/// Distinguishes an exact originating `DocumentAccepted` sequence (`Exact`), a historical
+/// origin-less reference whose digest had no conflicting siblings (`UniqueHistorical`), and an
+/// ambiguous origin-less reference with multiple independent byte-identical sibling origins
+/// (`Ambiguous`). Never overloads `None` across wildcard and ambiguous states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DocLineage {
+    Exact(u64),
+    UniqueHistorical,
+    Ambiguous,
+}
+
+impl DocLineage {
+    /// Returns the exact originating sequence when known, or `None` for historical/ambiguous entries.
+    pub(crate) fn origin_seq(self) -> Option<u64> {
+        match self {
+            Self::Exact(seq) => Some(seq),
+            Self::UniqueHistorical | Self::Ambiguous => None,
+        }
+    }
+
+    /// Converts an optional exact origin sequence into `Exact` or `UniqueHistorical`.
+    pub(crate) fn from_opt_origin(origin: Option<u64>) -> Self {
+        match origin {
+            Some(seq) => Self::Exact(seq),
+            None => Self::UniqueHistorical,
+        }
+    }
+}
+
+/// Content digest paired with explicit [`DocLineage`] provenance.
+pub(crate) type DocLineageId = (yunta_domain::id::Digest, DocLineage);
+
 /// Canonical document lineage identity: content digest plus originating `DocumentAccepted`
 /// sequence number (`None` only for historical events predating `origin_seq`). Genuine
 /// re-exports and forwarded call inputs share the same `(digest, origin_seq)`, whereas
@@ -85,8 +118,45 @@ pub(crate) fn doc_identity_matches(
         }
 }
 
+/// Returns `true` when `recorded` authorizes a criterion waiver for
+/// `(expected_digest, expected_lineage)` given `active_origin_count` distinct live origins for
+/// `expected_digest`. Ambiguous lineages never authorize any waiver, and `UniqueHistorical`
+/// authorizes only while at most one distinct origin exists for that digest.
+pub(crate) fn doc_lineage_authorizes(
+    expected_digest: &yunta_domain::id::Digest,
+    expected_lineage: DocLineage,
+    recorded: &DocLineageId,
+    active_origin_count: usize,
+) -> bool {
+    if &recorded.0 != expected_digest {
+        return false;
+    }
+    match (expected_lineage, recorded.1) {
+        (DocLineage::Ambiguous, _) | (_, DocLineage::Ambiguous) => false,
+        (DocLineage::Exact(a), DocLineage::Exact(b)) => a == b,
+        (DocLineage::Exact(_), DocLineage::UniqueHistorical)
+        | (DocLineage::UniqueHistorical, DocLineage::Exact(_))
+        | (DocLineage::UniqueHistorical, DocLineage::UniqueHistorical) => active_origin_count <= 1,
+    }
+}
+
+/// Returns `true` when a tracked `DocLineageId` remains alive under the surviving producer map.
+pub(crate) fn doc_lineage_alive<'a>(
+    id: &DocLineageId,
+    producers: impl Iterator<Item = &'a DocIdentity>,
+) -> bool {
+    match id.1 {
+        DocLineage::Exact(orig) => producers
+            .into_iter()
+            .any(|(d, po)| d == &id.0 && *po == Some(orig)),
+        DocLineage::UniqueHistorical | DocLineage::Ambiguous => {
+            producers.into_iter().any(|(d, _)| d == &id.0)
+        }
+    }
+}
+
 /// Accepted contested criterion deviations scoped by originating workflow frame, bound plan
-/// lineage `(digest, origin_seq)`, and (for `spec:` criteria) bound spec lineage so a waiver
+/// lineage `(digest, DocLineage)`, and (for `spec:` criteria) bound spec lineage so a waiver
 /// approved in one plan or spec never waives an identically named criterion in an unrelated
 /// (even byte-identical) sibling plan/spec, while preserving waivers across genuine re-exports
 /// and forwarded inputs.
@@ -94,22 +164,21 @@ pub(crate) fn doc_identity_matches(
 pub(crate) struct AcceptedContests {
     entries: BTreeSet<(
         Option<yunta_domain::id::NodePath>,
-        Option<DocIdentity>,
-        Option<DocIdentity>,
+        Option<DocLineageId>,
+        Option<DocLineageId>,
         String,
     )>,
+    active_plan_origin_counts: BTreeMap<yunta_domain::id::Digest, usize>,
+    active_spec_origin_counts: BTreeMap<yunta_domain::id::Digest, usize>,
 }
 
 impl AcceptedContests {
-    /// Returns `true` when `crit_id` was explicitly waived for `(plan_digest, plan_origin)` and
-    /// `(spec_digest, spec_origin)` (falling back to same-scope digest-less entries only when no
-    /// digest was recorded).
-    pub(crate) fn is_accepted_for_plan(
+    /// Returns `true` when `crit_id` was explicitly waived for `(plan_digest, plan_lineage)` and
+    /// `(spec_digest, spec_lineage)`.
+    pub(crate) fn is_accepted_for_lineage(
         &self,
-        plan_digest: Option<&yunta_domain::id::Digest>,
-        plan_origin: Option<u64>,
-        spec_digest: Option<&yunta_domain::id::Digest>,
-        spec_origin: Option<u64>,
+        plan: Option<(&yunta_domain::id::Digest, DocLineage)>,
+        spec: Option<(&yunta_domain::id::Digest, DocLineage)>,
         scope: Option<&yunta_domain::id::NodePath>,
         crit_id: &str,
     ) -> bool {
@@ -122,29 +191,37 @@ impl AcceptedContests {
                 c == crit_id && d.is_none() && sd.is_none() && s.as_ref() == scope
             });
         }
-        let spec_matches = |recorded_spec: Option<&DocIdentity>,
+        let spec_matches = |recorded_spec: Option<&DocLineageId>,
                             recorded_scope: Option<&yunta_domain::id::NodePath>|
          -> bool {
             if !is_spec {
                 return true;
             }
-            match (spec_digest, recorded_spec) {
-                (Some(expected), Some(actual)) => {
-                    doc_identity_matches(expected, spec_origin, actual)
+            match (spec, recorded_spec) {
+                (Some((expected, expected_lin)), Some(actual)) => {
+                    let count = self
+                        .active_spec_origin_counts
+                        .get(expected)
+                        .copied()
+                        .unwrap_or(0);
+                    doc_lineage_authorizes(expected, expected_lin, actual, count)
                 }
                 (Some(_), None) => recorded_scope == scope,
                 (None, Some(_)) => false,
                 (None, None) => recorded_scope == scope,
             }
         };
-        match plan_digest {
-            Some(pd) => self.entries.iter().any(|(s, d, sd, c)| {
-                let plan_ok = match d {
-                    Some(actual) => doc_identity_matches(pd, plan_origin, actual),
-                    None => s.as_ref() == scope,
-                };
-                c == crit_id && plan_ok && spec_matches(sd.as_ref(), s.as_ref())
-            }),
+        match plan {
+            Some((pd, plan_lin)) => {
+                let count = self.active_plan_origin_counts.get(pd).copied().unwrap_or(0);
+                self.entries.iter().any(|(s, d, sd, c)| {
+                    let plan_ok = match d {
+                        Some(actual) => doc_lineage_authorizes(pd, plan_lin, actual, count),
+                        None => s.as_ref() == scope,
+                    };
+                    c == crit_id && plan_ok && spec_matches(sd.as_ref(), s.as_ref())
+                })
+            }
             None => self.entries.iter().any(|(s, d, sd, c)| {
                 c == crit_id
                     && d.is_none()
@@ -152,6 +229,26 @@ impl AcceptedContests {
                     && spec_matches(sd.as_ref(), s.as_ref())
             }),
         }
+    }
+
+    /// Returns `true` when `crit_id` was explicitly waived for `(plan_digest, plan_origin)` and
+    /// `(spec_digest, spec_origin)` (falling back to same-scope digest-less entries only when no
+    /// digest was recorded).
+    pub(crate) fn is_accepted_for_plan(
+        &self,
+        plan_digest: Option<&yunta_domain::id::Digest>,
+        plan_origin: Option<u64>,
+        spec_digest: Option<&yunta_domain::id::Digest>,
+        spec_origin: Option<u64>,
+        scope: Option<&yunta_domain::id::NodePath>,
+        crit_id: &str,
+    ) -> bool {
+        self.is_accepted_for_lineage(
+            plan_digest.map(|d| (d, DocLineage::from_opt_origin(plan_origin))),
+            spec_digest.map(|d| (d, DocLineage::from_opt_origin(spec_origin))),
+            scope,
+            crit_id,
+        )
     }
 
     /// Returns `true` when `crit_id` is accepted in any active plan/scope.
@@ -166,16 +263,17 @@ impl AcceptedContests {
     }
 }
 
-/// Infers the originating sequence for a historical pre-origin document reference (`origin == None`).
+/// Infers explicit [`DocLineage`] for a historical pre-origin document reference (`origin == None`).
 /// Prefers an exact `(digest, source_session)` producer match when unique; otherwise accepts a
 /// digest-only match ONLY when exactly one distinct surviving origin exists across active producers.
-/// Returns `None` when ambiguous across multiple independent byte-identical sibling producers so
-/// re-entering or replacing one sibling can never evict another sibling's closures or waivers.
-pub(crate) fn infer_historical_doc_origin<'a>(
+/// Returns `DocLineage::Ambiguous` when multiple independent byte-identical sibling producers hold
+/// the digest so an ambiguous reference never authorizes waivers or attaches closures by order,
+/// and `DocLineage::UniqueHistorical` when no live producer holds the digest yet.
+pub(crate) fn infer_historical_doc_lineage<'a>(
     digest: &yunta_domain::id::Digest,
     source_session: Option<&yunta_domain::id::SessionId>,
     producers: impl Iterator<Item = (&'a DocIdentity, Option<&'a yunta_domain::id::SessionId>)> + Clone,
-) -> Option<u64> {
+) -> DocLineage {
     if let Some(sid) = source_session {
         let mut session_origins: BTreeSet<u64> = BTreeSet::new();
         for ((d, orig), psid) in producers.clone() {
@@ -186,7 +284,7 @@ pub(crate) fn infer_historical_doc_origin<'a>(
             }
         }
         if session_origins.len() == 1 {
-            return session_origins.into_iter().next();
+            return DocLineage::Exact(session_origins.into_iter().next().unwrap_or(0));
         }
     }
     let mut digest_origins: BTreeSet<u64> = BTreeSet::new();
@@ -197,50 +295,68 @@ pub(crate) fn infer_historical_doc_origin<'a>(
             }
         }
     }
-    if digest_origins.len() == 1 {
-        digest_origins.into_iter().next()
-    } else {
-        None
+    match digest_origins.len() {
+        0 => DocLineage::UniqueHistorical,
+        1 => DocLineage::Exact(digest_origins.into_iter().next().unwrap_or(0)),
+        _ => DocLineage::Ambiguous,
     }
 }
 
 /// Returns `true` when `target` belongs to the outgoing `old` lineage and should be evicted:
-/// exact origin matches always evict, while origin-less historical `(digest, None)` entries evict
-/// only when no surviving producer still holds `old.0`.
-pub(crate) fn doc_identity_evicted_by_replacement(
+/// exact origin matches always evict, while non-exact historical/ambiguous entries evict only
+/// when no surviving producer still holds `old.0`.
+pub(crate) fn doc_lineage_evicted_by_replacement(
     old: &DocIdentity,
-    target: &DocIdentity,
+    target: &DocLineageId,
     digest_still_alive: bool,
 ) -> bool {
     if target.0 != old.0 {
         return false;
     }
     match (old.1, target.1) {
-        (Some(a), Some(b)) => a == b,
-        (_, None) | (None, Some(_)) => !digest_still_alive,
+        (Some(a), DocLineage::Exact(b)) => a == b,
+        _ => !digest_still_alive,
     }
 }
 
+/// Counts distinct live originating sequences per digest across `producers`.
+pub(crate) fn count_distinct_origins_by_digest<'a>(
+    producers: impl Iterator<Item = &'a DocIdentity>,
+) -> BTreeMap<yunta_domain::id::Digest, usize> {
+    let mut origins_by_digest: BTreeMap<yunta_domain::id::Digest, BTreeSet<Option<u64>>> =
+        BTreeMap::new();
+    for (d, orig) in producers {
+        origins_by_digest
+            .entry(d.clone())
+            .or_default()
+            .insert(*orig);
+    }
+    origins_by_digest
+        .into_iter()
+        .map(|(d, set)| (d, set.len()))
+        .collect()
+}
+
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`,
-/// scoped by exact recorded `(plan_digest, plan_origin)` / `(spec_digest, spec_origin)`
-/// lineage and workflow frame.
+/// scoped by exact recorded `(plan_digest, plan_lineage)` / `(spec_digest, spec_lineage)`
+/// provenance and workflow frame.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedContests {
     let mut entries: BTreeSet<(
         Option<yunta_domain::id::NodePath>,
-        Option<DocIdentity>,
-        Option<DocIdentity>,
+        Option<DocLineageId>,
+        Option<DocLineageId>,
         String,
     )> = BTreeSet::new();
     let mut contest_bindings: BTreeMap<
         yunta_domain::id::DecisionId,
-        (Option<DocIdentity>, Option<DocIdentity>, String),
+        (Option<DocLineageId>, Option<DocLineageId>, String),
     > = BTreeMap::new();
     let mut open: BTreeMap<
         yunta_domain::id::DecisionId,
         (
             Option<yunta_domain::id::NodePath>,
-            Option<DocIdentity>,
-            Option<DocIdentity>,
+            Option<DocLineageId>,
+            Option<DocLineageId>,
             Option<String>,
         ),
     > = BTreeMap::new();
@@ -252,9 +368,9 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
         (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
         (DocIdentity, Option<yunta_domain::id::SessionId>),
     > = BTreeMap::new();
-    let mut latest_plan_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocIdentity> =
+    let mut latest_plan_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocLineageId> =
         BTreeMap::new();
-    let mut latest_spec_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocIdentity> =
+    let mut latest_spec_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocLineageId> =
         BTreeMap::new();
 
     for ev in events {
@@ -279,24 +395,31 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
                 for doc_ref in input_documents.values() {
-                    let resolved_origin = doc_ref.origin_seq.or_else(|| match doc_ref.doc_kind {
-                        yunta_domain::document::DocumentKind::Tasks => infer_historical_doc_origin(
-                            &doc_ref.digest,
-                            doc_ref.source_session.as_ref(),
-                            tasks_by_producer
-                                .values()
-                                .map(|(id, sess)| (id, sess.as_ref())),
-                        ),
-                        yunta_domain::document::DocumentKind::Spec => infer_historical_doc_origin(
-                            &doc_ref.digest,
-                            doc_ref.source_session.as_ref(),
-                            specs_by_producer
-                                .values()
-                                .map(|(id, sess)| (id, sess.as_ref())),
-                        ),
-                        _ => None,
-                    });
-                    let id = (doc_ref.digest.clone(), resolved_origin);
+                    let resolved_lineage = match doc_ref.origin_seq {
+                        Some(orig) => DocLineage::Exact(orig),
+                        None => match doc_ref.doc_kind {
+                            yunta_domain::document::DocumentKind::Tasks => {
+                                infer_historical_doc_lineage(
+                                    &doc_ref.digest,
+                                    doc_ref.source_session.as_ref(),
+                                    tasks_by_producer
+                                        .values()
+                                        .map(|(id, sess)| (id, sess.as_ref())),
+                                )
+                            }
+                            yunta_domain::document::DocumentKind::Spec => {
+                                infer_historical_doc_lineage(
+                                    &doc_ref.digest,
+                                    doc_ref.source_session.as_ref(),
+                                    specs_by_producer
+                                        .values()
+                                        .map(|(id, sess)| (id, sess.as_ref())),
+                                )
+                            }
+                            _ => DocLineage::UniqueHistorical,
+                        },
+                    };
+                    let id = (doc_ref.digest.clone(), resolved_lineage);
                     match doc_ref.doc_kind {
                         yunta_domain::document::DocumentKind::Tasks => {
                             latest_plan_by_scope.insert(Some(call_node.clone()), id);
@@ -309,15 +432,11 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 }
                 // Every verified `CallInputDocument` originates from an ancestor `DocumentAccepted`,
                 // so producer maps are the single canonical source of truth for document liveness.
-                let plan_alive = |id: &DocIdentity| -> bool {
-                    tasks_by_producer
-                        .values()
-                        .any(|(ad, _)| doc_identity_matches(&id.0, id.1, ad))
+                let plan_alive = |id: &DocLineageId| -> bool {
+                    doc_lineage_alive(id, tasks_by_producer.values().map(|(ad, _)| ad))
                 };
-                let spec_alive = |id: &DocIdentity| -> bool {
-                    specs_by_producer
-                        .values()
-                        .any(|(ad, _)| doc_identity_matches(&id.0, id.1, ad))
+                let spec_alive = |id: &DocLineageId| -> bool {
+                    doc_lineage_alive(id, specs_by_producer.values().map(|(ad, _)| ad))
                 };
                 // Drop dangling parent-scope latest entries whose exported producer was evicted.
                 latest_plan_by_scope.retain(|_, id| plan_alive(id));
@@ -384,28 +503,30 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 ..
             } => {
                 let resolved_plan = plan_digest.as_ref().map(|d| {
-                    let orig = plan_origin.or_else(|| {
-                        infer_historical_doc_origin(
+                    let lin = match plan_origin {
+                        Some(orig) => DocLineage::Exact(*orig),
+                        None => infer_historical_doc_lineage(
                             d,
                             plan_session.as_ref(),
                             tasks_by_producer
                                 .values()
                                 .map(|(id, sess)| (id, sess.as_ref())),
-                        )
-                    });
-                    (d.clone(), orig)
+                        ),
+                    };
+                    (d.clone(), lin)
                 });
                 let resolved_spec = spec_digest.as_ref().map(|d| {
-                    let orig = spec_origin.or_else(|| {
-                        infer_historical_doc_origin(
+                    let lin = match spec_origin {
+                        Some(orig) => DocLineage::Exact(*orig),
+                        None => infer_historical_doc_lineage(
                             d,
                             spec_session.as_ref(),
                             specs_by_producer
                                 .values()
                                 .map(|(id, sess)| (id, sess.as_ref())),
-                        )
-                    });
-                    (d.clone(), orig)
+                        ),
+                    };
+                    (d.clone(), lin)
                 });
                 contest_bindings.insert(
                     dec_id.clone(),
@@ -422,29 +543,28 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 ..
             } => {
                 let scope = node.parent();
-                let new_id: DocIdentity =
-                    (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                let orig = origin_seq.unwrap_or(ev.seq.get());
+                let new_id: DocIdentity = (digest.clone(), Some(orig));
+                let new_lin_id: DocLineageId = (digest.clone(), DocLineage::Exact(orig));
                 let is_reexport = tasks_by_producer.values().any(|(id, _)| id == &new_id);
                 let prev = tasks_by_producer.insert(
                     (node.clone(), output.clone()),
                     (new_id.clone(), session.clone()),
                 );
-                latest_plan_by_scope.insert(scope.clone(), new_id.clone());
+                latest_plan_by_scope.insert(scope.clone(), new_lin_id);
                 // Always evict waivers bound to an outgoing lineage when its last producer changes,
                 // even when the replacement digest is already live on another producer.
                 if let Some((old, _)) = prev {
                     if old != new_id && !tasks_by_producer.values().any(|(id, _)| id == &old) {
                         let digest_still_alive =
                             tasks_by_producer.values().any(|((d, _), _)| d == &old.0);
-                        latest_plan_by_scope.retain(|_, id| id != &old);
+                        latest_plan_by_scope.retain(|_, id| {
+                            !doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
+                        });
                         entries.retain(|(_, pd, _, crit)| {
                             !((crit.starts_with("task:") || crit.starts_with("spec:"))
                                 && pd.as_ref().is_some_and(|id| {
-                                    doc_identity_evicted_by_replacement(
-                                        &old,
-                                        id,
-                                        digest_still_alive,
-                                    )
+                                    doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
                                 }))
                         });
                         open.retain(|_, (_, pd, _, crit)| {
@@ -452,11 +572,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                                 .as_deref()
                                 .is_none_or(|c| c.starts_with("task:") || c.starts_with("spec:"))
                                 && pd.as_ref().is_some_and(|id| {
-                                    doc_identity_evicted_by_replacement(
-                                        &old,
-                                        id,
-                                        digest_still_alive,
-                                    )
+                                    doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
                                 }))
                         });
                     }
@@ -488,39 +604,34 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 ..
             } => {
                 let scope = node.parent();
-                let new_id: DocIdentity =
-                    (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                let orig = origin_seq.unwrap_or(ev.seq.get());
+                let new_id: DocIdentity = (digest.clone(), Some(orig));
+                let new_lin_id: DocLineageId = (digest.clone(), DocLineage::Exact(orig));
                 let is_reexport = specs_by_producer.values().any(|(id, _)| id == &new_id);
                 let prev = specs_by_producer.insert(
                     (node.clone(), output.clone()),
                     (new_id.clone(), session.clone()),
                 );
-                latest_spec_by_scope.insert(scope.clone(), new_id.clone());
+                latest_spec_by_scope.insert(scope.clone(), new_lin_id);
                 // Always evict waivers bound to an outgoing spec lineage when its last producer
                 // changes, even when the replacement digest is already live on another producer.
                 if let Some((old, _)) = prev {
                     if old != new_id && !specs_by_producer.values().any(|(id, _)| id == &old) {
                         let digest_still_alive =
                             specs_by_producer.values().any(|((d, _), _)| d == &old.0);
-                        latest_spec_by_scope.retain(|_, id| id != &old);
+                        latest_spec_by_scope.retain(|_, id| {
+                            !doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
+                        });
                         entries.retain(|(_, _, sd, crit)| {
                             !(crit.starts_with("spec:")
                                 && sd.as_ref().is_some_and(|id| {
-                                    doc_identity_evicted_by_replacement(
-                                        &old,
-                                        id,
-                                        digest_still_alive,
-                                    )
+                                    doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
                                 }))
                         });
                         open.retain(|_, (_, _, sd, crit)| {
                             !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
                                 && sd.as_ref().is_some_and(|id| {
-                                    doc_identity_evicted_by_replacement(
-                                        &old,
-                                        id,
-                                        digest_still_alive,
-                                    )
+                                    doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
                                 }))
                         });
                     }
@@ -550,13 +661,17 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                     let is_spec = crit.starts_with("spec:");
                     let plan_id = if is_task || is_spec {
                         match recorded_plan {
-                            Some((d, Some(orig))) => Some((d, Some(orig))),
-                            Some((d, None)) => Some(
+                            Some((d, DocLineage::Exact(orig))) => {
+                                Some((d, DocLineage::Exact(orig)))
+                            }
+                            Some((d, lin)) => Some(
                                 latest_plan_by_scope
                                     .get(&scope)
-                                    .filter(|(ld, _)| ld == &d)
+                                    .filter(|(ld, ll)| {
+                                        ld == &d && matches!(ll, DocLineage::Exact(_))
+                                    })
                                     .cloned()
-                                    .unwrap_or((d, None)),
+                                    .unwrap_or((d, lin)),
                             ),
                             None => latest_plan_by_scope.get(&scope).cloned(),
                         }
@@ -565,13 +680,17 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                     };
                     let spec_id = if is_spec {
                         match recorded_spec {
-                            Some((d, Some(orig))) => Some((d, Some(orig))),
-                            Some((d, None)) => Some(
+                            Some((d, DocLineage::Exact(orig))) => {
+                                Some((d, DocLineage::Exact(orig)))
+                            }
+                            Some((d, lin)) => Some(
                                 latest_spec_by_scope
                                     .get(&scope)
-                                    .filter(|(ld, _)| ld == &d)
+                                    .filter(|(ld, ll)| {
+                                        ld == &d && matches!(ll, DocLineage::Exact(_))
+                                    })
                                     .cloned()
-                                    .unwrap_or((d, None)),
+                                    .unwrap_or((d, lin)),
                             ),
                             None => latest_spec_by_scope.get(&scope).cloned(),
                         }
@@ -607,7 +726,15 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
             }
         }
     }
-    AcceptedContests { entries }
+    let active_plan_origin_counts =
+        count_distinct_origins_by_digest(tasks_by_producer.values().map(|(id, _)| id));
+    let active_spec_origin_counts =
+        count_distinct_origins_by_digest(specs_by_producer.values().map(|(id, _)| id));
+    AcceptedContests {
+        entries,
+        active_plan_origin_counts,
+        active_spec_origin_counts,
+    }
 }
 
 /// Returns `true` when `criterion_id` is a project guard, workflow invariant, or declared
