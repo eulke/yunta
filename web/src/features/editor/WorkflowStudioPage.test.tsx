@@ -2498,7 +2498,9 @@ describe("WorkflowStudioPage", () => {
     });
     v4.unmount();
 
-    // 6. Older cached unqualified personal data must NOT evict a newer explicit project cache on return.
+    // 6. Older cached unqualified personal data must NOT evict a newer explicit project cache on return,
+    //    and must promote the newer project YAML, destination, and revision into the editor and Save payload.
+    const v5Saved: Array<{ place?: unknown; expected?: unknown }> = [];
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
@@ -2525,6 +2527,11 @@ describe("WorkflowStudioPage", () => {
           gates: {},
           inputs: [],
         } as never;
+      }
+      if (method === "workflow.save") {
+        const p = (params ?? {}) as { place?: unknown; expected?: unknown };
+        v5Saved.push({ place: p.place, expected: p.expected });
+        return { name: "fragua", place: p.place, revision: "rev-proj-saved" } as never;
       }
       return {} as never;
     });
@@ -2553,10 +2560,27 @@ describe("WorkflowStudioPage", () => {
       });
       await Promise.resolve();
     });
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
     expect(qc5.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+    fireEvent.click(screen.getByRole("tab", { name: /^yaml$/i }));
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("Newer Project");
+    });
+    expect(document.body.textContent).not.toContain("Older Personal");
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(v5Saved).toHaveLength(1);
+    });
+    expect(v5Saved[0]?.place).toEqual({ kind: "project" });
+    expect(v5Saved[0]?.expected).toEqual({ kind: "revision", sha256: "rev-proj-newer" });
     v5.unmount();
 
-    // 7. Initial unqualified not_found (even with activeProject="beta") evicts stale personal cache while keeping beta intact.
+    // 7. Initial unqualified not_found (even with activeProject="beta") evicts stale personal cache while keeping beta intact;
+    //    also evicts stale personal cache when navigating from an existing `project:new` template to unqualified not_found.
     let personExists = true;
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
@@ -2611,13 +2635,111 @@ describe("WorkflowStudioPage", () => {
 
     // Personal copy is deleted; fresh unqualified mount sees not_found -> evicts personal cache, preserves beta cache.
     personExists = false;
-    renderStudio("fragua", {}, qc6, "beta");
+    const v6c = renderStudio("fragua", {}, qc6, "beta");
     await waitFor(() => {
       expect(qc6.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeUndefined();
     });
     expect(
       qc6.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
     ).toBeDefined();
+    v6c.unmount();
+
+    // Also verify eviction when already holding a `project:new` template: cache person -> missing project -> delete person -> unqualified not_found.
+    personExists = true;
+    const qc7 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v7 = renderStudio("fragua", { place: "person" }, qc7);
+    await waitFor(() => {
+      expect(qc7.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeDefined();
+    });
+    await act(async () => {
+      await v7.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "project" },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
+    personExists = false;
+    await act(async () => {
+      await v7.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: {},
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(qc7.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeUndefined();
+    });
+    v7.unmount();
+
+    // 8. Clean deletion preserves an explicitly selected manual destination (`other:beta`) even across subsequent project creation.
+    let stage8: "personal" | "deleted" | "project_created" = "personal";
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (stage8 === "deleted") {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        if (stage8 === "project_created") {
+          return {
+            name: "fragua",
+            place: { kind: "project" },
+            revision: "rev-proj-created",
+            source: "version: 1\ndescription: Created Project\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "person" },
+          revision: "rev-person-1",
+          source: "version: 1\ndescription: Personal\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+    const qc8 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", {}, qc8);
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    });
+    fireEvent.change(screen.getByLabelText("Save destination"), {
+      target: { value: "other:beta" },
+    });
+    stage8 = "deleted";
+    await act(async () => {
+      await qc8.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+      "other:beta",
+    );
+    stage8 = "project_created";
+    await act(async () => {
+      await qc8.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+      "other:beta",
+    );
   });
 
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {

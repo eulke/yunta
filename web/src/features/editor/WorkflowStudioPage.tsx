@@ -420,6 +420,18 @@ export function WorkflowStudioPage({
       // missing ?place=, or when an authoritative refetch confirms the loaded workflow disappeared.
       if (isNewWorkflowNotFound(sourceQuery.error)) {
         const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
+        if (isWorkflowNotFoundError(sourceQuery.error, workflowName) && settled.errorSeq > 0) {
+          // Run evidence-based eviction independently of template hydration eligibility:
+          // explicit lookup proves requestedPlace is absent; unqualified lookup proves both
+          // default project and personal layers are absent without touching any secondary project.
+          const absentPlaces: WorkflowPlace[] = requestedPlace
+            ? [requestedPlace]
+            : [{ kind: "project" }, { kind: "person" }];
+          confirmedAbsentRef.current = { places: absentPlaces, evidenceSeq: settled.errorSeq };
+          for (const place of absentPlaces) {
+            evictDeletedWorkflowCaches(place, false, settled.errorSeq);
+          }
+        }
         const authoritativeNotFound =
           loadedKey !== null &&
           isWorkflowNotFoundError(sourceQuery.error, workflowName) &&
@@ -447,19 +459,9 @@ export function WorkflowStudioPage({
         const loadedDisappeared =
           authoritativeNotFound && loadedKey !== null && !loadedKey.endsWith(":new");
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
+          const routeSwitched = externalPlaceSwitchRef.current;
           externalPlaceSwitchRef.current = false;
           const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
-          if (isWorkflowNotFoundError(sourceQuery.error, workflowName)) {
-            // Explicit lookup proves requestedPlace is absent; unqualified lookup proves both
-            // default project and personal layers are absent without touching any secondary project.
-            const absentPlaces: WorkflowPlace[] = requestedPlace
-              ? [requestedPlace]
-              : [{ kind: "project" }, { kind: "person" }];
-            confirmedAbsentRef.current = { places: absentPlaces, evidenceSeq: settled.errorSeq };
-            for (const place of absentPlaces) {
-              evictDeletedWorkflowCaches(place, false, settled.errorSeq);
-            }
-          }
           if (hasLocalEdits) {
             setConflictActive(true);
             setConflictSha(null);
@@ -476,7 +478,9 @@ export function WorkflowStudioPage({
           setRevision(null);
           setOriginPlace(null);
           setLoadedPlace(defaultPlace);
-          setSavePlace(defaultPlace);
+          if (loadedKey === null || routeSwitched || !manualDestinationRef.current) {
+            setSavePlace(defaultPlace);
+          }
           setConflictActive(false);
           setConflictSha(null);
           setConflictPlace(null);
@@ -490,6 +494,15 @@ export function WorkflowStudioPage({
     if (sourceQuery.data) {
       const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
       if (!requestedPlace && sourceQuery.data.place.kind === "person" && settled.dataSeq > 0) {
+        const projectKey = queryKeys.workflowSource(workflowName, { kind: "project" });
+        const cachedProject = qc.getQueryData<WorkflowSourceView>(projectKey);
+        const projectDataSeq = getWorkflowSourceSettledSeq(projectKey).dataSeq;
+        if (cachedProject && projectDataSeq > settled.dataSeq) {
+          // A newer confirmed default-project revision shadows this older cached personal result.
+          qc.setQueryData<WorkflowSourceView>(sourceQueryKey, cachedProject);
+          recordWorkflowSourceCacheWrite(sourceQueryKey);
+          return;
+        }
         // Unqualified resolution checks the project layer before the personal layer;
         // only evict cached project entries older than this personal resolution.
         evictDeletedWorkflowCaches({ kind: "project" }, false, settled.dataSeq);
@@ -562,6 +575,7 @@ export function WorkflowStudioPage({
     conflictActive,
     conflictPlace,
     evictDeletedWorkflowCaches,
+    qc,
   ]);
 
   // Run debounced authoritative daemon `workflow.check` alongside client-side WASM checking
