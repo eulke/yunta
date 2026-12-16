@@ -748,11 +748,13 @@ pub(crate) fn task_effort(
     task: Option<&TaskItem>,
     repair: bool,
 ) -> Option<String> {
-    if runner.effort.as_deref() != Some("adaptive") {
+    let (Some("adaptive"), Some(cli)) = (runner.effort.as_deref(), runner.declaration.builtin)
+    else {
+        // Custom profiles own their effort vocabulary, including a literal "adaptive".
         return runner.effort.clone();
-    }
+    };
     let t = task?;
-    let levels = runner.declaration.builtin?.profile().efforts;
+    let levels = cli.profile().efforts;
     let level =
         if repair || !t.invariants.is_empty() || t.depends_on.len() > 1 || t.unproven.is_some() {
             "high"
@@ -2024,44 +2026,151 @@ mod tests {
     #[test]
     fn task_context_preserves_dependencies_without_copying_every_assignment() {
         let mut plan = TasksDocument::example();
-        let mut worker = plan.tasks[0].clone();
-        worker.id = TaskId::parse("consumer").unwrap();
-        worker.depends_on = vec![plan.tasks[0].id.clone()];
-        let mut unrelated = worker.clone();
-        unrelated.id = TaskId::parse("independent").unwrap();
-        unrelated.notes = Some("private assignment instructions".repeat(100));
-        plan.tasks.extend([worker.clone(), unrelated]);
-        let scoped = relevant_plan(&plan, Some(&worker));
-        assert!(scoped.len() < relevant_plan(&plan, None).len());
-        let narrowed: TasksDocument = serde_json::from_str(&scoped).unwrap();
-        assert_eq!(narrowed.tasks, vec![plan.tasks[0].clone()]);
-        assert_eq!(narrowed.shapes, plan.shapes);
-        let mut runner = resolve_single_runner(
-            "builder",
-            &ProviderId::parse("claude").unwrap(),
-            None,
-            None,
-            &Config::default(),
+        let common = plan.tasks[0].clone();
+        for index in 1..=27 {
+            let mut worker = common.clone();
+            worker.id = TaskId::parse(format!("consumer-{index}")).unwrap();
+            worker.scope = vec![format!("page-{index}.md")];
+            if index < 27 {
+                worker.depends_on = vec![common.id.clone()];
+            } else {
+                worker.depends_on.clear();
+                worker.uses.clear();
+                worker.notes = Some("private assignment instructions".into());
+            }
+            plan.tasks.push(worker);
+        }
+        let full = relevant_plan(&plan, None);
+        assert_eq!(serde_json::from_str::<TasksDocument>(&full).unwrap(), plan);
+        let mut sent = 0;
+        for assignment in &plan.tasks {
+            let scoped = relevant_plan(&plan, Some(assignment));
+            sent += scoped.len();
+            assert!(!scoped.contains("private assignment instructions"));
+            let narrowed: TasksDocument = serde_json::from_str(&scoped).unwrap();
+            assert_eq!(narrowed.summary, plan.summary);
+            if assignment.depends_on.is_empty() {
+                assert!(narrowed.tasks.is_empty());
+            } else {
+                assert_eq!(narrowed.tasks, vec![common.clone()]);
+                assert_eq!(narrowed.shapes, plan.shapes);
+            }
+        }
+        let repeated = full.len() * plan.tasks.len();
+        assert!(sent < repeated);
+        eprintln!("Plan bytes across 28 assignments, complete {repeated}, scoped {sent}");
+    }
+
+    /// Reached by: `crates/domain/src/config.rs`, `crates/providers/src/declaration.rs`, `crates/engine/src/exec_loop/session.rs`
+    #[test]
+    fn effort_follows_the_effective_profile_after_an_override() {
+        use yunta_domain::event::Actor;
+        use yunta_domain::id::{Seq, Timestamp};
+
+        let config = yunta_domain::config::parse_single_config(
+            r#"version: 1
+providers:
+  custom: {acp: [custom]}
+  named: {cli: claude}
+runners:
+  default: {provider: claude}
+  native: {provider: codex, effort: adaptive}
+  alias: {provider: agy, effort: adaptive}
+  named: {provider: named, effort: adaptive}
+  explicit: {provider: claude, effort: medium}
+  literal: {provider: custom, effort: adaptive}
+"#,
+        )
+        .unwrap();
+        let state = RunState {
+            config,
+            ..RunState::default()
+        };
+        let node = NodePath::parse("build").unwrap();
+        let mut simple = TasksDocument::example().tasks[0].clone();
+        simple.invariants.clear();
+        simple.unproven = None;
+        simple.criteria.truncate(1);
+        simple.changes.truncate(1);
+        simple.scope = vec!["one".into()];
+        simple.depends_on.clear();
+        let mut complex = simple.clone();
+        complex.depends_on = vec![TaskId::parse("a").unwrap(), TaskId::parse("b").unwrap()];
+        for (name, narrow, broad, other) in [
+            ("default", None, None, None),
+            ("explicit", Some("medium"), Some("medium"), Some("medium")),
+            ("native", Some("low"), Some("high"), None),
+            ("alias", Some("low"), Some("high"), None),
+            ("named", Some("low"), Some("high"), None),
+            (
+                "literal",
+                Some("adaptive"),
+                Some("adaptive"),
+                Some("adaptive"),
+            ),
+        ] {
+            let runner = RunnerName::parse(name).unwrap();
+            let chain = resolve_runner_chain(&state, &[], &node, Some(&runner));
+            assert_eq!(
+                task_effort(&chain[0], Some(&simple), false).as_deref(),
+                narrow,
+                "{name}"
+            );
+            assert_eq!(
+                task_effort(&chain[0], Some(&complex), false).as_deref(),
+                broad,
+                "{name}"
+            );
+            assert_eq!(
+                task_effort(&chain[0], Some(&simple), true).as_deref(),
+                broad,
+                "{name}"
+            );
+            assert_eq!(
+                task_effort(&chain[0], None, false).as_deref(),
+                other,
+                "{name}"
+            );
+        }
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            body,
+            actor: Actor::engine(),
+            at: Timestamp::from_millis(100),
+        };
+        let events = [
+            event(
+                1,
+                EventBody::NodeStarted {
+                    node: node.clone(),
+                    visit: 1,
+                    base_commit: "base".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            event(
+                2,
+                EventBody::RunResumed {
+                    runner_override: Some(RunnerName::parse("explicit").unwrap()),
+                },
+            ),
+        ];
+        let chain = resolve_runner_chain(
+            &state,
+            &events,
+            &node,
+            Some(&RunnerName::parse("native").unwrap()),
         );
-        worker.invariants.clear();
-        worker.unproven = None;
-        worker.criteria.truncate(1);
-        worker.changes.truncate(1);
-        worker.scope = vec!["one".into()];
-        assert_eq!(task_effort(&runner, Some(&worker), true), None);
-        runner.effort = Some("adaptive".into());
         assert_eq!(
-            task_effort(&runner, Some(&worker), false).as_deref(),
-            Some("low")
-        );
-        assert_eq!(
-            task_effort(&runner, Some(&worker), true).as_deref(),
-            Some("high")
-        );
-        runner.effort = Some("medium".into());
-        assert_eq!(
-            task_effort(&runner, Some(&worker), true).as_deref(),
+            task_effort(&chain[0], Some(&complex), false).as_deref(),
             Some("medium")
+        );
+        assert_eq!(
+            task_effort(&chain[1], Some(&complex), false).as_deref(),
+            Some("high")
         );
     }
 

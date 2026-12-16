@@ -84,7 +84,7 @@ A named profile in `providers:` takes precedence over a built-in name. A profile
 
 Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
 
-Omitting `effort` keeps the provider default. An explicit supported level stays fixed. Set `effort: adaptive` to opt into task-specific effort on a supported profile. The runner requests low effort for a narrow assignment, medium for broader work and high for invariants, multiple dependencies or integration repairs when the profile declares that level. Other visits use the provider default. This setting never selects a workflow route or skips an approval.
+Omitting `effort` keeps the provider default. An explicit supported level stays fixed. Set `effort: adaptive` to opt into task-specific effort on a supported profile. The runner requests low effort for a narrow assignment, medium for broader work and high for invariants, multiple dependencies or integration repairs when the profile declares that level. Other visits use the provider default. Custom ACP profiles keep their literal effort value, including `adaptive`. This setting never selects a workflow route or skips an approval.
 
 Use `yunta check --config` to verify provider-specific effort values and `yunta provider models` to inspect the host's available choices.
 
