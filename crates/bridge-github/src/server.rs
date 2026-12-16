@@ -805,7 +805,7 @@ async fn resolve_run_for_issue_or_pr(
     mode: LookupMatchMode,
 ) -> Result<Option<RunId>, ProtocolError> {
     let rk = repo_key(owner, repo);
-    let mut cached_fallback: Option<RunView> = None;
+    let mut best_match: Option<RunView> = None;
     let mut observed_priorities: BTreeMap<RunId, RunPriority> = BTreeMap::new();
     let cached = state
         .issue_to_run
@@ -814,8 +814,9 @@ async fn resolve_run_for_issue_or_pr(
         .get(&(rk.clone(), number))
         .cloned();
     if let Some(id) = cached {
-        // Revalidate cached mappings before trusting them so a finished/stopped run does not
-        // mask a newer active/stopped run, and PR sync never targets a run without that PR.
+        // Revalidate cached mappings as candidates rather than short-circuiting so a newer active
+        // run created on the same PR/issue (e.g. after a lost ingestion response) still wins the
+        // `(priority, RunId)` tie-break, and PR sync never targets a run without that PR.
         match state
             .client
             .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
@@ -829,10 +830,7 @@ async fn resolve_run_for_issue_or_pr(
                     LookupMatchMode::RecordedPrOnly => run_matches_mode(&run, &rk, number, mode),
                 };
                 if cache_matches {
-                    if prio == RunPriority::Active {
-                        return Ok(Some(id));
-                    }
-                    cached_fallback = Some(run);
+                    best_match = Some(run);
                 }
             }
             Err(err) if err.code == ErrorCode::NotFound => {
@@ -844,34 +842,29 @@ async fn resolve_run_for_issue_or_pr(
             Err(err) => return Err(err),
         }
     }
-    if cached_fallback.is_none() {
-        if let Some(hint) = body_hint {
-            if let Some(id) = extract_run_marker(hint) {
-                // Verify ownership on the daemon before trusting an untrusted HTML marker.
-                let verified = state
-                    .client
-                    .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
-                    .await
-                    .ok();
-                if let Some(run) = verified.filter(|run| run_matches_mode(run, &rk, number, mode)) {
-                    let prio = run_priority(run.status);
-                    observed_priorities.insert(run.id.clone(), prio);
-                    if prio == RunPriority::Active {
-                        if mode == LookupMatchMode::RecordedPrOnly {
-                            return Ok(Some(run.id));
-                        }
-                        let selected = state
-                            .record_lookup_correlation(rk, number, &run, &observed_priorities)
-                            .await;
-                        return Ok(Some(selected));
-                    }
-                    cached_fallback = Some(run);
+    if let Some(hint) = body_hint {
+        if let Some(id) = extract_run_marker(hint) {
+            // Verify ownership on the daemon before trusting an untrusted HTML marker, then treat
+            // it as a candidate so a newer active run in `run.list` still wins.
+            let verified = state
+                .client
+                .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
+                .await
+                .ok();
+            if let Some(run) = verified.filter(|run| run_matches_mode(run, &rk, number, mode)) {
+                let prio = run_priority(run.status);
+                observed_priorities.insert(run.id.clone(), prio);
+                let better = match best_match.as_ref() {
+                    None => true,
+                    Some(cur) => (prio, &run.id) > (run_priority(cur.status), &cur.id),
+                };
+                if better {
+                    best_match = Some(run);
                 }
             }
         }
     }
     let mut cursor: Option<String> = None;
-    let mut best_match: Option<RunView> = cached_fallback;
     let mut exhausted = false;
     for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
         let page: Page<RunView> = state
@@ -1339,16 +1332,18 @@ mod tests {
         let list_entered = Arc::new(tokio::sync::Notify::new());
         let list_release = Arc::new(tokio::sync::Notify::new());
         let list_items = Arc::new(Mutex::new(vec![run_a_json.clone()]));
+        let run_a_view = Arc::new(Mutex::new(run_a_json));
         let list_entered_srv = Arc::clone(&list_entered);
         let list_release_srv = Arc::clone(&list_release);
         let list_items_srv = Arc::clone(&list_items);
+        let run_a_view_srv = Arc::clone(&run_a_view);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/rpc",
             post(move |Json(body): Json<Value>| {
-                let run_a_json = run_a_json.clone();
+                let run_a_view_srv = Arc::clone(&run_a_view_srv);
                 let run_b_json = run_b_json.clone();
                 let a_str = a_str.clone();
                 let list_entered_srv = Arc::clone(&list_entered_srv);
@@ -1378,7 +1373,11 @@ mod tests {
                                 .pointer("/params/run_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            let view = if rid == a_str { run_a_json } else { run_b_json };
+                            let view = if rid == a_str {
+                                run_a_view_srv.lock().await.clone()
+                            } else {
+                                run_b_json
+                            };
                             (
                                 StatusCode::OK,
                                 Json(json!({ "jsonrpc": "2.0", "id": id, "result": view })),
@@ -1584,8 +1583,51 @@ mod tests {
         .unwrap();
         assert_eq!(
             pr_sync_target,
-            Some(old_finished_a),
+            Some(old_finished_a.clone()),
             "PR synchronization must target the run that owns PR #42, never a comment run without a PR"
+        );
+
+        // 5. Cached active PR-owning run A (issue #10 -> PR #42) vs newer active comment run B (#42):
+        // `IssueOrPr` must not short-circuit on cached active A and must select newer active B,
+        // while `RecordedPrOnly` still selects PR-owning run A.
+        *run_a_view.lock().await = serde_json::to_value(&pr_owner_a).unwrap();
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), old_finished_a.clone());
+        let marker_hint = format!("<!-- yunta:run={old_finished_a} -->");
+        list_release.notify_one();
+        let newest_active_target = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            Some(&marker_hint),
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            newest_active_target,
+            Some(newer_active_b),
+            "IssueOrPr must select newer active run B over cached/marked active run A"
+        );
+        list_release.notify_one();
+        let pr_sync_still_a = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            Some(&marker_hint),
+            LookupMatchMode::RecordedPrOnly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pr_sync_still_a,
+            Some(old_finished_a),
+            "RecordedPrOnly must still target PR-owning run A after IssueOrPr upgraded cache to B"
         );
         server.abort();
     }
