@@ -934,7 +934,7 @@ impl TurnUsage {
                 .and_then(|v| v.get(key))
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| {
-                    incomplete |= streamed != 0;
+                    incomplete |= streamed != 0 || matches!(key, "input_tokens" | "output_tokens");
                     streamed
                 })
         };
@@ -945,10 +945,7 @@ impl TurnUsage {
             counter("output_tokens", self.emitted.output),
             cost,
         );
-        total.uncertain = incomplete
-            || report
-                .and_then(Value::as_object)
-                .is_none_or(|o| o.is_empty());
+        total.uncertain = incomplete;
         self.finish(Some(total))
     }
 
@@ -1055,6 +1052,22 @@ mod tests {
         let (delta, settled) = turn.finish(Some(total));
         assert!(delta.is_zero());
         assert_eq!(settled, Some(total));
+    }
+
+    #[test]
+    fn partial_and_metadata_only_results_cannot_confirm_an_interrupted_turn() {
+        for value in [
+            json!({"input_tokens":35}),
+            json!({"output_tokens":3}),
+            json!({"server_tool_use":{}}),
+            json!({"input_tokens":null,"output_tokens":0}),
+        ] {
+            let (_, actual) = TurnUsage::default().finish_report(Some(&value), None);
+            assert!(actual.is_none_or(|usage| usage.uncertain), "{value}");
+        }
+        let (_, complete) = TurnUsage::default()
+            .finish_report(Some(&json!({"input_tokens":35,"output_tokens":0})), None);
+        assert_eq!(complete, Some(Usage::from_counters(35, 0, 0, 0, None)));
     }
 
     #[test]

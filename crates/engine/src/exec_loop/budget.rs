@@ -375,6 +375,20 @@ mod tests {
         state.active_sessions.insert(id, node);
         assert!(ledger.claim(&state, Some(1_000), 600, false).is_err());
         assert_eq!(ledger.claim(&state, Some(1_200), 600, false), Ok(600));
+        let restarted = yunta_domain::fold::fold(
+            state,
+            &Event {
+                run: RunId::example(),
+                seq: yunta_domain::id::Seq::new(2).unwrap(),
+                at: yunta_domain::id::Timestamp::example(),
+                actor: Actor::engine(),
+                body: EventBody::RunResumed {
+                    runner_override: None,
+                },
+            },
+        );
+        assert!(restarted.active_sessions.is_empty());
+        assert_eq!(ledger.claim(&restarted, Some(1_000), 600, false), Ok(400));
     }
 
     #[test]

@@ -7737,23 +7737,16 @@ impl Engine {
         // Include suspended tasks from every plan, even after routing back to planning.
         // Derive exact paths from the log instead of sweeping directories by prefix.
         if let Ok(events) = self.events_for_run(run_id) {
-            let mut plan = 0;
-            for event in events {
-                match event.body {
-                    EventBody::DocumentAccepted {
-                        doc_kind: yunta_domain::document::DocumentKind::Tasks,
-                        ..
-                    } => plan = event.seq.get(),
-                    EventBody::TaskStarted {
-                        node,
-                        task,
-                        isolated: true,
-                        ..
-                    } => {
-                        let label = crate::exec_loop::tasks::task_tree_label(plan, &node, &task);
-                        raw_paths.insert(self.workspace.task_tree_path(run_id.as_str(), &label));
-                    }
-                    _ => {}
+            for (plan, event) in crate::exec_loop::tasks::task_tree_history(&events) {
+                if let EventBody::TaskStarted {
+                    node,
+                    task,
+                    isolated: true,
+                    ..
+                } = &event.body
+                {
+                    let label = crate::exec_loop::tasks::task_tree_label(plan, node, task);
+                    raw_paths.insert(self.workspace.task_tree_path(run_id.as_str(), &label));
                 }
             }
         }

@@ -483,6 +483,28 @@ mod tests {
             decision: DecisionId::example(),
             accepted_criterion: Some("task:edit:c1".into()),
         };
+        let mut task = yunta_domain::document::TasksDocument::example()
+            .tasks
+            .remove(0);
+        task.id = yunta_domain::id::TaskId::parse("edit").unwrap();
+        task.criteria.extend(task.criteria.clone());
+        let base = event(
+            2,
+            EventBody::DecisionResolved {
+                decision: DecisionId::example(),
+                option: yunta_domain::id::OptionId::parse("approve_base").unwrap(),
+                text: None,
+                how: yunta_domain::event::DecisionResolutionHow::Person,
+                checked_revision: None,
+            },
+        );
+        let approved = [event(1, open.clone()), base, event(3, reply.clone())];
+        assert!(collect_accepted_contested_criteria(&approved).is_empty());
+        let required: Vec<_> = tasks::task_base_criteria(&task, &approved)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(required, ["task:edit:c2"]);
+
         let mut events = vec![event(1, open.clone()), event(2, reply.clone())];
         assert!(collect_accepted_contested_criteria(&events).contains("task:edit:c1"));
         events.push(event(3, replace.clone()));

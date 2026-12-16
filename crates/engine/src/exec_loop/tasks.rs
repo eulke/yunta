@@ -330,12 +330,12 @@ pub async fn execute_run_tasks(
                 }
             };
             let source = plan_ref.trim().trim_end_matches('?');
-            let latest_plan_seq = contract.sequence;
+            let contract_sequence = contract.sequence;
             let plan = contract.plan;
             let accepted_spec = contract.spec;
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
-                if ev.seq.get() > latest_plan_seq {
+                if ev.seq.get() > contract_sequence {
                     if let EventBody::TaskClosed {
                         node: tnode,
                         task,
@@ -349,13 +349,13 @@ pub async fn execute_run_tasks(
                     }
                 }
             }
-            if closed_ids.is_empty() && latest_plan_seq > contract.spec_sequence {
+            if closed_ids.is_empty() && contract_sequence > contract.spec_sequence {
                 let eligible = unchanged_assignments(
                     engine,
                     events,
                     &node,
                     source,
-                    latest_plan_seq,
+                    contract_sequence,
                     &plan,
                     contract.spec_sequence,
                     &base_commit,
@@ -437,6 +437,51 @@ pub async fn execute_run_tasks(
 
             let mut current_head = base_commit;
 
+            let plan_events = events
+                .iter()
+                .position(|e| e.seq.get() > contract_sequence)
+                .and_then(|start| events.get(start..))
+                .unwrap_or_default();
+            // Tree ownership survives a provider restart, independently of a native handle.
+            // A run without isolation metadata may have a manually restored checkout.
+            // Validate it against the recorded base just like a parked task.
+            let mut saved = BTreeMap::new();
+            let mut shared = BTreeSet::new();
+            let mut tree_plan = 0;
+            for (origin, event) in task_tree_history(events) {
+                tree_plan = origin;
+                if event.seq.get() <= contract_sequence {
+                    continue;
+                }
+                if let EventBody::TaskStarted {
+                    node: n,
+                    task,
+                    base_commit,
+                    isolated,
+                    repair,
+                    ..
+                } = &event.body
+                {
+                    if *n == node {
+                        let label = task_tree_label(origin, &node, task);
+                        if *isolated
+                            || engine
+                                .workspace()
+                                .task_tree_path(run_id.as_str(), &label)
+                                .symlink_metadata()
+                                .is_ok()
+                        {
+                            shared.remove(task);
+                            saved.insert(task, (base_commit.as_str(), repair.as_ref(), origin));
+                        } else {
+                            saved.remove(task);
+                            shared.insert(task);
+                        }
+                    }
+                }
+            }
+            let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, ..)| *base);
+
             for wave in waves {
                 let pending_wave: Vec<TaskItem> = wave
                     .into_iter()
@@ -445,46 +490,6 @@ pub async fn execute_run_tasks(
                 if pending_wave.is_empty() {
                     continue;
                 }
-                let plan_events = events
-                    .iter()
-                    .position(|e| e.seq.get() > latest_plan_seq)
-                    .and_then(|start| events.get(start..))
-                    .unwrap_or_default();
-                let label = |task: &TaskItem| task_tree_label(latest_plan_seq, &node, &task.id);
-                // Tree ownership survives a provider restart, independently of a native handle.
-                // A run without isolation metadata may have a manually restored checkout.
-                // Validate it against the recorded base just like a parked task.
-                let mut saved = BTreeMap::new();
-                let mut shared = BTreeSet::new();
-                for event in plan_events {
-                    if let EventBody::TaskStarted {
-                        node: n,
-                        task,
-                        base_commit,
-                        isolated,
-                        repair,
-                        ..
-                    } = &event.body
-                    {
-                        if *n == node {
-                            let label = task_tree_label(latest_plan_seq, &node, task);
-                            if *isolated
-                                || engine
-                                    .workspace()
-                                    .task_tree_path(run_id.as_str(), &label)
-                                    .symlink_metadata()
-                                    .is_ok()
-                            {
-                                shared.remove(task);
-                                saved.insert(task, (base_commit.as_str(), repair.as_ref()));
-                            } else {
-                                saved.remove(task);
-                                shared.insert(task);
-                            }
-                        }
-                    }
-                }
-                let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _)| *base);
                 let mut remaining = pending_wave.as_slice();
                 while !remaining.is_empty() {
                     // Reprice the next batch only after all earlier judgments and integrations.
@@ -598,9 +603,11 @@ pub async fn execute_run_tasks(
                         let mut prepared_trees: Vec<(TaskItem, PathBuf)> =
                             Vec::with_capacity(chunk.len());
                         for task in chunk {
-                            let task_label = label(task);
-                            let prepared = match saved.get(&task.id).copied() {
-                                Some((base, Some(repair))) => {
+                            let prior = saved.get(&task.id).copied();
+                            let origin = prior.map_or(tree_plan, |(_, _, plan)| plan);
+                            let task_label = task_tree_label(origin, &node, &task.id);
+                            let prepared = match prior {
+                                Some((base, Some(repair), _)) => {
                                     engine.workspace().resume_task_repair(
                                         run_id.as_str(),
                                         &task_label,
@@ -609,7 +616,7 @@ pub async fn execute_run_tasks(
                                         base,
                                     )
                                 }
-                                Some((base, None)) => engine.workspace().resume_task_tree(
+                                Some((base, None, _)) => engine.workspace().resume_task_tree(
                                     run_id.as_str(),
                                     &task_label,
                                     base,
@@ -1106,6 +1113,25 @@ pub async fn execute_run_tasks(
     }
 }
 
+/// Pair events with the plan sequence used in checkout names. A new proof
+/// invalidates evidence without renaming a parked checkout. Cleanup and
+/// recovery must derive the same path from the history at task start.
+pub(crate) fn task_tree_history(events: &[Event]) -> impl Iterator<Item = (u64, &Event)> {
+    let mut plan = 0;
+    events.iter().map(move |event| {
+        if matches!(
+            event.body,
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks,
+                ..
+            }
+        ) {
+            plan = event.seq.get();
+        }
+        (plan, event)
+    })
+}
+
 pub(crate) fn task_tree_label(plan: u64, node: &NodePath, task: &TaskId) -> String {
     crate::workflows::sha256_hex(format!("{plan}/{node}/{task}").as_bytes())
 }
@@ -1276,6 +1302,21 @@ enum TaskRunResult {
     Failed(Failure),
 }
 
+/// Recheck the original criterion numbers even when an earlier proof is waived.
+pub(super) fn task_base_criteria<'a>(
+    task: &'a TaskItem,
+    events: &[Event],
+) -> impl Iterator<Item = (String, &'a TaskCriterion)> {
+    let waived = super::accepted_deviations(events, true);
+    task.criteria
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, criterion)| {
+            let id = format!("task:{}:c{}", task.id, index + 1);
+            (!waived.contains(&id)).then_some((id, criterion))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_single_plan_task(
     engine: &Engine,
@@ -1319,7 +1360,6 @@ async fn run_single_plan_task(
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, plan_events, node, Some(&task.id));
     let fresh_events = engine.events_for_run(run_id)?;
-    let accepted_contested = collect_accepted_contested_criteria(&fresh_events);
     // A sibling can integrate while this tree waits. Its checks apply at integration,
     // not against a detached base that predates the sibling's changes.
     let mut local_guards = closed_tasks.to_vec();
@@ -1357,11 +1397,7 @@ async fn run_single_plan_task(
         });
     if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
-        for (idx, crit) in task.criteria.iter().enumerate() {
-            let crit_id = format!("task:{}:c{}", task.id, idx + 1);
-            if accepted_contested.contains(&crit_id) {
-                continue;
-            }
+        for (crit_id, crit) in task_base_criteria(task, &fresh_events) {
             let cmd = match crit {
                 TaskCriterion::Cmd { cmd, guard, .. } if !*guard => Some((cmd.clone(), None)),
                 TaskCriterion::Run { run, guard, .. } if !*guard => state
@@ -1702,6 +1738,12 @@ fn task_contract(
             continue;
         };
         if *doc_kind == DocumentKind::Spec {
+            // The work can activate a previously excluded producer. A new
+            // publication supersedes evidence from before it became active.
+            let published_later = at_entry
+                .as_ref()
+                .is_some_and(|s| event.seq.get() > s.last_seq)
+                && selected_documents.contains(&event.seq.get());
             let selected = match &tasks.spec {
                 Some((
                     _,
@@ -1710,9 +1752,13 @@ fn task_contract(
                         output: name,
                         ..
                     },
-                )) => required_spec && producer.as_str() == node.as_str() && name == output,
+                )) => {
+                    (required_spec || published_later)
+                        && producer.as_str() == node.as_str()
+                        && name == output
+                }
                 None => {
-                    !excluded.contains_key(node)
+                    (published_later || !excluded.contains_key(node))
                         && wf_node
                             .common
                             .after
@@ -2059,8 +2105,7 @@ mod tests {
             "version: 1\nrunners:\n  worker: {provider: claude}\n",
         )
         .unwrap();
-        let workflow = yunta_domain::workflow::parse_workflow(
-            r#"
+        let source = r#"
 version: 1
 defaults:
   runner: worker
@@ -2079,9 +2124,8 @@ nodes:
     spec: nodes.proofs.checks?
     after: [plan, proofs]
     prompt: Build
-"#,
-        )
-        .unwrap();
+"#;
+        let workflow = yunta_domain::workflow::parse_workflow(source).unwrap();
         let checked = check_workflow(workflow, &cfg, &CheckContext::default()).unwrap();
         let plan = TasksDocument::example();
         let spec = SpecDocument::example();
@@ -2142,6 +2186,14 @@ nodes:
             silencers: vec![],
         });
         for task in &plan.tasks {
+            append(EventBody::TaskStarted {
+                node: worker.clone(),
+                task: task.id.clone(),
+                attempt: 1,
+                base_commit: "base".into(),
+                isolated: true,
+                repair: None,
+            });
             append(EventBody::TaskClosed {
                 node: worker.clone(),
                 task: task.id.clone(),
@@ -2152,6 +2204,12 @@ nodes:
         let state = events
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold);
+        let origins: Vec<_> = task_tree_history(&events)
+            .filter_map(|(origin, event)| {
+                matches!(event.body, EventBody::TaskStarted { .. }).then_some(origin)
+            })
+            .collect();
+        assert_eq!(origins, vec![1; plan.tasks.len()]);
         let contracts = delivery_contracts(&engine, &state, &events, &checked).unwrap();
         assert_eq!(contracts, vec![(plan.clone(), Some(spec))]);
         let next = state.last_seq + 1;
@@ -2169,6 +2227,23 @@ nodes:
         };
         assert_eq!(inherited(3), plan.tasks);
         assert!(inherited(state.last_seq).is_empty());
+
+        // A first edit can also activate a proof producer. Publish its document
+        // after the closures and require judgment again before delivery.
+        let workflow =
+            yunta_domain::workflow::parse_workflow(&source.replace("== 0", "> 0")).unwrap();
+        let checked = check_workflow(workflow, &cfg, &CheckContext::default()).unwrap();
+        let late = events.drain(2..4).collect::<Vec<_>>();
+        events.extend(late);
+        for (index, event) in events.iter_mut().enumerate() {
+            event.seq = Seq::new(u64::try_from(index).unwrap() + 1).unwrap();
+        }
+        let state = events
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        let renewed = task_contract(&engine, &state, &events, &checked, &worker).unwrap();
+        assert_eq!(renewed.spec, Some(SpecDocument::example()));
+        assert!(delivery_contracts(&engine, &state, &events, &checked).is_err());
     }
 
     #[tokio::test]

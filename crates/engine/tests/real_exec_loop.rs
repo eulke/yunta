@@ -5661,6 +5661,7 @@ nodes:
     }
 }
 
+/// Reached by: `crates/engine/src/tools/session_handler.rs`
 #[tokio::test]
 async fn concurrent_review_findings_unique_and_task_files_loads_conditional_skill() {
     let tmp = TempDir::new().unwrap();
@@ -5705,7 +5706,7 @@ runners:
     // `matches(task.files, "**/*.sql")` must evaluate against `task.files()` (`changes[].at`),
     // NOT `task.scope`, so `sql-guide` materializes!
     // Meanwhile `review` runs 2 concurrent runners (`rev-a`, `rev-b`) under a fixed clock,
-    // each posting a finding without an explicit `id`: both MUST receive unique `FindingId`s!
+    // Both supply the same ID. Each role must receive a distinct engine identity.
     let wf = r#"
 version: 1
 description: Conditional task.files skill loading and unique multi-runner finding IDs
@@ -5881,6 +5882,7 @@ nodes:
                                 json!({
                                     "name": "post_finding",
                                     "arguments": {
+                                        "id": "01JABCDEFGHJKMNPQRSTVWXY31",
                                         "title": format!("Minor note #{n}"),
                                         "detail": format!("Reviewer {n} observation"),
                                         "severity": "minor",
@@ -5953,6 +5955,9 @@ nodes:
             _ => None,
         })
         .collect();
+    assert!(posted_ids
+        .iter()
+        .all(|id| id.as_str() != "01JABCDEFGHJKMNPQRSTVWXY31"));
     assert_eq!(
         posted_ids.len(),
         2,

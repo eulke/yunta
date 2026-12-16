@@ -172,16 +172,6 @@ pub fn project_run_view(
                     s.model = model.clone();
                 }
             }
-            EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
-                if let Some(s) = sessions_map.get_mut(session) {
-                    s.active = false;
-                }
-            }
-            EventBody::RunClosed | EventBody::RunFinished { .. } => {
-                for s in sessions_map.values_mut() {
-                    s.active = false;
-                }
-            }
             EventBody::DecisionOpened {
                 decision,
                 decision_kind,
@@ -398,6 +388,7 @@ pub fn project_run_view(
 
     // Process exit and pending human input are independent. Several questions can share a session.
     for session in sessions_map.values_mut() {
+        session.active = state.active_sessions.contains_key(&session.id);
         session.parked = state.parked_sessions.contains_key(&session.id);
     }
     for task in tasks_map

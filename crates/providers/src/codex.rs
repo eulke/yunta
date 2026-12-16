@@ -468,7 +468,12 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
                         // Codex reports thread totals before completion, including
                         // interrupted turns. Only deltas since the last boundary belong here.
-                        let usage = current_usage.take();
+                        // A complete thread snapshot can confirm an earlier partial
+                        // report even if the counters themselves do not advance.
+                        let usage = current_usage.take().map(|mut usage| {
+                            usage.uncertain = prev_usage.uncertain;
+                            usage
+                        });
                         match status {
                             "interrupted" | "cancelled" => {
                                 // best-effort: emit interrupted turn end.
@@ -1112,20 +1117,21 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
         .get("tokenUsage")
         .and_then(|u| u.get("total"))
         .or_else(|| params.get("total"))?;
-    let total_input = total
+    let input = total
         .get("inputTokens")
         .or_else(|| total.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(
-            prev.uncached_input
-                .saturating_add(prev.cache_read)
-                .saturating_add(prev.cache_write),
-        );
+        .and_then(Value::as_u64);
     let output = total
         .get("outputTokens")
         .or_else(|| total.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(prev.output);
+        .and_then(Value::as_u64);
+    let incomplete = input.is_none() || output.is_none();
+    let total_input = input.unwrap_or(
+        prev.uncached_input
+            .saturating_add(prev.cache_read)
+            .saturating_add(prev.cache_write),
+    );
+    let output = output.unwrap_or(prev.output);
     let cache_read = total
         .get("cachedInputTokens")
         .or_else(|| total.get("cache_read_tokens"))
@@ -1147,6 +1153,7 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
         .or_else(|| total.get("reasoning_output_tokens"))
         .and_then(Value::as_u64)
         .map(|n| n.min(output));
+    snapshot.uncertain = incomplete || snapshot.corrects(prev);
     let delta = snapshot.delta_from(prev);
     // A provider can disclose the breakdown after reporting all output.
     (!delta.is_zero() || delta.reasoning.is_some_and(|n| n > 0)).then_some(delta)
@@ -1155,6 +1162,21 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_thread_counters_need_confirmation_even_when_the_delta_is_zero() {
+        let mut prev = Usage::default();
+        let partial =
+            parse_codex_usage_delta(&json!({"total":{"inputTokens":35}}), &mut prev).unwrap();
+        assert!(partial.uncertain && prev.uncertain);
+        assert!(parse_codex_usage_delta(
+            &json!({"total":{"inputTokens":35,"outputTokens":0}}),
+            &mut prev
+        )
+        .is_none());
+        assert!(!prev.uncertain);
+        assert_eq!(prev.uncached_input, 35);
+    }
 
     #[test]
     fn usage_deltas_stay_monotonic_and_avoid_double_counting_cached_input() {

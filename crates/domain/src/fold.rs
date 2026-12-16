@@ -320,6 +320,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         }
         EventBody::RunResumed { .. } => {
             state.stop_reason = None;
+            // A restart owns no previous processes. Outstanding charges and
+            // parked questions have their own lifetimes across the restart.
+            state.active_sessions.clear();
             for ns in state.nodes.values_mut() {
                 ns.in_flight = false;
             }

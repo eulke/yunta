@@ -550,12 +550,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     refusal(RuleId::Shape, Some(&format!("invalid `findings`: {e}")))
                 })?;
                 let mut doc = doc;
-                if self
-                    .rt
-                    .state
-                    .lock()
-                    .map_or(true, |st| st.independent_review)
-                {
+                if self.independent_review() {
                     for item in &mut doc.findings {
                         item.id = (self.rt.next_finding_id)();
                     }
@@ -1232,9 +1227,18 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         }))
     }
 
+    // Independent roles only own identities minted in their sessions.
+    // Both document submission and individual posts follow this rule.
+    fn independent_review(&self) -> bool {
+        self.rt
+            .state
+            .lock()
+            .map_or(true, |st| st.independent_review)
+    }
+
     fn handle_post_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
         let mut obj = args.clone();
-        if obj.get("id").is_none() {
+        if self.independent_review() || obj.get("id").is_none() {
             let fid = (self.rt.next_finding_id)();
             if let Some(m) = obj.as_object_mut() {
                 m.insert("id".to_string(), json!(fid.as_str()));
@@ -1331,25 +1335,21 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     }
 
     fn is_finding_owned_by_node(&self, fid: &FindingId) -> bool {
-        let posted_here = self
-            .rt
-            .state
-            .lock()
-            .map(|st| st.posted_findings.contains(fid))
-            .unwrap_or(false);
-        if self
-            .rt
-            .state
-            .lock()
-            .map_or(true, |st| st.independent_review)
         {
-            return posted_here;
+            let Ok(state) = self.rt.state.lock() else {
+                return false;
+            };
+            if state.posted_findings.contains(fid) {
+                return true;
+            }
+            if state.independent_review {
+                return false;
+            }
         }
-        posted_here
-            || (self.rt.list_findings)(true).iter().any(|f| {
-                f.get("id").and_then(Value::as_str) == Some(fid.as_str())
-                    && f.get("node").and_then(Value::as_str) == Some(self.rt.node.as_str())
-            })
+        (self.rt.list_findings)(true).iter().any(|f| {
+            f.get("id").and_then(Value::as_str) == Some(fid.as_str())
+                && f.get("node").and_then(Value::as_str) == Some(self.rt.node.as_str())
+        })
     }
 
     fn handle_update_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
