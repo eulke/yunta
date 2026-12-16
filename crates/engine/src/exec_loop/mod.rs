@@ -422,6 +422,7 @@ mod tests {
             expires_at: None,
             parked_session: None,
             discarded_auto: None,
+            allowed_approvers: None,
         };
         let replace = EventBody::DocumentAccepted {
             node: NodePath::parse("plan").unwrap(),

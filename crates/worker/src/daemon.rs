@@ -3,8 +3,6 @@
 //! checkpoint + park on `SIGTERM`/`SIGINT` or preemption.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -14,11 +12,35 @@ use yunta_domain::cluster::WorkerControlSignal;
 use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 
-use crate::executor::execute_claimed_run;
+use crate::executor::execute_claimed_run_with_steering;
 use crate::{WorkerConfig, WorkerRunner};
 
 /// Default interval in seconds between worker heartbeat RPCs.
 pub const DEFAULT_WORKER_HEARTBEAT_SECS: u64 = 5;
+
+/// Limit each renewal attempt to one third of the safe execution window.
+const HEARTBEATS_PER_WINDOW: u32 = 3;
+
+struct LeaseTiming {
+    next_heartbeat: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+}
+
+impl LeaseTiming {
+    fn new(sent: tokio::time::Instant, ttl_ms: i64, requested: Duration) -> Self {
+        // Start at request transmission so response latency never extends a lease.
+        // Reserve the final quarter for cancellation and process teardown.
+        let ttl = Duration::from_millis(u64::try_from(ttl_ms).unwrap_or(0));
+        let window = ttl - ttl / 4;
+        let interval = requested
+            .max(Duration::from_millis(50))
+            .min(window / HEARTBEATS_PER_WINDOW);
+        Self {
+            next_heartbeat: sent + interval,
+            deadline: sent + window,
+        }
+    }
+}
 
 /// Default interval in milliseconds between WFQ claim polls when the queue is empty.
 pub const DEFAULT_WORKER_POLL_MS: u64 = 500;
@@ -89,6 +111,7 @@ impl WorkerDaemon {
             }
 
             let pool = config.worker.capabilities.pool.clone();
+            let claim_sent = tokio::time::Instant::now();
             match runner.claim_next_wfq(Some(&pool)).await {
                 Ok(claim) => {
                     let run_id = RunId::parse(&claim.lease.run_id)
@@ -107,24 +130,33 @@ impl WorkerDaemon {
                         .work_spec
                         .as_ref()
                         .is_some_and(|s| s.has_network_or_secrets && !s.repeatable);
-                    let park_after_step = Arc::new(AtomicBool::new(false));
+                    let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let timing =
+                        LeaseTiming::new(claim_sent, claim.lease_ttl_ms, config.heartbeat_interval);
+                    if tokio::time::Instant::now() >= timing.deadline {
+                        // best-effort: return a delayed claim without starting its command.
+                        let _ = runner.release_run(&run_id, lease_epoch, "parked").await;
+                        continue;
+                    }
                     let hb_task = spawn_lease_heartbeat_task(
                         config.worker.clone(),
                         run_id.clone(),
                         lease_epoch,
                         config.heartbeat_interval,
+                        timing,
                         non_repeatable,
-                        Arc::clone(&park_after_step),
+                        steer_tx,
                         lease_cancel.clone(),
                         hb_stop.clone(),
                     );
 
-                    let exec_res = execute_claimed_run(
+                    let exec_res = execute_claimed_run_with_steering(
                         &mut runner,
                         &claim,
                         config.work_dir.as_deref(),
                         config.external_sandbox,
                         lease_cancel,
+                        Some(steer_rx),
                     )
                     .await;
 
@@ -137,12 +169,11 @@ impl WorkerDaemon {
                             if outcome.checkpoint_digest.is_some() {
                                 checkpoints_saved = checkpoints_saved.saturating_add(1);
                             }
-                            let reason =
-                                if outcome.parked || park_after_step.load(Ordering::Acquire) {
-                                    "parked"
-                                } else {
-                                    "completed"
-                                };
+                            let reason = if outcome.parked {
+                                "parked"
+                            } else {
+                                "completed"
+                            };
                             if let Err(err) = runner.release_run(&run_id, lease_epoch, reason).await
                             {
                                 warn!(
@@ -253,36 +284,81 @@ fn spawn_lease_heartbeat_task(
     run_id: RunId,
     lease_epoch: u64,
     interval: Duration,
+    mut timing: LeaseTiming,
     non_repeatable: bool,
-    park_after_step: Arc<AtomicBool>,
+    steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
     lease_cancel: CancellationToken,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Ok(mut hb_runner) = connect_with_backoff(&worker_cfg, &stop).await else {
-            return;
+        let mut hb_runner = match tokio::time::timeout_at(
+            timing.deadline,
+            connect_with_backoff(&worker_cfg, &stop),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => {
+                if !stop.is_cancelled() {
+                    lease_cancel.cancel();
+                }
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    run_id = %run_id,
+                    lease_epoch,
+                    "control plane unreachable beyond lease TTL during heartbeat connect; self-fencing execution"
+                );
+                lease_cancel.cancel();
+                return;
+            }
         };
-        let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(50)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
         loop {
+            let deadline = timing.deadline;
             tokio::select! {
+                biased;
                 () = stop.cancelled() => break,
-                _ = ticker.tick() => {
-                    match hb_runner.heartbeat(Some(&run_id), Some(lease_epoch)).await {
-                        Ok(res) => {
-                            let has_interrupt = res
-                                .control_signals
-                                .iter()
-                                .any(|sig| matches!(sig, WorkerControlSignal::Interrupt));
-                            let has_park = res.control_signals.iter().any(|sig| {
-                                matches!(sig, WorkerControlSignal::ParkAtTurnBoundary { .. })
-                            });
-                            if has_park && non_repeatable {
-                                // Never kill a non-repeatable step mid-flight on park_at_turn_boundary;
-                                // let it finish cleanly and park at the turn boundary instead.
-                                park_after_step.store(true, Ordering::Release);
+                () = tokio::time::sleep_until(deadline) => {
+                    lease_cancel.cancel();
+                    break;
+                }
+                () = tokio::time::sleep_until(timing.next_heartbeat) => {
+                    let sent = tokio::time::Instant::now();
+                    if sent >= deadline {
+                        lease_cancel.cancel();
+                        break;
+                    }
+                    match tokio::time::timeout_at(
+                        deadline,
+                        hb_runner.heartbeat(Some(&run_id), Some(lease_epoch)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(res)) => {
+                            timing = LeaseTiming::new(sent, res.lease_ttl_ms, interval);
+                            if tokio::time::Instant::now() >= deadline.min(timing.deadline) {
+                                lease_cancel.cancel();
+                                break;
                             }
+                            let mut has_interrupt = false;
+                            let mut has_park = false;
+                            for sig in &res.control_signals {
+                                match sig {
+                                    WorkerControlSignal::Steer { text } => {
+                                        // best-effort: deliver steering message to active confined executor.
+                                        let _ = steer_tx.send(text.clone());
+                                    }
+                                    WorkerControlSignal::Interrupt => {
+                                        has_interrupt = true;
+                                    }
+                                    WorkerControlSignal::ParkAtTurnBoundary { .. } => {
+                                        has_park = true;
+                                    }
+                                }
+                            }
+                            // A non-repeatable command reaches its boundary by finishing.
+                            // Releasing it as parked would schedule an already completed effect.
                             let should_cancel = !res.lease_valid
                                 || has_interrupt
                                 || (has_park && !non_repeatable);
@@ -291,16 +367,65 @@ fn spawn_lease_heartbeat_task(
                                 break;
                             }
                         }
-                        Err(err) => {
-                            warn!(run_id = %run_id, lease_epoch, error = %err, "lease heartbeat failed; reconnecting");
-                            let Ok(reconnected) = connect_with_backoff(&worker_cfg, &stop).await else {
-                                break;
-                            };
-                            hb_runner = reconnected;
+                        Ok(Err(err)) => {
+                            warn!(run_id = %run_id, lease_epoch, error = %err, "lease heartbeat failed; reconnecting within lease TTL");
+                            match tokio::time::timeout_at(
+                                deadline,
+                                connect_with_backoff(&worker_cfg, &stop),
+                            )
+                            .await
+                            {
+                                Ok(Ok(reconnected)) => {
+                                    hb_runner = reconnected;
+                                    timing.next_heartbeat = tokio::time::Instant::now() + Duration::from_millis(RECONNECT_MIN_BACKOFF_MS);
+                                }
+                                Ok(Err(_)) => {
+                                    if !stop.is_cancelled() {
+                                        lease_cancel.cancel();
+                                    }
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        run_id = %run_id,
+                                        lease_epoch,
+                                        "control plane unreachable beyond lease TTL; self-fencing execution"
+                                    );
+                                    lease_cancel.cancel();
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            warn!(
+                                run_id = %run_id,
+                                lease_epoch,
+                                "lease heartbeat timed out past lease TTL; self-fencing execution"
+                            );
+                            lease_cancel.cancel();
+                            break;
                         }
                     }
                 }
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_worker_heartbeats_cannot_outlive_the_reaper() {
+        let sent = tokio::time::Instant::now();
+        let requested = Duration::from_secs(20);
+        for ttl_ms in [30_000, 1_000] {
+            let timing = LeaseTiming::new(sent, ttl_ms, requested);
+            let ttl = Duration::from_millis(ttl_ms.unsigned_abs());
+            assert!(timing.next_heartbeat <= sent + ttl / 3);
+            assert!(timing.deadline < sent + ttl);
+            assert!(timing.next_heartbeat < timing.deadline);
+        }
+    }
 }

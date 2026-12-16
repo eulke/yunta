@@ -373,6 +373,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::DecisionList => Some("decide"),
         Method::DecisionGet => Some("decide"),
         Method::DecisionNote => Some("decide --note"),
+        Method::DecisionMarkOpened => Some("decide --mark-opened"),
         Method::DecisionResolve => Some("decide"),
         Method::SessionSteer => Some("say"),
         Method::SessionInterrupt => Some("say --interrupt"),
@@ -733,11 +734,10 @@ pub async fn execute_parsed(
         Command::Policy { action } => ops::handle_policy(&ctx, action).await,
         Command::Audit { action } => ops::handle_audit(&ctx, action).await,
         Command::Doctor {
-            session,
             rebuild,
             box_mode,
             command,
-        } => ops::handle_doctor(&ctx, session, rebuild, box_mode, command).await,
+        } => ops::handle_doctor(&ctx, rebuild, box_mode, command).await,
         Command::Gc { dry_run } => {
             ctx.exec(Method::DaemonGc, json!({ "dry_run": dry_run }))
                 .await

@@ -8,7 +8,7 @@ use crate::migrations::PROJECTION_VERSION;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 4;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 5;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -466,11 +466,121 @@ SET
 WHERE EXISTS (SELECT 1 FROM events e WHERE e.run_id = r.run_id);
 "#;
 
+const POSTGRES_MIGRATION_5_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS opened_places (
+    actor_key TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    place TEXT NOT NULL,
+    opened_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (actor_key, decision_id, place)
+);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_run_id
+    ON opened_places(run_id);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_decision_id
+    ON opened_places(decision_id);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    session_hash TEXT PRIMARY KEY,
+    auth_json TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    last_active_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
+    ON web_sessions(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS oidc_pending_logins (
+    state_hash TEXT PRIMARY KEY,
+    code_verifier TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    next_path TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oidc_pending_logins_expires_at
+    ON oidc_pending_logins(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS gateway_run_usage (
+    run_id TEXT PRIMARY KEY,
+    weighted_tokens BIGINT NOT NULL DEFAULT 0,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limit_windows (
+    actor_key TEXT NOT NULL,
+    window_minute BIGINT NOT NULL,
+    request_count BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_key, window_minute)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_minute
+    ON rate_limit_windows(window_minute);
+
+CREATE TABLE IF NOT EXISTS workflow_draft_prs (
+    project_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    pr_number BIGINT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL DEFAULT '',
+    pending_head_sha TEXT NOT NULL DEFAULT '',
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (project_id, workflow_name)
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
+    project_id TEXT PRIMARY KEY,
+    holder_id TEXT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_object_refs_digest
+    ON object_refs(digest);
+
+ALTER TABLE worker_leases ADD COLUMN IF NOT EXISTS last_heartbeat_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE schedules ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS schedule_generation BIGINT NOT NULL DEFAULT 0;
+
+UPDATE schedule_queue
+SET project_id = 'default', schedule_generation = 1
+WHERE schedule_generation = 0
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE project_id != 'default')
+  AND NOT EXISTS (SELECT 1 FROM schedules WHERE project_id != 'default')
+  AND EXISTS (
+      SELECT 1 FROM schedules
+      WHERE schedules.id = schedule_queue.schedule_name
+        AND schedules.project_id = 'default'
+  );
+
+UPDATE incidents
+SET fingerprint = 'proj:' || COALESCE(
+    NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+    'default'
+) || ':' || fingerprint
+WHERE fingerprint NOT LIKE 'proj:%'
+  AND active_run_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM run_starters rs WHERE rs.run_id = incidents.active_run_id)
+  AND NOT EXISTS (
+      SELECT 1 FROM incidents i2
+      WHERE i2.fingerprint = 'proj:' || COALESCE(
+          NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+          'default'
+      ) || ':' || incidents.fingerprint
+  );
+"#;
+
 const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
     (1, POSTGRES_MIGRATION_1_SQL),
     (2, POSTGRES_MIGRATION_2_SQL),
     (3, POSTGRES_MIGRATION_3_SQL),
     (4, POSTGRES_MIGRATION_4_SQL),
+    (5, POSTGRES_MIGRATION_5_SQL),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -900,6 +1010,10 @@ mod tests {
             (
                 4u32,
                 "92b39315565d8f9b4e118f9c834b4c98e9b23c1ef3a87380e9cd0d2183028ac2",
+            ),
+            (
+                5u32,
+                "01ebe1059c6e45b46b57119a77a613143bf1425dd84780418db714f57bfb302c",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

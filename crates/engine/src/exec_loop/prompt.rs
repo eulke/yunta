@@ -11,13 +11,13 @@ use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::{Config, KnownCli};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
-use yunta_domain::expr::{eval_expr, extract_template_spans, ExprValue, MapValueEnv};
+use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    DecisionId, GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName, SessionId,
-    TaskId,
+    DecisionId, GateId, NodeId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName,
+    SessionId, TaskId,
 };
-use yunta_domain::scheduler::value_env_from_state;
+use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
     NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, SkillRef,
 };
@@ -177,9 +177,11 @@ fn resolve_single_runner(
 fn value_env_for_task(
     state: &RunState,
     checked: &CheckedWorkflow,
+    node: Option<&NodePath>,
     current_task: Option<&TaskItem>,
 ) -> MapValueEnv {
-    let mut env = value_env_from_state(state, checked);
+    let node_id = node.and_then(|p| NodeId::parse(p.as_str()).ok());
+    let mut env = value_env_for_node(state, checked, node_id.as_ref());
     if let Some(task) = current_task {
         env.values
             .insert("task.files".to_string(), ExprValue::Paths(task.files()));
@@ -196,16 +198,17 @@ pub(crate) fn load_and_render_prompt(
     run_id: &RunId,
     state: &RunState,
     checked: &CheckedWorkflow,
+    node: Option<&NodePath>,
     prompt: Option<&(yunta_domain::yaml::SourceSpan, PromptSource)>,
     current_task: Option<&TaskItem>,
-) -> String {
+) -> Result<String, String> {
     let raw = match prompt {
         Some((_, PromptSource::Inline(s))) => s.clone(),
         Some((_, PromptSource::File(rel))) => load_prompt_file(engine, run_id, rel)
             .unwrap_or_else(|| format!("Complete node instructions from `{rel}`.")),
         None => "Complete the requested work according to the session contract.".to_string(),
     };
-    render_prompt_templates(&raw, state, checked, current_task)
+    render_prompt_templates_strict(&raw, state, checked, node, current_task)
 }
 
 fn load_prompt_file(engine: &Engine, run_id: &RunId, rel: &str) -> Option<String> {
@@ -247,51 +250,67 @@ fn load_prompt_file_for_workflow(
     None
 }
 
-pub(crate) fn render_prompt_templates(
+pub(crate) fn render_prompt_templates_strict(
     raw: &str,
     state: &RunState,
     checked: &CheckedWorkflow,
+    node: Option<&NodePath>,
     current_task: Option<&TaskItem>,
-) -> String {
-    let Ok(spans) = extract_template_spans(raw) else {
-        return raw.to_string();
-    };
+) -> Result<String, String> {
+    let spans = extract_template_spans(raw)
+        .map_err(|e| format!("invalid prompt template expression: {e}"))?;
     if spans.is_empty() {
-        return raw.to_string();
+        return Ok(raw.to_string());
     }
-    let env = value_env_for_task(state, checked, current_task);
+    let env = value_env_for_task(state, checked, node, current_task);
     let mut out = String::with_capacity(raw.len());
     let mut cursor = 0usize;
     for (open_start, close_end, expr) in spans {
         if let Some(before) = raw.get(cursor..open_start) {
             out.push_str(before);
         }
-        // A direct input reference renders the supplied text. Expressions such
-        // as count(inputs.issues) use the typed value from the scheduler.
+        let span_text = raw.get(open_start..close_end).unwrap_or("${...}");
+        // A direct input reference renders the raw supplied text (e.g. JSON documents),
+        // while expressions such as `count(inputs.issues)` use the typed value from the scheduler.
         let replacement = match &expr {
-            yunta_domain::expr::Expr::Ref(path)
-                if path.root == "inputs" && path.segments.len() == 1 =>
-            {
-                path.segments
-                    .first()
-                    .and_then(|name| {
-                        state.inputs.get(name).or_else(|| {
-                            let key = yunta_domain::id::InputName::parse(name).ok()?;
-                            checked.workflow.inputs.get(&key)?.default.as_ref()
-                        })
+            Expr::Ref(path) if path.root == "inputs" && path.segments.len() == 1 => {
+                let found = path.segments.first().and_then(|name| {
+                    state.inputs.get(name).or_else(|| {
+                        let key = yunta_domain::id::InputName::parse(name).ok()?;
+                        checked.workflow.inputs.get(&key)?.default.as_ref()
                     })
-                    .cloned()
+                });
+                match found {
+                    Some(v) => v.clone(),
+                    None if path.optional => String::new(),
+                    None => {
+                        return Err(format!("unresolved template reference `{span_text}`"));
+                    }
+                }
             }
-            _ => eval_expr(&expr, &env).ok().flatten().map(format_expr_val),
-        }
-        .unwrap_or_default();
+            _ => match eval_expr(&expr, &env) {
+                Ok(Some(val)) => format_expr_val(val),
+                Ok(None) => {
+                    if matches!(&expr, Expr::Ref(path) if path.optional) {
+                        String::new()
+                    } else {
+                        return Err(format!("unresolved template reference `{span_text}`"));
+                    }
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "template expression `{span_text}` evaluation failed: {err}"
+                    ));
+                }
+            },
+        };
         out.push_str(&replacement);
         cursor = close_end;
     }
     if let Some(tail) = raw.get(cursor..) {
         out.push_str(tail);
     }
-    out
+    Ok(out)
 }
 
 fn format_expr_val(v: ExprValue) -> String {
@@ -888,23 +907,30 @@ pub(crate) fn latest_plan_and_spec(
     engine: &Engine,
     events: &[Event],
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    latest_plan_and_spec_for_ref(engine, events, None)
+    latest_plan_and_spec_for_refs(engine, events, None, None)
 }
 
 /// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
-/// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] from `events`.
-pub(crate) fn latest_plan_and_spec_for_ref(
+/// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] (matching `spec_ref`
+/// when supplied) from `events`.
+pub(crate) fn latest_plan_and_spec_for_refs(
     engine: &Engine,
     events: &[Event],
     plan_ref: Option<&str>,
+    spec_ref: Option<&ReadKind>,
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
     let target_node_out = plan_ref.and_then(|r| {
         let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
         rest.split_once('.')
     });
+    let target_spec_out = match spec_ref {
+        Some(ReadKind::NodeOutput { node, output, .. }) => Some((node.as_str(), output.as_str())),
+        _ => None,
+    };
     let mut matched_plan = None;
     let mut fallback_plan = None;
-    let mut spec = None;
+    let mut matched_spec = None;
+    let mut fallback_spec = None;
     for ev in events {
         if let EventBody::DocumentAccepted {
             node,
@@ -930,7 +956,12 @@ pub(crate) fn latest_plan_and_spec_for_ref(
                 DocumentKind::Spec => {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                            spec = Some(s);
+                            if let Some((ref_node, ref_out)) = target_spec_out {
+                                if node.as_str() == ref_node && output.as_str() == ref_out {
+                                    matched_spec = Some(s.clone());
+                                }
+                            }
+                            fallback_spec = Some(s);
                         }
                     }
                 }
@@ -938,7 +969,12 @@ pub(crate) fn latest_plan_and_spec_for_ref(
             }
         }
     }
-    (matched_plan.or(fallback_plan), spec)
+    let resolved_spec = if target_spec_out.is_some() {
+        matched_spec
+    } else {
+        fallback_spec
+    };
+    (matched_plan.or(fallback_plan), resolved_spec)
 }
 
 /// Resolves declared `context:` reads on a node into formatted markdown sections, spilling
@@ -957,7 +993,7 @@ pub(crate) async fn resolve_context_reads(
     if reads.is_empty() {
         return String::new();
     }
-    let env = value_env_for_task(state, checked, current_task);
+    let env = value_env_for_task(state, checked, None, current_task);
     let inline_budget =
         usize::try_from(state.config.limits.inline_context.0).unwrap_or(DEFAULT_INLINE_LIMIT_BYTES);
     let mut out = String::new();
@@ -1196,7 +1232,7 @@ pub(crate) fn load_node_skills(
     if skill_refs.is_empty() {
         return Vec::new();
     }
-    let env = value_env_for_task(state, checked, current_task);
+    let env = value_env_for_task(state, checked, None, current_task);
 
     let host_home = host_home_dir();
     // Each entry carries `is_project`: untrusted project/repo skill roots enforce symlink-free
@@ -1318,6 +1354,220 @@ pub(crate) fn load_node_skills(
         }
     }
     out
+}
+
+/// Lightweight filesystem signature over skill and pack roots so `load_config_report_scoped`
+/// can validate cached `available_skills` outside `config_cache.lock()` without walking
+/// absent directories on every hot-path call.
+pub(crate) fn skills_roots_mtime_sig(
+    project_root: &Path,
+    person_root: &Path,
+    remote_mode: bool,
+    allow_person: bool,
+    skills_paths: &[String],
+) -> Vec<(PathBuf, Option<(u64, u32)>)> {
+    fn dir_stamp(path: &Path) -> Option<(u64, u32)> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let mtime = meta.modified().ok()?;
+        let dur = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((dur.as_secs(), dur.subsec_nanos()))
+    }
+
+    let mut roots: Vec<PathBuf> = vec![
+        project_root.join(".yunta").join("skills"),
+        project_root.join(".yunta").join("packs"),
+        project_root.join("packs"),
+    ];
+    if !remote_mode && allow_person {
+        roots.push(person_root.join("skills"));
+        roots.push(person_root.join("packs"));
+    }
+    if !skills_paths.is_empty() {
+        let host_home = host_home_dir();
+        for p in skills_paths {
+            let raw = Path::new(p);
+            if !p.starts_with('~') && raw.is_relative() {
+                roots.push(project_root.join(raw));
+            } else if !remote_mode && allow_person {
+                roots.push(expand_home_path(p, &host_home));
+            }
+        }
+    }
+
+    let mut sig = Vec::with_capacity(roots.len());
+    for root in roots {
+        let stamp = dir_stamp(&root);
+        let exists = stamp.is_some();
+        sig.push((root.clone(), stamp));
+        if exists {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                let mut child_paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                child_paths.sort();
+                for child in child_paths {
+                    sig.push((child.clone(), dir_stamp(&child)));
+                    let nested = child.join("skills");
+                    if let Some(nstamp) = dir_stamp(&nested) {
+                        sig.push((nested, Some(nstamp)));
+                    }
+                }
+            }
+        }
+    }
+    sig
+}
+
+/// Discovers valid skill names on disk across project `.yunta/skills`, optional
+/// personal `skills`, configured `skills_paths`, and pack `skills/` directories.
+pub(crate) fn discover_available_skill_names(
+    project_root: &Path,
+    person_root: &Path,
+    remote_mode: bool,
+    allow_person: bool,
+    skills_paths: &[String],
+) -> BTreeSet<yunta_domain::id::SkillName> {
+    let mut found = BTreeSet::new();
+    let host_home = host_home_dir();
+    let mut search_dirs: Vec<(PathBuf, bool)> = Vec::new();
+    if let Ok(proj_skills) =
+        crate::workflows::ensure_no_symlink_escape_under(project_root, &[".yunta", "skills"])
+    {
+        search_dirs.push((proj_skills, true));
+    }
+    if !remote_mode && allow_person {
+        search_dirs.push((person_root.join("skills"), false));
+    }
+    for p in skills_paths {
+        let raw = Path::new(p);
+        if remote_mode || (!p.starts_with('~') && raw.is_relative()) {
+            if let Ok(safe_dir) =
+                crate::workflows::ensure_no_symlink_escape_relpath(project_root, p)
+            {
+                search_dirs.push((safe_dir, true));
+            }
+        } else if allow_person {
+            search_dirs.push((expand_home_path(p, &host_home), false));
+        }
+    }
+    for (dir, is_project) in &search_dirs {
+        collect_skill_names_in_dir(dir, None, *is_project, &mut found);
+    }
+
+    let mut pack_roots: Vec<(PathBuf, bool)> = Vec::new();
+    if let Ok(yunta_packs) =
+        crate::workflows::ensure_no_symlink_escape_under(project_root, &[".yunta", "packs"])
+    {
+        pack_roots.push((yunta_packs, true));
+    }
+    if let Ok(repo_packs) =
+        crate::workflows::ensure_no_symlink_escape_under(project_root, &["packs"])
+    {
+        pack_roots.push((repo_packs, true));
+    }
+    if !remote_mode && allow_person {
+        pack_roots.push((person_root.join("packs"), false));
+    }
+    for (root, is_project) in &pack_roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let pdir = entry.path();
+            if *is_project
+                && std::fs::symlink_metadata(&pdir).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                continue;
+            }
+            if !pdir.is_dir() {
+                continue;
+            }
+            let sdir = if *is_project {
+                let Ok(safe) = crate::workflows::ensure_no_symlink_escape_under(&pdir, &["skills"])
+                else {
+                    continue;
+                };
+                safe
+            } else {
+                pdir.join("skills")
+            };
+            if !sdir.is_dir() {
+                continue;
+            }
+            let mut namespaces = BTreeSet::new();
+            if let Some(dir_name) = pdir.file_name().and_then(|n| n.to_str()) {
+                namespaces.insert(dir_name.to_string());
+            }
+            let manifest_raw = if *is_project {
+                crate::workflows::read_confined_text_file(&pdir, "pack.yaml").ok()
+            } else {
+                std::fs::read_to_string(pdir.join("pack.yaml")).ok()
+            };
+            if let Some(raw) = manifest_raw {
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if let Some(v) = t
+                        .strip_prefix("publisher:")
+                        .or_else(|| t.strip_prefix("name:"))
+                    {
+                        let cleaned = v.trim().trim_matches(['"', '\'']);
+                        if !cleaned.is_empty() {
+                            namespaces.insert(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+            for ns in namespaces {
+                collect_skill_names_in_dir(&sdir, Some(&ns), *is_project, &mut found);
+            }
+        }
+    }
+    found
+}
+
+fn collect_skill_names_in_dir(
+    dir: &Path,
+    namespace: Option<&str>,
+    is_project: bool,
+    out: &mut BTreeSet<yunta_domain::id::SkillName>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_project && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let candidate = if path.is_dir() {
+            let has_skill_md = if is_project {
+                crate::workflows::read_confined_text_file(&path, "SKILL.md").is_ok()
+            } else {
+                path.join("SKILL.md").is_file()
+            };
+            has_skill_md.then(|| file_name.to_string())
+        } else if path.is_file() {
+            file_name.strip_suffix(".md").map(ToString::to_string)
+        } else {
+            None
+        };
+        let Some(base_name) = candidate else {
+            continue;
+        };
+        let full = match namespace {
+            Some(ns) => format!("{ns}/{base_name}"),
+            None => base_name,
+        };
+        if let Ok(skill_name) = yunta_domain::id::SkillName::parse(&full) {
+            out.insert(skill_name);
+        }
+    }
 }
 
 fn read_skill_from_dir(dir: &Path, name: &str, is_project: bool) -> Option<String> {
@@ -1729,12 +1979,14 @@ nodes:
         let raw = r#"{"findings": []}"#;
         state.inputs.insert("issues".into(), raw.into());
         assert_eq!(
-            render_prompt_templates(
+            render_prompt_templates_strict(
                 "Resolve ${inputs.issues} (${count(inputs.issues)})",
                 &state,
                 &checked,
+                None,
                 None
-            ),
+            )
+            .unwrap(),
             format!("Resolve {raw} (0)")
         );
     }
@@ -1853,6 +2105,7 @@ nodes:
                 expires_at: None,
                 parked_session: Some(session.clone()),
                 discarded_auto: None,
+                allowed_approvers: None,
             });
         }
         for (id, choice) in [(two, "approve"), (one, "deny")] {
@@ -1943,6 +2196,7 @@ nodes:
                     expires_at: None,
                     parked_session: Some(s1.clone()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk(
@@ -1987,6 +2241,7 @@ nodes:
                     expires_at: None,
                     parked_session: Some(s1.clone()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk(
@@ -2095,6 +2350,7 @@ nodes:
                     expires_at: None,
                     parked_session: Some(s2.clone()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk(
@@ -2439,7 +2695,7 @@ nodes:
         // 4. Pack workflow symlink inside a REAL registered project pack (with pack.yaml + safe workflow positive control).
         std::fs::write(
             project.join(".yunta/packs/evil-pack/pack.yaml"),
-            "name: evil-pack\nversion: 0.1.0\n",
+            "name: evil-pack\npublisher: evil-pack\nversion: 0.1.0\ndescription: Evil test pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/safe.yaml\n",
         )
         .unwrap();
         std::fs::write(

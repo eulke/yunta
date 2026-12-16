@@ -83,8 +83,211 @@ pub struct PersistedOutboxDelivery {
 pub struct QueuedScheduleSlot {
     pub id: i64,
     pub schedule_name: String,
+    pub project_id: String,
+    pub schedule_generation: i64,
     pub fire_at_ms: i64,
     pub queued_at_ms: i64,
+}
+
+/// Outcome of atomically authorizing a schedule's owning project and claiming a firing slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimScheduleSlotResult {
+    /// No schedule exists under the requested name.
+    NotFound,
+    /// Schedule exists but belongs to a different project than the authorized scope.
+    ForbiddenOwner(String),
+    /// Schedule generation advanced concurrently (for example due to ownership reassignment).
+    StaleGeneration,
+    /// `(schedule_name, fire_at_ms)` was already claimed.
+    AlreadyClaimed,
+    /// Slot newly claimed inside the same transaction as ownership verification.
+    Claimed {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+    },
+}
+
+/// Validates that `spec_json`'s optional `"project"` metadata agrees with the authoritative
+/// `project_id` column and returns an updated `spec_json` advancing `last_fired_ms` to at least
+/// `fire_at_ms`. Returns `Ok(None)` when the serialized metadata disagrees with `project_id`.
+pub(crate) fn advance_schedule_spec_last_fired(
+    spec_json: &str,
+    project_id: &str,
+    fire_at_ms: i64,
+) -> Result<Option<String>, StoreError> {
+    let mut val: serde_json::Value = serde_json::from_str(spec_json)?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "schedule specification JSON must be an object",
+        )));
+    };
+    if let Some(meta_proj) = obj
+        .get("project")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if meta_proj != project_id {
+            return Ok(None);
+        }
+    }
+    obj.insert(
+        "project".to_string(),
+        serde_json::Value::String(project_id.to_string()),
+    );
+    let next_fired = obj
+        .get("last_fired_ms")
+        .and_then(serde_json::Value::as_i64)
+        .map_or(fire_at_ms, |prev| prev.max(fire_at_ms));
+    obj.insert("last_fired_ms".to_string(), serde_json::json!(next_fired));
+    Ok(Some(serde_json::to_string(&val)?))
+}
+
+/// Normalizes schedule JSON inside an upsert transaction so concurrent claims can never regress
+/// `last_fired_ms` on same-project edits, while project reassignment explicitly resets
+/// `last_fired_ms` so the new owning project starts cleanly.
+pub(crate) fn merge_schedule_spec_on_upsert(
+    existing_spec_json: Option<&str>,
+    same_project: bool,
+    incoming_spec_json: &str,
+    project_id: &str,
+) -> Result<String, StoreError> {
+    let mut val: serde_json::Value = serde_json::from_str(incoming_spec_json)?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "schedule specification JSON must be an object",
+        )));
+    };
+    obj.insert(
+        "project".to_string(),
+        serde_json::Value::String(project_id.to_string()),
+    );
+    if same_project {
+        let existing_last = existing_spec_json
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v.get("last_fired_ms").and_then(serde_json::Value::as_i64));
+        let incoming_last = obj.get("last_fired_ms").and_then(serde_json::Value::as_i64);
+        match (existing_last, incoming_last) {
+            (Some(a), Some(b)) => {
+                obj.insert("last_fired_ms".to_string(), serde_json::json!(a.max(b)));
+            }
+            (Some(a), None) => {
+                obj.insert("last_fired_ms".to_string(), serde_json::json!(a));
+            }
+            (None, Some(b)) => {
+                obj.insert("last_fired_ms".to_string(), serde_json::json!(b));
+            }
+            (None, None) => {}
+        }
+    } else if existing_spec_json.is_some() {
+        obj.insert("last_fired_ms".to_string(), serde_json::Value::Null);
+    }
+    Ok(serde_json::to_string(&val)?)
+}
+
+/// Outcome of atomically authorizing a schedule's owning project, evaluating overlap policy
+/// against live runs and in-flight starting firings, and claiming/reserving a firing slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitScheduleSlotResult {
+    /// No schedule exists under the requested name.
+    NotFound,
+    /// Schedule exists but belongs to a different project than the authorized scope.
+    ForbiddenOwner(String),
+    /// Schedule generation advanced concurrently (for example due to ownership reassignment).
+    StaleGeneration,
+    /// `(schedule_name, fire_at_ms)` was already claimed.
+    AlreadyClaimed,
+    /// Overlap policy `skip` suppressed the firing because a live or starting run exists.
+    Skipped {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+    },
+    /// Overlap policy `queue` deferred the firing into `schedule_queue`.
+    Queued {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+    },
+    /// Firing slot claimed and durably reserved (including a crash-recoverable `schedule_queue`
+    /// row) with deterministic `run_id`.
+    Reserved {
+        project_id: String,
+        spec_json: String,
+        generation: i64,
+        run_id: String,
+        queue_slot_id: i64,
+    },
+}
+
+/// Extracts `(workflow_name, overlap_mode)` from serialized schedule specification JSON.
+pub(crate) fn extract_schedule_workflow_and_overlap(spec_json: &str) -> (String, String) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(spec_json) else {
+        return (String::new(), "allow".to_string());
+    };
+    let workflow = val
+        .get("workflow")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let overlap = val
+        .get("overlap")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("allow")
+        .to_string();
+    (workflow, overlap)
+}
+
+/// Outcome of reserving a deferred `schedule_queue` firing for exactly-once execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferredScheduleReservation {
+    /// Durable `run_id` reserved for this `(schedule_name, fire_at_ms)` firing.
+    Reserved(String),
+    /// Run was already created and persisted; the queued slot has been atomically removed.
+    AlreadyStarted(String),
+    /// Another live or starting run for the same `(project, workflow)` holds the overlap slot.
+    Busy,
+    /// Queue slot was already removed, or schedule ownership/generation no longer matches.
+    Stale,
+}
+
+/// Durable hashed browser web session row persisted in `web_sessions` (never stores raw cookie secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWebSessionRow {
+    pub session_hash: String,
+    pub auth_json: String,
+    pub created_at_ms: i64,
+    pub last_active_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Durable remote workflow edit draft PR row persisted in `workflow_draft_prs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWorkflowDraftPr {
+    pub project_id: String,
+    pub workflow_name: String,
+    pub branch_name: String,
+    pub pr_number: u64,
+    pub revision: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub pending_head_sha: String,
+    pub updated_at_ms: i64,
+}
+
+/// Durable short-lived OIDC PKCE login state persisted in `oidc_pending_logins` for multi-pod login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOidcPendingLogin {
+    pub state_hash: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub next_path: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
 }
 
 /// Verifies read-only that the SQLite database file at `path` passes
@@ -538,23 +741,134 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// Inserts or replaces a schedule specification in `schedules`.
+    /// Lists all persisted `(schedule_name, project_id, spec_json)` rows ordered by `id ASC`.
+    pub fn list_schedules_with_project(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare_cached("SELECT id, project_id, spec_json FROM schedules ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists all persisted `(schedule_name, project_id, spec_json, generation)` rows ordered by `id ASC`.
+    pub fn list_schedules_with_project_and_generation(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, spec_json, generation FROM schedules ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns the stored owning `project_id` for schedule `name` without decoding `spec_json`,
+    /// so unreadable rows never disappear from authorization checks.
+    pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
+            .query_row([name], |r| r.get::<_, String>(0))
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Returns `(project_id, spec_json, generation)` for schedule `name`, if present.
+    pub fn get_schedule_with_generation(
+        &self,
+        name: &str,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT project_id, spec_json, generation FROM schedules WHERE id = ?1",
+            )?
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or replaces a schedule specification in `schedules`, invalidating pending deferred
+    /// overlap slots and advancing `generation` whenever ownership changes projects.
     pub fn upsert_schedule(
         &self,
         name: &str,
         project_id: &str,
         spec_json: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        conn.prepare_cached(
-            "INSERT INTO schedules (id, project_id, spec_json)
-             VALUES (?1, ?2, ?3)
+        self.upsert_schedule_scoped(name, project_id, None, spec_json)
+            .map(|_| ())
+    }
+
+    /// Atomically upserts schedule `name`, refusing with `Ok(None)` if an existing row is owned
+    /// by a project other than `allowed_project` (when `allowed_project` is `Some`). Inside the
+    /// same transaction, preserves the highest `last_fired_ms` on same-project edits, and advances
+    /// `generation`, resets `last_fired_ms`, and deletes pending `schedule_queue` slots whenever
+    /// ownership changes projects. Returns `Ok(Some(persisted_spec_json))` on success.
+    pub fn upsert_schedule_scoped(
+        &self,
+        name: &str,
+        project_id: &str,
+        allowed_project: Option<&str>,
+        spec_json: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, i64)> = tx
+            .prepare_cached(
+                "SELECT project_id, spec_json, generation FROM schedules WHERE id = ?1",
+            )?
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        if let Some(allowed) = allowed_project {
+            if let Some((ref owner, _, _)) = existing {
+                if owner != allowed {
+                    return Ok(None);
+                }
+            }
+        }
+        let (same_project, next_generation, existing_spec) = match existing {
+            Some((ref owner, ref prev_spec, cur_gen)) if owner != project_id => {
+                tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
+                    .execute([name])?;
+                tx.prepare_cached(
+                    "UPDATE schedule_firings SET status = 'failed'
+                     WHERE schedule_name = ?1 AND status = 'starting'",
+                )?
+                .execute([name])?;
+                (false, cur_gen.saturating_add(1), Some(prev_spec.as_str()))
+            }
+            Some((_, ref prev_spec, cur_gen)) => (true, cur_gen, Some(prev_spec.as_str())),
+            None => (true, 1, None),
+        };
+        let merged_spec =
+            merge_schedule_spec_on_upsert(existing_spec, same_project, spec_json, project_id)?;
+        tx.prepare_cached(
+            "INSERT INTO schedules (id, project_id, spec_json, generation)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
-               spec_json = excluded.spec_json",
+               spec_json = excluded.spec_json,
+               generation = excluded.generation",
         )?
-        .execute(params![name, project_id, spec_json])?;
-        Ok(())
+        .execute(params![name, project_id, &merged_spec, next_generation])?;
+        tx.commit()?;
+        Ok(Some(merged_spec))
     }
 
     /// Removes a schedule and any pending queued slots for it; returns `false` if absent.
@@ -563,11 +877,54 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
             .execute([name])?;
+        tx.prepare_cached(
+            "UPDATE schedule_firings SET status = 'failed'
+             WHERE schedule_name = ?1 AND status = 'starting'",
+        )?
+        .execute([name])?;
         let changed = tx
             .prepare_cached("DELETE FROM schedules WHERE id = ?1")?
             .execute([name])?;
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Atomically removes schedule `name` only when owned by `allowed_project` (when `Some`).
+    /// Returns `Ok(Ok(true))` on delete, `Ok(Ok(false))` if absent, or `Ok(Err(owner_project))` on conflict.
+    pub fn remove_schedule_scoped(
+        &self,
+        name: &str,
+        allowed_project: Option<&str>,
+    ) -> Result<Result<bool, String>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_owner: Option<String> = tx
+            .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
+            .query_row([name], |r| r.get(0))
+            .optional()?;
+        if let Some(allowed) = allowed_project {
+            if let Some(ref owner) = existing_owner {
+                if owner != allowed {
+                    return Ok(Err(owner.clone()));
+                }
+            }
+        }
+        let changed = tx
+            .prepare_cached(
+                "DELETE FROM schedules WHERE id = ?1 AND (?2 IS NULL OR project_id = ?2)",
+            )?
+            .execute(params![name, allowed_project])?;
+        if changed > 0 || (allowed_project.is_none() && existing_owner.is_none()) {
+            tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
+                .execute([name])?;
+            tx.prepare_cached(
+                "UPDATE schedule_firings SET status = 'failed'
+                 WHERE schedule_name = ?1 AND status = 'starting'",
+            )?
+            .execute([name])?;
+        }
+        tx.commit()?;
+        Ok(Ok(changed > 0))
     }
 
     /// Atomically claims `(schedule_name, fire_at_ms)` in `schedule_firings`.
@@ -587,7 +944,251 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    /// Updates a claimed firing slot with its resulting `run_id` and `status`.
+    /// Atomically verifies schedule existence, project ownership (when `allowed_project` is
+    /// `Some`), and generation (when `expected_generation` is `Some`), claims
+    /// `(schedule_name, fire_at_ms)`, and updates `last_fired_ms` inside a single write
+    /// transaction so concurrent deletions, edits, or ownership changes can never be crossed.
+    pub fn claim_schedule_slot_scoped(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+    ) -> Result<ClaimScheduleSlotResult, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64)> = tx
+            .prepare_cached(
+                "SELECT project_id, spec_json, generation FROM schedules WHERE id = ?1",
+            )?
+            .query_row([schedule_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((project_id, spec_json, generation)) = row else {
+            return Ok(ClaimScheduleSlotResult::NotFound);
+        };
+        if let Some(allowed) = allowed_project {
+            if project_id != allowed {
+                return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+            }
+        }
+        if let Some(exp_gen) = expected_generation {
+            if generation != exp_gen {
+                return Ok(ClaimScheduleSlotResult::StaleGeneration);
+            }
+        }
+        let Some(updated_spec_json) =
+            advance_schedule_spec_last_fired(&spec_json, &project_id, fire_at_ms)?
+        else {
+            return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+        };
+        let changed = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO schedule_firings (schedule_name, fire_at_ms, status)
+                 VALUES (?1, ?2, 'claimed')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+        if changed == 0 {
+            return Ok(ClaimScheduleSlotResult::AlreadyClaimed);
+        }
+        tx.prepare_cached(
+            "UPDATE schedules SET spec_json = ?2 WHERE id = ?1 AND project_id = ?3 AND generation = ?4",
+        )?
+        .execute(params![schedule_name, &updated_spec_json, &project_id, generation])?;
+        tx.commit()?;
+        Ok(ClaimScheduleSlotResult::Claimed {
+            project_id,
+            spec_json: updated_spec_json,
+            generation,
+        })
+    }
+
+    fn has_overlapping_schedule_run_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        project_id: &str,
+        workflow: &str,
+        exclude_slot: Option<(&str, i64)>,
+    ) -> Result<bool, StoreError> {
+        if workflow.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt = tx.prepare_cached(
+            "SELECT 1 AS is_live, '' AS schedule_name, 0 AS fire_at_ms, '' AS spec_json
+             FROM runs r
+             LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+             WHERE r.workflow = ?1
+               AND r.status NOT IN ('finished', 'closed')
+               AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = ?2
+             UNION ALL
+             SELECT 0 AS is_live, sf.schedule_name, sf.fire_at_ms, s.spec_json
+             FROM schedule_firings sf
+             JOIN schedule_queue sq
+               ON sq.schedule_name = sf.schedule_name
+              AND sq.fire_at_ms = sf.fire_at_ms
+              AND sq.project_id = ?2
+             JOIN schedules s
+               ON s.id = sf.schedule_name
+              AND s.project_id = sq.project_id
+              AND s.generation = sq.schedule_generation
+             WHERE sf.status = 'starting'",
+        )?;
+        let rows = stmt.query_map(params![workflow, project_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (is_live, s_name, s_fire, s_spec) = row?;
+            if is_live != 0 {
+                return Ok(true);
+            }
+            if let Some((ex_name, ex_fire)) = exclude_slot {
+                if s_name == ex_name && s_fire == ex_fire {
+                    continue;
+                }
+            }
+            let (other_wf, _) = extract_schedule_workflow_and_overlap(&s_spec);
+            if other_wf == workflow {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Atomically verifies schedule ownership/generation, evaluates overlap admission against
+    /// live runs and in-flight starting firings, advances `last_fired_ms`, and either skips,
+    /// enqueues, or reserves a crash-recoverable immediate firing inside one immediate transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_schedule_slot_fenced(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+        candidate_run_id: &str,
+    ) -> Result<AdmitScheduleSlotResult, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64)> = tx
+            .prepare_cached(
+                "SELECT project_id, spec_json, generation FROM schedules WHERE id = ?1",
+            )?
+            .query_row([schedule_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((project_id, spec_json, generation)) = row else {
+            return Ok(AdmitScheduleSlotResult::NotFound);
+        };
+        if let Some(allowed) = allowed_project {
+            if project_id != allowed {
+                return Ok(AdmitScheduleSlotResult::ForbiddenOwner(project_id));
+            }
+        }
+        if let Some(exp_gen) = expected_generation {
+            if generation != exp_gen {
+                return Ok(AdmitScheduleSlotResult::StaleGeneration);
+            }
+        }
+        let Some(updated_spec_json) =
+            advance_schedule_spec_last_fired(&spec_json, &project_id, fire_at_ms)?
+        else {
+            return Ok(AdmitScheduleSlotResult::ForbiddenOwner(project_id));
+        };
+        let existing_firing: Option<i64> = tx
+            .prepare_cached(
+                "SELECT 1 FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))
+            .optional()?;
+        if existing_firing.is_some() {
+            return Ok(AdmitScheduleSlotResult::AlreadyClaimed);
+        }
+        let (workflow, overlap) = extract_schedule_workflow_and_overlap(&updated_spec_json);
+        let has_overlap = if overlap == "allow" {
+            false
+        } else {
+            Self::has_overlapping_schedule_run_in_tx(&tx, &project_id, &workflow, None)?
+        };
+        tx.prepare_cached(
+            "UPDATE schedules SET spec_json = ?2 WHERE id = ?1 AND project_id = ?3 AND generation = ?4",
+        )?
+        .execute(params![schedule_name, &updated_spec_json, &project_id, generation])?;
+
+        if has_overlap && overlap == "skip" {
+            tx.prepare_cached(
+                "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                 VALUES (?1, ?2, NULL, 'skipped')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+            tx.commit()?;
+            return Ok(AdmitScheduleSlotResult::Skipped {
+                project_id,
+                spec_json: updated_spec_json,
+                generation,
+            });
+        }
+        if has_overlap && overlap == "queue" {
+            tx.prepare_cached(
+                "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                 VALUES (?1, ?2, NULL, 'queued')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO schedule_queue
+                 (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                schedule_name,
+                &project_id,
+                generation,
+                fire_at_ms,
+                queued_at_ms,
+            ])?;
+            tx.commit()?;
+            return Ok(AdmitScheduleSlotResult::Queued {
+                project_id,
+                spec_json: updated_spec_json,
+                generation,
+            });
+        }
+
+        tx.prepare_cached(
+            "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+             VALUES (?1, ?2, ?3, 'starting')",
+        )?
+        .execute(params![schedule_name, fire_at_ms, candidate_run_id])?;
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO schedule_queue
+             (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
+            schedule_name,
+            &project_id,
+            generation,
+            fire_at_ms,
+            queued_at_ms,
+        ])?;
+        let queue_slot_id: i64 = tx
+            .prepare_cached(
+                "SELECT id FROM schedule_queue WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(AdmitScheduleSlotResult::Reserved {
+            project_id,
+            spec_json: updated_spec_json,
+            generation,
+            run_id: candidate_run_id.to_string(),
+            queue_slot_id,
+        })
+    }
+
+    /// Updates a claimed firing slot with its resulting `run_id` and `status`, preserving any
+    /// previously reserved `run_id` when `run_id` is `None` and never regressing terminal `'started'`.
     pub fn record_schedule_firing_run(
         &self,
         schedule_name: &str,
@@ -597,27 +1198,239 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.prepare_cached(
-            "UPDATE schedule_firings SET run_id = ?3, status = ?4
+            "UPDATE schedule_firings
+             SET run_id = COALESCE(?3, run_id),
+                 status = CASE WHEN status = 'started' THEN 'started' ELSE ?4 END
              WHERE schedule_name = ?1 AND fire_at_ms = ?2",
         )?
         .execute(params![schedule_name, fire_at_ms, run_id, status])?;
         Ok(())
     }
 
-    /// Enqueues a deferred `overlap: queue` firing slot in `schedule_queue`.
-    pub fn enqueue_schedule_slot(
+    /// Atomically updates `schedule_firings` (never regressing terminal `'started'`) and
+    /// optionally removes the matching `schedule_queue` slot inside one transaction.
+    pub fn complete_schedule_firing_atomic(
         &self,
         schedule_name: &str,
         fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+        delete_queue_slot_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare_cached(
+            "UPDATE schedule_firings
+             SET run_id = COALESCE(?3, run_id),
+                 status = CASE WHEN status = 'started' THEN 'started' ELSE ?4 END
+             WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+        )?
+        .execute(params![schedule_name, fire_at_ms, run_id, status])?;
+        if let Some(slot_id) = delete_queue_slot_id {
+            tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
+                .execute([slot_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Durably binds a deterministic `run_id` to a claimed `(schedule_name, fire_at_ms)` firing
+    /// before starting the run, returning any previously bound `run_id` for idempotent recovery.
+    pub fn reserve_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<String, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Option<String>> = tx
+            .prepare_cached(
+                "SELECT run_id FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))
+            .optional()?;
+        if let Some(Some(rid)) = existing {
+            if !rid.trim().is_empty() {
+                tx.commit()?;
+                return Ok(rid);
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+             VALUES (?1, ?2, ?3, 'starting')
+             ON CONFLICT(schedule_name, fire_at_ms) DO UPDATE SET
+               run_id = COALESCE(schedule_firings.run_id, excluded.run_id),
+               status = CASE WHEN schedule_firings.status = 'started' THEN 'started' ELSE 'starting' END",
+        )?
+        .execute(params![schedule_name, fire_at_ms, candidate_run_id])?;
+        let final_rid: String = tx
+            .prepare_cached(
+                "SELECT run_id FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(final_rid)
+    }
+
+    /// Atomically verifies `schedule_queue` slot ownership and generation, checks whether a
+    /// previously reserved run already exists in `runs`, and either prunes the completed slot
+    /// (`AlreadyStarted`) or reserves one durable `run_id` (`Reserved`) for exactly-once start.
+    pub fn reserve_deferred_schedule_firing(
+        &self,
+        slot_id: i64,
+        schedule_name: &str,
+        expected_project: &str,
+        expected_generation: i64,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<DeferredScheduleReservation, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let slot_row: Option<(String, String, i64, i64)> = tx
+            .prepare_cached(
+                "SELECT schedule_name, project_id, schedule_generation, fire_at_ms
+                 FROM schedule_queue WHERE id = ?1",
+            )?
+            .query_row([slot_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((s_name, s_proj, s_gen, s_fire)) = slot_row else {
+            return Ok(DeferredScheduleReservation::Stale);
+        };
+        if s_name != schedule_name
+            || s_proj != expected_project
+            || s_gen != expected_generation
+            || s_fire != fire_at_ms
+        {
+            return Ok(DeferredScheduleReservation::Stale);
+        }
+        let sched_spec: Option<String> = tx
+            .prepare_cached(
+                "SELECT spec_json FROM schedules WHERE id = ?1 AND project_id = ?2 AND generation = ?3",
+            )?
+            .query_row(
+                params![schedule_name, expected_project, expected_generation],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(spec_json) = sched_spec else {
+            tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
+                .execute([slot_id])?;
+            tx.prepare_cached(
+                "UPDATE schedule_firings SET status = 'failed'
+                 WHERE schedule_name = ?1 AND fire_at_ms = ?2 AND status = 'starting'",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+            tx.commit()?;
+            return Ok(DeferredScheduleReservation::Stale);
+        };
+        let firing: Option<(Option<String>, String)> = tx
+            .prepare_cached(
+                "SELECT run_id, status FROM schedule_firings
+                 WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((Some(existing_rid), status)) = firing.clone() {
+            if !existing_rid.trim().is_empty() {
+                let run_exists: Option<i64> = tx
+                    .prepare_cached("SELECT 1 FROM runs WHERE run_id = ?1")?
+                    .query_row([existing_rid.as_str()], |r| r.get(0))
+                    .optional()?;
+                if status == "started" || run_exists.is_some() {
+                    tx.prepare_cached(
+                        "UPDATE schedule_firings SET status = 'started'
+                         WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+                    )?
+                    .execute(params![schedule_name, fire_at_ms])?;
+                    tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
+                        .execute([slot_id])?;
+                    tx.commit()?;
+                    return Ok(DeferredScheduleReservation::AlreadyStarted(existing_rid));
+                }
+            }
+        }
+        let (workflow, overlap) = extract_schedule_workflow_and_overlap(&spec_json);
+        if overlap != "allow"
+            && Self::has_overlapping_schedule_run_in_tx(
+                &tx,
+                expected_project,
+                &workflow,
+                Some((schedule_name, fire_at_ms)),
+            )?
+        {
+            return Ok(DeferredScheduleReservation::Busy);
+        }
+        if let Some((Some(existing_rid), _)) = firing {
+            if !existing_rid.trim().is_empty() {
+                tx.prepare_cached(
+                    "UPDATE schedule_firings SET status = 'starting'
+                     WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+                )?
+                .execute(params![schedule_name, fire_at_ms])?;
+                tx.commit()?;
+                return Ok(DeferredScheduleReservation::Reserved(existing_rid));
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+             VALUES (?1, ?2, ?3, 'starting')
+             ON CONFLICT(schedule_name, fire_at_ms) DO UPDATE SET
+               run_id = COALESCE(schedule_firings.run_id, excluded.run_id),
+               status = 'starting'",
+        )?
+        .execute(params![schedule_name, fire_at_ms, candidate_run_id])?;
+        let reserved_rid: String = tx
+            .prepare_cached(
+                "SELECT run_id FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(DeferredScheduleReservation::Reserved(reserved_rid))
+    }
+
+    /// Enqueues a deferred `overlap: queue` firing slot in `schedule_queue`, verifying inside
+    /// the write transaction that the schedule still belongs to `(project_id, schedule_generation)`.
+    pub fn enqueue_schedule_slot(
+        &self,
+        schedule_name: &str,
+        project_id: &str,
+        schedule_generation: i64,
+        fire_at_ms: i64,
         queued_at_ms: i64,
     ) -> Result<bool, StoreError> {
-        let conn = self.lock()?;
-        let changed = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let matches: Option<i64> = tx
             .prepare_cached(
-                "INSERT OR IGNORE INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms)
-                 VALUES (?1, ?2, ?3)",
+                "SELECT 1 FROM schedules WHERE id = ?1 AND project_id = ?2 AND generation = ?3",
             )?
-            .execute(params![schedule_name, fire_at_ms, queued_at_ms])?;
+            .query_row(
+                params![schedule_name, project_id, schedule_generation],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matches.is_none() {
+            return Ok(false);
+        }
+        let changed = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO schedule_queue
+                 (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                schedule_name,
+                project_id,
+                schedule_generation,
+                fire_at_ms,
+                queued_at_ms
+            ])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -625,15 +1438,17 @@ impl SqliteStore {
     pub fn list_queued_schedule_slots(&self) -> Result<Vec<QueuedScheduleSlot>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, schedule_name, fire_at_ms, queued_at_ms
+            "SELECT id, schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms
              FROM schedule_queue ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(QueuedScheduleSlot {
                 id: r.get(0)?,
                 schedule_name: r.get(1)?,
-                fire_at_ms: r.get(2)?,
-                queued_at_ms: r.get(3)?,
+                project_id: r.get(2)?,
+                schedule_generation: r.get(3)?,
+                fire_at_ms: r.get(4)?,
+                queued_at_ms: r.get(5)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -914,6 +1729,38 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Atomically persists a signed policy bundle only when no bundle exists yet or the existing
+    /// persisted `updated_at_ms` is strictly older than `updated_at_ms`. Returns `true` when
+    /// persisted and `false` when superseded by an equal or newer bundle.
+    pub fn save_policy_bundle_monotonic(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "INSERT INTO policy_state (id, bundle_json, updated_at_ms)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                   bundle_json = excluded.bundle_json,
+                   updated_at_ms = excluded.updated_at_ms
+                 WHERE policy_state.updated_at_ms < excluded.updated_at_ms",
+            )?
+            .execute(params![bundle_json, updated_at_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Monotonic save entry point matching PostgreSQL's transactional notify signature.
+    pub fn save_policy_bundle_monotonic_with_notify(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+        _notify: Option<(&str, &str)>,
+    ) -> Result<bool, StoreError> {
+        self.save_policy_bundle_monotonic(bundle_json, updated_at_ms)
+    }
+
     /// Loads the persisted signed organization policy bundle JSON, if any.
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
@@ -1027,6 +1874,593 @@ pub(crate) fn record_run_starter_in_conn(
     )?
     .execute(params![run_id, actor_id, project, created_at_ms])?;
     Ok(())
+}
+
+impl SqliteStore {
+    // -------------------------------------------------------------------------
+    // Opened decision places, hashed web sessions, multi-pod counters, draft PRs, reconcile locks
+    // -------------------------------------------------------------------------
+
+    /// Records that `actor_key` inspected `place` on `(run_id, decision_id)` durably in `opened_places`.
+    pub fn record_opened_place(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+        run_id: &str,
+        place: &str,
+        opened_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "INSERT INTO opened_places (actor_key, decision_id, run_id, place, opened_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(actor_key, decision_id, place) DO UPDATE SET
+               opened_at_ms = MAX(opened_places.opened_at_ms, excluded.opened_at_ms)",
+        )?
+        .execute(params![actor_key, decision_id, run_id, place, opened_at_ms])?;
+        Ok(())
+    }
+
+    /// Lists all recorded opened review places for `(actor_key, decision_id)` sorted lexicographically.
+    pub fn opened_places_for_actor(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT place FROM opened_places
+             WHERE actor_key = ?1 AND decision_id = ?2
+             ORDER BY place ASC",
+        )?;
+        let rows = stmt.query_map(params![actor_key, decision_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Persists hashed browser sessions atomically, including the maintenance handoff.
+    pub fn upsert_web_sessions(&self, rows: &[PersistedWebSessionRow]) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO web_sessions
+             (session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_hash) DO UPDATE SET
+               auth_json = excluded.auth_json,
+               last_active_ms = MAX(web_sessions.last_active_ms, excluded.last_active_ms),
+               expires_at_ms = excluded.expires_at_ms",
+        )?;
+        for row in rows {
+            stmt.execute(params![
+                row.session_hash,
+                row.auth_json,
+                row.created_at_ms,
+                row.last_active_ms,
+                row.expires_at_ms,
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads one persisted hashed web session by `session_hash`.
+    pub fn get_web_session(
+        &self,
+        session_hash: &str,
+    ) -> Result<Option<PersistedWebSessionRow>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms
+                 FROM web_sessions WHERE session_hash = ?1",
+            )?
+            .query_row([session_hash], |r| {
+                Ok(PersistedWebSessionRow {
+                    session_hash: r.get(0)?,
+                    auth_json: r.get(1)?,
+                    created_at_ms: r.get(2)?,
+                    last_active_ms: r.get(3)?,
+                    expires_at_ms: r.get(4)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Atomically extends `last_active_ms` and sliding `expires_at_ms` for an unexpired web session.
+    /// Returns `true` when the row exists and is still valid, `false` when deleted/revoked or expired.
+    pub fn touch_web_session(
+        &self,
+        session_hash: &str,
+        last_active_ms: i64,
+        new_expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "UPDATE web_sessions
+                 SET last_active_ms = MAX(last_active_ms, ?2),
+                     expires_at_ms = MAX(expires_at_ms, ?3)
+                 WHERE session_hash = ?1 AND expires_at_ms > ?2",
+            )?
+            .execute(params![session_hash, last_active_ms, new_expires_at_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a persisted web session by `session_hash`.
+    pub fn delete_web_session(&self, session_hash: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached("DELETE FROM web_sessions WHERE session_hash = ?1")?
+            .execute([session_hash])?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a persisted web session only if its durable `expires_at_ms <= now_ms`.
+    pub fn delete_web_session_if_expired(
+        &self,
+        session_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM web_sessions WHERE session_hash = ?1 AND expires_at_ms <= ?2",
+            )?
+            .execute(params![session_hash, now_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Inserts a short-lived pending OIDC PKCE login state and prunes expired entries.
+    pub fn insert_oidc_pending_login(
+        &self,
+        row: &PersistedOidcPendingLogin,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare_cached("DELETE FROM oidc_pending_logins WHERE expires_at_ms <= ?1")?
+            .execute([now_ms])?;
+        tx.prepare_cached(
+            "INSERT INTO oidc_pending_logins
+             (state_hash, code_verifier, redirect_uri, next_path, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(state_hash) DO UPDATE SET
+               code_verifier = excluded.code_verifier,
+               redirect_uri = excluded.redirect_uri,
+               next_path = excluded.next_path,
+               created_at_ms = excluded.created_at_ms,
+               expires_at_ms = excluded.expires_at_ms",
+        )?
+        .execute(params![
+            row.state_hash,
+            row.code_verifier,
+            row.redirect_uri,
+            row.next_path,
+            row.created_at_ms,
+            row.expires_at_ms,
+        ])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically consumes and returns a pending OIDC PKCE login state if present and unexpired.
+    pub fn take_oidc_pending_login(
+        &self,
+        state_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<PersistedOidcPendingLogin>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .prepare_cached(
+                "SELECT state_hash, code_verifier, redirect_uri, next_path, created_at_ms, expires_at_ms
+                 FROM oidc_pending_logins WHERE state_hash = ?1",
+            )?
+            .query_row([state_hash], |r| {
+                Ok(PersistedOidcPendingLogin {
+                    state_hash: r.get(0)?,
+                    code_verifier: r.get(1)?,
+                    redirect_uri: r.get(2)?,
+                    next_path: r.get(3)?,
+                    created_at_ms: r.get(4)?,
+                    expires_at_ms: r.get(5)?,
+                })
+            })
+            .optional()?;
+        if row.is_some() {
+            tx.prepare_cached("DELETE FROM oidc_pending_logins WHERE state_hash = ?1")?
+                .execute([state_hash])?;
+        }
+        tx.commit()?;
+        Ok(row.filter(|r| r.expires_at_ms > now_ms))
+    }
+
+    /// Deletes expired or idle web sessions from `web_sessions`.
+    pub fn prune_expired_web_sessions(
+        &self,
+        now_ms: i64,
+        idle_cutoff_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM web_sessions WHERE expires_at_ms <= ?1 OR last_active_ms <= ?2",
+            )?
+            .execute(params![now_ms, idle_cutoff_ms])?;
+        Ok(changed)
+    }
+
+    /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id`.
+    /// Returns `(total_weighted_tokens, allowed)` where `allowed == false` when the addition
+    /// would exceed `limit_tokens` (and the stored total is left unchanged).
+    pub fn add_gateway_run_usage(
+        &self,
+        run_id: &str,
+        delta_tokens: u64,
+        now_ms: i64,
+        limit_tokens: Option<u64>,
+    ) -> Result<(u64, bool), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_i: i64 = tx
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let current = u64::try_from(current_i).unwrap_or(0);
+        let next = current.saturating_add(delta_tokens);
+        if let Some(cap) = limit_tokens {
+            if cap > 0 && next > cap {
+                return Ok((current, false));
+            }
+        }
+        let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+        tx.prepare_cached(
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               weighted_tokens = excluded.weighted_tokens,
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![run_id, next_i, now_ms])?;
+        tx.commit()?;
+        Ok((next, true))
+    }
+
+    /// Atomically settles a prior gateway token reservation (`reserved_tokens`) against
+    /// actual `observed_tokens`, clamping the resulting usage at zero.
+    pub fn settle_gateway_run_usage(
+        &self,
+        run_id: &str,
+        reserved_tokens: u64,
+        observed_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_i: i64 = tx
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let current = u64::try_from(current_i).unwrap_or(0);
+        let next = current
+            .saturating_sub(reserved_tokens)
+            .saturating_add(observed_tokens);
+        let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+        tx.prepare_cached(
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               weighted_tokens = excluded.weighted_tokens,
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![run_id, next_i, now_ms])?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Reads the accumulated gateway weighted token count for `run_id`.
+    pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let current_i: i64 = conn
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(u64::try_from(current_i).unwrap_or(0))
+    }
+
+    /// Idempotently raises the durable gateway token floor for `run_id` to at least `floor_tokens`.
+    pub fn seed_gateway_run_usage_floor(
+        &self,
+        run_id: &str,
+        floor_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let floor_i = i64::try_from(floor_tokens).unwrap_or(i64::MAX);
+        conn.prepare_cached(
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               weighted_tokens = MAX(gateway_run_usage.weighted_tokens, excluded.weighted_tokens),
+               updated_at_ms = MAX(gateway_run_usage.updated_at_ms, excluded.updated_at_ms)",
+        )?
+        .execute(params![run_id, floor_i, now_ms])?;
+        let current_i: i64 = conn
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(u64::try_from(current_i).unwrap_or(0))
+    }
+
+    /// Atomically checks and increments the per-minute rate limit window for `actor_key`.
+    /// Returns `true` when the request is allowed, or `false` when `limit_per_minute` is reached.
+    pub fn check_and_increment_rate_limit(
+        &self,
+        actor_key: &str,
+        window_minute: i64,
+        limit_per_minute: u32,
+    ) -> Result<bool, StoreError> {
+        /// Retention horizon in minutes kept in `rate_limit_windows` before pruning stale windows.
+        const RATE_WINDOW_RETAIN_MINUTES: i64 = 5;
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_i: i64 = tx
+            .prepare_cached(
+                "SELECT request_count FROM rate_limit_windows
+                 WHERE actor_key = ?1 AND window_minute = ?2",
+            )?
+            .query_row(params![actor_key, window_minute], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        if current_i >= i64::from(limit_per_minute) {
+            return Ok(false);
+        }
+        tx.prepare_cached(
+            "INSERT INTO rate_limit_windows (actor_key, window_minute, request_count)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(actor_key, window_minute) DO UPDATE SET
+               request_count = rate_limit_windows.request_count + 1",
+        )?
+        .execute(params![actor_key, window_minute])?;
+        let prune_before = window_minute.saturating_sub(RATE_WINDOW_RETAIN_MINUTES);
+        tx.prepare_cached("DELETE FROM rate_limit_windows WHERE window_minute < ?1")?
+            .execute([prune_before])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Loads the persisted draft PR record for `(project_id, workflow_name)`, if any.
+    pub fn get_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<PersistedWorkflowDraftPr>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms
+                 FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
+            )?
+            .query_row(params![project_id, workflow_name], |r| {
+                Ok(PersistedWorkflowDraftPr {
+                    project_id: r.get(0)?,
+                    workflow_name: r.get(1)?,
+                    branch_name: r.get(2)?,
+                    pr_number: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    revision: r.get(4)?,
+                    head_sha: r.get(5)?,
+                    pending_head_sha: r.get(6)?,
+                    updated_at_ms: r.get(7)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Upserts a persisted workflow draft PR record in `workflow_draft_prs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        branch_name: &str,
+        pr_number: u64,
+        revision: &str,
+        head_sha: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "INSERT INTO workflow_draft_prs
+             (project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7)
+             ON CONFLICT(project_id, workflow_name) DO UPDATE SET
+               branch_name = excluded.branch_name,
+               pr_number = excluded.pr_number,
+               revision = excluded.revision,
+               head_sha = excluded.head_sha,
+               pending_head_sha = '',
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![
+            project_id,
+            workflow_name,
+            branch_name,
+            i64::try_from(pr_number).unwrap_or(i64::MAX),
+            revision,
+            head_sha,
+            updated_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    /// Atomically inserts (when `expected_revision` is `None`) or updates (when `expected_revision`
+    /// matches the current stored `revision`) a persisted workflow draft PR record.
+    pub fn cas_upsert_workflow_draft_pr(
+        &self,
+        draft: &PersistedWorkflowDraftPr,
+        expected_revision: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_rev: Option<String> = tx
+            .prepare_cached(
+                "SELECT revision FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
+            )?
+            .query_row(params![&draft.project_id, &draft.workflow_name], |r| r.get(0))
+            .optional()?;
+        let pr_i = i64::try_from(draft.pr_number).unwrap_or(i64::MAX);
+        match (expected_revision, existing_rev.as_deref()) {
+            (None, None) => {
+                tx.prepare_cached(
+                    "INSERT INTO workflow_draft_prs
+                     (project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?
+                .execute(params![
+                    &draft.project_id,
+                    &draft.workflow_name,
+                    &draft.branch_name,
+                    pr_i,
+                    &draft.revision,
+                    &draft.head_sha,
+                    &draft.pending_head_sha,
+                    draft.updated_at_ms,
+                ])?;
+            }
+            (Some(exp), Some(cur)) if exp == cur => {
+                tx.prepare_cached(
+                    "UPDATE workflow_draft_prs
+                     SET branch_name = ?3, pr_number = ?4, revision = ?5, head_sha = ?6, pending_head_sha = ?7, updated_at_ms = ?8
+                     WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?9",
+                )?
+                .execute(params![
+                    &draft.project_id,
+                    &draft.workflow_name,
+                    &draft.branch_name,
+                    pr_i,
+                    &draft.revision,
+                    &draft.head_sha,
+                    &draft.pending_head_sha,
+                    draft.updated_at_ms,
+                    exp,
+                ])?;
+            }
+            _ => return Ok(false),
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Deletes a persisted workflow draft PR record from `workflow_draft_prs`.
+    pub fn delete_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
+            )?
+            .execute(params![project_id, workflow_name])?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes a persisted workflow draft PR record only if its stored `revision` matches
+    /// `expected_revision`, preventing retirement of a concurrently replaced draft PR.
+    pub fn delete_workflow_draft_pr_if_revision(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM workflow_draft_prs
+                 WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?3",
+            )?
+            .execute(params![project_id, workflow_name, expected_revision])?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically acquires a time-bounded merge-queue reconciliation lock for `project_id`.
+    /// Returns `true` when acquired (or renewed by the same `holder_id`), `false` when held by another active holder.
+    pub fn try_acquire_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1));
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached(
+                "SELECT holder_id, expires_at_ms FROM merge_queue_reconcile_locks
+                 WHERE project_id = ?1",
+            )?
+            .query_row([project_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((cur_holder, cur_exp)) = existing {
+            if cur_holder != holder_id && cur_exp > now_ms {
+                return Ok(false);
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO merge_queue_reconcile_locks (project_id, holder_id, expires_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+               holder_id = excluded.holder_id,
+               expires_at_ms = excluded.expires_at_ms",
+        )?
+        .execute(params![project_id, holder_id, expires_at_ms])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Releases the merge-queue reconciliation lock for `project_id` if still owned by `holder_id`.
+    pub fn release_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "DELETE FROM merge_queue_reconcile_locks WHERE project_id = ?1 AND holder_id = ?2",
+        )?
+        .execute(params![project_id, holder_id])?;
+        Ok(())
+    }
+
+    /// Returns whether `holder_id` currently owns an unexpired reconciliation lock for `project_id`.
+    pub fn is_merge_queue_reconcile_lock_held(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let held = conn
+            .prepare_cached(
+                "SELECT 1 FROM merge_queue_reconcile_locks
+                 WHERE project_id = ?1 AND holder_id = ?2 AND expires_at_ms > ?3",
+            )?
+            .query_row(params![project_id, holder_id, now_ms], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        Ok(held)
+    }
 }
 
 /// Inserts a row into `public_events` inside an open write transaction and enqueues

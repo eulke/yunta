@@ -183,6 +183,10 @@ impl WorkspaceManager {
             if let Some(sha) = read_fast_git_head_cached(&self.repo_root, &self.head_cache) {
                 return Ok(sha);
             }
+        } else if let Some(ref_name) = base_ref {
+            if let Some(sha) = read_fast_git_branch_ref(&self.repo_root, ref_name) {
+                return Ok(sha);
+            }
         }
         match self
             .git
@@ -1215,6 +1219,41 @@ fn read_fast_git_head_from_store(store: &gix_ref::file::Store) -> Option<String>
     let mut head = store.try_find_packed("HEAD", packed_ref).ok()??;
     let oid = head.follow_to_object_packed(store, packed_ref).ok()?;
     Some(oid.to_hex().to_string())
+}
+
+fn read_fast_git_branch_ref(repo_root: &Path, ref_name: &str) -> Option<String> {
+    if ref_name.is_empty()
+        || ref_name.starts_with('/')
+        || ref_name.ends_with('/')
+        || ref_name.contains("..")
+        || ref_name.contains('\\')
+        || ref_name.bytes().any(|b| {
+            b <= 0x20 || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'@' | b'\x7f')
+        })
+    {
+        return None;
+    }
+    let git_dir = repo_root.join(".git");
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let loose_branch = git_dir.join("refs").join("heads").join(ref_name);
+    let loose_bytes = std::fs::read(&loose_branch).ok()?;
+    let sha = parse_hex_oid(&loose_bytes)?;
+    // If a tag with the same name exists (loose or packed), defer to `git rev-parse`
+    // so Git's exact disambiguation precedence applies.
+    if git_dir.join("refs").join("tags").join(ref_name).exists() {
+        return None;
+    }
+    let packed_path = git_dir.join("packed-refs");
+    if packed_path.exists() {
+        let needle = format!(" refs/tags/{ref_name}");
+        let raw = std::fs::read_to_string(&packed_path).ok()?;
+        if raw.lines().any(|line| line.ends_with(&needle)) {
+            return None;
+        }
+    }
+    Some(sha)
 }
 
 fn read_fast_git_head_cached(

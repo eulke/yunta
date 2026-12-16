@@ -40,7 +40,6 @@
       "type": "string"
     },
     "LockedPack": {
-      "additionalProperties": false,
       "description": "Locked installation record for one pack.",
       "properties": {
         "accepted": {
@@ -125,7 +124,6 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
   "description": "Project or personal pack lock file (`packs.lock`).",
   "properties": {
     "packs": {

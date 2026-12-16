@@ -24,6 +24,13 @@ pub const PG_CHANNEL_VOICE: &str = "yunta_voice";
 /// PostgreSQL `NOTIFY` channel carrying worker steer/interrupt/preempt control signals.
 pub const PG_CHANNEL_WORKER_CONTROL: &str = "yunta_worker_control";
 
+/// PostgreSQL `NOTIFY` channel fanning out cluster-wide policy, adoption, merge-queue,
+/// initiative, and run-deletion invalidations across Control Plane replicas.
+pub const PG_CHANNEL_CONTROL_SYNC: &str = "yunta_control_sync";
+
+/// Synthetic internal channel emitted when the PostgreSQL `LISTEN` connection recovers after a drop.
+pub const PG_CHANNEL_RECONNECTED: &str = "yunta_pubsub_reconnected";
+
 /// Broadcast channel buffer capacity for incoming PostgreSQL notifications.
 const PUBSUB_BROADCAST_CAPACITY: usize = 512;
 
@@ -46,6 +53,7 @@ pub struct PgNotification {
 /// Live PostgreSQL `LISTEN` subscriber fanning notifications out to local receivers.
 pub struct PgPubSub {
     tx: broadcast::Sender<PgNotification>,
+    voice_tx: broadcast::Sender<PgNotification>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -68,11 +76,26 @@ impl PgPubSub {
             .map_err(|e| StoreError::Postgres(format!("postgres LISTEN connect failed: {e}")))?;
 
         let (tx, _rx) = broadcast::channel(PUBSUB_BROADCAST_CAPACITY);
+        let (voice_tx, _) = broadcast::channel(PUBSUB_BROADCAST_CAPACITY);
         let listen_sql = build_listen_sql(&channels)?;
 
         // Spawn a one-shot task driving `connection` until `LISTEN` completes, then hand
         // `connection` straight into the notification loop.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let tx_loop = tx.clone();
+        let voice_loop = voice_tx.clone();
+        let forward = move |n: tokio_postgres::Notification| {
+            let target = if n.channel() == PG_CHANNEL_VOICE {
+                &voice_loop
+            } else {
+                &tx_loop
+            };
+            // best-effort: subscribers recover independently from lag on their own channel.
+            let _ = target.send(PgNotification {
+                channel: n.channel().to_string(),
+                payload: n.payload().to_string(),
+            });
+        };
         let tx_loop = tx.clone();
         let cancel_loop = cancel.clone();
         let channels_loop = channels;
@@ -96,11 +119,7 @@ impl PgPubSub {
                     msg = poll_fn(|cx| connection.poll_message(cx)) => {
                         match msg {
                             Some(Ok(AsyncMessage::Notification(n))) => {
-                                // best-effort: broadcast drops if no receiver is currently attached.
-                                let _ = tx_loop.send(PgNotification {
-                                    channel: n.channel().to_string(),
-                                    payload: n.payload().to_string(),
-                                });
+                                forward(n);
                             }
                             Some(Ok(_)) => {}
                             Some(Err(err)) => {
@@ -158,11 +177,7 @@ impl PgPubSub {
                                             .without_max_times()
                                             .with_jitter()
                                             .build();
-                                        // best-effort: broadcast drops when zero listeners are active.
-                                        let _ = tx_loop.send(PgNotification {
-                                            channel: n.channel().to_string(),
-                                            payload: n.payload().to_string(),
-                                        });
+                                        forward(n);
                                     }
                                     Some(Ok(_)) => {}
                                     Some(Err(err)) => {
@@ -205,12 +220,10 @@ impl PgPubSub {
                                         () = cancel_loop.cancelled() => return,
                                         res = &mut re_listen => break res.is_ok(),
                                         msg = poll_fn(|cx| conn.poll_message(cx)) => {
-                                            if let Some(Ok(AsyncMessage::Notification(n))) = msg {
-                                                // best-effort: forward notifications arriving during re-subscribe.
-                                                let _ = tx_loop.send(PgNotification {
-                                                    channel: n.channel().to_string(),
-                                                    payload: n.payload().to_string(),
-                                                });
+                                            match msg {
+                                                Some(Ok(AsyncMessage::Notification(n))) => forward(n),
+                                                Some(Ok(_)) => {}
+                                                None | Some(Err(_)) => break false,
                                             }
                                         }
                                     }
@@ -223,6 +236,11 @@ impl PgPubSub {
                                     .without_max_times()
                                     .with_jitter()
                                     .build();
+                                // best-effort: notify listeners to reload durable caches and emit ResyncRequired.
+                                let _ = tx_loop.send(PgNotification {
+                                    channel: PG_CHANNEL_RECONNECTED.to_string(),
+                                    payload: String::new(),
+                                });
                                 current_client = Some(c);
                                 current_conn = Some(conn);
                             }
@@ -239,13 +257,24 @@ impl PgPubSub {
             StoreError::Postgres("postgres LISTEN startup task aborted".to_string())
         })??;
 
-        Ok(Self { tx, cancel, task })
+        Ok(Self {
+            tx,
+            voice_tx,
+            cancel,
+            task,
+        })
     }
 
-    /// Subscribes a new receiver to incoming PostgreSQL `NOTIFY` messages.
+    /// Subscribes to state and control notifications, excluding ephemeral voice frames.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<PgNotification> {
         self.tx.subscribe()
+    }
+
+    /// Subscribes to voice traffic without consuming state or control buffer capacity.
+    #[must_use]
+    pub fn subscribe_voice(&self) -> broadcast::Receiver<PgNotification> {
+        self.voice_tx.subscribe()
     }
 
     /// Cancels the background `LISTEN` loop cleanly.

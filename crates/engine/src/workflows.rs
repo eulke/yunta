@@ -365,11 +365,13 @@ impl WorkflowStore {
         let secondary_provider = detected_providers.get(1).cloned();
         let reviewer_alt_provider = secondary_provider.as_deref().unwrap_or(&primary_provider);
         let test_command = detect_project_test_command(&self.project_root);
+        let test_paths = detect_project_test_paths(&self.project_root);
         let read_allow = detect_toolchain_read_allow();
         let config_yaml = render_starter_config(
             &primary_provider,
             reviewer_alt_provider,
             &test_command,
+            &test_paths,
             &read_allow,
         );
 
@@ -481,13 +483,8 @@ impl WorkflowStore {
         }
 
         for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-            let wf_dir = if place == WorkflowPlace::Project {
-                let Ok(safe_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
-                    continue;
-                };
-                safe_dir
-            } else {
-                pack_dir.join("workflows")
+            let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                continue;
             };
             if !wf_dir.is_dir() {
                 continue;
@@ -498,9 +495,7 @@ impl WorkflowStore {
             let mut wf_paths: Vec<PathBuf> = wf_entries.flatten().map(|e| e.path()).collect();
             wf_paths.sort();
             for path in wf_paths {
-                if place == WorkflowPlace::Project
-                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-                {
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
                 }
                 if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
@@ -696,23 +691,15 @@ impl WorkflowStore {
                     }
                 }
             }
-            for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-                let is_project = place == WorkflowPlace::Project;
-                let wf_dir = if is_project {
-                    let Ok(safe_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"])
-                    else {
-                        continue;
-                    };
-                    safe_dir
-                } else {
-                    pack_dir.join("workflows")
+            for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+                let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                    continue;
                 };
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if is_project
-                            && std::fs::symlink_metadata(&path)
-                                .is_ok_and(|m| m.file_type().is_symlink())
+                        if std::fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.file_type().is_symlink())
                         {
                             continue;
                         }
@@ -728,6 +715,9 @@ impl WorkflowStore {
             }
         }
 
+        /// Maximum prompt file size read during static `${...}` template validation (1 MiB).
+        const MAX_CHECK_PROMPT_BYTES: u64 = 1024 * 1024;
+        let mut prompt_file_contents = std::collections::BTreeMap::new();
         let known_prompt_files = if referenced_prompts.is_empty() {
             None
         } else {
@@ -742,17 +732,35 @@ impl WorkflowStore {
                     if norm.is_empty() {
                         continue;
                     }
-                    let base_ok = if is_person_workflow {
-                        resolve_lexical_relative_path(&base, norm).is_ok_and(|p| p.is_file())
+                    let base_path = if is_person_workflow {
+                        resolve_lexical_relative_path(&base, norm)
+                            .ok()
+                            .filter(|p| p.is_file())
                     } else {
-                        ensure_no_symlink_escape_relpath(&base, norm).is_ok_and(|p| p.is_file())
+                        ensure_no_symlink_escape_relpath(&base, norm)
+                            .ok()
+                            .filter(|p| p.is_file())
                     };
-                    let yunta_ok = proj_yunta.as_ref().is_some_and(|py| {
-                        py != &base
-                            && ensure_no_symlink_escape_relpath(py, norm).is_ok_and(|p| p.is_file())
+                    let resolved = base_path.or_else(|| {
+                        proj_yunta.as_ref().and_then(|py| {
+                            (py != &base)
+                                .then(|| {
+                                    ensure_no_symlink_escape_relpath(py, norm)
+                                        .ok()
+                                        .filter(|p| p.is_file())
+                                })
+                                .flatten()
+                        })
                     });
-                    if base_ok || yunta_ok {
+                    if let Some(prompt_path) = resolved {
                         found.insert(rel.to_string());
+                        if std::fs::metadata(&prompt_path)
+                            .is_ok_and(|m| m.len() <= MAX_CHECK_PROMPT_BYTES)
+                        {
+                            if let Ok(content) = std::fs::read_to_string(&prompt_path) {
+                                prompt_file_contents.insert(rel.to_string(), content);
+                            }
+                        }
                     }
                 }
                 found
@@ -763,6 +771,7 @@ impl WorkflowStore {
             profile,
             known_workflows,
             known_prompt_files,
+            prompt_file_contents,
             call_depth: 0,
         }
     }
@@ -1145,7 +1154,10 @@ impl WorkflowStore {
             roots.push((repo_packs, WorkflowPlace::Project));
         }
         if allow_person {
-            roots.push((self.person_root.join("packs"), WorkflowPlace::Person));
+            if let Ok(person_packs) = ensure_no_symlink_escape_under(&self.person_root, &["packs"])
+            {
+                roots.push((person_packs, WorkflowPlace::Person));
+            }
         }
         for (packs_root, place) in roots {
             if !packs_root.is_dir() {
@@ -1158,9 +1170,13 @@ impl WorkflowStore {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
-                    if place == WorkflowPlace::Project
-                        && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.starts_with('.'))
                     {
+                        return false;
+                    }
+                    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                         return false;
                     }
                     p.is_dir()
@@ -1169,22 +1185,32 @@ impl WorkflowStore {
             dirs.sort();
             for pack_dir in dirs {
                 let manifest = pack_dir.join("pack.yaml");
-                if place == WorkflowPlace::Project
-                    && std::fs::symlink_metadata(&manifest)
-                        .is_ok_and(|m| m.file_type().is_symlink())
-                {
+                if std::fs::symlink_metadata(&manifest).is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
                 }
                 if !manifest.is_file() {
                     continue;
                 }
-                let fallback_ns = pack_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("pack")
-                    .to_string();
-                let publisher = read_pack_publisher(&pack_dir).unwrap_or(fallback_ns);
-                out.push((place.clone(), pack_dir, publisher));
+                let Ok(raw_manifest) = std::fs::read_to_string(&manifest) else {
+                    continue;
+                };
+                if yunta_domain::yaml::parse_yaml(&raw_manifest).is_err() {
+                    continue;
+                }
+                let Ok(parsed_manifest) =
+                    serde_saphyr::from_str::<yunta_domain::document::PackManifest>(&raw_manifest)
+                else {
+                    continue;
+                };
+                if parsed_manifest.pack_ref().is_err() {
+                    continue;
+                }
+                if pack_dir.file_name().and_then(|n| n.to_str())
+                    != Some(parsed_manifest.name.as_str())
+                {
+                    continue;
+                }
+                out.push((place.clone(), pack_dir, parsed_manifest.publisher));
             }
         }
         out
@@ -1196,12 +1222,9 @@ impl WorkflowStore {
         allow_person: bool,
     ) -> Option<(WorkflowPlace, PathBuf)> {
         let resolve_pack_wf =
-            |place: &WorkflowPlace, dir: &Path, filename: &str| -> Option<PathBuf> {
-                let candidate = if *place == WorkflowPlace::Project {
-                    ensure_no_symlink_escape_under(dir, &["workflows", filename]).ok()?
-                } else {
-                    dir.join("workflows").join(filename)
-                };
+            |_place: &WorkflowPlace, dir: &Path, filename: &str| -> Option<PathBuf> {
+                let candidate =
+                    ensure_no_symlink_escape_under(dir, &["workflows", filename]).ok()?;
                 candidate.is_file().then_some(candidate)
             };
         let packs = self.pack_dirs(allow_person);
@@ -1233,17 +1256,6 @@ impl WorkflowStore {
         }
         None
     }
-}
-
-fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct PackPublisherDoc {
-        publisher: Option<String>,
-    }
-    let raw = std::fs::read_to_string(pack_dir.join("pack.yaml")).ok()?;
-    serde_saphyr::from_str::<PackPublisherDoc>(&raw)
-        .ok()
-        .and_then(|doc| doc.publisher)
 }
 
 fn probe_installed_providers(provider_search_path: Option<&str>, cwd: &Path) -> Vec<String> {
@@ -1293,10 +1305,34 @@ pub fn detect_project_test_command(project_root: &Path) -> String {
     "true".to_string()
 }
 
+fn detect_project_test_paths(project_root: &Path) -> Vec<String> {
+    if project_root.join("Cargo.toml").is_file() {
+        return vec!["tests/**".to_string(), "crates/*/tests/**".to_string()];
+    }
+    if project_root.join("package.json").is_file() {
+        return vec![
+            "tests/**".to_string(),
+            "**/*.test.*".to_string(),
+            "**/*.spec.*".to_string(),
+        ];
+    }
+    if project_root.join("go.mod").is_file() {
+        return vec!["**/*_test.go".to_string(), "tests/**".to_string()];
+    }
+    if project_root.join("pyproject.toml").is_file()
+        || project_root.join("pytest.ini").is_file()
+        || project_root.join("setup.py").is_file()
+    {
+        return vec!["tests/**".to_string(), "**/test_*.py".to_string()];
+    }
+    vec!["tests/**".to_string()]
+}
+
 fn render_starter_config(
     primary_provider: &str,
     secondary_provider: &str,
     test_cmd: &str,
+    test_paths: &[String],
     read_allow: &[String],
 ) -> String {
     #[derive(serde::Serialize)]
@@ -1323,6 +1359,10 @@ fn render_starter_config(
         test: StarterCommand<'a>,
     }
     #[derive(serde::Serialize)]
+    struct StarterWorkspace {
+        test_paths: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
     struct StarterReadPermissions {
         allow: Vec<String>,
     }
@@ -1335,6 +1375,8 @@ fn render_starter_config(
         version: u32,
         runners: StarterRunners<'a>,
         commands: StarterCommands<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace: Option<StarterWorkspace>,
         #[serde(skip_serializing_if = "Option::is_none")]
         permissions: Option<StarterPermissions>,
     }
@@ -1371,6 +1413,9 @@ fn render_starter_config(
         commands: StarterCommands {
             test: StarterCommand { cmd: test_cmd },
         },
+        workspace: (!test_paths.is_empty()).then_some(StarterWorkspace {
+            test_paths: test_paths.to_vec(),
+        }),
         permissions: (!read_allow.is_empty()).then_some(StarterPermissions {
             read: StarterReadPermissions {
                 allow: read_allow.to_vec(),
@@ -1411,7 +1456,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     const_hex::encode(Sha256::digest(bytes))
 }
 
-fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
+/// Validates a single workflow filename stem (no path separators or traversal components).
+pub fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
     if name.is_empty()
         || name.contains('/')
         || name.contains('\\')
@@ -1660,7 +1706,7 @@ mod tests {
         std::fs::create_dir_all(decoy.join("workflows")).unwrap();
         std::fs::write(
             decoy.join("pack.yaml"),
-            "name: decoy\npublisher: acme\nversion: 1.0.0\n",
+            "name: yunta\npublisher: acme\nversion: 1.0.0\ndescription: Decoy pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/fix.yaml\n",
         )
         .unwrap();
         std::fs::write(
@@ -1673,7 +1719,7 @@ mod tests {
         std::fs::create_dir_all(real_pack.join("workflows")).unwrap();
         std::fs::write(
             real_pack.join("pack.yaml"),
-            "name: starter\npublisher: yunta\nversion: 1.0.0\n",
+            "name: starter\npublisher: yunta\nversion: 1.0.0\ndescription: Starter pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/fix.yaml\n",
         )
         .unwrap();
         std::fs::write(
@@ -1705,7 +1751,7 @@ mod tests {
 
     #[test]
     fn starter_config_quotes_boolean_like_test_command_as_string() {
-        let yaml = render_starter_config("claude", "codex", "true", &[]);
+        let yaml = render_starter_config("claude", "codex", "true", &[], &[]);
         let parsed =
             yunta_domain::config::parse_config(&yaml, yunta_domain::config::ConfigScope::Project)
                 .expect("starter config with `true` test command must parse");

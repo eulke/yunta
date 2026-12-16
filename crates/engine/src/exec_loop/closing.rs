@@ -4,29 +4,35 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use yunta_contract::tools::SessionNodeKind;
+use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::Config;
 use yunta_domain::document::{
     FindingSeverity, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
 };
 use yunta_domain::event::{
-    Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure, NoteKey,
+    Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure,
+    NoteKey,
 };
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{NodePath, RunId, SessionId, StepId, StepKind};
-use yunta_domain::scheduler::value_env_from_state;
+use yunta_domain::id::{CommandName, NodeId, NodePath, RunId, SessionId, StepId, StepKind};
+use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
-use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
+use yunta_exec::judge::{
+    judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase, JudgmentReport,
+};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::confinement::{
-    build_command_confinement, unconditional_protected_patterns, CommandConfinementInput,
+    build_command_confinement, exemptible_protected_patterns,
+    hard_unconditional_protected_patterns, prepare_command_spec_runtime, CommandConfinementInput,
 };
 use crate::exec_loop::judge::evaluate_gone_criterion;
 use crate::exec_loop::prompt::collect_note_answers_from_log;
@@ -63,6 +69,213 @@ pub(crate) enum ClosingVerdict {
         failure: Failure,
     },
     Terminal(Failure),
+}
+
+/// Runs a judgment phase over `specs`, isolating any check backed by a named `commands.<name>`
+/// that declares `network` or `secrets` into its own confinement and egress proxy while keeping
+/// the single-batch fast path when no check requires extra network or secret bindings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn judge_specs_with_command_specs(
+    engine: &Engine,
+    phase: JudgmentPhase,
+    specs: &[CheckSpec],
+    tree: &Path,
+    sess_dir: &Path,
+    session_mark: &str,
+    step_id: Option<&str>,
+    config: &Config,
+    env_bindings: Option<&(
+        Vec<yunta_sandbox::confinement::EnvEndpoint>,
+        BTreeMap<String, String>,
+    )>,
+    timeout: Duration,
+    clone_ms: u64,
+) -> Result<JudgmentReport, ProtocolError> {
+    let active_policy = engine.active_policy();
+    let live_upstream_proxy = engine.load_config().upstream_proxy;
+    let base_secrets = engine.collect_redaction_secrets();
+    let res = judge_specs_core(
+        phase,
+        specs,
+        tree,
+        engine.project_root(),
+        engine.data_dir(),
+        sess_dir,
+        session_mark,
+        step_id,
+        config,
+        live_upstream_proxy,
+        engine.is_external_sandbox(),
+        active_policy.as_ref(),
+        base_secrets,
+        env_bindings,
+        timeout,
+        clone_ms,
+    )
+    .await
+    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e))?;
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn judge_specs_core(
+    phase: JudgmentPhase,
+    specs: &[CheckSpec],
+    tree: &Path,
+    project_root: &Path,
+    data_dir: &Path,
+    sess_dir: &Path,
+    session_mark: &str,
+    step_id: Option<&str>,
+    config: &Config,
+    live_upstream_proxy: Option<String>,
+    external_sandbox: bool,
+    active_policy: Option<&yunta_domain::policy::OrgPolicy>,
+    existing_redaction_secrets: Vec<String>,
+    env_bindings: Option<&(
+        Vec<yunta_sandbox::confinement::EnvEndpoint>,
+        BTreeMap<String, String>,
+    )>,
+    timeout: Duration,
+    clone_ms: u64,
+) -> Result<JudgmentReport, String> {
+    let any_privileged = specs.iter().any(|s| {
+        s.command_name
+            .as_deref()
+            .and_then(|n| CommandName::parse(n).ok())
+            .and_then(|cn| config.commands.get(&cn))
+            .is_some_and(|c| !c.network.is_empty() || !c.secrets.is_empty())
+    });
+    let redaction_patterns = active_policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
+    let helper = crate::exec_loop::confinement::resolve_helper_binary();
+
+    if !any_privileged {
+        let mut conf = build_command_confinement(&CommandConfinementInput {
+            tree,
+            project_root,
+            data_dir,
+            session_dir: sess_dir,
+            session_mark,
+            step_id,
+            writable_tree: true,
+            config,
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            external_sandbox,
+            helper_binary: helper,
+        })
+        .map_err(|e| e.to_string())?;
+        if let Some((eps, vars)) = env_bindings {
+            super::confinement::apply_env_endpoints(&mut conf, eps, vars);
+        }
+        let redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
+            existing_redaction_secrets,
+            redaction_patterns,
+        );
+        return judge_phase(
+            phase,
+            specs,
+            &conf,
+            &JudgeOptions {
+                session_mark,
+                timeout,
+                inline_limit: effective_inline_limit(config),
+                redactor: &redactor,
+                clone_ms,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string());
+    }
+
+    let live_upstream_proxy = &live_upstream_proxy;
+    let existing_redaction_secrets = &existing_redaction_secrets;
+    let helper = &helper;
+    yunta_exec::judge::judge_phase_with(phase, specs, clone_ms, |idx, spec| async move {
+        let cmd_spec = spec
+            .command_name
+            .as_deref()
+            .and_then(|n| CommandName::parse(n).ok())
+            .and_then(|cn| config.commands.get(&cn));
+        let spec_dir = sess_dir.join(format!("s{idx}"));
+        let spec_mark = format!("{session_mark}-{idx}");
+        let runtime = prepare_command_spec_runtime(
+            &spec_dir,
+            spec_mark.clone(),
+            cmd_spec,
+            config,
+            live_upstream_proxy.clone(),
+            external_sandbox,
+            active_policy,
+            existing_redaction_secrets.clone(),
+        )
+        .await?;
+        let mut conf = build_command_confinement(&CommandConfinementInput {
+            tree,
+            project_root,
+            data_dir,
+            session_dir: &spec_dir,
+            session_mark: &spec_mark,
+            step_id,
+            writable_tree: true,
+            config,
+            secrets: &runtime.secrets,
+            proxy: runtime.proxy.as_ref().map(|p| p.endpoint()),
+            external_sandbox,
+            helper_binary: helper.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+        if let Some((eps, vars)) = env_bindings {
+            super::confinement::apply_env_endpoints(&mut conf, eps, vars);
+        }
+        let result = yunta_exec::judge::judge_check(
+            idx,
+            spec,
+            &conf,
+            &JudgeOptions {
+                session_mark: &spec_mark,
+                timeout,
+                inline_limit: effective_inline_limit(config),
+                redactor: &runtime.redactor,
+                clone_ms,
+            },
+        )
+        .await;
+        drop(runtime.proxy);
+        result.map_err(|e| e.to_string())
+    })
+    .await
+}
+
+fn dir_size_bytes_bounded(root: &Path, limit: u64) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > limit {
+                    return total;
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Computes the effective write scope for closing judgment and live `check`, preserving
@@ -302,6 +515,7 @@ pub(crate) async fn evaluate_closing_judgment(
                         flake_sensitive: def.flake_sensitive,
                         repeatable: def.repeatable,
                         environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                        command_name: Some(run.as_str().to_string()),
                     });
                 }
             }
@@ -341,6 +555,7 @@ pub(crate) async fn evaluate_closing_judgment(
                     flake_sensitive: def.flake_sensitive,
                     repeatable: def.repeatable,
                     environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                    command_name: Some(g.as_str().to_string()),
                 });
             }
         }
@@ -445,48 +660,21 @@ pub(crate) async fn evaluate_closing_judgment(
                 .join("r")
                 .join(short_run)
                 .join(format!("proof-judge-{}-{nonce}", inv.visit));
-            let conf_res = build_command_confinement(&CommandConfinementInput {
-                tree: &jt.path,
-                project_root: engine.project_root(),
-                data_dir: engine.data_dir(),
-                session_dir: &sess_dir,
-                session_mark: &format!("pf-{short_run}-{nonce}"),
-                step_id: Some(proof_step.as_str()),
-                writable_tree: true,
-                config: &inv.state.config,
-                secrets: &BTreeMap::new(),
-                proxy: None,
-                external_sandbox: engine.is_external_sandbox(),
-                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-            });
-            let redactor = engine.active_redactor();
-            let judge_res = match conf_res {
-                Ok(mut conf) => {
-                    let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
-                    super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
-                    judge_phase(
-                        JudgmentPhase::Proof,
-                        std::slice::from_ref(&spec),
-                        &conf,
-                        &JudgeOptions {
-                            session_mark: &format!("pf-{short_run}-{nonce}"),
-                            timeout: inv.state.config.limits.judgment_timeout(),
-                            inline_limit: effective_inline_limit(&inv.state.config),
-                            redactor: &redactor,
-                            clone_ms: u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-                        },
-                    )
-                    .await
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string())
-                    })
-                }
-                Err(e) => Err(ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("sandbox"),
-                    e.to_string(),
-                )),
-            };
+            let env_bindings = engine.active_run_env_bindings(&inv.run_id);
+            let judge_res = judge_specs_with_command_specs(
+                engine,
+                JudgmentPhase::Proof,
+                std::slice::from_ref(&spec),
+                &jt.path,
+                &sess_dir,
+                &format!("pf-{short_run}-{nonce}"),
+                Some(proof_step.as_str()),
+                &inv.state.config,
+                Some(&env_bindings),
+                inv.state.config.limits.judgment_timeout(),
+                u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
+            )
+            .await;
 
             // best-effort: always remove temporary proof judgment tree.
             let _ = engine.workspace().remove_tree(&jt.path);
@@ -658,39 +846,21 @@ pub(crate) async fn evaluate_closing_judgment(
                 .join("r")
                 .join(short_run_id(&inv.run_id))
                 .join(format!("close-judge-{}-{nonce}", inv.visit));
-            let mut conf = build_command_confinement(&CommandConfinementInput {
-                tree: &inv.tree,
-                project_root: engine.project_root(),
-                data_dir: engine.data_dir(),
-                session_dir: &sess_dir,
-                session_mark: &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
-                step_id: Some(step.as_str()),
-                writable_tree: true,
-                config: &inv.state.config,
-                secrets: &BTreeMap::new(),
-                proxy: None,
-                external_sandbox: engine.is_external_sandbox(),
-                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-            })
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
-            let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
-            super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
-
-            let redactor = engine.active_redactor();
-            let report = judge_phase(
+            let env_bindings = engine.active_run_env_bindings(&inv.run_id);
+            let report = judge_specs_with_command_specs(
+                engine,
                 JudgmentPhase::Work,
                 &runnable_specs,
-                &conf,
-                &JudgeOptions {
-                    session_mark: &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
-                    timeout: inv.state.config.limits.judgment_timeout(),
-                    inline_limit: effective_inline_limit(&inv.state.config),
-                    redactor: &redactor,
-                    clone_ms: 0,
-                },
+                &inv.tree,
+                &sess_dir,
+                &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
+                Some(step.as_str()),
+                &inv.state.config,
+                Some(&env_bindings),
+                inv.state.config.limits.judgment_timeout(),
+                0,
             )
-            .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()))?;
+            .await?;
 
             for v in report.verdicts {
                 let out_digest = if v.full_output.is_empty() {
@@ -874,13 +1044,32 @@ pub(crate) async fn evaluate_closing_judgment(
         }
     }
 
+    // 4b. Enforce configured `limits.disk` ceiling over the working tree before accepting close.
+    if let Some(max_disk) = inv.state.config.limits.disk.filter(|b| b.0 > 0) {
+        let tree_for_size = inv.tree.clone();
+        let limit_bytes = max_disk.0;
+        let used_bytes = tokio::task::spawn_blocking(move || {
+            dir_size_bytes_bounded(&tree_for_size, limit_bytes)
+        })
+        .await
+        .unwrap_or(0);
+        if used_bytes > limit_bytes {
+            return Ok(ClosingVerdict::Terminal(Failure::Cap {
+                cap: CapKind::Disk,
+                used: used_bytes,
+                allowed: limit_bytes,
+            }));
+        }
+    }
+
     // 5. Evaluate `expect` criteria (such as `open("major") == 0` on review nodes) against live folded state.
     let fresh_events = engine.events_for_run(&inv.run_id)?;
     let mut fresh_state = RunState::default();
     for ev in &fresh_events {
         fresh_state = fold(fresh_state, ev);
     }
-    let env = value_env_from_state(&fresh_state, &inv.checked);
+    let node_id = NodeId::parse(inv.node.as_str()).ok();
+    let env = value_env_for_node(&fresh_state, &inv.checked, node_id.as_ref());
     for nc in &inv.node_criteria {
         if let NodeCriterion::Expect { expr, raw, .. } = nc {
             let passed = matches!(eval_expr(expr, &env), Ok(Some(ExprValue::Bool(true))));
@@ -916,6 +1105,7 @@ pub(crate) async fn evaluate_closing_judgment(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn eval_criterion_command(
     engine: &EngineRuntimeHandle,
     run_id: &RunId,
@@ -923,6 +1113,7 @@ pub(crate) async fn eval_criterion_command(
     current_tree: &Path,
     base_sha: &str,
     cmd: &str,
+    command_name: Option<&CommandName>,
     target: CommandEvalTarget,
 ) -> Result<CommandEvalOutcome, String> {
     let short_run = short_run_id(run_id);
@@ -990,6 +1181,47 @@ pub(crate) async fn eval_criterion_command(
         .join("r")
         .join(short_run)
         .join(format!("tool-eval-{nonce}"));
+    let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
+    let cmd_spec = command_name.and_then(|cn| config.commands.get(cn));
+    let mut existing_secrets: Vec<String> = engine
+        .cached_resolved_secrets
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Some(hook) = engine
+        .extra_redaction_secrets
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        existing_secrets.extend(hook());
+    }
+    let spec_runtime = match prepare_command_spec_runtime(
+        &sess_dir,
+        format!("eval-{short_run}-{nonce}"),
+        cmd_spec,
+        config,
+        config.upstream_proxy.clone(),
+        engine.external_sandbox,
+        active_policy.as_ref(),
+        existing_secrets,
+    )
+    .await
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            if let Some(jt) = temp_judgment_tree.take() {
+                // best-effort: clean up temporary judgment tree after runtime setup error.
+                let _ = engine.workspace.remove_tree(&jt.path);
+                drop(jt);
+            }
+            if let Some(tmp_dir) = temp_fallback_dir {
+                // best-effort: clean up temporary non-git proof directory after runtime setup error.
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            }
+            return Err(format!("cannot prepare command runtime: {e}"));
+        }
+    };
     let conf = match build_command_confinement(&CommandConfinementInput {
         tree: &eval_tree,
         project_root: &engine.project_root,
@@ -999,13 +1231,14 @@ pub(crate) async fn eval_criterion_command(
         step_id: Some("tool-eval"),
         writable_tree: true,
         config,
-        secrets: &BTreeMap::new(),
-        proxy: None,
+        secrets: &spec_runtime.secrets,
+        proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
         external_sandbox: engine.external_sandbox,
         helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
     }) {
         Ok(c) => c,
         Err(e) => {
+            drop(spec_runtime.proxy);
             if let Some(jt) = temp_judgment_tree.take() {
                 // best-effort: clean up temporary judgment tree after confinement error.
                 let _ = engine.workspace.remove_tree(&jt.path);
@@ -1019,16 +1252,16 @@ pub(crate) async fn eval_criterion_command(
         }
     };
 
-    let redactor = engine.active_redactor();
     let res = run_confined_command(
         &conf,
         cmd,
         &format!("eval-{short_run}-{nonce}"),
         config.limits.judgment_timeout(),
         effective_inline_limit(config),
-        &redactor,
+        &spec_runtime.redactor,
     )
     .await;
+    drop(spec_runtime.proxy);
 
     if let Some(jt) = temp_judgment_tree.take() {
         // best-effort: clean up temporary judgment tree while still holding its lease.
@@ -1097,7 +1330,7 @@ async fn audit_tree_against_policy(
     let (unchanged_spec_files, tampered_spec_files) =
         classify_spec_files(tree, current_task, accepted_spec).await;
 
-    let mut uncond_patterns = unconditional_protected_patterns(config);
+    let mut uncond_patterns = hard_unconditional_protected_patterns(config);
     for sp in spec_protected_files {
         if let Ok(rel) = sp.strip_prefix(tree) {
             uncond_patterns.push(rel.to_string_lossy().replace('\\', "/"));
@@ -1113,7 +1346,7 @@ async fn audit_tree_against_policy(
         }
     }
     let mut audit_patterns = uncond_patterns.clone();
-    audit_patterns.extend(config.judges.iter().cloned());
+    audit_patterns.extend(exemptible_protected_patterns(config));
     let approved_list: Vec<String> = approved_judge_paths.iter().cloned().collect();
     let ignored_markers = yunta_sandbox::bwrap::active_markers_under(tree);
     let audit = workspace
@@ -1195,6 +1428,7 @@ async fn audit_tree_against_policy(
 pub(crate) async fn run_live_check(
     engine: &EngineRuntimeHandle,
     run_id: &RunId,
+    checked: &CheckedWorkflow,
     node: &NodePath,
     config: &Config,
     tree: &Path,
@@ -1210,10 +1444,11 @@ pub(crate) async fn run_live_check(
     approved_judge_paths: &BTreeSet<String>,
     filter: Option<&str>,
 ) -> Result<Value, String> {
-    let accepted_contested =
-        collect_accepted_contested_criteria(&engine.events_for_run(run_id).unwrap_or_default());
+    let run_events = engine.events_for_run(run_id).unwrap_or_default();
+    let accepted_contested = collect_accepted_contested_criteria(&run_events);
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
+    let mut expect_checks = Vec::new();
     if let Some(t) = current_task {
         specs.extend(task_check_specs(t, config, accepted_spec));
         gone_checks.extend(task_gone_specs(t));
@@ -1248,10 +1483,20 @@ pub(crate) async fn run_live_check(
                         flake_sensitive: def.flake_sensitive,
                         repeatable: def.repeatable,
                         environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                        command_name: Some(run.as_str().to_string()),
                     });
                 }
             }
-            NodeCriterion::Expect { .. } => {}
+            NodeCriterion::Expect {
+                expr, raw, proves, ..
+            } => {
+                expect_checks.push((
+                    format!("{node}:c{}", idx + 1),
+                    expr.clone(),
+                    raw.clone(),
+                    proves.clone(),
+                ));
+            }
         }
     }
     if writes_tree {
@@ -1285,6 +1530,7 @@ pub(crate) async fn run_live_check(
                     flake_sensitive: def.flake_sensitive,
                     repeatable: def.repeatable,
                     environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                    command_name: Some(g.as_str().to_string()),
                 });
             }
         }
@@ -1293,9 +1539,12 @@ pub(crate) async fn run_live_check(
         is_non_contestable_criterion(&s.id, s.is_guard) || !accepted_contested.contains(&s.id)
     });
     gone_checks.retain(|(id, _, _, _)| !accepted_contested.contains(id));
+    expect_checks.retain(|(id, _, _, _)| !accepted_contested.contains(id));
     if let Some(f) = filter {
         specs.retain(|s| s.id == f || s.proves.contains(f));
         gone_checks.retain(|(id, _, _, proves)| id == f || proves.contains(f));
+        expect_checks
+            .retain(|(id, _, raw, proves)| id == f || proves.contains(f) || raw.contains(f));
     }
 
     let AuditedTree {
@@ -1342,38 +1591,40 @@ pub(crate) async fn run_live_check(
             .join("r")
             .join(short_run)
             .join(format!("live-check-{nonce}"));
-        let mut conf = build_command_confinement(&CommandConfinementInput {
-            tree,
-            project_root: &engine.project_root,
-            data_dir: &engine.data_dir,
-            session_dir: &sess_dir,
-            session_mark: &format!("chk-{short_run}-{nonce}"),
-            step_id: Some("check"),
-            writable_tree: true,
-            config,
-            secrets: &BTreeMap::new(),
-            proxy: None,
-            external_sandbox: engine.external_sandbox,
-            helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
-        })
-        .map_err(|e| e.to_string())?;
-        let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
-        super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
-        let redactor = engine.active_redactor();
-        let report = judge_phase(
+        let active_policy = engine.active_policy.lock().ok().and_then(|g| g.clone());
+        let mut existing_secrets: Vec<String> = engine
+            .cached_resolved_secrets
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(hook) = engine
+            .extra_redaction_secrets
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            existing_secrets.extend(hook());
+        }
+        let env_bindings = engine.active_run_env_bindings(run_id);
+        let report = judge_specs_core(
             JudgmentPhase::Work,
             &specs,
-            &conf,
-            &JudgeOptions {
-                session_mark: &format!("chk-{short_run}-{nonce}"),
-                timeout: config.limits.judgment_timeout(),
-                inline_limit: effective_inline_limit(config),
-                redactor: &redactor,
-                clone_ms: 0,
-            },
+            tree,
+            &engine.project_root,
+            &engine.data_dir,
+            &sess_dir,
+            &format!("chk-{short_run}-{nonce}"),
+            Some("check"),
+            config,
+            config.upstream_proxy.clone(),
+            engine.external_sandbox,
+            active_policy.as_ref(),
+            existing_secrets,
+            Some(&env_bindings),
+            config.limits.judgment_timeout(),
+            0,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         passed = passed && report.passed;
         for v in report.verdicts {
             verdicts.push(json!({
@@ -1382,6 +1633,33 @@ pub(crate) async fn run_live_check(
                 "status": v.status,
                 "output": v.distilled_output,
             }));
+        }
+    }
+    if !expect_checks.is_empty() {
+        let mut fresh_state = RunState::default();
+        for ev in &run_events {
+            fresh_state = fold(fresh_state, ev);
+        }
+        let node_id = NodeId::parse(node.as_str()).ok();
+        let env = value_env_for_node(&fresh_state, checked, node_id.as_ref());
+        for (id, expr, raw, proves) in expect_checks {
+            let ok = matches!(eval_expr(&expr, &env), Ok(Some(ExprValue::Bool(true))));
+            if ok {
+                verdicts.push(json!({
+                    "id": id,
+                    "proves": proves,
+                    "status": CheckStatus::Green,
+                    "output": "",
+                }));
+            } else {
+                passed = false;
+                verdicts.push(json!({
+                    "id": id,
+                    "proves": proves,
+                    "status": CheckStatus::Red,
+                    "output": format!("Expect criterion `{raw}` evaluated false"),
+                }));
+            }
         }
     }
     for (id, needle, glob_pat, proves) in gone_checks {
@@ -1455,6 +1733,7 @@ pub(crate) fn task_check_specs(
                         flake_sensitive: def.flake_sensitive,
                         repeatable: def.repeatable,
                         environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                        command_name: Some(run.as_str().to_string()),
                     });
                 }
             }
@@ -1560,6 +1839,7 @@ fn task_proof_specs(
                             flake_sensitive: def.flake_sensitive,
                             repeatable: def.repeatable,
                             environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                            command_name: Some(run.as_str().to_string()),
                         },
                         proof.clone(),
                     ));

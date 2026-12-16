@@ -340,6 +340,7 @@ impl Effect {
                 cursor: None,
                 limit: None,
                 all: *all,
+                project: None,
             }),
             Self::ListWorkflows => json!({}),
             Self::GetWorkflow { name } => to_json(WorkflowGetParams {
@@ -349,6 +350,7 @@ impl Effect {
             Self::GetWorkflowGraph { workflow, run_id } => to_json(WorkflowGraphParams {
                 workflow: Some(workflow.clone()),
                 run_id: run_id.clone(),
+                project: None,
             }),
             Self::GetRun { run_id }
             | Self::GetRunReceipt { run_id }
@@ -372,10 +374,12 @@ impl Effect {
             Self::PreviewProjectInit => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
+                project: None,
             }),
             Self::InitProject { force } => to_json(ProjectInitParams {
                 force: *force,
                 dry_run: false,
+                project: None,
             }),
             Self::LoadMigrationPlan => to_json(MigrationPlanParams { domain: None }),
             Self::ApplyMigrations {
@@ -508,6 +512,7 @@ impl Effect {
                 path: None,
                 source: Some(source.clone()),
                 scope: Some(scope.as_str().to_string()),
+                project: None,
             }),
             Self::SaveConfig {
                 scope,
@@ -522,11 +527,13 @@ impl Effect {
                     },
                     None => ExpectedRevision::Absent,
                 },
+                project: None,
             }),
             Self::CheckWorkflow { name, source, .. } => to_json(WorkflowCheckParams {
                 name: Some(name.clone()),
                 source: Some(source.clone()),
                 profile: None,
+                project: None,
             }),
             Self::SaveWorkflow {
                 name,
@@ -953,6 +960,8 @@ pub enum PushOutcome {
         run_id: RunId,
         fallback: Box<RunView>,
     },
+    /// Broadcast lag or reconnect required a full snapshot resync from the daemon.
+    ResyncAll,
 }
 
 /// Decodes a canonical `subscription.event` JSON-RPC push notification via
@@ -1013,6 +1022,10 @@ pub fn decode_push_notification(
         SubscriptionEvent::InitiativesChanged { .. } => {
             Some(PushOutcome::Deliver(Box::new(News::InitiativesChanged)))
         }
+        SubscriptionEvent::RunDeleted { run_id, .. } => {
+            Some(PushOutcome::Deliver(Box::new(News::RunDeleted(run_id))))
+        }
+        SubscriptionEvent::ResyncRequired { .. } => Some(PushOutcome::ResyncAll),
     }
 }
 

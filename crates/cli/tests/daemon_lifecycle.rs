@@ -426,6 +426,7 @@ async fn daemon_restart_parks_and_resumes_running_run() {
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor {
                     kind: ActorKind::Person,
@@ -791,6 +792,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor {
                     kind: ActorKind::Person,

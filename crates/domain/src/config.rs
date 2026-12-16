@@ -70,6 +70,63 @@ pub const DEFAULT_SCOPE_REQUEST_MAX_FILES: u32 = 5;
 pub const DEFAULT_FORGE_POLL_SECS: u64 = 60;
 /// Default hook step timeout in seconds.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
+/// Default weighted tokens corresponding to one USD cent when `pricing:` is not configured.
+pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
+/// Scale factor for per-model `pricing.models` rates (USD cents per one million weighted tokens).
+pub const PRICING_MODEL_TOKEN_SCALE: u64 = 1_000_000;
+
+/// Token-to-currency pricing configuration for organization spend ceiling accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PricingConfig {
+    /// Weighted tokens corresponding to one USD cent when no per-model rate matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted_tokens_per_cent: Option<u64>,
+    /// Optional per-model USD cents per one million weighted tokens.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, u64>,
+}
+
+impl PricingConfig {
+    /// Returns `true` when no custom pricing override is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.weighted_tokens_per_cent.is_none() && self.models.is_empty()
+    }
+
+    /// Estimates spend in USD cents for `weighted_tokens` using any matching per-model rate
+    /// first, then `weighted_tokens_per_cent`, falling back to [`DEFAULT_WEIGHTED_TOKENS_PER_CENT`].
+    #[must_use]
+    pub fn estimate_spend_cents(&self, weighted_tokens: u64, model: Option<&str>) -> u64 {
+        if weighted_tokens == 0 {
+            return 0;
+        }
+        if let Some(m) = model {
+            let model_rate = self.models.get(m).copied().or_else(|| {
+                self.models
+                    .iter()
+                    .filter(|(k, _)| !k.is_empty() && m.starts_with(k.as_str()))
+                    .max_by_key(|(k, _)| k.len())
+                    .map(|(_, v)| *v)
+            });
+            if let Some(cents_per_million) = model_rate {
+                if cents_per_million == 0 {
+                    return 0;
+                }
+                let scale = u128::from(PRICING_MODEL_TOKEN_SCALE);
+                let num = u128::from(weighted_tokens)
+                    .saturating_mul(u128::from(cents_per_million))
+                    .saturating_add(scale - 1);
+                let cents = num / scale;
+                return u64::try_from(cents).unwrap_or(u64::MAX).max(1);
+            }
+        }
+        let rate = self
+            .weighted_tokens_per_cent
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_WEIGHTED_TOKENS_PER_CENT);
+        weighted_tokens.div_ceil(rate).max(1)
+    }
+}
 
 /// Configuration layer precedence from most general to nearest.
 #[derive(
@@ -460,6 +517,9 @@ pub struct PermissionsConfig {
     pub read_deny: Vec<String>,
     #[serde(default)]
     pub paths_deny: Vec<String>,
+    /// Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_paths_deny: Vec<String>,
     #[serde(default)]
     pub commands_allow: Vec<String>,
     #[serde(default)]
@@ -477,6 +537,7 @@ impl Default for PermissionsConfig {
             read_allow: Vec::new(),
             read_deny: Vec::new(),
             paths_deny: Vec::new(),
+            org_paths_deny: Vec::new(),
             commands_allow: Vec::new(),
             commands_deny: Vec::new(),
             scope_requests_mode: ScopeRequestMode::Ask,
@@ -624,6 +685,8 @@ pub struct Config {
     pub adoption_level: Option<u8>,
     #[serde(default)]
     pub ingestion_routes: Vec<IngestionRouteRule>,
+    #[serde(default, skip_serializing_if = "PricingConfig::is_empty")]
+    pub pricing: PricingConfig,
 }
 
 impl Config {
@@ -731,6 +794,7 @@ impl Default for Config {
             merge_queue: MergeQueueConfig::default(),
             adoption_level: None,
             ingestion_routes: Vec::new(),
+            pricing: PricingConfig::default(),
         }
     }
 }
@@ -753,9 +817,13 @@ pub struct ConfigLayer {
     pub explicit_env_pass: bool,
     pub explicit_forge_fields: BTreeSet<String>,
     pub explicit_metrics_enabled: bool,
-    pub explicit_merge_queue: bool,
+    pub explicit_merge_queue_fields: BTreeSet<String>,
     pub explicit_adoption_level: bool,
     pub explicit_project_base: bool,
+    pub explicit_workspace_branch_template: bool,
+    pub explicit_workspace_edit_branch_template: bool,
+    pub explicit_workspace_worktree_template: bool,
+    pub explicit_pricing_weighted_tokens: bool,
 }
 
 /// Parses a YAML configuration document with strict key checking and layer scope validation.
@@ -784,16 +852,10 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "workspace",
         "hooks",
         "forge",
-        "packs",
         "pricing",
-        "client",
-        "daemon",
-        "retention",
         "server",
         "knowledge",
-        "learning",
         "merge_queue",
-        "flaky",
         "adoption",
         "metrics",
     ];
@@ -838,20 +900,9 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
     }
 
-    if let Some((kspan, _)) = map.get("client") {
-        if scope != ConfigScope::Person {
-            return Err(YamlError::at(
-                "client-layer-only",
-                *kspan,
-                "`client` is only accepted in the person config layer",
-                None,
-            ));
-        }
-    }
-
     if let Some((_, proj)) = map.get("project") {
         let pmap = proj.as_mapping("project")?;
-        reject_unknown_keys(pmap, &["base", "attributes"], "project")?;
+        reject_unknown_keys(pmap, &["base"], "project")?;
         if let Some((_, base)) = pmap.get("base") {
             let base_str = base.as_str("project.base")?.trim();
             if base_str.is_empty()
@@ -1014,13 +1065,19 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
     }
 
-    if let Some((_, mcp)) = map.get("mcp") {
+    if let Some((mcp_span, mcp)) = map.get("mcp") {
         let mmap = mcp.as_mapping("mcp")?;
         for (name, (kspan, node)) in mmap {
             let id = McpServerName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
             layer.config.mcp.insert(id, parse_mcp_config(node)?);
         }
+        return Err(YamlError::at(
+            "unsupported-feature",
+            *mcp_span,
+            "custom `mcp` servers (`command`/`url`) are not executed by provider drivers and are rejected fail-closed",
+            Some("remove `mcp` entries from configuration until confined MCP attachment is enabled".to_string()),
+        ));
     }
 
     if let Some((_, skills)) = map.get("skills") {
@@ -1041,15 +1098,28 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
     }
 
     if let Some((_, ws)) = map.get("workspace") {
-        parse_workspace(ws, &mut layer.config.workspace)?;
+        parse_workspace(ws, &mut layer)?;
     }
 
-    if let Some((_, hooks)) = map.get("hooks") {
+    if let Some((hooks_span, hooks)) = map.get("hooks") {
         parse_hooks(hooks, &mut layer.config.hooks)?;
+        return Err(YamlError::at(
+            "unsupported-feature",
+            *hooks_span,
+            "lifecycle `hooks` are not executed by the engine and are rejected fail-closed",
+            Some(
+                "remove `hooks` from configuration until confined hook execution is enabled"
+                    .to_string(),
+            ),
+        ));
     }
 
     if let Some((_, forge)) = map.get("forge") {
         parse_forge(forge, scope, &mut layer)?;
+    }
+
+    if let Some((_, pricing)) = map.get("pricing") {
+        parse_pricing_config(pricing, scope, &mut layer)?;
     }
 
     if let Some((_, knowledge)) = map.get("knowledge") {
@@ -1679,7 +1749,8 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
     Ok(())
 }
 
-fn parse_workspace(node: &YamlNode, ws: &mut WorkspaceConfig) -> Result<(), YamlError> {
+fn parse_workspace(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let ws = &mut layer.config.workspace;
     let map = node.as_mapping("workspace")?;
     reject_unknown_keys(
         map,
@@ -1717,15 +1788,20 @@ fn parse_workspace(node: &YamlNode, ws: &mut WorkspaceConfig) -> Result<(), Yaml
     }
     if let Some((_, branch)) = map.get("branch") {
         match &branch.value {
-            YamlValue::String(s) => ws.branch_template = s.clone(),
+            YamlValue::String(s) => {
+                ws.branch_template = s.clone();
+                layer.explicit_workspace_branch_template = true;
+            }
             YamlValue::Mapping(bmap) => {
                 reject_unknown_keys(bmap, &["template", "edit_template"], "workspace.branch")?;
                 if let Some((_, t)) = bmap.get("template") {
                     ws.branch_template = t.as_str("workspace.branch.template")?.to_string();
+                    layer.explicit_workspace_branch_template = true;
                 }
                 if let Some((_, et)) = bmap.get("edit_template") {
                     ws.edit_branch_template =
                         et.as_str("workspace.branch.edit_template")?.to_string();
+                    layer.explicit_workspace_edit_branch_template = true;
                 }
             }
             _ => {
@@ -1740,6 +1816,7 @@ fn parse_workspace(node: &YamlNode, ws: &mut WorkspaceConfig) -> Result<(), Yaml
     }
     if let Some((_, wt)) = map.get("worktree") {
         ws.worktree_template = wt.as_str("workspace.worktree")?.to_string();
+        layer.explicit_workspace_worktree_template = true;
     }
     if let Some((_, tp)) = map.get("test_paths") {
         for item in tp.as_seq("workspace.test_paths")? {
@@ -1988,6 +2065,7 @@ fn parse_merge_queue_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<
                 ));
             }
         };
+        layer.explicit_merge_queue_fields.insert("mode".to_string());
     }
     if let Some((_, stale)) = map.get("on_stale_approval") {
         cfg.on_stale_approval = match stale.as_str("merge_queue.on_stale_approval")? {
@@ -2004,12 +2082,17 @@ fn parse_merge_queue_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<
                 ));
             }
         };
+        layer
+            .explicit_merge_queue_fields
+            .insert("on_stale_approval".to_string());
     }
     if let Some((_, mr)) = map.get("max_repairs") {
         cfg.max_repairs = parse_u32_node(mr, "merge_queue.max_repairs")?;
+        layer
+            .explicit_merge_queue_fields
+            .insert("max_repairs".to_string());
     }
     layer.config.merge_queue = cfg;
-    layer.explicit_merge_queue = true;
     Ok(())
 }
 
@@ -2033,13 +2116,13 @@ fn parse_adoption_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(),
 }
 
 fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
-    let Ok(smap) = node.as_mapping("server") else {
-        return Ok(());
-    };
+    let smap = node.as_mapping("server")?;
+    reject_unknown_keys(smap, &["ingestion"], "server")?;
     let Some((_, ing)) = smap.get("ingestion") else {
         return Ok(());
     };
     let imap = ing.as_mapping("server.ingestion")?;
+    reject_unknown_keys(imap, &["routing"], "server.ingestion")?;
     let Some((_, routing)) = imap.get("routing") else {
         return Ok(());
     };
@@ -2281,14 +2364,70 @@ fn parse_forge(
     Ok(())
 }
 
+fn parse_pricing_config(
+    node: &YamlNode,
+    scope: ConfigScope,
+    layer: &mut ConfigLayer,
+) -> Result<(), YamlError> {
+    if scope == ConfigScope::Project {
+        return Err(YamlError::at(
+            "config_project_pricing",
+            node.span,
+            "project configuration cannot override `pricing`",
+            Some(
+                "configure `pricing` in machine, organization, or person config instead"
+                    .to_string(),
+            ),
+        ));
+    }
+    let map = node.as_mapping("pricing")?;
+    reject_unknown_keys(map, &["weighted_tokens_per_cent", "models"], "pricing")?;
+    if let Some((_, rate_node)) = map.get("weighted_tokens_per_cent") {
+        let rate = rate_node.as_u64("pricing.weighted_tokens_per_cent")?;
+        if rate == 0 {
+            return Err(YamlError::at(
+                "invalid-value",
+                rate_node.span,
+                "`pricing.weighted_tokens_per_cent` must be greater than zero",
+                None,
+            ));
+        }
+        layer.config.pricing.weighted_tokens_per_cent = Some(rate);
+        layer.explicit_pricing_weighted_tokens = true;
+    }
+    if let Some((_, models_node)) = map.get("models") {
+        let mmap = models_node.as_mapping("pricing.models")?;
+        for (model_id, (kspan, val_node)) in mmap {
+            let trimmed = model_id.trim();
+            if trimmed.is_empty() {
+                return Err(YamlError::at(
+                    "invalid-value",
+                    *kspan,
+                    "pricing model key cannot be empty",
+                    None,
+                ));
+            }
+            let cents = val_node.as_u64("pricing.models.<model>")?;
+            layer
+                .config
+                .pricing
+                .models
+                .insert(trimmed.to_string(), cents);
+        }
+    }
+    Ok(())
+}
+
 fn parse_knowledge_sources(
     node: &YamlNode,
     scope: ConfigScope,
     cfg: &mut Config,
 ) -> Result<(), YamlError> {
     let map = node.as_mapping("knowledge")?;
-    if let Some((_, sources)) = map.get("sources") {
+    reject_unknown_keys(map, &["sources"], "knowledge")?;
+    if let Some((sources_span, sources)) = map.get("sources") {
         let smap = sources.as_mapping("knowledge.sources")?;
+        let mut first_entry_span = None;
         for (id_s, (kspan, src_node)) in smap {
             let sid = SourceId::parse(id_s)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
@@ -2308,7 +2447,14 @@ fn parse_knowledge_sources(
                 }
             }
             cfg.knowledge_sources.insert(sid);
+            first_entry_span.get_or_insert(*kspan);
         }
+        return Err(YamlError::at(
+            "unsupported-feature",
+            first_entry_span.unwrap_or(*sources_span),
+            "YAML `knowledge.sources` declarations are not yet loaded into knowledge or RAG registries and are rejected fail-closed",
+            Some("remove `knowledge.sources` from YAML until declarative registry loading is enabled".to_string()),
+        ));
     }
     Ok(())
 }
@@ -2665,6 +2811,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut had_scope_requests_mode_ceiling = false;
     let mut had_scope_requests_allow_ceiling = false;
     let mut had_scope_requests_max_files_ceiling = false;
+    let mut had_org_pricing = false;
 
     for layer in layers {
         let c = &layer.config;
@@ -2982,6 +3129,21 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 }
             }
         }
+        for denied in &c.permissions.org_paths_deny {
+            if !out.permissions.org_paths_deny.contains(denied) {
+                out.permissions.org_paths_deny.push(denied.clone());
+            }
+        }
+        if matches!(
+            layer.scope,
+            Some(ConfigScope::Machine | ConfigScope::Organization)
+        ) {
+            for denied in &c.permissions.paths_deny {
+                if !out.permissions.org_paths_deny.contains(denied) {
+                    out.permissions.org_paths_deny.push(denied.clone());
+                }
+            }
+        }
         out.permissions
             .paths_deny
             .extend(c.permissions.paths_deny.iter().cloned());
@@ -3031,12 +3193,14 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
 
         if layer.explicit_network_hosts {
             if had_network_ceiling {
-                let allowed: BTreeSet<&str> =
-                    out.network_hosts.iter().map(String::as_str).collect();
                 out.network_hosts = c
                     .network_hosts
                     .iter()
-                    .filter(|h| allowed.contains(h.as_str()))
+                    .filter(|h| {
+                        out.network_hosts
+                            .iter()
+                            .any(|ceiling| host_allowed_by_ceiling(h, ceiling))
+                    })
                     .cloned()
                     .collect();
             } else {
@@ -3114,13 +3278,19 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.workspace.warm = c.workspace.warm.clone();
         }
         out.workspace.vars.extend(c.workspace.vars.clone());
-        if c.workspace.branch_template != WorkspaceConfig::default().branch_template {
+        if layer.explicit_workspace_branch_template
+            || c.workspace.branch_template != WorkspaceConfig::default().branch_template
+        {
             out.workspace.branch_template = c.workspace.branch_template.clone();
         }
-        if c.workspace.edit_branch_template != WorkspaceConfig::default().edit_branch_template {
+        if layer.explicit_workspace_edit_branch_template
+            || c.workspace.edit_branch_template != WorkspaceConfig::default().edit_branch_template
+        {
             out.workspace.edit_branch_template = c.workspace.edit_branch_template.clone();
         }
-        if c.workspace.worktree_template != WorkspaceConfig::default().worktree_template {
+        if layer.explicit_workspace_worktree_template
+            || c.workspace.worktree_template != WorkspaceConfig::default().worktree_template
+        {
             out.workspace.worktree_template = c.workspace.worktree_template.clone();
         }
         if !c.workspace.test_paths.is_empty() {
@@ -3133,8 +3303,17 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if layer.explicit_metrics_enabled {
             out.metrics_enabled = c.metrics_enabled;
         }
-        if layer.explicit_merge_queue {
-            out.merge_queue = c.merge_queue.clone();
+        if layer.explicit_merge_queue_fields.contains("mode") {
+            out.merge_queue.mode = c.merge_queue.mode;
+        }
+        if layer
+            .explicit_merge_queue_fields
+            .contains("on_stale_approval")
+        {
+            out.merge_queue.on_stale_approval = c.merge_queue.on_stale_approval;
+        }
+        if layer.explicit_merge_queue_fields.contains("max_repairs") {
+            out.merge_queue.max_repairs = c.merge_queue.max_repairs;
         }
         if layer.explicit_adoption_level {
             out.adoption_level = c.adoption_level;
@@ -3143,6 +3322,25 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.ingestion_routes
                 .extend(c.ingestion_routes.iter().cloned());
         }
+        let is_trusted_org_layer = matches!(
+            layer.scope,
+            Some(ConfigScope::Machine | ConfigScope::Organization)
+        );
+        if is_trusted_org_layer {
+            if layer.explicit_pricing_weighted_tokens {
+                out.pricing.weighted_tokens_per_cent = c.pricing.weighted_tokens_per_cent;
+                had_org_pricing = true;
+            }
+            if !c.pricing.models.is_empty() {
+                out.pricing.models.extend(c.pricing.models.clone());
+                had_org_pricing = true;
+            }
+        } else if layer.scope != Some(ConfigScope::Project) && !had_org_pricing {
+            if layer.explicit_pricing_weighted_tokens {
+                out.pricing.weighted_tokens_per_cent = c.pricing.weighted_tokens_per_cent;
+            }
+            out.pricing.models.extend(c.pricing.models.clone());
+        }
 
         if c.sandbox_external && layer.scope == Some(ConfigScope::Machine) {
             out.sandbox_external = true;
@@ -3150,6 +3348,36 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     }
 
     out
+}
+
+/// Returns `true` when `candidate` is equal to or strictly narrower than `ceiling`
+/// (supporting `*.domain` wildcard ceilings without allowing wildcards to widen exact hosts).
+fn host_allowed_by_ceiling(candidate: &str, ceiling: &str) -> bool {
+    let cand = candidate.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ceil = ceiling.trim().trim_end_matches('.').to_ascii_lowercase();
+    if cand.is_empty()
+        || ceil.is_empty()
+        || cand.chars().any(char::is_control)
+        || ceil.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if cand == ceil {
+        return true;
+    }
+    if let Some(base) = ceil.strip_prefix("*.") {
+        if base.is_empty() || base.contains('*') {
+            return false;
+        }
+        let suffix = format!(".{base}");
+        if let Some(cand_base) = cand.strip_prefix("*.") {
+            return !cand_base.is_empty()
+                && !cand_base.contains('*')
+                && (cand_base == base || cand_base.ends_with(&suffix));
+        }
+        return !cand.contains('*') && cand.ends_with(&suffix) && cand.len() > suffix.len();
+    }
+    false
 }
 
 /// Convenience helper for parsing a single project config directly into [`Config`].
@@ -3273,8 +3501,100 @@ mod tests {
         assert!(parse_config("version: 1\nsandbox: external\n", ConfigScope::Machine).is_ok());
 
         let local_in_proj = "version: 1\nknowledge:\n  sources:\n    notes: { kind: local }\n";
-        assert!(parse_config(local_in_proj, ConfigScope::Project).is_err());
-        assert!(parse_config(local_in_proj, ConfigScope::Person).is_ok());
+        let proj_err = parse_config(local_in_proj, ConfigScope::Project).unwrap_err();
+        assert_eq!(proj_err.rule, "knowledge-local-project");
+        let person_err = parse_config(local_in_proj, ConfigScope::Person).unwrap_err();
+        assert_eq!(person_err.rule, "unsupported-feature");
+    }
+
+    #[test]
+    fn fails_closed_on_unwired_features_and_discarded_config_keys() {
+        for raw in [
+            "version: 1\nhooks:\n  before: [{ run: test }]\n",
+            "version: 1\nmcp:\n  docs:\n    url: https://mcp.example.com\n",
+            "version: 1\nknowledge:\n  sources:\n    handbook: { kind: git, location: https://example.com/kb.git }\n",
+        ] {
+            let err = parse_config(raw, ConfigScope::Person).unwrap_err();
+            assert_eq!(err.rule, "unsupported-feature", "raw={raw}");
+        }
+        for raw in [
+            "version: 1\npacks: {}\n",
+            "version: 1\nclient: {}\n",
+            "version: 1\ndaemon: {}\n",
+            "version: 1\nretention: {}\n",
+            "version: 1\nlearning: {}\n",
+            "version: 1\nflaky: {}\n",
+            "version: 1\nproject:\n  attributes: { team: core }\n",
+            "version: 1\nserver:\n  bind: 0.0.0.0:8443\n",
+            "version: 1\nserver:\n  ingestion:\n    unknown_key: true\n",
+            "version: 1\nknowledge:\n  unknown_key: true\n",
+        ] {
+            assert!(
+                parse_config(raw, ConfigScope::Person).is_err(),
+                "expected config rejection for `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_resolution_narrows_wildcard_hosts_merges_queue_fields_and_resets_templates() {
+        let org = parse_config(
+            r#"version: 1
+network:
+  hosts: ["*.crates.io", "api.github.com"]
+merge_queue:
+  mode: pr_api_strict
+  on_stale_approval: require_reapproval
+  max_repairs: 5
+workspace:
+  branch: "org/${run.short_id}"
+  worktree: "org/${run.short_id}"
+pricing:
+  weighted_tokens_per_cent: 500
+  models:
+    claude-opus-4: 1500
+"#,
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let proj = parse_config(
+            r#"version: 1
+network:
+  hosts: ["index.crates.io", "static.crates.io", "*.evil.example", "*.github.com"]
+merge_queue:
+  max_repairs: 2
+workspace:
+  branch: "${run.short_id}"
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let resolved = resolve_layers(&[org, proj]);
+        assert_eq!(
+            resolved.network_hosts,
+            vec!["index.crates.io", "static.crates.io"]
+        );
+        assert_eq!(resolved.merge_queue.mode, MergeQueueMode::PrApiStrict);
+        assert_eq!(
+            resolved.merge_queue.on_stale_approval,
+            StaleApprovalPolicy::RequireReapproval
+        );
+        assert_eq!(resolved.merge_queue.max_repairs, 2);
+        assert_eq!(resolved.workspace.branch_template, "${run.short_id}");
+        assert_eq!(resolved.workspace.worktree_template, "org/${run.short_id}");
+        assert_eq!(resolved.pricing.weighted_tokens_per_cent, Some(500));
+        assert_eq!(resolved.pricing.estimate_spend_cents(1_000, None), 2);
+        assert_eq!(
+            resolved
+                .pricing
+                .estimate_spend_cents(1_000_000, Some("claude-opus-4")),
+            1500
+        );
+        assert!(parse_config(
+            "version: 1\npricing:\n  weighted_tokens_per_cent: 999999\n",
+            ConfigScope::Project,
+        )
+        .is_err());
     }
 
     #[test]
@@ -3856,6 +4176,93 @@ runners:
         assert!(
             is_unsafe_project_read_allow("~/.config/*"),
             "glob wildcard must be rejected in project read.allow"
+        );
+    }
+
+    #[test]
+    fn org_and_machine_paths_deny_stay_non_exemptible_and_pricing_cannot_be_zeroed_by_person() {
+        let machine = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["infra/terraform/**"]
+pricing:
+  weighted_tokens_per_cent: 1000
+  models:
+    claude-opus: 1500
+"#,
+            ConfigScope::Machine,
+        )
+        .unwrap();
+        let org = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["security/keys/**"]
+pricing:
+  models:
+    claude-sonnet: 300
+"#,
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let person = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["personal/notes/**"]
+pricing:
+  weighted_tokens_per_cent: 999999999
+  models:
+    claude-opus-4-7: 0
+    claude-opus: 0
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let project = parse_config(
+            r#"
+version: 1
+permissions:
+  paths:
+    deny: ["generated/**"]
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap();
+
+        let resolved = resolve_layers(&[machine, org, person, project]);
+        assert!(resolved
+            .permissions
+            .org_paths_deny
+            .contains(&"infra/terraform/**".to_string()));
+        assert!(resolved
+            .permissions
+            .org_paths_deny
+            .contains(&"security/keys/**".to_string()));
+        assert!(
+            !resolved
+                .permissions
+                .org_paths_deny
+                .contains(&"personal/notes/**".to_string()),
+            "person paths.deny must not pollute org_paths_deny"
+        );
+        assert!(
+            !resolved
+                .permissions
+                .org_paths_deny
+                .contains(&"generated/**".to_string()),
+            "project paths.deny remains exemptible"
+        );
+        assert_eq!(resolved.pricing.weighted_tokens_per_cent, Some(1000));
+        assert_eq!(resolved.pricing.models.get("claude-opus"), Some(&1500));
+        assert_eq!(resolved.pricing.models.get("claude-sonnet"), Some(&300));
+        assert!(
+            !resolved.pricing.models.contains_key("claude-opus-4-7"),
+            "person layer must not add zero-cost prefix overrides under org/machine pricing"
         );
     }
 }

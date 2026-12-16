@@ -479,6 +479,7 @@ nodes:
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -724,6 +725,7 @@ nodes:
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -859,6 +861,7 @@ nodes:
                         with_changes: false,
                         runners: Default::default(),
                         idempotency_key: None,
+                        project: None,
                     },
                     Actor::person("alice", Surface::Cli),
                 )
@@ -915,6 +918,7 @@ nodes:
                         with_changes: false,
                         runners: Default::default(),
                         idempotency_key: None,
+                        project: None,
                     },
                     Actor::person("alice", Surface::Cli),
                 )

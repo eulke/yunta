@@ -171,8 +171,26 @@ fn normalize_mcp_input_schema(schema: Value) -> JsonObject {
     if let Value::Object(mut obj) = schema {
         obj.entry("type".to_string())
             .or_insert_with(|| Value::String("object".to_string()));
-        obj.entry("properties".to_string())
-            .or_insert_with(|| json!({}));
+        if !obj.contains_key("properties") {
+            let mut merged = JsonObject::new();
+            for union_key in ["anyOf", "oneOf"] {
+                if let Some(variants) = obj.get(union_key).and_then(Value::as_array) {
+                    for variant in variants.iter().filter_map(Value::as_object) {
+                        let resolved = variant
+                            .get("$ref")
+                            .and_then(Value::as_str)
+                            .and_then(|r| resolve_schema_ref(&obj, r))
+                            .unwrap_or(variant);
+                        if let Some(props) = resolved.get("properties").and_then(Value::as_object) {
+                            for (k, v) in props {
+                                merged.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            obj.insert("properties".to_string(), Value::Object(merged));
+        }
         return obj;
     }
     let mut fallback = JsonObject::new();
@@ -877,6 +895,39 @@ async fn prepare_decision_note_args<T: McpTransport>(
     transport: &T,
     args: &Map<String, Value>,
 ) -> Result<Value, McpError> {
+    if args.contains_key("batch") {
+        reject_unknown_keys("decision_note", args, &["batch"])?;
+        let Some(items) = args.get("batch").and_then(Value::as_array) else {
+            return Err(McpError::invalid_params(
+                "`decision_note` parameter `batch` must be a non-empty array of note objects",
+                Some(json!({ "parameter": "batch" })),
+            ));
+        };
+        if items.is_empty() {
+            return Err(McpError::invalid_params(
+                "`decision_note` parameter `batch` cannot be empty",
+                Some(json!({ "parameter": "batch" })),
+            ));
+        }
+        let mut normalized_batch = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                return Err(McpError::invalid_params(
+                    "each entry in `decision_note.batch` must be a note object",
+                    Some(json!({ "parameter": "batch" })),
+                ));
+            };
+            normalized_batch.push(prepare_single_decision_note_args(transport, obj).await?);
+        }
+        return Ok(json!({ "batch": normalized_batch }));
+    }
+    prepare_single_decision_note_args(transport, args).await
+}
+
+async fn prepare_single_decision_note_args<T: McpTransport>(
+    transport: &T,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
     reject_unknown_keys(
         "decision_note",
         args,
@@ -955,7 +1006,11 @@ async fn prepare_workflow_graph_args<T: McpTransport>(
     transport: &T,
     args: &Map<String, Value>,
 ) -> Result<(Option<String>, Value), McpError> {
-    reject_unknown_keys("workflow_graph", args, &["workflow", "run_id", "format"])?;
+    reject_unknown_keys(
+        "workflow_graph",
+        args,
+        &["workflow", "run_id", "format", "project"],
+    )?;
     let format = match args.get("format") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if matches!(s.as_str(), "diagram" | "mermaid" | "json") => {
@@ -1028,6 +1083,7 @@ async fn handle_decision_resolve_call<T: McpTransport>(
             "text",
             "answers",
             "delegated_actor",
+            "expected_revision",
             "confirmation_token",
         ],
     )?;
@@ -1101,6 +1157,21 @@ async fn handle_decision_resolve_call<T: McpTransport>(
             format!("decision `{}` is already resolved", params.decision_id),
             Some(json!({ "rule": "decision_already_resolved" })),
         ));
+    }
+    if let Some(expected_rev) = params.expected_revision {
+        if expected_rev != run.revision {
+            return Err(map_protocol_error(
+                Method::DecisionResolve,
+                &ProtocolError::new(
+                    ProtocolErrorCode::Conflict,
+                    Some("stale_review_revision"),
+                    format!(
+                        "decision review revision mismatch (expected r{expected_rev}, live r{})",
+                        run.revision
+                    ),
+                ),
+            ));
+        }
     }
     let Some((ordinal, entry)) = dec
         .menu
@@ -1298,7 +1369,8 @@ async fn handle_decision_resolve_call<T: McpTransport>(
 
     let mut resolve_payload = clean_val;
     if let Some(obj) = resolve_payload.as_object_mut() {
-        obj.insert("expected_revision".to_string(), json!(run.revision));
+        let effective_rev = params.expected_revision.unwrap_or(run.revision);
+        obj.insert("expected_revision".to_string(), json!(effective_rev));
     }
     match transport
         .invoke(Method::DecisionResolve, resolve_payload)
@@ -1623,6 +1695,7 @@ mod tests {
             id: yunta_domain::id::RunId::example(),
             revision: 3,
             workflow: "fragua".into(),
+            project: None,
             status: yunta_domain::event::RunStatus::Running,
             stop_reason: None,
             outcome: None,

@@ -7,9 +7,32 @@ use thiserror::Error;
 use yunta_domain::event::{DecisionKind, Event, PublicEvent, RunOutcome, RunStatus};
 use yunta_domain::id::{DecisionId, Digest, NodePath, ProjectId, RunId, Timestamp, WorkflowName};
 
+pub(crate) fn check_deletable(
+    run: &RunId,
+    status: &str,
+    allow_stopped: bool,
+) -> Result<(), StoreError> {
+    if matches!(status, "closed" | "finished") || (allow_stopped && status == "stopped") {
+        Ok(())
+    } else {
+        Err(StoreError::RunActive { run: run.clone() })
+    }
+}
+
+pub(crate) fn check_run_admission(active: usize, limit: u32) -> Result<(), StoreError> {
+    if active >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Err(StoreError::ParallelRuns);
+    }
+    Ok(())
+}
+
 /// Error returned by storage and blob operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("parallel running limit reached")]
+    ParallelRuns,
+    #[error("run {run} is no longer eligible for deletion")]
+    RunActive { run: RunId },
     #[error("database schema version {found} is newer than this binary (supports up to {supported}); upgrade yunta")]
     NewerDatabase { found: u32, supported: u32 },
     #[error("database schema drift detected: {detail}")]
@@ -32,6 +55,8 @@ pub enum StoreError {
     },
     #[error("cannot append event to finalized run `{run}`")]
     RunFinalized { run: RunId },
+    #[error("worker retry authorization missing or already consumed: {0}")]
+    RetryAuthorizationConsumed(String),
     #[error("sequence mismatch for run `{run}`: expected {expected}, got {got}")]
     SequenceMismatch { run: RunId, expected: u64, got: u64 },
     #[error("object exceeds size limit ({size} bytes > {limit} bytes)")]
@@ -157,6 +182,98 @@ pub struct WorkerQueueRow {
     pub work_spec_json: Option<String>,
 }
 
+impl WorkerQueueRow {
+    /// Checks the whole queued payload before ranking so a corrupt winner cannot
+    /// starve healthy runs. Leave rejected rows intact for inspection and repair.
+    pub(crate) fn scheduling_priority(
+        priority: &str,
+        bundle: Option<&str>,
+        work: Option<&str>,
+    ) -> Result<yunta_domain::cluster::QueuePriority, StoreError> {
+        if let Some(raw) = work {
+            serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw)?;
+        }
+        if let Some(raw) = bundle {
+            Digest::parse(raw)?;
+        }
+        Ok(serde_json::from_str(priority)?)
+    }
+}
+
+/// Result of atomically dequeuing a run from `worker_queue` and claiming its lease in
+/// `worker_leases` within a single store transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedQueuedRun {
+    pub run_id: String,
+    pub project_id: String,
+    pub lease: yunta_domain::cluster::WorkerLeaseRecord,
+    pub source_bundle_digest: Option<Digest>,
+    pub base_sha: Option<String>,
+    pub work_spec: Option<yunta_domain::cluster::WorkerWorkSpec>,
+    /// Exact row removed from `worker_queue` (if any), preserved so failed post-claim event
+    /// commits can restore the queue entry atomically alongside lease rollback.
+    pub dequeued_row: Option<WorkerQueueRow>,
+}
+
+/// Outcome of an atomic explicit-run worker claim (`worker.claim` with explicit `run_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitClaimOutcome {
+    /// Run was claimed and removed from `worker_queue` inside the transaction.
+    Claimed(Box<ClaimedQueuedRun>),
+    /// Run already holds an active lease and stealing is disallowed.
+    AlreadyLeased,
+    /// Run does not exist in `runs`.
+    RunNotFound,
+    /// Run is already in a terminal status (`finished` or `closed`).
+    RunTerminal(String),
+    /// Run has an unresolved failure decision or inactive non-repeatable lease awaiting human review.
+    RunAwaitingHumanAuthorization,
+    /// Owning project already reached its `max_concurrent_runs_per_repo` lease limit.
+    ProjectConcurrencyLimitReached {
+        project_id: String,
+        active: u32,
+        limit: u32,
+    },
+}
+
+/// Outcome of atomically inserting/updating a merge queue item while enforcing exclusive
+/// `(project_id, run_id) -> pr_number` parent binding and persisting `tracked_prs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueMergeQueueOutcome {
+    /// Item was committed (inserted or CAS-updated) along with its `tracked_prs` binding.
+    Committed,
+    /// Concurrent writer already created or mutated `item_id` (caller should retry/reload).
+    CasConflict,
+    /// Parent run is already bound in `tracked_prs` or `merge_queue_items` to another PR number.
+    ParentPrMismatch(u64),
+}
+
+/// The observed lease (including absence) and log position bind the decision,
+/// any interruption and the stop to the same transaction.
+pub struct WorkerStopFence {
+    pub lease_epoch: Option<u64>,
+    pub last_seq: u64,
+    pub events: Vec<(yunta_domain::event::Actor, yunta_domain::event::EventBody)>,
+}
+
+impl WorkerStopFence {
+    pub(crate) fn matches(&self, active: Option<i64>, seq: i64) -> bool {
+        active.map(u64::try_from).transpose() == Ok(self.lease_epoch)
+            && u64::try_from(seq) == Ok(self.last_seq)
+    }
+}
+
+/// Outcome of an atomic sequence-fenced worker lease release or stale-lease reap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicLeaseTransition {
+    /// Lease matched, expected run revision matched, and events/requeue committed atomically.
+    Applied,
+    /// Lease was no longer active, owned by another worker, at a different epoch, or refreshed.
+    NotMatched,
+    /// Concurrent run events committed since `expected_last_seq` (caller must re-read and re-classify).
+    SequenceChanged,
+}
+
 /// Active worker lease record including optional source bundle and work metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveWorkerLeaseRow {
@@ -164,6 +281,8 @@ pub struct ActiveWorkerLeaseRow {
     pub worker_id: String,
     pub lease_epoch: u64,
     pub leased_at_ms: i64,
+    #[serde(default)]
+    pub last_heartbeat_ms: i64,
     #[serde(default)]
     pub source_bundle_digest: Option<Digest>,
     #[serde(default)]
@@ -189,6 +308,15 @@ pub trait EventStore {
 
     /// Lists all run summaries from the derived `runs` table.
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError>;
+
+    /// Counts runs currently in [`RunStatus::Running`] without deserializing full rows.
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        Ok(self
+            .list_runs()?
+            .into_iter()
+            .filter(|r| r.status == RunStatus::Running)
+            .count())
+    }
 
     /// Lists all currently open decisions from the derived `decisions` table.
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError>;

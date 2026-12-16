@@ -101,17 +101,43 @@ pub fn select_next_wfq(
     active_per_project: &BTreeMap<String, u32>,
     max_concurrent_per_repo: u32,
 ) -> Option<usize> {
+    select_next_wfq_with_limits(
+        queue,
+        active_per_project,
+        &BTreeMap::new(),
+        Some(max_concurrent_per_repo),
+    )
+}
+
+/// Variant of [`select_next_wfq`] supporting per-project effective concurrency limits
+/// (`per_project_limits`). When `fallback_max_concurrent_per_repo` is `None`, entries whose
+/// project has no resolved entry in `per_project_limits` are skipped rather than inheriting
+/// another repository's cap.
+pub fn select_next_wfq_with_limits(
+    queue: &[PoolQueueEntry],
+    active_per_project: &BTreeMap<String, u32>,
+    per_project_limits: &BTreeMap<String, u32>,
+    fallback_max_concurrent_per_repo: Option<u32>,
+) -> Option<usize> {
     let mut best: Option<(usize, (u32, QueuePriority, i64))> = None;
     for (idx, entry) in queue.iter().enumerate() {
         let active = active_per_project
             .get(&entry.project_id)
             .copied()
             .unwrap_or(0);
+        let Some(base_cap_raw) = per_project_limits
+            .get(&entry.project_id)
+            .copied()
+            .or(fallback_max_concurrent_per_repo)
+        else {
+            continue;
+        };
+        let base_cap = base_cap_raw.max(1);
         let burst = u32::from(
             entry.priority == QueuePriority::Urgent
                 || (entry.priority == QueuePriority::High && entry.is_merge_repair),
         );
-        let cap = max_concurrent_per_repo.saturating_add(burst);
+        let cap = base_cap.saturating_add(burst);
         if active >= cap {
             continue;
         }
@@ -153,6 +179,15 @@ pub struct WorkerLeaseRecord {
     pub lease_epoch: u64,
 }
 
+/// Worker slots and claims belong to the durable run starter. Queue labels never grant access.
+#[must_use]
+pub fn worker_project(starter: Option<&str>) -> &str {
+    starter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "01J00000000000000000000000")
+        .unwrap_or("default")
+}
+
 /// Execution specification dispatched to a standalone `yunta-worker` for a leased run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerWorkSpec {
@@ -165,6 +200,204 @@ pub struct WorkerWorkSpec {
     pub warm_paths: Vec<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_checkpoint_bytes: Option<u64>,
+}
+
+impl WorkerWorkSpec {
+    pub fn digest(&self) -> Result<Digest, serde_json::Error> {
+        Ok(Digest::of_bytes(&serde_json::to_vec(self)?))
+    }
+}
+
+/// One-use human retry authorization permitting a worker lease to resume an interrupted
+/// non-repeatable step (with optional `checkpoint_digest`) strictly on `lease_epoch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerRetryAuthorization {
+    pub decision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<Digest>,
+    pub lease_epoch: u64,
+}
+
+/// Evidence for the current worker step. A settled checkpoint still restores
+/// workspace files, but its interruption flag belongs to the completed step.
+#[derive(Default)]
+pub struct WorkerStepHistory<'a> {
+    pub checkpoint: Option<&'a Digest>,
+    pub checkpoint_settled: bool,
+    pub interruption: Option<(&'a crate::id::DecisionId, Option<&'a Digest>)>,
+}
+
+impl WorkerStepHistory<'_> {
+    /// Older interruption records can omit the binding when no work spec exists.
+    #[must_use]
+    pub fn permits_spec(&self, spec: Option<&WorkerWorkSpec>) -> bool {
+        self.interruption
+            .and_then(|(_, digest)| digest)
+            .is_none_or(|expected| {
+                spec.is_some_and(|spec| spec.digest().as_ref().ok() == Some(expected))
+            })
+    }
+
+    #[must_use]
+    pub fn unsettled_checkpoint(&self) -> Option<&Digest> {
+        self.checkpoint.filter(|_| !self.checkpoint_settled)
+    }
+}
+
+#[must_use]
+pub fn worker_step_history(events: &[crate::event::Event]) -> WorkerStepHistory<'_> {
+    use crate::event::{EventBody, WorkerReleaseReason};
+    let mut step = WorkerStepHistory::default();
+    for event in events {
+        match &event.body {
+            EventBody::CheckpointSaved { digest, .. } => {
+                step.checkpoint = Some(digest);
+                step.checkpoint_settled = false;
+            }
+            EventBody::WorkerInterruptionRecorded {
+                decision,
+                work_spec_digest,
+                ..
+            } => {
+                step.interruption = Some((decision, work_spec_digest.as_ref()));
+            }
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } if option.as_str() == "treat_done"
+                && step.interruption.is_some_and(|(id, _)| id == decision) =>
+            {
+                step.interruption = None;
+                step.checkpoint_settled = step.checkpoint.is_some();
+            }
+            EventBody::WorkerReleased {
+                reason: WorkerReleaseReason::Completed,
+                ..
+            } => {
+                step.interruption = None;
+                step.checkpoint_settled = step.checkpoint.is_some();
+            }
+            _ => {}
+        }
+    }
+    step
+}
+
+/// Derives a strictly one-use [`WorkerRetryAuthorization`] from the immutable run event log
+/// when an explicit Control-Plane [`crate::event::EventBody::WorkerInterruptionRecorded`] binding
+/// matching `checkpoint_digest` (including `None` for checkpoint-free interruptions or an older
+/// checkpoint digest) was resolved by a person with `"retry"`, has not been consumed by
+/// [`crate::event::EventBody::WorkerRetryConsumed`], and has not been superseded by another
+/// worker lease epoch.
+pub fn derive_worker_retry_authorization(
+    events: &[crate::event::Event],
+    lease_epoch: u64,
+    checkpoint_digest: Option<&Digest>,
+) -> Option<WorkerRetryAuthorization> {
+    let latest_cp = events.iter().rev().find_map(|ev| match &ev.body {
+        crate::event::EventBody::CheckpointSaved { digest, .. } => Some(digest),
+        _ => None,
+    });
+    if latest_cp != checkpoint_digest {
+        return None;
+    }
+    let start_idx = match checkpoint_digest {
+        Some(cp_digest) => {
+            let cp_idx = events.iter().rposition(|ev| {
+                matches!(
+                    &ev.body,
+                    crate::event::EventBody::CheckpointSaved { digest, .. } if digest == cp_digest
+                )
+            })?;
+            cp_idx.saturating_add(1)
+        }
+        None => 0,
+    };
+    let tail = events.get(start_idx..)?;
+    use crate::event::EventBody;
+    // Only the latest interruption can authorize this step. A later answer cannot
+    // move the start of the consumption window past a previous use.
+    let index = tail
+        .iter()
+        .rposition(|ev| matches!(ev.body, EventBody::WorkerInterruptionRecorded { .. }))?;
+    let EventBody::WorkerInterruptionRecorded {
+        decision: decision_id,
+        lease_epoch: interrupted,
+        checkpoint_digest: bound,
+        ..
+    } = &tail.get(index)?.body
+    else {
+        return None;
+    };
+    if interrupted.0 >= lease_epoch || bound.as_ref() != checkpoint_digest {
+        return None;
+    }
+    let mut approved = false;
+    for ev in tail.get(index + 1..)? {
+        match &ev.body {
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } if decision == decision_id => {
+                if option.as_str() != "retry" {
+                    return None;
+                }
+                approved = true;
+            }
+            EventBody::WorkerRetryConsumed { decision, .. } if decision == decision_id => {
+                return None
+            }
+            EventBody::WorkerLeased {
+                lease_epoch: epoch, ..
+            } if epoch.0 != lease_epoch || !approved => return None,
+            EventBody::WorkerReleased { .. } | EventBody::WorkerLost { .. } => return None,
+            _ => {}
+        }
+    }
+    if !approved {
+        return None;
+    }
+    Some(WorkerRetryAuthorization {
+        decision_id: decision_id.as_str().to_string(),
+        checkpoint_digest: checkpoint_digest.cloned(),
+        lease_epoch,
+    })
+}
+
+/// Validates inside an atomic store transaction that a fenced
+/// [`crate::event::EventBody::WorkerRetryConsumed`] event matches an unconsumed human retry
+/// authorization for `(lease_epoch, checkpoint_digest)` on the run's latest persisted checkpoint.
+pub fn validate_worker_retry_consumption(
+    events: &[crate::event::Event],
+    lease_epoch: u64,
+    decision_id: &crate::id::DecisionId,
+    checkpoint_digest: Option<&Digest>,
+) -> Result<(), String> {
+    let latest_cp = events.iter().rev().find_map(|ev| match &ev.body {
+        crate::event::EventBody::CheckpointSaved { digest, .. } => Some(digest),
+        _ => None,
+    });
+    if latest_cp != checkpoint_digest {
+        return Err(format!(
+            "retry authorization checkpoint `{}` does not match latest run checkpoint",
+            checkpoint_digest.map_or("none", Digest::as_str)
+        ));
+    }
+    let Some(auth) = derive_worker_retry_authorization(events, lease_epoch, latest_cp) else {
+        return Err(format!(
+            "worker retry authorization for decision `{decision_id}` on lease epoch {lease_epoch} is missing or already consumed"
+        ));
+    };
+    if auth.decision_id != decision_id.as_str()
+        || auth.checkpoint_digest.as_ref() != checkpoint_digest
+        || auth.lease_epoch != lease_epoch
+    {
+        return Err(format!(
+            "worker retry authorization for decision `{decision_id}` does not match active authorization `{}`",
+            auth.decision_id
+        ));
+    }
+    Ok(())
 }
 
 /// Control-plane directive delivered over `worker.heartbeat` or `worker.control_stream`.

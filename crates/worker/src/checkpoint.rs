@@ -42,6 +42,8 @@ pub struct BuiltCheckpoint {
 }
 
 /// Builds and validates a filtered, bounded (`<= 32 MiB`) portable checkpoint of `repo`.
+/// Builds and validates a filtered portable [`CheckpointArtifact`] from `repo` using
+/// [`MAX_CHECKPOINT_BYTES`] as the upper size limit.
 pub fn build_checkpoint(
     git: &HermeticGit,
     repo: &Path,
@@ -49,6 +51,28 @@ pub fn build_checkpoint(
     base_sha: &str,
     warm_paths: &[String],
     interrupted_non_repeatable: bool,
+) -> Result<BuiltCheckpoint, ProtocolError> {
+    build_checkpoint_with_limit(
+        git,
+        repo,
+        run_id,
+        base_sha,
+        warm_paths,
+        interrupted_non_repeatable,
+        MAX_CHECKPOINT_BYTES,
+    )
+}
+
+/// Builds and validates a filtered portable [`CheckpointArtifact`] from `repo` enforcing
+/// an explicit `max_checkpoint_bytes` ceiling (`limits.checkpoint_size`).
+pub fn build_checkpoint_with_limit(
+    git: &HermeticGit,
+    repo: &Path,
+    run_id: &RunId,
+    base_sha: &str,
+    warm_paths: &[String],
+    interrupted_non_repeatable: bool,
+    max_checkpoint_bytes: u64,
 ) -> Result<BuiltCheckpoint, ProtocolError> {
     let scratch = tempfile::tempdir()
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
@@ -130,7 +154,12 @@ pub fn build_checkpoint(
         interrupted_non_repeatable,
     };
 
-    validate_checkpoint_artifact(&artifact, warm_paths, MAX_CHECKPOINT_BYTES).map_err(|err| {
+    let effective_limit = if max_checkpoint_bytes == 0 {
+        MAX_CHECKPOINT_BYTES
+    } else {
+        max_checkpoint_bytes
+    };
+    validate_checkpoint_artifact(&artifact, warm_paths, effective_limit).map_err(|err| {
         ProtocolError::new(
             ErrorCode::Refused,
             Some("checkpoint_invalid"),

@@ -16,7 +16,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-workspace` | Hermetic git wrapper, worktree leases, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | `ForgePort` trait, `GitHubForge` HTTP/ETag client, `UnconfiguredForge` fallback, and `InMemoryForge` double | nothing in workspace |
-| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 114 methods, RBAC, views, `SubscriptionEvent`, `methods.json` (`wasm32`) | `domain` |
+| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 115 methods, RBAC, views, `SubscriptionEvent`, `methods.json` (`wasm32`) | `domain` |
 | `yunta-engine` | Run engine, gate notes, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/ws`+`/blobs`+`/healthz`+`/metrics`+gateway, leader/`LISTEN`, RBAC, policy, audit, schedules, outbox | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-worker` | Continuous Unix worker fenced by `lease_epoch` with presigned checkpoints, zero DB/forge/engine links | `domain`, `sandbox`, `workspace`, `exec`, `protocol`, `client` |

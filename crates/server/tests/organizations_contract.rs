@@ -221,6 +221,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("org-1".into()),
+        project: None,
     };
     let denied = alice
         .call::<_, RunView>("run.start", &req)
@@ -453,9 +454,11 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                     return;
                 }
                 let resp_body = if saw_key {
-                    b"{\"ok\":true,\"key_injected\":true}" as &[u8]
+                    b"{\"ok\":true,\"key_injected\":true,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+                        as &[u8]
                 } else {
-                    b"{\"ok\":true,\"key_injected\":false}" as &[u8]
+                    b"{\"ok\":true,\"key_injected\":false,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+                        as &[u8]
                 };
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -514,6 +517,11 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();

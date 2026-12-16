@@ -3,7 +3,7 @@
 //! Usage:
 //! `cargo run -p yunta-domain --example check -- <workflow.yaml> --config <config.yaml> [--profile untrusted-safe]`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -85,6 +85,7 @@ fn main() -> ExitCode {
         profile,
         known_workflows: BTreeSet::new(),
         known_prompt_files,
+        prompt_file_contents: BTreeMap::new(),
         call_depth: 0,
     };
 

@@ -233,6 +233,7 @@ export type Config = {
   metrics_enabled?: boolean | undefined;
   network_hosts?: Array<string> | undefined;
   permissions: PermissionsConfig;
+  pricing?: PricingConfig | undefined;
   project_base: string;
   providers?: Record<string, ProviderConfig> | undefined;
   runners?: Record<string, RunnerConfig> | undefined;
@@ -246,11 +247,13 @@ export type Config = {
 
 export type ConfigCheckParams = {
   path?: string | null | undefined;
+  project?: string | null | undefined;
   scope?: string | null | undefined;
   source?: string | null | undefined;
 };
 
 export type ConfigGetParams = {
+  project?: string | null | undefined;
   scope?: string | null | undefined;
 };
 
@@ -258,6 +261,7 @@ export type ConfigGetResult = ConfigSourceView | Config;
 
 export type ConfigSaveParams = {
   expected: ExpectedRevision;
+  project?: string | null | undefined;
   scope: string;
   source: string;
 };
@@ -328,7 +332,15 @@ export type DecisionKind = "gate" | "questions" | "scope" | "contest" | "judge_c
 
 export type DecisionListParams = {
   open_only?: boolean | undefined;
+  project?: string | null | undefined;
   run_id?: RunId | null | undefined;
+};
+
+export type DecisionMarkOpenedParams = {
+  decision_id: DecisionId;
+  delegated_actor?: DelegatedActor | null | undefined;
+  place: string;
+  run_id: RunId;
 };
 
 export type DecisionMenuEntry = {
@@ -353,6 +365,10 @@ export type DecisionNoteParams = {
   run_id: RunId;
   text: string;
 };
+
+export type DecisionNoteRequest = {
+  batch: Array<DecisionNoteParams>;
+} | DecisionNoteParams;
 
 export type DecisionOption = {
   id: OptionId;
@@ -523,17 +539,22 @@ export type Event = {
 };
 
 export type EventBody = {
+  ask_always?: boolean | undefined;
   base_sha: string;
   config: Config;
   effective_level?: number | null | undefined;
   given_gates?: Record<string, OptionId> | undefined;
   inputs?: Record<string, string> | undefined;
   kind: "run_created";
+  merge_repair_item_id?: string | null | undefined;
   project: ProjectId;
+  runner_overrides?: Record<string, RunnerName> | undefined;
   spend_project?: string | null | undefined;
   work_item_fingerprint?: string | null | undefined;
   workflow: WorkflowName;
   workflow_digest: Digest;
+  workflow_pack?: string | null | undefined;
+  workflow_pack_digest?: Digest | null | undefined;
 } | {
   kind: "run_stopped";
   reason: StopReason;
@@ -719,6 +740,7 @@ export type EventBody = {
   id: FindingId;
   kind: "finding_settled";
 } | {
+  allowed_approvers?: Array<string> | null | undefined;
   commit?: string | null | undefined;
   decision: DecisionId;
   decision_kind: DecisionKind;
@@ -784,6 +806,18 @@ export type EventBody = {
 } | {
   cause: string;
   kind: "worker_lost";
+  lease_epoch: LeaseEpoch;
+  worker_id: WorkerId;
+} | {
+  checkpoint_digest?: Digest | null | undefined;
+  decision: DecisionId;
+  kind: "worker_interruption_recorded";
+  lease_epoch: LeaseEpoch;
+  work_spec_digest?: Digest | null | undefined;
+} | {
+  checkpoint_digest?: Digest | null | undefined;
+  decision: DecisionId;
+  kind: "worker_retry_consumed";
   lease_epoch: LeaseEpoch;
   worker_id: WorkerId;
 } | {
@@ -1421,6 +1455,8 @@ export type MergeQueueItem = {
   project_id: string;
   rejudgment_receipt?: Digest | null | undefined;
   repair_count?: number | undefined;
+  repair_expected_sha?: string | null | undefined;
+  repair_run_id?: string | null | undefined;
   requires_human_reapproval?: boolean | undefined;
   run_id: string;
   state: MergeQueueItemState;
@@ -1461,6 +1497,11 @@ export type MetricsExportResult = {
 
 export type MetricsFlakyResult = {
   tests: Array<FlakyTestRecord>;
+};
+
+export type MetricsSummaryParams = {
+  project?: string | null | undefined;
+  since_ms?: number | null | undefined;
 };
 
 export type MetricsSummaryView = {
@@ -1639,6 +1680,7 @@ export type PackManifest = {
 export type PackParams = {
   global?: boolean | undefined;
   name?: string | null | undefined;
+  project?: string | null | undefined;
   run_id?: RunId | null | undefined;
   source?: string | null | undefined;
   yes?: boolean | undefined;
@@ -1720,6 +1762,7 @@ export type PendingMigrationView = {
 export type PermissionsConfig = {
   commands_allow?: Array<string> | undefined;
   commands_deny?: Array<string> | undefined;
+  org_paths_deny?: Array<string> | undefined;
   paths_deny?: Array<string> | undefined;
   read_allow?: Array<string> | undefined;
   read_deny?: Array<string> | undefined;
@@ -1812,11 +1855,17 @@ export type PreflightReport = {
   workflow: string;
 };
 
+export type PricingConfig = {
+  models?: Record<string, number> | undefined;
+  weighted_tokens_per_cent?: number | null | undefined;
+};
+
 export type ProjectId = string;
 
 export type ProjectInitParams = {
   dry_run?: boolean | undefined;
   force?: boolean | undefined;
+  project?: string | null | undefined;
 };
 
 export type ProjectInitView = {
@@ -1932,6 +1981,7 @@ export type Receipt = {
   sessions?: Array<ReceiptSession> | undefined;
   through: Seq;
   tokens: TokenTotals;
+  workflow_outputs?: Record<string, unknown> | undefined;
 };
 
 export type ReceiptSession = {
@@ -2036,6 +2086,7 @@ export type RunListParams = {
   all?: boolean | undefined;
   cursor?: string | null | undefined;
   limit?: number | null | undefined;
+  project?: string | null | undefined;
 };
 
 export type RunOutcome = "delivered" | "no_changes";
@@ -2060,6 +2111,7 @@ export type RunRequest = {
   gates?: Record<string, OptionId> | undefined;
   idempotency_key?: string | null | undefined;
   inputs?: Record<string, string> | undefined;
+  project?: string | null | undefined;
   request?: string | null | undefined;
   runners?: Record<string, RunnerName> | undefined;
   with_changes?: boolean | undefined;
@@ -2089,6 +2141,7 @@ export type RunView = {
   head_commit: string;
   id: RunId;
   outcome?: RunOutcome | null | undefined;
+  project?: string | null | undefined;
   pull_request?: PullRequestView | null | undefined;
   receipt?: Digest | null | undefined;
   request?: string | null | undefined;
@@ -2122,12 +2175,14 @@ export type ScheduleEntry = {
   last_fired_ms?: number | null | undefined;
   name: string;
   overlap?: ScheduleOverlap | undefined;
+  project?: string | null | undefined;
   workflow: string;
 };
 
 export type ScheduleFireParams = {
   fire_at_ms?: number | null | undefined;
   name: string;
+  project?: string | null | undefined;
 };
 
 export type ScheduleFireResult = {
@@ -2136,8 +2191,13 @@ export type ScheduleFireResult = {
   skipped_reason?: string | null | undefined;
 };
 
+export type ScheduleListParams = {
+  project?: string | null | undefined;
+};
+
 export type ScheduleNameParams = {
   name: string;
+  project?: string | null | undefined;
 };
 
 export type ScheduleOverlap = "skip" | "queue" | "allow";
@@ -2147,6 +2207,7 @@ export type ScheduleSetParams = {
   cron: string;
   name: string;
   overlap?: ScheduleOverlap | undefined;
+  project?: string | null | undefined;
   workflow: string;
 };
 
@@ -2286,6 +2347,15 @@ export type SubscriptionEvent = {
   initiative_id: string;
   kind: "initiatives_changed";
   state: InitiativeState;
+  topic: string;
+} | {
+  kind: "run_deleted";
+  project_id?: string | null | undefined;
+  run_id: RunId;
+  topic: string;
+} | {
+  kind: "resync_required";
+  reason: string;
   topic: string;
 };
 
@@ -2514,7 +2584,11 @@ export type WorkerClaimParams = {
 export type WorkerClaimResult = {
   base_sha?: string | null | undefined;
   checkpoint_digest?: Digest | null | undefined;
+  checkpoint_settled?: boolean | undefined;
   lease_epoch: number;
+  lease_ttl_ms?: number | undefined;
+  retry_authorization?: WorkerRetryAuthorization | null | undefined;
+  retry_required?: boolean | undefined;
   run_id: string;
   source_bundle_digest?: Digest | null | undefined;
   work_spec?: WorkerWorkSpec | null | undefined;
@@ -2549,6 +2623,7 @@ export type WorkerHeartbeatParams = {
 
 export type WorkerHeartbeatResult = {
   control_signals?: Array<WorkerControlSignal> | undefined;
+  lease_ttl_ms?: number | undefined;
   lease_valid: boolean;
   ok: boolean;
   server_time_ms: number;
@@ -2583,6 +2658,12 @@ export type WorkerReleaseParams = {
 
 export type WorkerReleaseReason = "completed" | "parked" | "preempted";
 
+export type WorkerRetryAuthorization = {
+  checkpoint_digest?: Digest | null | undefined;
+  decision_id: string;
+  lease_epoch: number;
+};
+
 export type WorkerVoiceStreamParams = {
   lease_epoch: number;
   message: VoiceMessage;
@@ -2593,6 +2674,7 @@ export type WorkerVoiceStreamParams = {
 export type WorkerWorkSpec = {
   command: string;
   has_network_or_secrets?: boolean | undefined;
+  max_checkpoint_bytes?: number | null | undefined;
   repeatable?: boolean | undefined;
   timeout_secs?: number | null | undefined;
   warm_paths?: Array<string> | undefined;
@@ -2601,6 +2683,7 @@ export type WorkerWorkSpec = {
 export type WorkflowCheckParams = {
   name?: string | null | undefined;
   profile?: string | null | undefined;
+  project?: string | null | undefined;
   source?: string | null | undefined;
 };
 
@@ -2624,6 +2707,7 @@ export type WorkflowGetParams = {
 };
 
 export type WorkflowGraphParams = {
+  project?: string | null | undefined;
   run_id?: RunId | null | undefined;
   workflow?: string | null | undefined;
 };
@@ -2632,6 +2716,10 @@ export type WorkflowGraphView = {
   edges: Array<GraphEdgeView>;
   nodes: Array<GraphNodeView>;
   workflow: string;
+};
+
+export type WorkflowListParams = {
+  project?: string | null | undefined;
 };
 
 export type WorkflowName = string;
@@ -2744,6 +2832,7 @@ export const PROTOCOL_METHODS = [
   "decision.get",
   "decision.note",
   "decision.resolve",
+  "decision.mark_opened",
   "session.steer",
   "session.interrupt",
   "pack.add",
@@ -2882,7 +2971,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "workflow.list": {
-    params: EmptyParams;
+    params: WorkflowListParams;
     result: {
       items: Array<WorkflowSummaryView>;
       next_cursor?: string | null | undefined;
@@ -3032,7 +3121,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "decision.note": {
-    params: DecisionNoteParams;
+    params: DecisionNoteRequest;
     result: DecisionView;
     minRole: "approver";
     errors: ProtocolErrorCode;
@@ -3041,6 +3130,12 @@ export interface MethodMap {
     params: DecisionResolveParams;
     result: RunView;
     minRole: "approver";
+    errors: ProtocolErrorCode;
+  };
+  "decision.mark_opened": {
+    params: DecisionMarkOpenedParams;
+    result: AckResult;
+    minRole: "viewer";
     errors: ProtocolErrorCode;
   };
   "session.steer": {
@@ -3212,7 +3307,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "schedule.list": {
-    params: EmptyParams;
+    params: ScheduleListParams;
     result: {
       items: Array<ScheduleEntry>;
       next_cursor?: string | null | undefined;
@@ -3344,7 +3439,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "metrics.summary": {
-    params: EmptyParams;
+    params: MetricsSummaryParams;
     result: MetricsSummaryView;
     minRole: "viewer";
     errors: ProtocolErrorCode;

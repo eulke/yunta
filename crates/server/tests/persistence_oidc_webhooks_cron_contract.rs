@@ -164,6 +164,16 @@ fn open_dispatcher(
     sock: &Path,
     actor: &str,
 ) -> Arc<Dispatcher> {
+    open_dispatcher_with_forge(project, person, data, sock, actor).0
+}
+
+fn open_dispatcher_with_forge(
+    project: &Path,
+    person: &Path,
+    data: &Path,
+    sock: &Path,
+    actor: &str,
+) -> (Arc<Dispatcher>, Arc<InMemoryForge>) {
     let forge = Arc::new(InMemoryForge::new());
     let clock: yunta_engine::engine::Clock = Arc::new(|| {
         let ms = std::time::SystemTime::now()
@@ -177,13 +187,18 @@ fn open_dispatcher(
             project.to_path_buf(),
             person.to_path_buf(),
             data.to_path_buf(),
-            forge,
+            forge.clone(),
             clock,
             true,
         )
         .expect("open engine"),
     );
-    Arc::new(Dispatcher::new(engine, sock.to_path_buf(), actor.into()).expect("open dispatcher"))
+    (
+        Arc::new(
+            Dispatcher::new(engine, sock.to_path_buf(), actor.into()).expect("open dispatcher"),
+        ),
+        forge,
+    )
 }
 
 async fn rpc_ok<T: serde::de::DeserializeOwned>(
@@ -295,6 +310,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
                 cron: "@hourly".into(),
                 overlap: ScheduleOverlap::Skip,
                 catchup: ScheduleCatchup::Skip,
+                project: None,
             }),
         )
         .await;
@@ -332,6 +348,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             }),
         )
         .await;
@@ -624,6 +641,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -651,6 +669,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -671,6 +690,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -696,6 +716,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -758,6 +779,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -791,6 +813,7 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -817,6 +840,13 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
     let blobs = yunta_store::blobs::LocalBlobStore::open(data.join("objects")).unwrap();
     let orphan_digest = blobs.put(b"orphan-blob-payload-for-gc", 1024).unwrap();
     assert!(blobs.get(&orphan_digest).is_ok());
+    // Backdate mtime past the 60s unconditional in-flight grace window so `gc` reclaims it.
+    blobs
+        .set_modified_time(
+            &orphan_digest,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )
+        .unwrap();
 
     let dry_report = disp.engine().gc(true).unwrap();
     assert!(
@@ -1530,6 +1560,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             cron: "99 * * * *".into(),
             overlap: ScheduleOverlap::Skip,
             catchup: ScheduleCatchup::Skip,
+            project: None,
         }),
     )
     .await;
@@ -1546,6 +1577,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
         json!(ScheduleFireParams {
             name: "hourly-catchup".into(),
             fire_at_ms: Some(t_10_00),
+            project: None,
         }),
     )
     .await;
@@ -1665,7 +1697,7 @@ runners:
         assert!(status.success());
     }
 
-    let disp = open_dispatcher(&project, &person, &data, &sock, "alice");
+    let (disp, forge) = open_dispatcher_with_forge(&project, &person, &data, &sock, "alice");
     let admin = AuthContext::local_admin("alice".to_string());
 
     // 1. Tampered policy signature must be rejected BEFORE expiry checks, even when
@@ -1714,6 +1746,7 @@ runners:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -1734,6 +1767,7 @@ runners:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -1898,6 +1932,21 @@ runners:
     assert!(!delivered_body.contains(&wh_secret));
 
     // Merge-queue eviction publishes a public event AND enqueues an outbox delivery atomically.
+    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+        number: 77,
+        url: "https://example.invalid/org/repo/pull/77".into(),
+        head_branch: "yunta/run-77".into(),
+        base_branch: "main".into(),
+        head_sha: "abc1234".into(),
+        title: "Merge queue outbox test PR".into(),
+        body: "seed".into(),
+        state: yunta_forge::port::PullRequestState::Open,
+        draft: false,
+        approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
+        merge_commit_sha: None,
+    });
     let enq: Value = rpc_ok(
         &disp,
         &admin,
@@ -2234,6 +2283,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
             cron: "* * * * *".into(),
             overlap: ScheduleOverlap::Allow,
             catchup: ScheduleCatchup::Skip,
+            project: None,
         }),
     )
     .await;
@@ -2287,6 +2337,11 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();
@@ -2407,6 +2462,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2441,6 +2497,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2495,6 +2552,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2532,6 +2590,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2604,6 +2663,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;

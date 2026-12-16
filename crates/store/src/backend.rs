@@ -21,8 +21,8 @@ use crate::blobs::LocalBlobStore;
 use crate::postgres::{PgDumpExecutor, PostgresConfig, PostgresStore};
 use crate::s3::S3BlobStore;
 use crate::server_state::{
-    PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow, PersistedTokenRow,
-    PersistedWebhookRow, QueuedScheduleSlot,
+    ClaimScheduleSlotResult, PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow,
+    PersistedTokenRow, PersistedWebhookRow, QueuedScheduleSlot,
 };
 use crate::sqlite::{
     IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore,
@@ -152,6 +152,10 @@ impl ControlStore {
         dispatch_store!(self, list_run_object_refs(run))
     }
 
+    pub fn is_object_referenced(&self, digest: &Digest) -> Result<bool, StoreError> {
+        dispatch_store!(self, is_object_referenced(digest))
+    }
+
     pub fn referenced_objects_excluding_runs(
         &self,
         excluded_runs: &[RunId],
@@ -159,18 +163,17 @@ impl ControlStore {
         dispatch_store!(self, referenced_objects_excluding_runs(excluded_runs))
     }
 
-    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        dispatch_store!(self, delete_runs_records(run_ids))
-    }
-
+    /// Rechecks eligibility in the deletion transaction, before deleting any
+    /// lease or history. A concurrent resume cancels deletion.
     pub fn delete_runs_records_with_public_event(
         &self,
         run_ids: &[RunId],
+        allow_stopped: bool,
         event_meta: Option<(i64, &str, serde_json::Value)>,
     ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
         dispatch_store!(
             self,
-            delete_runs_records_with_public_event(run_ids, event_meta)
+            delete_runs_records_with_public_event(run_ids, allow_stopped, event_meta)
         )
     }
 
@@ -230,6 +233,23 @@ impl ControlStore {
         dispatch_store!(self, ingest_incident_and_create_run_batch(items))
     }
 
+    /// Serializes admission with starts, resumes and each accepted incident.
+    /// A failed resume leaves its optional token grant unapplied.
+    pub fn append_admitted_batch(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        parallel_runs: u32,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        let expected =
+            matches!(items.first(), Some((_, EventBody::RunCreated { .. }))).then_some(0);
+        dispatch_store!(
+            self,
+            append_batch_internal(run, expected, at, items, None, Some(parallel_runs))
+        )
+    }
+
     pub fn append_next_batch(
         &self,
         run: &RunId,
@@ -250,6 +270,131 @@ impl ControlStore {
             self,
             append_checked_batch(run, expected_last_seq, at, items)
         )
+    }
+
+    /// An answer, its route, admission of newly runnable work and any
+    /// authorized retry all commit at the same observed revision.
+    pub fn append_decision_batch(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        enqueue: Option<WorkerQueueRow>,
+        parallel_runs: Option<u32>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        dispatch_store!(
+            self,
+            append_batch_internal(
+                run,
+                Some(expected_last_seq),
+                at,
+                items,
+                enqueue,
+                parallel_runs
+            )
+        )
+    }
+
+    pub fn rollback_worker_claim_atomic(
+        &self,
+        run_id: &str,
+        lease_epoch: u64,
+        restore_row: Option<&crate::traits::WorkerQueueRow>,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            rollback_worker_claim_atomic(run_id, lease_epoch, restore_row)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reap_stale_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        lease_epoch: u64,
+        stale_cutoff_ms: i64,
+        expected_last_seq: Option<u64>,
+        at: Timestamp,
+        events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
+        dispatch_store!(
+            self,
+            reap_stale_worker_lease_atomic(
+                run,
+                lease_epoch,
+                stale_cutoff_ms,
+                expected_last_seq,
+                at,
+                events,
+                requeue_row
+            )
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        expected_last_seq: Option<u64>,
+        at: Timestamp,
+        always_events: Vec<(Actor, EventBody)>,
+        active_only_events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
+        dispatch_store!(
+            self,
+            release_worker_lease_atomic(
+                run,
+                worker_id,
+                lease_epoch,
+                expected_last_seq,
+                at,
+                always_events,
+                active_only_events,
+                requeue_row
+            )
+        )
+    }
+
+    pub fn append_worker_leased_if_active_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        at: Timestamp,
+        body: EventBody,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            append_worker_leased_if_active_atomic(run, worker_id, lease_epoch, at, body)
+        )
+    }
+
+    pub fn stop_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+        reason: yunta_domain::event::StopReason,
+        fence: crate::traits::WorkerStopFence,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
+        dispatch_store!(
+            self,
+            stop_run_and_fence_workers_atomic(run, at, actor, reason, fence)
+        )
+    }
+
+    pub fn close_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        dispatch_store!(self, close_run_and_fence_workers_atomic(run, at, actor))
     }
 
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
@@ -356,6 +501,14 @@ impl ControlStore {
         dispatch_store!(self, purge_learning_by_actor(actor_id))
     }
 
+    pub fn prune_learning_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        dispatch_store!(self, prune_learning_before(cutoff_ms))
+    }
+
+    pub fn prune_metrics_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        dispatch_store!(self, prune_metrics_before(cutoff_ms))
+    }
+
     pub fn upsert_learning_proposal(&self, proposal: &LearningProposal) -> Result<(), StoreError> {
         dispatch_store!(self, upsert_learning_proposal(proposal))
     }
@@ -392,6 +545,17 @@ impl ControlStore {
         dispatch_store!(self, compute_metrics_summary_for_project(project_id))
     }
 
+    pub fn compute_metrics_summary_for_project_since(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, StoreError> {
+        dispatch_store!(
+            self,
+            compute_metrics_summary_for_project_since(project_id, since_ms)
+        )
+    }
+
     pub fn publish_public_event(
         &self,
         at_ms: i64,
@@ -403,6 +567,61 @@ impl ControlStore {
 
     pub fn upsert_merge_queue_item(&self, item: &MergeQueueItem) -> Result<(), StoreError> {
         dispatch_store!(self, upsert_merge_queue_item(item))
+    }
+
+    pub fn insert_merge_queue_item_if_absent(
+        &self,
+        item: &MergeQueueItem,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, insert_merge_queue_item_if_absent(item))
+    }
+
+    pub fn cas_upsert_merge_queue_item(
+        &self,
+        item: &MergeQueueItem,
+        expected_updated_at_ms: i64,
+        expected_state: Option<yunta_domain::merge_queue::MergeQueueItemState>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            cas_upsert_merge_queue_item(item, expected_updated_at_ms, expected_state)
+        )
+    }
+
+    pub fn enqueue_merge_queue_item_with_parent_binding_atomic(
+        &self,
+        item: &MergeQueueItem,
+        expected_existing: Option<(i64, yunta_domain::merge_queue::MergeQueueItemState)>,
+    ) -> Result<crate::traits::EnqueueMergeQueueOutcome, StoreError> {
+        dispatch_store!(
+            self,
+            enqueue_merge_queue_item_with_parent_binding_atomic(item, expected_existing)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_merge_queue_item_merged_atomic(
+        &self,
+        item: &MergeQueueItem,
+        expected_rejudging_rev: i64,
+        synced_sha: &str,
+        merge_sha: &str,
+        receipt_digest: Option<&Digest>,
+        audit_detail: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            finalize_merge_queue_item_merged_atomic(
+                item,
+                expected_rejudging_rev,
+                synced_sha,
+                merge_sha,
+                receipt_digest,
+                audit_detail,
+                at_ms
+            )
+        )
     }
 
     pub fn get_merge_queue_item(
@@ -417,6 +636,18 @@ impl ControlStore {
         project_id: Option<&str>,
     ) -> Result<Vec<MergeQueueItem>, StoreError> {
         dispatch_store!(self, list_merge_queue_items(project_id))
+    }
+
+    pub fn find_merge_queue_item_for_run_strict(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        pr_number: Option<u64>,
+    ) -> Result<Option<MergeQueueItem>, StoreError> {
+        dispatch_store!(
+            self,
+            find_merge_queue_item_for_run_strict(project_id, run_id, pr_number)
+        )
     }
 
     pub fn append_merge_queue_event(
@@ -464,6 +695,19 @@ impl ControlStore {
         dispatch_store!(self, touch_worker_heartbeat(worker_id, now_ms))
     }
 
+    pub fn touch_worker_lease_heartbeat(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            touch_worker_lease_heartbeat(run_id, worker_id, expected_epoch, now_ms)
+        )
+    }
+
     pub fn enqueue_worker_run(&self, row: &WorkerQueueRow) -> Result<(), StoreError> {
         dispatch_store!(self, enqueue_worker_run(row))
     }
@@ -472,64 +716,42 @@ impl ControlStore {
         dispatch_store!(self, list_worker_queue(pool))
     }
 
-    pub fn remove_worker_queue_run(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<WorkerQueueRow>, StoreError> {
-        dispatch_store!(self, remove_worker_queue_run(run_id))
-    }
-
-    pub fn claim_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-    ) -> Result<WorkerLeaseRecord, StoreError> {
-        dispatch_store!(self, claim_worker_lease(run_id, worker_id))
-    }
-
-    pub fn claim_worker_lease_with_meta(
+    pub fn claim_explicit_queued_run_atomic(
         &self,
         run_id: &str,
         worker_id: &str,
         leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-    ) -> Result<WorkerLeaseRecord, StoreError> {
+        max_concurrent_for_project: Option<u32>,
+    ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
         dispatch_store!(
             self,
-            claim_worker_lease_with_meta(
+            claim_explicit_queued_run_atomic(
                 run_id,
                 worker_id,
                 leased_at_ms,
-                source_bundle_digest,
-                base_sha,
-                work_spec_json
+                max_concurrent_for_project
             )
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_claim_worker_lease_with_meta(
+    pub fn claim_next_queued_run_atomic(
         &self,
-        run_id: &str,
+        pool: &str,
+        project_scope: Option<&str>,
         worker_id: &str,
         leased_at_ms: i64,
-        source_bundle_digest: Option<&Digest>,
-        base_sha: Option<&str>,
-        work_spec_json: Option<&str>,
-        allow_steal_active: bool,
-    ) -> Result<Option<WorkerLeaseRecord>, StoreError> {
+        per_project_limits: &std::collections::BTreeMap<String, u32>,
+        fallback_max_concurrent: Option<u32>,
+    ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
         dispatch_store!(
             self,
-            try_claim_worker_lease_with_meta(
-                run_id,
+            claim_next_queued_run_atomic(
+                pool,
+                project_scope,
                 worker_id,
                 leased_at_ms,
-                source_bundle_digest,
-                base_sha,
-                work_spec_json,
-                allow_steal_active
+                per_project_limits,
+                fallback_max_concurrent
             )
         )
     }
@@ -543,6 +765,13 @@ impl ControlStore {
         run_id: &str,
     ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
         dispatch_store!(self, get_worker_lease_with_meta(run_id))
+    }
+
+    pub fn get_worker_lease_row(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
+        dispatch_store!(self, get_worker_lease_row(run_id))
     }
 
     pub fn is_object_scoped_to_run(
@@ -571,26 +800,6 @@ impl ControlStore {
 
     pub fn list_active_worker_leases(&self) -> Result<Vec<ActiveWorkerLeaseRow>, StoreError> {
         dispatch_store!(self, list_active_worker_leases())
-    }
-
-    pub fn release_worker_lease(
-        &self,
-        run_id: &str,
-        worker_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(
-            self,
-            release_worker_lease(run_id, worker_id, expected_epoch)
-        )
-    }
-
-    pub fn force_release_worker_lease(
-        &self,
-        run_id: &str,
-        expected_epoch: u64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(self, force_release_worker_lease(run_id, expected_epoch))
     }
 
     pub fn upsert_initiative(
@@ -744,6 +953,27 @@ impl ControlStore {
         dispatch_store!(self, list_schedules())
     }
 
+    pub fn list_schedules_with_project(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        dispatch_store!(self, list_schedules_with_project())
+    }
+
+    pub fn list_schedules_with_project_and_generation(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, StoreError> {
+        dispatch_store!(self, list_schedules_with_project_and_generation())
+    }
+
+    pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, get_schedule_owner(name))
+    }
+
+    pub fn get_schedule_with_generation(
+        &self,
+        name: &str,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        dispatch_store!(self, get_schedule_with_generation(name))
+    }
+
     pub fn upsert_schedule(
         &self,
         name: &str,
@@ -753,8 +983,29 @@ impl ControlStore {
         dispatch_store!(self, upsert_schedule(name, project_id, spec_json))
     }
 
+    pub fn upsert_schedule_scoped(
+        &self,
+        name: &str,
+        project_id: &str,
+        allowed_project: Option<&str>,
+        spec_json: &str,
+    ) -> Result<Option<String>, StoreError> {
+        dispatch_store!(
+            self,
+            upsert_schedule_scoped(name, project_id, allowed_project, spec_json)
+        )
+    }
+
     pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
         dispatch_store!(self, remove_schedule(name))
+    }
+
+    pub fn remove_schedule_scoped(
+        &self,
+        name: &str,
+        allowed_project: Option<&str>,
+    ) -> Result<Result<bool, String>, StoreError> {
+        dispatch_store!(self, remove_schedule_scoped(name, allowed_project))
     }
 
     pub fn claim_schedule_slot(
@@ -763,6 +1014,46 @@ impl ControlStore {
         fire_at_ms: i64,
     ) -> Result<bool, StoreError> {
         dispatch_store!(self, claim_schedule_slot(schedule_name, fire_at_ms))
+    }
+
+    pub fn claim_schedule_slot_scoped(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+    ) -> Result<ClaimScheduleSlotResult, StoreError> {
+        dispatch_store!(
+            self,
+            claim_schedule_slot_scoped(
+                schedule_name,
+                fire_at_ms,
+                allowed_project,
+                expected_generation
+            )
+        )
+    }
+
+    pub fn admit_schedule_slot_fenced(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+        candidate_run_id: &str,
+    ) -> Result<crate::server_state::AdmitScheduleSlotResult, StoreError> {
+        dispatch_store!(
+            self,
+            admit_schedule_slot_fenced(
+                schedule_name,
+                fire_at_ms,
+                queued_at_ms,
+                allowed_project,
+                expected_generation,
+                candidate_run_id
+            )
+        )
     }
 
     pub fn record_schedule_firing_run(
@@ -778,15 +1069,77 @@ impl ControlStore {
         )
     }
 
+    pub fn complete_schedule_firing_atomic(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+        delete_queue_slot_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            complete_schedule_firing_atomic(
+                schedule_name,
+                fire_at_ms,
+                run_id,
+                status,
+                delete_queue_slot_id
+            )
+        )
+    }
+
+    pub fn reserve_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<String, StoreError> {
+        dispatch_store!(
+            self,
+            reserve_schedule_firing_run(schedule_name, fire_at_ms, candidate_run_id)
+        )
+    }
+
+    pub fn reserve_deferred_schedule_firing(
+        &self,
+        slot_id: i64,
+        schedule_name: &str,
+        expected_project: &str,
+        expected_generation: i64,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<crate::server_state::DeferredScheduleReservation, StoreError> {
+        dispatch_store!(
+            self,
+            reserve_deferred_schedule_firing(
+                slot_id,
+                schedule_name,
+                expected_project,
+                expected_generation,
+                fire_at_ms,
+                candidate_run_id
+            )
+        )
+    }
+
     pub fn enqueue_schedule_slot(
         &self,
         schedule_name: &str,
+        project_id: &str,
+        schedule_generation: i64,
         fire_at_ms: i64,
         queued_at_ms: i64,
     ) -> Result<bool, StoreError> {
         dispatch_store!(
             self,
-            enqueue_schedule_slot(schedule_name, fire_at_ms, queued_at_ms)
+            enqueue_schedule_slot(
+                schedule_name,
+                project_id,
+                schedule_generation,
+                fire_at_ms,
+                queued_at_ms
+            )
         )
     }
 
@@ -910,6 +1263,29 @@ impl ControlStore {
         dispatch_store!(self, save_policy_bundle_json(bundle_json, updated_at_ms))
     }
 
+    pub fn save_policy_bundle_monotonic(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            save_policy_bundle_monotonic(bundle_json, updated_at_ms)
+        )
+    }
+
+    pub fn save_policy_bundle_monotonic_with_notify(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+        notify: Option<(&str, &str)>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            save_policy_bundle_monotonic_with_notify(bundle_json, updated_at_ms, notify)
+        )
+    }
+
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         dispatch_store!(self, load_policy_bundle_json())
     }
@@ -939,6 +1315,242 @@ impl ControlStore {
     ) -> Result<(u64, u64), StoreError> {
         dispatch_store!(self, get_spend_cents(project_id, day_key, month_key))
     }
+
+    pub fn record_opened_place(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+        run_id: &str,
+        place: &str,
+        opened_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            record_opened_place(actor_key, decision_id, run_id, place, opened_at_ms)
+        )
+    }
+
+    pub fn opened_places_for_actor(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        dispatch_store!(self, opened_places_for_actor(actor_key, decision_id))
+    }
+
+    pub fn upsert_web_sessions(
+        &self,
+        rows: &[crate::server_state::PersistedWebSessionRow],
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_web_sessions(rows))
+    }
+
+    pub fn get_web_session(
+        &self,
+        session_hash: &str,
+    ) -> Result<Option<crate::server_state::PersistedWebSessionRow>, StoreError> {
+        dispatch_store!(self, get_web_session(session_hash))
+    }
+
+    pub fn touch_web_session(
+        &self,
+        session_hash: &str,
+        last_active_ms: i64,
+        new_expires_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            touch_web_session(session_hash, last_active_ms, new_expires_at_ms)
+        )
+    }
+
+    pub fn delete_web_session(&self, session_hash: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, delete_web_session(session_hash))
+    }
+
+    pub fn delete_web_session_if_expired(
+        &self,
+        session_hash: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, delete_web_session_if_expired(session_hash, now_ms))
+    }
+
+    pub fn insert_oidc_pending_login(
+        &self,
+        row: &crate::server_state::PersistedOidcPendingLogin,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, insert_oidc_pending_login(row, now_ms))
+    }
+
+    pub fn take_oidc_pending_login(
+        &self,
+        state_hash: &str,
+        now_ms: i64,
+    ) -> Result<Option<crate::server_state::PersistedOidcPendingLogin>, StoreError> {
+        dispatch_store!(self, take_oidc_pending_login(state_hash, now_ms))
+    }
+
+    pub fn prune_expired_web_sessions(
+        &self,
+        now_ms: i64,
+        idle_cutoff_ms: i64,
+    ) -> Result<usize, StoreError> {
+        dispatch_store!(self, prune_expired_web_sessions(now_ms, idle_cutoff_ms))
+    }
+
+    pub fn add_gateway_run_usage(
+        &self,
+        run_id: &str,
+        delta_tokens: u64,
+        now_ms: i64,
+        limit_tokens: Option<u64>,
+    ) -> Result<(u64, bool), StoreError> {
+        dispatch_store!(
+            self,
+            add_gateway_run_usage(run_id, delta_tokens, now_ms, limit_tokens)
+        )
+    }
+
+    pub fn settle_gateway_run_usage(
+        &self,
+        run_id: &str,
+        reserved_tokens: u64,
+        observed_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        dispatch_store!(
+            self,
+            settle_gateway_run_usage(run_id, reserved_tokens, observed_tokens, now_ms)
+        )
+    }
+
+    pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
+        dispatch_store!(self, get_gateway_run_usage(run_id))
+    }
+
+    pub fn seed_gateway_run_usage_floor(
+        &self,
+        run_id: &str,
+        floor_tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        dispatch_store!(
+            self,
+            seed_gateway_run_usage_floor(run_id, floor_tokens, now_ms)
+        )
+    }
+
+    pub fn check_and_increment_rate_limit(
+        &self,
+        actor_key: &str,
+        window_minute: i64,
+        limit_per_minute: u32,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            check_and_increment_rate_limit(actor_key, window_minute, limit_per_minute)
+        )
+    }
+
+    pub fn get_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<crate::server_state::PersistedWorkflowDraftPr>, StoreError> {
+        dispatch_store!(self, get_workflow_draft_pr(project_id, workflow_name))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        branch_name: &str,
+        pr_number: u64,
+        revision: &str,
+        head_sha: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            upsert_workflow_draft_pr(
+                project_id,
+                workflow_name,
+                branch_name,
+                pr_number,
+                revision,
+                head_sha,
+                updated_at_ms
+            )
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cas_upsert_workflow_draft_pr(
+        &self,
+        draft: &crate::server_state::PersistedWorkflowDraftPr,
+        expected_revision: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, cas_upsert_workflow_draft_pr(draft, expected_revision))
+    }
+
+    pub fn delete_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, delete_workflow_draft_pr(project_id, workflow_name))
+    }
+
+    pub fn delete_workflow_draft_pr_if_revision(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        expected_revision: &str,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            delete_workflow_draft_pr_if_revision(project_id, workflow_name, expected_revision)
+        )
+    }
+
+    pub fn try_acquire_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            try_acquire_merge_queue_reconcile_lock(project_id, holder_id, now_ms, ttl_ms)
+        )
+    }
+
+    pub fn release_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            release_merge_queue_reconcile_lock(project_id, holder_id)
+        )
+    }
+
+    pub fn is_merge_queue_reconcile_lock_held(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            is_merge_queue_reconcile_lock_held(project_id, holder_id, now_ms)
+        )
+    }
 }
 
 impl EventStore for ControlStore {
@@ -960,6 +1572,10 @@ impl EventStore for ControlStore {
 
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         dispatch_store!(self, list_runs())
+    }
+
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        dispatch_store!(self, count_running_runs())
     }
 
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
@@ -1056,6 +1672,19 @@ impl BlobBackend {
         match self {
             Self::Local(local) => local.modified_age(digest),
             Self::S3(_) => None,
+        }
+    }
+
+    /// Atomically deletes `digest` only if it is older than `grace` under the local blob store
+    /// write lock (returns `Ok(false)` for S3 where remote object age is not checked locally).
+    pub fn delete_if_older_than(
+        &self,
+        digest: &Digest,
+        grace: std::time::Duration,
+    ) -> Result<bool, StoreError> {
+        match self {
+            Self::Local(local) => local.delete_if_older_than(digest, grace),
+            Self::S3(_) => Ok(false),
         }
     }
 

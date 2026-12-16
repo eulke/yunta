@@ -228,6 +228,10 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         effective_level: None,
         has_tasks_exec_node: false,
         is_merge_repair: false,
+        gate_approvers: BTreeMap::new(),
+        node_ask: None,
+        allows_protected_proposal: Vec::new(),
+        contest_rounds_used: 0,
         blobs: Arc::clone(&blobs),
         knowledge: Some(SessionRunToolHandler::<LocalBlobStore>::knowledge_handler(
             Arc::clone(&knowledge),
@@ -247,7 +251,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 yunta_domain::id::FindingId::from_parts(1_750_000_000_000, n)
             })
         },
-        eval_command: Arc::new(|cmd, _target| {
+        eval_command: Arc::new(|cmd, _cmd_name, _target| {
             if cmd.contains("NO_RESULT") {
                 return Ok(CommandEvalOutcome {
                     passed: false,
@@ -1791,6 +1795,7 @@ nodes:
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         },
     ];
@@ -2495,14 +2500,17 @@ nodes:
             assert!(!log
                 .iter()
                 .any(|e| matches!(e.body, EventBody::TaskClosed { .. })));
+            let run_tree = log
+                .iter()
+                .find_map(|e| match &e.body {
+                    EventBody::TreeLeased { tree, .. } => {
+                        Some(engine.workspace().worktrees_root().join(tree))
+                    }
+                    _ => None,
+                })
+                .expect("run must record TreeLeased event");
             assert_eq!(
-                std::fs::read_to_string(
-                    tmp.path()
-                        .join("data/worktrees/r")
-                        .join(&pending.id.as_str()[pending.id.as_str().len().saturating_sub(10)..])
-                        .join("src/a.txt")
-                )
-                .unwrap(),
+                std::fs::read_to_string(run_tree.join("src/a.txt")).unwrap(),
                 "base\n"
             );
         } else {
@@ -2556,10 +2564,15 @@ nodes:
         "expected Failure::Merge with broken_criteria: {reg_events:#?}"
     );
     // Verify `run_tree` rolled back cleanly so `src/poison.txt` does NOT exist and `src/a.txt` is intact!
-    let run_tree = tmp
-        .path()
-        .join("data2/worktrees/r")
-        .join(&reg_run.id.as_str()[reg_run.id.as_str().len().saturating_sub(10)..]);
+    let run_tree = reg_events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::TreeLeased { tree, .. } => {
+                Some(tmp.path().join("data2/worktrees").join(tree))
+            }
+            _ => None,
+        })
+        .expect("run must record TreeLeased event");
     assert!(
         !run_tree.join("src/poison.txt").exists(),
         "regressed integration commit must be rolled back from the run worktree"
@@ -5220,7 +5233,7 @@ async fn daemon_restart_rehydrates_worktree_branch_pr_and_pack_prompt() {
     .unwrap();
     std::fs::write(
         proj.join(".yunta/packs/custom/pack.yaml"),
-        "publisher: acme\nname: custom\nversion: 1.0.0\ndescription: Custom restart pack\nworkflows:\n  - workflows/restart.yaml\n",
+        "publisher: acme\nname: custom\nversion: 1.0.0\ndescription: Custom restart pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/restart.yaml\n  prompts:\n    - prompts/fix.md\n",
     )
     .unwrap();
     std::fs::write(

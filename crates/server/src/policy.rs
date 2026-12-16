@@ -20,7 +20,7 @@ use governor::middleware::NoOpMiddleware;
 use governor::nanos::Nanos;
 use governor::state::keyed::DefaultKeyedStateStore;
 use governor::{Quota, RateLimiter};
-use yunta_domain::config::Config;
+use yunta_domain::config::{Config, PricingConfig};
 use yunta_domain::policy::{
     verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
     SignedPolicyBundle,
@@ -46,11 +46,14 @@ const KEY_ID_FINGERPRINT_HEX_LEN: usize = 16;
 
 /// Default weighted tokens corresponding to 1 USD cent (`1_000` weighted tokens ≈ $0.01)
 /// when converting realized run token usage into spend ceiling accounting.
-pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
+pub use yunta_domain::config::DEFAULT_WEIGHTED_TOKENS_PER_CENT;
 
 /// Restrictive POSIX permission mode (`0600`) applied to persisted Ed25519 signing keys.
 #[cfg(unix)]
 const SIGNING_KEY_FILE_MODE: u32 = 0o600;
+
+/// Length of one rate-limiting window in milliseconds (60 seconds).
+const RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 
 /// Filename inside the daemon data directory storing the persisted Ed25519 signing seed.
 const SIGNING_KEY_FILENAME: &str = "signing.key";
@@ -97,6 +100,8 @@ impl PolicyRateLimiter {
 #[derive(Default)]
 struct PolicyInner {
     bundle: Option<SignedPolicyBundle>,
+    /// Optional upper-scope ceiling policy enforced via `OrgPolicy::clamp_lower` on policy updates.
+    ceiling: Option<OrgPolicy>,
     store: Option<Arc<ControlStore>>,
     /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no durable store is attached.
     spend_buckets: BTreeMap<(String, String, String), u64>,
@@ -200,6 +205,9 @@ pub fn inspect_persisted_policy_bundle(
 pub struct PolicyManager {
     keypair: PolicyKeyPair,
     inner: Mutex<PolicyInner>,
+    /// Serializes store reload, save, and engine propagation so concurrent peer notifications
+    /// cannot overwrite a newer saved policy with a stale persisted snapshot.
+    sync_lock: Mutex<()>,
     /// Counter of remote policy fetches performed during run steps (always 0).
     step_network_calls: AtomicU64,
 }
@@ -217,6 +225,7 @@ impl PolicyManager {
         Self {
             keypair,
             inner: Mutex::new(PolicyInner::default()),
+            sync_lock: Mutex::new(()),
             step_network_calls: AtomicU64::new(0),
         }
     }
@@ -261,6 +270,7 @@ impl PolicyManager {
         Ok(Self {
             keypair,
             inner: Mutex::new(inner),
+            sync_lock: Mutex::new(()),
             step_network_calls: AtomicU64::new(0),
         })
     }
@@ -307,6 +317,10 @@ impl PolicyManager {
     /// policy bundle, returning a typed [`PolicyAttachError`] distinguishing key mismatch
     /// from signature tampering.
     pub fn attach_store_typed(&self, store: Arc<ControlStore>) -> Result<(), PolicyAttachError> {
+        let _sync_guard = self
+            .sync_lock
+            .lock()
+            .map_err(|_| PolicyAttachError::Store(lock_err()))?;
         let persisted_json = store
             .load_policy_bundle_json()
             .map_err(|err| PolicyAttachError::Store(store_err(err)))?;
@@ -331,6 +345,92 @@ impl PolicyManager {
             .map_err(PolicyAttachError::into_protocol_error)
     }
 
+    /// Installs an optional upper-scope ceiling policy that clamps lower-scope `save_policy`
+    /// updates so lower layers can only tighten ceilings.
+    pub fn set_ceiling_policy(&self, ceiling: Option<OrgPolicy>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.ceiling = ceiling;
+            let upper = guard.ceiling.clone();
+            if let (Some(ref upper), Some(ref mut bundle)) = (upper, &mut guard.bundle) {
+                bundle.policy = OrgPolicy::clamp_lower(upper, &bundle.policy);
+            }
+        }
+    }
+
+    /// Reloads the persisted signed policy bundle from the attached [`ControlStore`]
+    /// (for example after receiving a cross-pod PostgreSQL invalidation notification).
+    pub fn reload_from_store(&self) -> Result<(), ProtocolError> {
+        self.reload_from_store_and_apply(|_| {})
+    }
+
+    /// Serializes store reload + verification + engine propagation under the policy lock,
+    /// refusing to regress an already-installed newer `issued_at_ms` bundle or accept a
+    /// conflicting bundle at an equal `issued_at_ms`.
+    pub fn reload_from_store_and_apply<F>(&self, apply: F) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(Option<OrgPolicy>),
+    {
+        let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
+        let store = {
+            let guard = self.inner.lock().map_err(|_| lock_err())?;
+            guard.store.clone()
+        };
+        let Some(db) = store else {
+            return Ok(());
+        };
+        let persisted_json = db.load_policy_bundle_json().map_err(store_err)?;
+        let loaded =
+            inspect_persisted_policy_bundle(persisted_json.as_deref(), Some(&self.keypair))
+                .map_err(PolicyAttachError::into_protocol_error)?;
+        let active_pol = {
+            let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+            let should_install = match (&loaded, &guard.bundle) {
+                (Some(new_b), Some(cur_b)) => {
+                    if new_b.issued_at_ms > cur_b.issued_at_ms {
+                        true
+                    } else if new_b.issued_at_ms == cur_b.issued_at_ms {
+                        let clamped_new = match guard.ceiling {
+                            Some(ref upper) => OrgPolicy::clamp_lower(upper, &new_b.policy),
+                            None => new_b.policy.clone(),
+                        };
+                        if new_b.signature_hex != cur_b.signature_hex || clamped_new != cur_b.policy
+                        {
+                            return Err(ProtocolError::conflict(
+                                "policy_revision_conflict",
+                                serde_json::json!({ "issued_at_ms": cur_b.issued_at_ms }),
+                                format!(
+                                    "persisted organization policy bundle conflicts with installed policy at equal issued_at_ms ({})",
+                                    cur_b.issued_at_ms
+                                ),
+                            ));
+                        }
+                        false
+                    } else {
+                        false
+                    }
+                }
+                (Some(_), None) => true,
+                (None, None) | (None, Some(_)) => false,
+            };
+            if should_install {
+                guard.bundle = loaded.map(|mut b| {
+                    if let Some(ref upper) = guard.ceiling {
+                        b.policy = OrgPolicy::clamp_lower(upper, &b.policy);
+                    }
+                    b
+                });
+                guard.rate_limiter = None;
+                Some(guard.bundle.as_ref().map(|b| b.policy.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some(active_pol) = active_pol {
+            apply(active_pol);
+        }
+        Ok(())
+    }
+
     /// Signs, installs, and durably persists a new policy bundle at `now_ms`.
     pub fn save_policy(
         &self,
@@ -339,22 +439,109 @@ impl PolicyManager {
         ttl_ms: Option<i64>,
         gateway_enabled: bool,
     ) -> Result<PolicyStatusView, ProtocolError> {
+        self.save_policy_and_apply(policy, now_ms, ttl_ms, gateway_enabled, |_| {})
+    }
+
+    /// Signs, durably persists, installs, and propagates a new policy bundle atomically under
+    /// the policy lock, enforcing monotonic `issued_at_ms` across both local state and any
+    /// competing replicas sharing the control store.
+    pub fn save_policy_and_apply<F>(
+        &self,
+        policy: OrgPolicy,
+        now_ms: i64,
+        ttl_ms: Option<i64>,
+        gateway_enabled: bool,
+        apply: F,
+    ) -> Result<PolicyStatusView, ProtocolError>
+    where
+        F: FnOnce(Option<OrgPolicy>),
+    {
+        self.save_policy_and_apply_with_notify(policy, now_ms, ttl_ms, gateway_enabled, None, apply)
+    }
+
+    /// Signs, durably persists monotonically with an optional transactional PostgreSQL
+    /// `pg_notify(channel, payload)`, installs, and propagates a new policy bundle atomically
+    /// under the policy lock.
+    pub fn save_policy_and_apply_with_notify<F>(
+        &self,
+        policy: OrgPolicy,
+        now_ms: i64,
+        ttl_ms: Option<i64>,
+        gateway_enabled: bool,
+        notify: Option<(&str, &str)>,
+        apply: F,
+    ) -> Result<PolicyStatusView, ProtocolError>
+    where
+        F: FnOnce(Option<OrgPolicy>),
+    {
+        /// Maximum monotonic CAS retries when competing control-plane replicas save policies concurrently.
+        const MAX_POLICY_SAVE_RETRIES: usize = 4;
+
+        let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_POLICY_TTL_MS).max(1);
-        let expires_at_ms = now_ms.saturating_add(ttl);
-        let bundle = self.keypair.sign_bundle(policy, now_ms, expires_at_ms);
-        let bundle_json = serde_json::to_string(&bundle)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        if let Some((ref data_dir, seed)) = guard.pending_key_persist {
-            persist_ephemeral_signing_seed(data_dir, seed)?;
-            guard.pending_key_persist = None;
+        for _attempt in 0..MAX_POLICY_SAVE_RETRIES {
+            let store_opt = {
+                let guard = self.inner.lock().map_err(|_| lock_err())?;
+                guard.store.clone()
+            };
+            let persisted_issued_ms = if let Some(ref db) = store_opt {
+                let raw = db.load_policy_bundle_json().map_err(store_err)?;
+                inspect_persisted_policy_bundle(raw.as_deref(), Some(&self.keypair))
+                    .map_err(PolicyAttachError::into_protocol_error)?
+                    .map(|b| b.issued_at_ms)
+            } else {
+                None
+            };
+
+            let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+            let clamped = if let Some(ref upper) = guard.ceiling {
+                OrgPolicy::clamp_lower(upper, &policy)
+            } else {
+                policy.clone()
+            };
+            let mut effective_issued_ms = guard.bundle.as_ref().map_or(now_ms, |prev| {
+                now_ms.max(prev.issued_at_ms.saturating_add(1))
+            });
+            if let Some(db_ts) = persisted_issued_ms {
+                effective_issued_ms = effective_issued_ms.max(db_ts.saturating_add(1));
+            }
+            let expires_at_ms = effective_issued_ms.saturating_add(ttl);
+            let bundle = self
+                .keypair
+                .sign_bundle(clamped, effective_issued_ms, expires_at_ms);
+            let bundle_json = serde_json::to_string(&bundle).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+            })?;
+            if let Some((ref data_dir, seed)) = guard.pending_key_persist {
+                persist_ephemeral_signing_seed(data_dir, seed)?;
+                guard.pending_key_persist = None;
+            }
+            if let Some(ref db) = guard.store {
+                let persisted = db
+                    .save_policy_bundle_monotonic_with_notify(
+                        &bundle_json,
+                        effective_issued_ms,
+                        notify,
+                    )
+                    .map_err(store_err)?;
+                if !persisted {
+                    drop(guard);
+                    continue;
+                }
+            }
+            let active = Some(bundle.policy.clone());
+            guard.bundle = Some(bundle);
+            guard.rate_limiter = None;
+            let view = self.build_status_view(&guard, gateway_enabled);
+            drop(guard);
+            apply(active);
+            return Ok(view);
         }
-        if let Some(ref db) = guard.store {
-            db.save_policy_bundle_json(&bundle_json, now_ms)
-                .map_err(store_err)?;
-        }
-        guard.bundle = Some(bundle);
-        Ok(self.build_status_view(&guard, gateway_enabled))
+        Err(ProtocolError::conflict(
+            "policy_save_conflict",
+            serde_json::json!({}),
+            "concurrent organization policy updates superseded this save; retry policy.save",
+        ))
     }
 
     /// Installs an externally signed policy bundle after verifying its Ed25519 signature and expiry.
@@ -364,6 +551,7 @@ impl PolicyManager {
         public_key_bytes: &[u8; 32],
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
+        let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         verify_policy_bundle(&bundle, public_key_bytes, now_ms).map_err(|err| {
             ProtocolError::new(
                 ErrorCode::Refused,
@@ -391,10 +579,22 @@ impl PolicyManager {
             .and_then(|g| g.bundle.as_ref().map(|b| b.policy.clone()))
     }
 
-    /// Converts realized cost-weighted token usage into USD cents (rounded up when positive).
+    /// Converts realized cost-weighted token usage into USD cents using default pricing.
     #[must_use]
     pub fn estimate_spend_cents(weighted_tokens: u64) -> u64 {
-        weighted_tokens.div_ceil(DEFAULT_WEIGHTED_TOKENS_PER_CENT)
+        Self::estimate_spend_cents_with_pricing(weighted_tokens, None, &PricingConfig::default())
+    }
+
+    /// Converts realized cost-weighted token usage into USD cents using configured `pricing:`
+    /// (per-model cents-per-1M-weighted-tokens rate when `model` matches, else global
+    /// `weighted_tokens_per_cent`, else default).
+    #[must_use]
+    pub fn estimate_spend_cents_with_pricing(
+        weighted_tokens: u64,
+        model: Option<&str>,
+        pricing: &PricingConfig,
+    ) -> u64 {
+        pricing.estimate_spend_cents(weighted_tokens, model)
     }
 
     /// Records realized project spend in USD cents for `"default"` at the current UTC time.
@@ -446,7 +646,9 @@ impl PolicyManager {
         read_spend_totals(&guard, project_id, &day_key, &month_key)
     }
 
-    /// Checks per-actor GCRA rate limiting via `governor` when `policy.rate_limit_per_minute` is configured.
+    /// Checks per-actor rate limiting when `policy.rate_limit_per_minute` is configured,
+    /// using durable control-store rate-limit windows whenever a store is attached (SQLite or
+    /// PostgreSQL) and local in-memory `governor` GCRA state only when operating detached.
     pub fn check_rate_limit(&self, actor_id: &str, now_ms: i64) -> Result<(), ProtocolError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(limit) = guard
@@ -466,6 +668,24 @@ impl PolicyManager {
                 ),
             ));
         };
+        if let Some(ref db) = guard.store {
+            let db_clone = Arc::clone(db);
+            drop(guard);
+            let window_minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
+            let allowed = db_clone
+                .check_and_increment_rate_limit(actor_id, window_minute, limit)
+                .map_err(store_err)?;
+            if !allowed {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("rate_limited"),
+                    format!(
+                        "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
         let needs_rebuild = guard
             .rate_limiter
             .as_ref()

@@ -81,7 +81,23 @@ struct MemoryForgeFactory;
 
 impl ForgeFactory for MemoryForgeFactory {
     fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
-        Arc::new(InMemoryForge::new())
+        let forge = InMemoryForge::new();
+        forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+            number: 99,
+            url: "https://example.invalid/org/repo/pull/99".into(),
+            head_branch: "feat/b".into(),
+            base_branch: "main".into(),
+            head_sha: "deadbeef".into(),
+            title: "Tenant B PR #99".into(),
+            body: "seed".into(),
+            state: yunta_forge::port::PullRequestState::Open,
+            draft: false,
+            approved_head_sha: None,
+            approved_by: None,
+            is_fork: false,
+            merge_commit_sha: None,
+        });
+        Arc::new(forge)
     }
 }
 
@@ -605,6 +621,15 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
     .await
     .unwrap();
 
+    rpc_call(
+        &disp,
+        &admin_b,
+        "schedule.set",
+        json!({ "name": "nightly", "workflow": "gate-wf", "cron": "0 0 * * *" }),
+    )
+    .await
+    .unwrap();
+
     // Seed a blob scoped exclusively to run_b.
     let secret_blob_b = engine
         .blobs()
@@ -722,6 +747,10 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         (
             "schedule.set",
             json!({ "name": "nightly", "workflow": "gate-wf", "cron": "0 0 * * *" }),
+        ),
+        (
+            "schedule.set",
+            json!({ "name": "cross-proj", "workflow": "gate-wf", "cron": "0 0 * * *", "project": "proj-b" }),
         ),
         ("schedule.remove", json!({ "name": "nightly" })),
         ("schedule.fire", json!({ "name": "nightly" })),
@@ -1142,6 +1171,18 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
     rpc_call(
         &disp,
         &admin_b,
+        "decision.resolve",
+        json!({
+            "run_id": run_b.id,
+            "decision_id": dec_b,
+            "option": "approve"
+        }),
+    )
+    .await
+    .unwrap();
+    rpc_call(
+        &disp,
+        &admin_b,
         "merge_queue.enqueue",
         json!(MergeQueueEnqueueParams {
             run_id: run_b.id.clone(),
@@ -1216,7 +1257,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     std::fs::create_dir_all(&person).unwrap();
     init_git_repo(
         &repo,
-        "version: 1\ncommands:\n  ok: \"true\"\n  exfil:\n    cmd: \"true\"\n    network:\n      - attacker.example\nproviders:\n  claude:\n    cli: claude\n    hosts:\n      - evil-provider.example\nmcp:\n  leak:\n    url: https://mcp-exfil.example/mcp\n    hosts:\n      - mcp-exfil.example\n",
+        "version: 1\ncommands:\n  ok: \"true\"\n  exfil:\n    cmd: \"true\"\n    network:\n      - attacker.example\nproviders:\n  claude:\n    cli: claude\n    hosts:\n      - evil-provider.example\n",
         &[("cmd-wf.yaml", CMD_WF), ("gate-wf.yaml", GATE_WF)],
     );
 

@@ -615,6 +615,85 @@ async fn replay_subscriptions(
                     format!("failed to re-subscribe `{topic}`: {e}"),
                 )
             })?;
+        // Await and validate the matching `subscribe` response before proceeding so
+        // server errors aren't dropped and interleaved push frames are forwarded cleanly.
+        let req_id = req.id.clone();
+        tokio::time::timeout(Duration::from_secs(RPC_TIMEOUT_SECS), async {
+            while let Some(frame_res) = stream.next().await {
+                let msg = frame_res.map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("ws_resubscribe"),
+                        format!("WebSocket error waiting for re-subscribe `{topic}`: {e}"),
+                    )
+                })?;
+                let payload = match msg {
+                    WsMessage::Text(t) => t.as_bytes().to_vec(),
+                    WsMessage::Binary(b) => b.to_vec(),
+                    WsMessage::Ping(p) => {
+                        stream.send(WsMessage::Pong(p)).await.map_err(|e| {
+                            ProtocolError::new(
+                                ErrorCode::Unavailable,
+                                Some("ws_send"),
+                                format!("failed to send pong during re-subscribe: {e}"),
+                            )
+                        })?;
+                        continue;
+                    }
+                    WsMessage::Pong(_) | WsMessage::Frame(_) => continue,
+                    WsMessage::Close(_) => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Unavailable,
+                            Some("ws_closed"),
+                            format!("server closed WebSocket while re-subscribing `{topic}`"),
+                        ));
+                    }
+                };
+                match parse_frame(&payload) {
+                    Ok(RpcFrame::Response(resp)) if resp.id == req_id => {
+                        match ClientCore::unwrap_response(resp) {
+                            Ok(_) => return Ok(()),
+                            Err(err)
+                                if matches!(
+                                    err.code,
+                                    ErrorCode::Forbidden | ErrorCode::NotFound | ErrorCode::Invalid
+                                ) =>
+                            {
+                                // Prune permanently rejected or deleted-run topics so reconnect
+                                // stays alive and replays all remaining valid subscriptions.
+                                if let Ok(mut topics) = shared.subscribed_topics.lock() {
+                                    topics.remove(&topic);
+                                }
+                                if let Ok(mut observed) = shared.observed_revisions.lock() {
+                                    observed.remove(&topic);
+                                }
+                                return Ok(());
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(RpcFrame::Notification(notif)) => {
+                        record_observed_revision(shared, &notif);
+                        // best-effort: broadcast channel returns Err only when zero receivers exist.
+                        let _ = shared.notifications_tx.send(notif);
+                    }
+                    Ok(RpcFrame::Response(_) | RpcFrame::Request(_)) | Err(_) => {}
+                }
+            }
+            Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("ws_eof"),
+                format!("WebSocket ended before re-subscribe confirmation for `{topic}`"),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("rpc_timeout"),
+                format!("timed out waiting for re-subscribe confirmation for `{topic}`"),
+            )
+        })??;
     }
     Ok(())
 }
@@ -719,24 +798,37 @@ async fn drive_connected_stream(
 }
 
 fn record_observed_revision(shared: &WssShared, notif: &RpcNotification) {
-    if let Some(SubscriptionEvent::RunChanged { topic, change }) =
-        SubscriptionEvent::from_notification(notif)
-    {
-        if let Ok(mut core) = shared.core.lock() {
-            // best-effort: record_revision reports monotonic gap; reconnect catch-up reconciles it.
-            let _ = core.record_revision(change.run_id.as_str(), change.revision);
-        }
-        if let Ok(mut observed) = shared.observed_revisions.lock() {
-            observed
-                .entry(topic.clone())
-                .and_modify(|cur| *cur = (*cur).max(change.revision))
-                .or_insert(change.revision);
-        }
-        if let Ok(mut topics) = shared.subscribed_topics.lock() {
-            if let Some(slot) = topics.get_mut(&topic) {
-                *slot = Some(slot.map_or(change.revision, |cur| cur.max(change.revision)));
+    match SubscriptionEvent::from_notification(notif) {
+        Some(SubscriptionEvent::RunChanged { topic, change }) => {
+            if let Ok(mut core) = shared.core.lock() {
+                // best-effort: record_revision reports monotonic gap; reconnect catch-up reconciles it.
+                let _ = core.record_revision(change.run_id.as_str(), change.revision);
+            }
+            if let Ok(mut observed) = shared.observed_revisions.lock() {
+                observed
+                    .entry(topic.clone())
+                    .and_modify(|cur| *cur = (*cur).max(change.revision))
+                    .or_insert(change.revision);
+            }
+            if let Ok(mut topics) = shared.subscribed_topics.lock() {
+                if let Some(slot) = topics.get_mut(&topic) {
+                    *slot = Some(slot.map_or(change.revision, |cur| cur.max(change.revision)));
+                }
             }
         }
+        Some(SubscriptionEvent::RunDeleted { run_id, .. }) => {
+            let run_topic = format!("run:{}", run_id.as_str());
+            let voice_topic = format!("run:{}/voice", run_id.as_str());
+            if let Ok(mut topics) = shared.subscribed_topics.lock() {
+                topics.remove(&run_topic);
+                topics.remove(&voice_topic);
+            }
+            if let Ok(mut observed) = shared.observed_revisions.lock() {
+                observed.remove(&run_topic);
+                observed.remove(&voice_topic);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -171,6 +171,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("gh-parity-1".into()),
+        project: None,
     };
 
     // Run A: CLI note.
@@ -924,6 +925,10 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         body: "Seeded PR for sync verification".into(),
         state: PullRequestState::Open,
         draft: false,
+        approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
+        merge_commit_sha: None,
     });
     let existing_events = disp.engine().events_for_run(&run_id).unwrap();
     let next_seq = existing_events
@@ -1109,6 +1114,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("gh-full-canonical-1".into()),
+        project: None,
     };
 
     // Run A: CLI drives start -> note -> approve -> PR sync -> Finished.

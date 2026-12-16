@@ -774,6 +774,32 @@ async fn forward_notification(
             // best-effort: receiver may close during shutdown.
             let _ = news_tx.send(News::RunUpdated(run));
         }
+        PushOutcome::ResyncAll => {
+            if let Ok(val) = transport
+                .invoke(Method::RunList, json!({ "all": true }))
+                .await
+            {
+                if let Ok(page) =
+                    serde_json::from_value::<yunta_protocol::views::Page<RunView>>(val)
+                {
+                    for run in &page.items {
+                        // best-effort: refresh revision baseline for each resynced run.
+                        let _ = core.record_revision(run.id.as_str(), run.revision);
+                    }
+                    // best-effort: receiver may close during shutdown.
+                    let _ = news_tx.send(News::RunsLoaded(page.items));
+                }
+            }
+            if let Ok(val) = transport.invoke(Method::InitiativeList, json!({})).await {
+                if let Ok(page) = serde_json::from_value::<
+                    yunta_protocol::views::Page<yunta_domain::initiative::InitiativeView>,
+                >(val)
+                {
+                    // best-effort: receiver may close during shutdown.
+                    let _ = news_tx.send(News::InitiativesLoaded(page.items));
+                }
+            }
+        }
     }
 }
 

@@ -142,6 +142,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("slack-parity-1".into()),
+        project: None,
     };
 
     // Run A: CLI note.
@@ -1192,7 +1193,8 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     assert_eq!(other_proj_visit.status().as_u16(), 200);
     let parsed_dec_id = yunta_domain::id::DecisionId::parse(dec_id_from_btn).unwrap();
     assert!(
-        disp.opened_places_for_actor("other-project-viewer", None, None, &parsed_dec_id)
+        disp.opened_places_for_actor("other-project-viewer", None, &parsed_dec_id, None)
+            .unwrap()
             .is_empty(),
         "out-of-scope page visit must never record opened_places"
     );
@@ -1244,12 +1246,14 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .unwrap();
     assert_eq!(second_redeem.status().as_u16(), 303);
     assert!(
-        disp.opened_places_for_actor("gatelink-recipient", None, None, &parsed_dec_id)
+        disp.opened_places_for_actor("gatelink-recipient", None, &parsed_dec_id, None)
+            .unwrap()
             .contains("findings"),
         "GateLink recipient must record visited place"
     );
     assert!(
-        disp.opened_places_for_actor("cookie-holder", None, None, &parsed_dec_id)
+        disp.opened_places_for_actor("cookie-holder", None, &parsed_dec_id, None)
+            .unwrap()
             .is_empty(),
         "GateLink redemption must never dual-record onto a different pre-existing cookie principal"
     );
@@ -1323,6 +1327,7 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             },
             yunta_domain::event::Actor::person("alice", Surface::Cli),
         )
@@ -1585,6 +1590,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("slack-canonical-1".into()),
+        project: None,
     };
 
     // Run A: CLI start (alice) + note & approve (bob, matching delegated Slack identity).

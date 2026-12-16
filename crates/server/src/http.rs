@@ -52,7 +52,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 use yunta_store::traits::BlobStore;
 
-use crate::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
+use crate::auth::{sha256_hex, AuthContext, WEB_SESSION_COOKIE_NAME};
 use crate::cluster_runtime::{
     verify_local_blob_signature, LocalBlobOp, LocalBlobQuery, MAX_LOCAL_BLOB_UPLOAD_BYTES,
 };
@@ -86,6 +86,15 @@ const IPV6_LOOPBACK_PREFIX_LEN: u8 = 128;
 
 /// OpenMetrics 1.0 media type returned on `GET /metrics`.
 const OPENMETRICS_CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+/// Cookie name storing the one-time OIDC CSRF state nonce during browser login redirect.
+const OIDC_STATE_COOKIE_NAME: &str = "yunta_oidc_state";
+
+/// Lifetime in milliseconds of a pending interactive browser OIDC login state (5 minutes).
+const OIDC_LOGIN_STATE_TTL_MS: i64 = 300_000;
+
+/// Number of random bytes drawn for interactive OIDC login state nonces (192 bits).
+const OIDC_STATE_ENTROPY_BYTES: usize = 24;
 
 /// PEM certificate and private key paths configuring TLS 1.3 (and optional mTLS) for remote servers.
 #[derive(Debug, Clone)]
@@ -606,6 +615,9 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/metrics", get(handle_metrics))
         .route("/.well-known/jwks.json", get(handle_jwks))
         .route("/.well-known/yunta-oidc", get(handle_oidc_discovery))
+        .route("/auth/login", get(handle_auth_login))
+        .route("/auth/callback", get(handle_auth_callback))
+        .route("/auth/logout", post(handle_auth_logout))
         .route("/gateway/messages", post(handle_gateway_messages))
         .route("/gateway/v1/messages", post(handle_gateway_messages))
         .route("/gateway/chat/completions", post(handle_gateway_messages))
@@ -665,13 +677,26 @@ async fn handle_ws(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, ws_guard) = match authenticate_ws(&state.service, bearer, &jar, now_ms).await {
+    let (auth, ws_guard) = match authenticate_ws(
+        &state.service,
+        bearer,
+        &jar,
+        now_ms,
+        state.mode == ServerMode::Remote,
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
             return json_vec_response(StatusCode::UNAUTHORIZED, payload);
         }
     };
+    if let Some(disp) = state.service.ready_dispatcher() {
+        if let Some(resp) = check_http_rate_limit(&disp, &auth.actor_id, now_ms) {
+            return resp;
+        }
+    }
 
     let ws_upgrade = match ws {
         Ok(u) => u,
@@ -763,6 +788,11 @@ async fn handle_blob_put(
     let Some(disp) = state.service.ready_dispatcher() else {
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
+    let now_ms = current_epoch_ms();
+    let rate_actor = format!("blob:{}", peer_addr.ip());
+    if let Some(resp) = check_http_rate_limit(&disp, &rate_actor, now_ms) {
+        return resp;
+    }
     let Ok(digest) = Digest::parse(&digest_raw) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
@@ -864,6 +894,11 @@ async fn handle_blob_get(
     let Some(disp) = state.service.ready_dispatcher() else {
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
+    let now_ms = current_epoch_ms();
+    let rate_actor = format!("blob:{}", peer_addr.ip());
+    if let Some(resp) = check_http_rate_limit(&disp, &rate_actor, now_ms) {
+        return resp;
+    }
     let Ok(digest) = Digest::parse(&digest_raw) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
@@ -942,6 +977,9 @@ async fn handle_metrics(
             b"{\"error\":\"caller role is not authorized to read /metrics\"}",
         );
     }
+    if let Some(resp) = check_http_rate_limit(&disp, &auth.actor_id, now_ms) {
+        return resp;
+    }
     match disp.render_openmetrics_for_auth(&auth) {
         Ok(text) => Response::builder()
             .status(StatusCode::OK)
@@ -1005,6 +1043,338 @@ async fn handle_oidc_discovery(
     )
 }
 
+fn check_http_rate_limit(disp: &Dispatcher, actor_id: &str, now_ms: i64) -> Option<Response> {
+    match disp.policy().check_rate_limit(actor_id, now_ms) {
+        Ok(()) => None,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            Some(json_vec_response(StatusCode::TOO_MANY_REQUESTS, payload))
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuthLoginQuery {
+    #[serde(default)]
+    next: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+async fn handle_auth_login(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    query: Result<Query<AuthLoginQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
+    let Some(verifier) = disp.oidc_verifier() else {
+        return json_bytes_response(
+            StatusCode::NOT_FOUND,
+            b"{\"error\":\"OIDC browser login is not configured on this server\"}",
+        );
+    };
+    let now_ms = current_epoch_ms();
+    let rate_actor = format!("auth:{}", peer_addr.ip());
+    if let Some(resp) = check_http_rate_limit(&disp, &rate_actor, now_ms) {
+        return resp;
+    }
+    let endpoints = match verifier.discover_browser_endpoints(now_ms).await {
+        Ok(ep) => ep,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
+        }
+    };
+    let (code_verifier, code_challenge) = match OidcVerifier::generate_pkce_pair() {
+        Ok(pair) => pair,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
+        }
+    };
+    let mut state_rnd = [0u8; OIDC_STATE_ENTROPY_BYTES];
+    if let Err(err) = getrandom::fill(&mut state_rnd) {
+        let payload = serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
+        return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
+    }
+    let login_state = const_hex::encode(state_rnd);
+    let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
+    let redirect_uri = if let Some(base) = disp
+        .public_base_url()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+    {
+        format!("{base}/auth/callback")
+    } else {
+        let scheme = if is_tls { "https" } else { "http" };
+        let host =
+            extract_request_host(&headers, &uri).unwrap_or_else(|| state.bound_addr.to_string());
+        format!("{scheme}://{host}/auth/callback")
+    };
+    let next_path = query
+        .ok()
+        .and_then(|Query(q)| q.next)
+        .map(|raw| sanitize_next_path(Some(&raw)))
+        .unwrap_or_else(|| "/".to_string());
+    let auth_url = match verifier.build_authorize_url(
+        &endpoints.authorization_endpoint,
+        &redirect_uri,
+        &login_state,
+        &code_challenge,
+    ) {
+        Ok(url) => url,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
+        }
+    };
+    let state_hash = sha256_hex(login_state.as_bytes());
+    let pending_row = yunta_store::server_state::PersistedOidcPendingLogin {
+        state_hash,
+        code_verifier,
+        redirect_uri,
+        next_path,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(OIDC_LOGIN_STATE_TTL_MS),
+    };
+    if let Err(err) = disp
+        .engine()
+        .store_arc()
+        .insert_oidc_pending_login(&pending_row, now_ms)
+    {
+        tracing::warn!(error = %err, "failed persisting OIDC pending login state");
+        let payload = serde_json::to_vec(&json!({ "error": "failed persisting OIDC login state" }))
+            .unwrap_or_default();
+        return json_vec_response(StatusCode::SERVICE_UNAVAILABLE, payload);
+    }
+    let state_cookie = Cookie::build((OIDC_STATE_COOKIE_NAME, login_state))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_tls)
+        .path("/auth/callback")
+        .build();
+    let max_age_secs = OIDC_LOGIN_STATE_TTL_MS.div_euclid(1_000);
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(LOCATION, auth_url)
+        .header(
+            SET_COOKIE,
+            format!("{state_cookie}; Max-Age={max_age_secs}"),
+        )
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_auth_callback(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    jar: CookieJar,
+    query: Result<Query<AuthCallbackQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
+    let Some(verifier) = disp.oidc_verifier() else {
+        return json_bytes_response(
+            StatusCode::NOT_FOUND,
+            b"{\"error\":\"OIDC browser login is not configured on this server\"}",
+        );
+    };
+    let now_ms = current_epoch_ms();
+    let rate_actor = format!("auth:{}", peer_addr.ip());
+    if let Some(resp) = check_http_rate_limit(&disp, &rate_actor, now_ms) {
+        return resp;
+    }
+    let Ok(Query(q)) = query else {
+        return with_no_store(json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"missing or invalid OIDC callback query\"}",
+        ));
+    };
+    if let Some(oidc_err) = q.error.filter(|s| !s.trim().is_empty()) {
+        let payload = serde_json::to_vec(&json!({ "error": oidc_err })).unwrap_or_default();
+        return with_no_store(json_vec_response(StatusCode::UNAUTHORIZED, payload));
+    }
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return with_no_store(json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"missing OIDC authorization code\"}",
+        ));
+    };
+    let Some(raw_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return with_no_store(json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"missing OIDC login state\"}",
+        ));
+    };
+    let Some(cookie_state) = jar.get(OIDC_STATE_COOKIE_NAME).map(Cookie::value) else {
+        return with_no_store(json_bytes_response(
+            StatusCode::UNAUTHORIZED,
+            b"{\"error\":\"missing OIDC state cookie\"}",
+        ));
+    };
+    let query_hash = sha256_hex(raw_state.as_bytes());
+    let cookie_hash = sha256_hex(cookie_state.as_bytes());
+    if query_hash != cookie_hash {
+        return with_no_store(json_bytes_response(
+            StatusCode::UNAUTHORIZED,
+            b"{\"error\":\"OIDC login state mismatch\"}",
+        ));
+    }
+    let pending = match disp
+        .engine()
+        .store_arc()
+        .take_oidc_pending_login(&query_hash, now_ms)
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return with_no_store(json_bytes_response(
+                StatusCode::UNAUTHORIZED,
+                b"{\"error\":\"unknown or already used OIDC login state\"}",
+            ));
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed consuming OIDC pending login state");
+            return with_no_store(json_bytes_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                b"{\"error\":\"failed reading OIDC login state\"}",
+            ));
+        }
+    };
+    if now_ms >= pending.expires_at_ms
+        || now_ms.saturating_sub(pending.created_at_ms) >= OIDC_LOGIN_STATE_TTL_MS
+    {
+        return with_no_store(json_bytes_response(
+            StatusCode::UNAUTHORIZED,
+            b"{\"error\":\"OIDC login state expired\"}",
+        ));
+    }
+    let auth = match verifier
+        .exchange_authorization_code(code, &pending.redirect_uri, &pending.code_verifier, now_ms)
+        .await
+    {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return with_no_store(json_vec_response(StatusCode::UNAUTHORIZED, payload));
+        }
+    };
+    let sid = match state.service.web_sessions().create_session(auth, now_ms) {
+        Ok(s) => s,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return with_no_store(json_vec_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                payload,
+            ));
+        }
+    };
+    let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
+    let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_tls)
+        .path("/")
+        .build();
+    let clear_state_cookie = Cookie::build((OIDC_STATE_COOKIE_NAME, ""))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_tls)
+        .path("/auth/callback")
+        .build();
+    let next_loc = sanitize_next_path(Some(&pending.next_path));
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(LOCATION, next_loc)
+        .header(SET_COOKIE, session_cookie.to_string())
+        .header(SET_COOKIE, format!("{clear_state_cookie}; Max-Age=0"))
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_auth_logout(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, true) {
+        return resp;
+    }
+    if let Some(c) = jar.get(WEB_SESSION_COOKIE_NAME) {
+        match state.service.web_sessions().revoke_session_id(c.value()) {
+            Ok(Some(session_hash)) => {
+                if let Some(disp) = state.service.ready_dispatcher() {
+                    disp.notify_web_session_revoked(session_hash);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": err.fix,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+        }
+    }
+    let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
+    let clear_same_site = if state.mode == ServerMode::Remote {
+        SameSite::Lax
+    } else {
+        SameSite::Strict
+    };
+    let clear_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, ""))
+        .http_only(true)
+        .same_site(clear_same_site)
+        .secure(is_tls)
+        .path("/")
+        .build();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .header(SET_COOKIE, format!("{clear_cookie}; Max-Age=0"))
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from("{\"ok\":true}"))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn handle_gateway_messages(
     State(state): State<HttpAppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -1057,6 +1427,14 @@ async fn handle_gateway_messages(
         );
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::UNAUTHORIZED, payload);
+    }
+    let gateway_rate_actor = if claims.actor_id.trim().is_empty() {
+        claims.run_id.as_str()
+    } else {
+        claims.actor_id.as_str()
+    };
+    if let Some(resp) = check_http_rate_limit(&disp, gateway_rate_actor, now_ms) {
+        return resp;
     }
     if !disp.gateway().has_run_usage_entry(&claims.run_id) {
         let persisted = disp.engine().persisted_run_tokens(&claims.run_id);
@@ -1156,7 +1534,7 @@ async fn handle_rpc(
         match state
             .service
             .web_sessions()
-            .authenticate_session_id(sid, now_ms)
+            .authenticate_session_id_for_listener(sid, now_ms, state.mode == ServerMode::Remote)
         {
             Ok((_, ctx)) => (ctx, Surface::Web),
             Err(err) => {
@@ -1225,7 +1603,7 @@ async fn handle_static_asset(
             state
                 .service
                 .web_sessions()
-                .authenticate_session_id(c.value(), now_ms)
+                .authenticate_session_id_for_listener(c.value(), now_ms, false)
                 .is_ok()
         });
         if !authed {
@@ -1312,9 +1690,7 @@ async fn handle_fallback(
             if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query())
                 .or_else(|| parse_decision_place_visit_from_href(&next_loc))
             {
-                if disp.check_decision_project_scope(&auth, &dec_id).is_ok() {
-                    disp.record_opened_place(&auth.actor_id, &dec_id, &place);
-                }
+                disp.record_decision_visit(&auth, &dec_id, &place);
             }
         }
         let sid = match state.service.web_sessions().create_session(auth, now_ms) {
@@ -1324,9 +1700,14 @@ async fn handle_fallback(
                 return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
             }
         };
+        let session_same_site = if state.mode == ServerMode::Remote {
+            SameSite::Lax
+        } else {
+            SameSite::Strict
+        };
         let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
             .http_only(true)
-            .same_site(SameSite::Strict)
+            .same_site(session_same_site)
             .secure(is_tls)
             .path("/")
             .build();
@@ -1343,7 +1724,11 @@ async fn handle_fallback(
         state
             .service
             .web_sessions()
-            .authenticate_session_id(c.value(), now_ms)
+            .authenticate_session_id_for_listener(
+                c.value(),
+                now_ms,
+                state.mode == ServerMode::Remote,
+            )
             .ok()
             .map(|(_, ctx)| ctx)
     });
@@ -1356,18 +1741,37 @@ async fn handle_fallback(
             expired_html.as_bytes(),
         );
     }
+    let bearer_header = extract_bearer(header_str(&headers, AUTHORIZATION));
+    if state.mode == ServerMode::Remote && cookie_auth.is_none() && bearer_header.is_none() {
+        if let Some(disp) = state.service.ready_dispatcher() {
+            if disp
+                .oidc_verifier()
+                .is_some_and(|v| v.config().client_id.is_some())
+            {
+                let requested = match uri.query().filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{clean_path}?{q}"),
+                    None => clean_path.to_string(),
+                };
+                let safe_next = sanitize_next_path(Some(&requested));
+                let encoded_next: String =
+                    url::form_urlencoded::byte_serialize(safe_next.as_bytes()).collect();
+                return Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, format!("/auth/login?next={encoded_next}"))
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        }
+    }
     if let Some(disp) = state.service.ready_dispatcher() {
         if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query()) {
             if let Some(ctx) = cookie_auth {
-                if disp.check_decision_project_scope(&ctx, &dec_id).is_ok() {
-                    disp.record_opened_place(&ctx.actor_id, &dec_id, &place);
-                }
-            } else if let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) {
+                disp.record_decision_visit(&ctx, &dec_id, &place);
+            } else if let Some(raw_token) = bearer_header {
                 if let Ok(ctx) = authenticate_remote_bearer(&state.service, raw_token, now_ms).await
                 {
-                    if disp.check_decision_project_scope(&ctx, &dec_id).is_ok() {
-                        disp.record_opened_place(&ctx.actor_id, &dec_id, &place);
-                    }
+                    disp.record_decision_visit(&ctx, &dec_id, &place);
                 }
             }
         }
@@ -1469,7 +1873,11 @@ async fn authenticate_opened_places_actor(
         if let Ok((_, ctx)) = state
             .service
             .web_sessions()
-            .authenticate_session_id(c.value(), now_ms)
+            .authenticate_session_id_for_listener(
+                c.value(),
+                now_ms,
+                state.mode == ServerMode::Remote,
+            )
         {
             return Ok(ctx);
         }
@@ -1564,21 +1972,32 @@ async fn handle_opened_places_get_inner(
     let Some(disp) = state.service.ready_dispatcher() else {
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
+    if let Some(resp) = check_http_rate_limit(&disp, &auth.actor_id, current_epoch_ms()) {
+        return resp;
+    }
     if let Err(err) = disp.check_decision_project_scope(&auth, &dec_id) {
         return json_vec_response(
             StatusCode::FORBIDDEN,
             serde_json::to_vec(&err).unwrap_or_default(),
         );
     }
-    let places: Vec<String> = match target_ext {
-        Some((prov, ext)) => disp
-            .opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
-            .into_iter()
-            .collect(),
-        None => disp
-            .opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
-            .into_iter()
-            .collect(),
+    let places = match disp.opened_places_for_actor(
+        &disp.canonical_actor_key(&auth),
+        target_ext,
+        &dec_id,
+        None,
+    ) {
+        Ok(places) => places,
+        Err(err) => {
+            return json_vec_response(
+                if err.code == yunta_protocol::error::ErrorCode::NotFound {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                serde_json::to_vec(&err).unwrap_or_default(),
+            )
+        }
     };
     let payload = serde_json::to_vec(&json!({
         "decision_id": dec_id.as_str(),
@@ -1642,6 +2061,9 @@ async fn handle_opened_places_post_inner(
     let Some(disp) = state.service.ready_dispatcher() else {
         return maintenance_service_unavailable_response(state.service.maintenance_reason());
     };
+    if let Some(resp) = check_http_rate_limit(&disp, &auth.actor_id, current_epoch_ms()) {
+        return resp;
+    }
     if let Err(err) = disp.check_decision_project_scope(&auth, &dec_id) {
         return json_vec_response(
             StatusCode::FORBIDDEN,
@@ -1652,18 +2074,22 @@ async fn handle_opened_places_post_inner(
     if place.is_empty() {
         return json_bytes_response(StatusCode::BAD_REQUEST, b"{\"error\":\"empty place\"}");
     }
-    let places: Vec<String> = match target_ext {
-        Some((prov, ext)) => {
-            disp.record_opened_place_for_external(prov, ext, &dec_id, place);
-            disp.opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
-                .into_iter()
-                .collect()
-        }
-        None => {
-            disp.record_opened_place(&auth.actor_id, &dec_id, place);
-            disp.opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
-                .into_iter()
-                .collect()
+    let places = match disp.opened_places_for_actor(
+        &disp.canonical_actor_key(&auth),
+        target_ext,
+        &dec_id,
+        Some(place),
+    ) {
+        Ok(places) => places,
+        Err(err) => {
+            return json_vec_response(
+                if err.code == yunta_protocol::error::ErrorCode::NotFound {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                serde_json::to_vec(&err).unwrap_or_default(),
+            )
         }
     };
     let payload = serde_json::to_vec(&json!({
@@ -1842,6 +2268,7 @@ async fn authenticate_ws(
     bearer: Option<&str>,
     jar: &CookieJar,
     now_ms: i64,
+    remote_listener: bool,
 ) -> Result<(AuthContext, Option<crate::auth::WebSocketSessionGuard>), ProtocolError> {
     if let Some(raw_token) = bearer {
         let auth = authenticate_remote_bearer(service, raw_token, now_ms).await?;
@@ -1850,9 +2277,27 @@ async fn authenticate_ws(
     if let Some(cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
         let (sess_hash, auth) = service
             .web_sessions()
-            .authenticate_session_id(cookie.value(), now_ms)?;
-        let guard = service.web_sessions().track_ws(sess_hash);
-        return Ok((auth, guard));
+            .authenticate_session_id_for_listener(cookie.value(), now_ms, remote_listener)?;
+        let Some(guard) = service.web_sessions().track_ws(sess_hash) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("session_expired"),
+                "web session expired, revoked, or capacity exceeded; sign in again",
+            ));
+        };
+        if !matches!(
+            service
+                .web_sessions()
+                .validate_and_touch_hash(guard.session_hash(), now_ms),
+            Ok(true)
+        ) {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("session_expired"),
+                "web session expired or revoked; sign in again",
+            ));
+        }
+        return Ok((auth, Some(guard)));
     }
     Err(ProtocolError::new(
         ErrorCode::Unauthenticated,

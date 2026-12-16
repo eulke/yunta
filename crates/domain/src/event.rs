@@ -590,6 +590,22 @@ pub enum EventBody {
         /// Spend-accounting project key active when this run started.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spend_project: Option<String>,
+        /// Whether the run was started with `--ask-always` (`RunRequest.ask_always`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask_always: bool,
+        /// Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        runner_overrides: BTreeMap<String, RunnerName>,
+        /// Engine-assigned merge-queue item identifier when spawned as an internal repair child run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge_repair_item_id: Option<String>,
+        /// Originating pack scope and slug (`"project:<name>"`, `"person:<name>"`, or `"repo:<name>"`)
+        /// recorded at run creation when the workflow resolved from a pack directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack: Option<String>,
+        /// Content digest of the originating pack directory captured at run creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack_digest: Option<Digest>,
     },
     RunStopped {
         reason: StopReason,
@@ -817,6 +833,10 @@ pub enum EventBody {
         parked_session: Option<SessionId>,
         #[serde(default)]
         discarded_auto: Option<String>,
+        /// Persisted gate approver authorization list (`Some(vec![])` means unrestricted;
+        /// `None` means an earlier event that must recover approver rules from the workflow).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_approvers: Option<Vec<String>>,
     },
     DecisionNoted {
         decision: DecisionId,
@@ -881,6 +901,26 @@ pub enum EventBody {
         worker_id: WorkerId,
         lease_epoch: LeaseEpoch,
         cause: String,
+    },
+    /// Explicitly binds a Control-Plane worker interruption failure decision to the
+    /// interrupted `lease_epoch` and optional `checkpoint_digest`.
+    WorkerInterruptionRecorded {
+        decision: DecisionId,
+        lease_epoch: LeaseEpoch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_digest: Option<Digest>,
+        /// Identifies the interrupted command without logging its contents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_spec_digest: Option<Digest>,
+    },
+    /// Atomically consumes a human-authorized worker retry decision before re-executing
+    /// an interrupted non-repeatable step on `lease_epoch`.
+    WorkerRetryConsumed {
+        worker_id: WorkerId,
+        lease_epoch: LeaseEpoch,
+        decision: DecisionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_digest: Option<Digest>,
     },
     CheckpointSaved {
         digest: Digest,
@@ -1004,6 +1044,8 @@ impl EventBody {
             Self::WorkerLeased { .. } => "worker_leased",
             Self::WorkerReleased { .. } => "worker_released",
             Self::WorkerLost { .. } => "worker_lost",
+            Self::WorkerInterruptionRecorded { .. } => "worker_interruption_recorded",
+            Self::WorkerRetryConsumed { .. } => "worker_retry_consumed",
             Self::CheckpointSaved { .. } => "checkpoint_saved",
             Self::EnvironmentProvisioned { .. } => "environment_provisioned",
             Self::EnvironmentReleased { .. } => "environment_released",

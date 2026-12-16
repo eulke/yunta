@@ -243,6 +243,9 @@
         "permissions": {
           "$ref": "#/$defs/PermissionsConfig"
         },
+        "pricing": {
+          "$ref": "#/$defs/PricingConfig"
+        },
         "project_base": {
           "type": "string"
         },
@@ -666,6 +669,10 @@
       "oneOf": [
         {
           "properties": {
+            "ask_always": {
+              "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
+              "type": "boolean"
+            },
             "base_sha": {
               "type": "string"
             },
@@ -700,8 +707,22 @@
               "const": "run_created",
               "type": "string"
             },
+            "merge_repair_item_id": {
+              "description": "Engine-assigned merge-queue item identifier when spawned as an internal repair child run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "project": {
               "$ref": "#/$defs/ProjectId"
+            },
+            "runner_overrides": {
+              "additionalProperties": {
+                "$ref": "#/$defs/RunnerName"
+              },
+              "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
+              "type": "object"
             },
             "spend_project": {
               "description": "Spend-accounting project key active when this run started.",
@@ -722,6 +743,24 @@
             },
             "workflow_digest": {
               "$ref": "#/$defs/Digest"
+            },
+            "workflow_pack": {
+              "description": "Originating pack scope and slug (`\"project:<name>\"`, `\"person:<name>\"`, or `\"repo:<name>\"`)\nrecorded at run creation when the workflow resolved from a pack directory.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workflow_pack_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the originating pack directory captured at run creation."
             }
           },
           "required": [
@@ -1762,6 +1801,16 @@
         },
         {
           "properties": {
+            "allowed_approvers": {
+              "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means an earlier event that must recover approver rules from the workflow).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "commit": {
               "default": null,
               "type": [
@@ -2136,6 +2185,83 @@
             "worker_id",
             "lease_epoch",
             "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Explicitly binds a Control-Plane worker interruption failure decision to the\ninterrupted `lease_epoch` and optional `checkpoint_digest`.",
+          "properties": {
+            "checkpoint_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            },
+            "kind": {
+              "const": "worker_interruption_recorded",
+              "type": "string"
+            },
+            "lease_epoch": {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            "work_spec_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Identifies the interrupted command without logging its contents."
+            }
+          },
+          "required": [
+            "kind",
+            "decision",
+            "lease_epoch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Atomically consumes a human-authorized worker retry decision before re-executing\nan interrupted non-repeatable step on `lease_epoch`.",
+          "properties": {
+            "checkpoint_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "decision": {
+              "$ref": "#/$defs/DecisionId"
+            },
+            "kind": {
+              "const": "worker_retry_consumed",
+              "type": "string"
+            },
+            "lease_epoch": {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            "worker_id": {
+              "$ref": "#/$defs/WorkerId"
+            }
+          },
+          "required": [
+            "kind",
+            "worker_id",
+            "lease_epoch",
+            "decision"
           ],
           "type": "object"
         },
@@ -3783,6 +3909,13 @@
           },
           "type": "array"
         },
+        "org_paths_deny": {
+          "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "paths_deny": {
           "default": [],
           "items": {
@@ -3828,6 +3961,30 @@
         "scope_requests_mode",
         "scope_requests_max_files"
       ],
+      "type": "object"
+    },
+    "PricingConfig": {
+      "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+      "properties": {
+        "models": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Optional per-model USD cents per one million weighted tokens.",
+          "type": "object"
+        },
+        "weighted_tokens_per_cent": {
+          "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "ProjectId": {

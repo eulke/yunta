@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
 use crate::event::{
-    Actor, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    Failure, RunOutcome, RunStatus,
+    Actor, CapKind, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event,
+    EventBody, Failure, RunOutcome, RunStatus,
 };
 use crate::expr::{eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv};
 use crate::fold::RunState;
 use crate::id::{
-    DecisionId, Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, Seq, StepId,
-    StepKind, Timestamp,
+    DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
+    StepId, StepKind, Timestamp,
 };
 use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind, WorkflowInput};
 
@@ -109,6 +109,26 @@ pub enum Step {
     },
 }
 
+/// Expiry can select only an offered option on a gate with no outstanding notes.
+#[must_use]
+pub fn expiry_option<'a>(
+    open: &crate::fold::OpenDecision,
+    plan: &'a CheckedWorkflow,
+) -> Option<&'a OptionId> {
+    if !open.notes.is_empty() || open.kind != DecisionKind::Gate {
+        return None;
+    }
+    let id = NodeId::parse(open.node.as_str()).ok()?;
+    let NodeKind::Gate(gate) = &plan.workflow.nodes.get(&id)?.kind else {
+        return None;
+    };
+    let (_, option) = gate.on_expiry.as_ref()?;
+    open.menu
+        .iter()
+        .any(|m| m.id == *option && m.offered)
+        .then_some(option)
+}
+
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     if state.status.is_final() || state.status == RunStatus::Stopped || state.has_unknown_event {
@@ -117,28 +137,19 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
 
     // 1. Handle any expired open decisions whose `on_expiry` option is still offered and hold no notes.
     for open in state.open_decisions.values() {
-        if state.expired_decisions.contains(&open.decision) && open.notes.is_empty() {
-            if let Ok(nid) = NodeId::parse(open.node.as_str()) {
-                if let Some(node) = plan.workflow.nodes.get(&nid) {
-                    if let NodeKind::Gate(g) = &node.kind {
-                        if let Some((_, exp_opt)) = &g.on_expiry {
-                            let offered = open.menu.iter().any(|m| m.id == *exp_opt && m.offered);
-                            if offered {
-                                return vec![Step::ResolveExpiredDecision {
-                                    step: StepId::derive(
-                                        &open.node,
-                                        1,
-                                        None,
-                                        StepKind::Decision,
-                                        u32::try_from(state.last_seq).unwrap_or(1),
-                                    ),
-                                    decision: open.decision.clone(),
-                                    option: exp_opt.clone(),
-                                }];
-                            }
-                        }
-                    }
-                }
+        if state.expired_decisions.contains(&open.decision) {
+            if let Some(exp_opt) = expiry_option(open, plan) {
+                return vec![Step::ResolveExpiredDecision {
+                    step: StepId::derive(
+                        &open.node,
+                        1,
+                        None,
+                        StepKind::Decision,
+                        u32::try_from(state.last_seq).unwrap_or(1),
+                    ),
+                    decision: open.decision.clone(),
+                    option: exp_opt.clone(),
+                }];
             }
         }
     }
@@ -239,6 +250,8 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                             };
                             if eligible {
                                 let auto_by_fit = !state.has_changes()
+                                    && !plan.ignore_given_gates
+                                    && g.approvers.is_empty()
                                     && g.ask != Some(crate::config::AskPolicy::Always)
                                     && plan.workflow.defaults.ask
                                         != Some(crate::config::AskPolicy::Always)
@@ -318,6 +331,24 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
         if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
+            if !matches!(node.kind, NodeKind::Gate(_)) {
+                let visits_cap = state.effective_visits_cap();
+                if state.total_node_visits >= visits_cap {
+                    let failure = Failure::Cap {
+                        cap: CapKind::Visits,
+                        used: u64::from(state.total_node_visits),
+                        allowed: u64::from(visits_cap),
+                    };
+                    let default_ns = crate::fold::NodeVisitState::default();
+                    return vec![open_failure_decision_step(
+                        &path,
+                        ns.unwrap_or(&default_ns),
+                        &failure,
+                        state,
+                        None,
+                    )];
+                }
+            }
             let visit = ns.map_or(1, |s| s.visits + 1);
             if let Some(env_name) = node_required_environment(node, &state.config) {
                 if !state.active_environments.contains_key(&env_name) {
@@ -393,6 +424,30 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             continue;
         }
 
+        if !matches!(node.kind, NodeKind::Gate(_)) {
+            let visits_cap = state.effective_visits_cap();
+            let projected_visits = state
+                .total_node_visits
+                .saturating_add(u32::try_from(ready_steps.len()).unwrap_or(u32::MAX));
+            if projected_visits >= visits_cap {
+                if !ready_steps.is_empty() {
+                    break;
+                }
+                let failure = Failure::Cap {
+                    cap: CapKind::Visits,
+                    used: u64::from(state.total_node_visits),
+                    allowed: u64::from(visits_cap),
+                };
+                let default_ns = crate::fold::NodeVisitState::default();
+                return vec![open_failure_decision_step(
+                    &path,
+                    state.nodes.get(&path).unwrap_or(&default_ns),
+                    &failure,
+                    state,
+                    None,
+                )];
+            }
+        }
         let visit = state.nodes.get(&path).map_or(1, |s| s.visits + 1);
         if let Some(env_name) = node_required_environment(node, &state.config) {
             if !state.active_environments.contains_key(&env_name) {
@@ -515,8 +570,8 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
     }
 }
 
-/// Builds a [`MapValueEnv`] containing all run inputs, resolved gate choices,
-/// accepted node outputs, recommender-skipped absences, and open-finding counts.
+/// Builds a [`MapValueEnv`] containing typed run inputs, built-in run/project/workflow/work_item/vars
+/// roots, resolved gate choices, accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
     resolve_walk(state, plan).env
 }
@@ -529,6 +584,15 @@ struct Walk {
 
 fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
     let mut env = MapValueEnv::default();
+    for (k, v) in &state.inputs {
+        let is_declared = InputName::parse(k)
+            .ok()
+            .is_some_and(|id| plan.workflow.inputs.contains_key(&id));
+        if !is_declared {
+            env.values
+                .insert(format!("inputs.{k}"), ExprValue::Text(v.clone()));
+        }
+    }
     for (name, input) in &plan.workflow.inputs {
         let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
             continue;
@@ -536,6 +600,89 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         if let Ok(value) = input_value(input, raw) {
             env.values.insert(format!("inputs.{name}"), value);
         }
+    }
+
+    env.values.insert(
+        "run.changed".to_string(),
+        ExprValue::Paths(state.changed_paths.iter().cloned().collect()),
+    );
+    env.values.insert(
+        "run.base".to_string(),
+        ExprValue::Text(state.base_sha.clone()),
+    );
+    env.values.insert(
+        "run.short_id".to_string(),
+        ExprValue::Text(
+            state
+                .run_id
+                .as_ref()
+                .map(|r| r.short_id().to_string())
+                .unwrap_or_default(),
+        ),
+    );
+    env.values.insert(
+        "project.slug".to_string(),
+        ExprValue::Text(
+            state
+                .spend_project
+                .clone()
+                .or_else(|| state.project.as_ref().map(|p| p.as_str().to_string()))
+                .unwrap_or_default(),
+        ),
+    );
+    env.values.insert(
+        "workflow.name".to_string(),
+        ExprValue::Text(
+            state
+                .workflow
+                .as_ref()
+                .map(|w| w.as_str().to_string())
+                .unwrap_or_default(),
+        ),
+    );
+    env.values.insert(
+        "work_item.source".to_string(),
+        state
+            .inputs
+            .get("work_item_source")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.external_id".to_string(),
+        state
+            .inputs
+            .get("work_item_id")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.title".to_string(),
+        state
+            .inputs
+            .get("work_item_title")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.issue_type".to_string(),
+        state
+            .inputs
+            .get("issue_type")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.labels".to_string(),
+        state
+            .inputs
+            .get("work_item_labels")
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .map_or(ExprValue::Absent, ExprValue::ListText),
+    );
+    for (k, v) in &state.config.workspace.vars {
+        env.values
+            .insert(format!("vars.{k}"), ExprValue::Text(v.clone()));
     }
     for (gid, opt) in &state.gates {
         env.values.insert(
@@ -617,6 +764,29 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         active,
         unresolved,
     }
+}
+
+/// Builds a [`MapValueEnv`] like [`value_env_from_state`] and layers `attributes.*`
+/// declared on `node_id` (when it is an `agent` node).
+pub fn value_env_for_node(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    node_id: Option<&NodeId>,
+) -> MapValueEnv {
+    let mut env = value_env_from_state(state, plan);
+    if let Some(nid) = node_id {
+        if let Some(node) = plan.workflow.nodes.get(nid) {
+            if let NodeKind::Agent(a) = &node.kind {
+                for (k, vals) in &a.attributes {
+                    if !vals.is_empty() {
+                        env.values
+                            .insert(format!("attributes.{k}"), ExprValue::Text(vals.join(",")));
+                    }
+                }
+            }
+        }
+    }
+    env
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -869,9 +1039,23 @@ fn is_recommender_skipped(
             _ => None,
         })
         .collect();
-    // Supplying a gate choice replaces advice, but cannot supply a required document.
+    // Supplying a gate choice replaces advice, but cannot supply a required document
+    // or bypass active policy / `ask: always` / explicit approver confirmation.
+    if plan.ignore_given_gates {
+        return false;
+    }
     !gates.is_empty()
         && gates.iter().all(|gid| {
+            let Some(NodeKind::Gate(g)) = plan.workflow.nodes.get(*gid).map(|n| &n.kind) else {
+                return false;
+            };
+            if !g.approvers.is_empty()
+                || g.ask == Some(crate::config::AskPolicy::Always)
+                || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
+                || state.config.default_ask == crate::config::AskPolicy::Always
+            {
+                return false;
+            }
             GateId::parse(gid.as_str())
                 .ok()
                 .is_some_and(|g| state.given_gates.contains_key(&g))
@@ -1044,27 +1228,36 @@ fn step_for_node(
             let ask_always = g.ask == Some(crate::config::AskPolicy::Always)
                 || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
                 || state.config.default_ask == crate::config::AskPolicy::Always;
+            let has_approvers = !g.approvers.is_empty();
             let settles_findings = g.shows.iter().any(|r| r.kind == ReadKind::Findings)
                 && !state.open_findings.is_empty();
 
-            let candidate = GateId::parse(nid.as_str())
-                .ok()
-                .and_then(|gid| state.given_gates.get(&gid))
-                .map(|given| (given.clone(), DecisionResolutionHow::Start))
-                .or_else(|| {
-                    g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
-                        if !is_up_to_date(rec_nid, state, plan, active_walk) {
-                            return None;
-                        }
-                        extract_recommended_option(state, rec_nid, nid.as_str())
-                            .map(|opt| (opt, DecisionResolutionHow::Recommendation))
-                    })
-                });
+            let candidate = if plan.ignore_given_gates {
+                None
+            } else {
+                GateId::parse(nid.as_str())
+                    .ok()
+                    .and_then(|gid| state.given_gates.get(&gid))
+                    .map(|given| (given.clone(), DecisionResolutionHow::Start))
+            }
+            .or_else(|| {
+                g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
+                    if !is_up_to_date(rec_nid, state, plan, active_walk) {
+                        return None;
+                    }
+                    extract_recommended_option(state, rec_nid, nid.as_str())
+                        .map(|opt| (opt, DecisionResolutionHow::Recommendation))
+                })
+            });
 
             let mut auto_answer = None;
             let mut discarded_auto = None;
             if let Some((cand_opt, how)) = candidate {
-                if ask_always {
+                if has_approvers {
+                    discarded_auto = Some(format!(
+                        "auto option `{cand_opt}` discarded because gate `{nid}` requires authorized approver confirmation"
+                    ));
+                } else if ask_always {
                     discarded_auto = Some(format!(
                         "auto option `{cand_opt}` discarded because `ask: always` requires person confirmation"
                     ));
@@ -1184,6 +1377,11 @@ pub fn run_pure_driver(
             work_item_fingerprint: None,
             effective_level: None,
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         },
         &mut state,
         &mut events,
@@ -1275,6 +1473,7 @@ pub fn run_pure_driver(
                         expires_at: None,
                         parked_session: None,
                         discarded_auto,
+                        allowed_approvers: None,
                     },
                     &mut state,
                     &mut events,
@@ -1334,6 +1533,7 @@ pub fn run_pure_driver(
                         expires_at: None,
                         parked_session: None,
                         discarded_auto: None,
+                        allowed_approvers: None,
                     },
                     &mut state,
                     &mut events,
@@ -1382,6 +1582,7 @@ pub fn run_pure_driver(
                         expires_at: None,
                         parked_session: None,
                         discarded_auto: None,
+                        allowed_approvers: None,
                     },
                     &mut state,
                     &mut events,
@@ -1492,6 +1693,11 @@ mod tests {
             work_item_fingerprint: None,
             effective_level: None,
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         }
     }
 
@@ -1551,6 +1757,7 @@ nodes:
                     expires_at: None,
                     parked_session: Some(SessionId::example()),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -1812,6 +2019,7 @@ nodes:
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -1869,6 +2077,7 @@ nodes:
                     expires_at: None,
                     parked_session: Some(sess),
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -1920,6 +2129,7 @@ nodes:
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         ));
         events.push(mk_ev(
@@ -2044,6 +2254,7 @@ nodes:
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(
@@ -2801,6 +3012,7 @@ nodes:
                     expires_at: None,
                     parked_session: None,
                     discarded_auto: None,
+                    allowed_approvers: None,
                 },
             ),
             mk_ev(

@@ -309,7 +309,11 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         }),
     )
     .await;
-    assert_eq!(save_res.revision, "draft-pr#1");
+    assert!(
+        save_res.revision.starts_with("draft-pr#1:"),
+        "expected content-addressed draft PR revision, got {}",
+        save_res.revision
+    );
     let opened_pr = forge.get_pull_request(1).unwrap();
     assert!(opened_pr.draft);
     assert_eq!(
@@ -581,6 +585,11 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();

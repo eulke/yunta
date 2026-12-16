@@ -255,7 +255,6 @@ pub(super) async fn handle_audit(ctx: &CommandCtx<'_>, action: AuditAction) -> C
 
 pub(super) async fn handle_doctor(
     ctx: &CommandCtx<'_>,
-    session: bool,
     rebuild: bool,
     box_mode: bool,
     command: Vec<String>,
@@ -270,9 +269,6 @@ pub(super) async fn handle_doctor(
         return ctx
             .exec(Method::BoxRun, json!({ "command": command }))
             .await;
-    }
-    if session {
-        return ctx.exec(Method::ProviderStatus, json!({})).await;
     }
 
     let daemon_val = match ctx.invoke(Method::DaemonStatus, json!({})).await {

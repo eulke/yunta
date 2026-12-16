@@ -206,6 +206,10 @@
     },
     "tokens": {
       "$ref": "#/$defs/TokenTotals"
+    },
+    "workflow_outputs": {
+      "additionalProperties": true,
+      "type": "object"
     }
   },
   "required": [

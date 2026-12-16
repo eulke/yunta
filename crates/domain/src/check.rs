@@ -139,6 +139,12 @@ pub struct CheckedWorkflow {
     pub topo_order: Vec<NodeId>,
     /// Invariant node ids (run in delivery judgment, never part of the forward walk).
     pub invariants: Vec<NodeId>,
+    /// Required node reads per node (including prompt files, tasks prompts, and pull request titles).
+    pub required_reads: IndexMap<NodeId, BTreeSet<NodeId>>,
+    /// When `true` (for example under active `OrgPolicy::no_self_approval`), pre-supplied
+    /// `RunState.given_gates` answers and fit-based auto-reopenings are ignored so every
+    /// gate requires fresh human confirmation.
+    pub ignore_given_gates: bool,
 }
 
 impl CheckedWorkflow {
@@ -167,10 +173,9 @@ impl CheckedWorkflow {
 
     /// Returns whether `node` has a required read of `producer`.
     pub fn has_required_read(&self, node: &NodeId, producer: &NodeId) -> bool {
-        let Some(n) = self.workflow.nodes.get(node) else {
-            return false;
-        };
-        required_read_nodes(n).contains(producer)
+        self.required_reads
+            .get(node)
+            .is_some_and(|reqs| reqs.contains(producer))
     }
 }
 
@@ -182,6 +187,8 @@ pub struct CheckContext {
     pub known_workflows: BTreeSet<String>,
     /// Known prompt files relative to the workflow directory (when checked on disk).
     pub known_prompt_files: Option<BTreeSet<String>>,
+    /// Loaded contents of prompt files relative to the workflow directory for `${...}` checking.
+    pub prompt_file_contents: BTreeMap<String, String>,
     /// Current nested `call` depth (0 for top-level workflow).
     pub call_depth: u32,
 }
@@ -209,8 +216,10 @@ pub fn check_workflow(
     // distinguish a `when` reading a downstream node from an ordinary forward cycle.
     let mut structural_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
     let mut forward_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
+    let mut required_reads: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         let mut deps = BTreeSet::new();
+        let mut req_deps = BTreeSet::new();
         for (span, target) in &node.common.after {
             if !workflow.nodes.contains_key(target) {
                 diags.push(CheckDiagnostic {
@@ -235,7 +244,7 @@ pub fn check_workflow(
             }
             deps.insert(target.clone());
         }
-        for (span, target, _opt) in referenced_node_reads(node) {
+        for (span, target, opt) in referenced_node_reads(node, &ctx.prompt_file_contents) {
             if !workflow.nodes.contains_key(&target) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::ReadsResolve,
@@ -256,8 +265,12 @@ pub fn check_workflow(
                 });
                 continue;
             }
+            if !opt {
+                req_deps.insert(target.clone());
+            }
             deps.insert(target);
         }
+        required_reads.insert(id.clone(), req_deps);
         // `recommended_by` creates an ordering edge from recommender to gate.
         if let NodeKind::Gate(g) = &node.kind {
             if let Some((span, rec)) = &g.recommended_by {
@@ -312,12 +325,14 @@ pub fn check_workflow(
         forward_deps: forward_deps.clone(),
         topo_order: topo_order.clone(),
         invariants: invariants.clone(),
+        required_reads: required_reads.clone(),
+        ignore_given_gates: false,
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
     let type_env = WorkflowTypeEnv::new(&workflow);
     for (id, node) in &workflow.nodes {
-        check_node_expressions(id, node, &type_env, &checked_stub, &mut diags);
+        check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
         check_known_names(id, node, &workflow, config, ctx, &mut diags);
         check_gate_rules(id, node, &workflow, &checked_stub, &mut diags);
@@ -330,6 +345,8 @@ pub fn check_workflow(
         forward_deps: structural_deps,
         topo_order: topo_order.clone(),
         invariants: invariants.clone(),
+        required_reads,
+        ignore_given_gates: false,
     };
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {
@@ -601,6 +618,7 @@ fn check_node_expressions(
     node: &Node,
     base_env: &WorkflowTypeEnv<'_>,
     _checked: &CheckedWorkflow,
+    ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     if let Some((span, expr, _)) = &node.common.when {
@@ -615,8 +633,16 @@ fn check_node_expressions(
 
     match &node.kind {
         NodeKind::Agent(a) => {
-            if let Some((pspan, PromptSource::Inline(txt))) = &a.prompt {
-                check_prompt_templates(txt, &env, *pspan, id, diags);
+            match &a.prompt {
+                Some((pspan, PromptSource::Inline(txt))) => {
+                    check_prompt_templates(txt, &env, *pspan, id, diags);
+                }
+                Some((pspan, PromptSource::File(rel))) => {
+                    if let Some(txt) = ctx.prompt_file_contents.get(rel) {
+                        check_prompt_templates(txt, &env, *pspan, id, diags);
+                    }
+                }
+                None => {}
             }
             for sk in &a.skills {
                 if let Some(expr) = &sk.when {
@@ -648,8 +674,16 @@ fn check_node_expressions(
             }
         }
         NodeKind::Tasks(t) => {
-            if let Some((pspan, PromptSource::Inline(txt))) = &t.prompt {
-                check_prompt_templates(txt, &env, *pspan, id, diags);
+            match &t.prompt {
+                Some((pspan, PromptSource::Inline(txt))) => {
+                    check_prompt_templates(txt, &env, *pspan, id, diags);
+                }
+                Some((pspan, PromptSource::File(rel))) => {
+                    if let Some(txt) = ctx.prompt_file_contents.get(rel) {
+                        check_prompt_templates(txt, &env, *pspan, id, diags);
+                    }
+                }
+                None => {}
             }
             for sk in &t.skills {
                 if let Some(expr) = &sk.when {
@@ -690,7 +724,12 @@ fn check_node_expressions(
                 }
             }
         }
-        NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+        NodeKind::PullRequest(pr) => {
+            if let Some(title) = &pr.title {
+                check_prompt_templates(title, &env, node.common.span, id, diags);
+            }
+        }
+        NodeKind::Call(_) => {}
     }
 }
 
@@ -1009,6 +1048,61 @@ fn check_known_names(
                     });
                 }
             }
+            if let Some(env_name) = &c.environment {
+                if !config.workspace.environments.contains_key(env_name) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown environment `{env_name}`"),
+                        fix: format!("declare `{env_name}` under `workspace.environments`"),
+                    });
+                }
+            } else if let Some((_, run_cmd)) = &c.run {
+                if let Some(env_name) = config
+                    .commands
+                    .get(run_cmd)
+                    .and_then(|spec| spec.environment.as_ref())
+                {
+                    if !config.workspace.environments.contains_key(env_name) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "command `{run_cmd}` references unknown environment `{env_name}`"
+                            ),
+                            fix: format!("declare `{env_name}` under `workspace.environments`"),
+                        });
+                    }
+                }
+            }
+            if let Some((sspan, ScopeSpec::TestPaths)) = &c.scope {
+                if config.workspace.test_paths.is_empty() {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: *sspan,
+                        node: Some(id.clone()),
+                        message:
+                            "node uses `scope: test_paths` but `workspace.test_paths` is empty"
+                                .to_string(),
+                        fix: "declare `workspace.test_paths` globs in config".to_string(),
+                    });
+                }
+            }
+            for rd in &c.context {
+                if let ReadKind::Command(cmd) = &rd.kind {
+                    if !config.commands.contains_key(cmd) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: rd.span,
+                            node: Some(id.clone()),
+                            message: format!("context read references unknown command `{cmd}`"),
+                            fix: format!("define `{cmd}` under `commands:` in config"),
+                        });
+                    }
+                }
+            }
         }
         NodeKind::Tasks(t) => {
             if let Some(r) = t.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
@@ -1021,6 +1115,129 @@ fn check_known_names(
                     message: format!("tasks node `{id}` has no `runner` or `defaults.runner`"),
                     fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
                 });
+            }
+            for s in &t.secrets {
+                if !config.secrets.contains_key(s) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown secret `{s}`"),
+                        fix: format!("declare `{s}` under `secrets:` in config"),
+                    });
+                }
+            }
+            for m in &t.mcp {
+                if !config.mcp.contains_key(m) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown MCP server `{m}`"),
+                        fix: format!("declare `{m}` under `mcp:` in config"),
+                    });
+                }
+            }
+            for sk in &t.skills {
+                if !config.available_skills.is_empty()
+                    && !config.available_skills.contains(&sk.name)
+                {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: sk.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown skill `{}`", sk.name),
+                        fix: "install or add the skill to `.yunta/skills/` or `skills.paths`"
+                            .to_string(),
+                    });
+                }
+            }
+            if let Some(env_name) = &t.environment {
+                if !config.workspace.environments.contains_key(env_name) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown environment `{env_name}`"),
+                        fix: format!("declare `{env_name}` under `workspace.environments`"),
+                    });
+                }
+            }
+            for src in &t.knowledge_rag {
+                if !config.knowledge_rag_sources.contains(src) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown RAG knowledge source `{src}`"),
+                        fix: format!("declare `{src}` with `kind: rag` in `knowledge.sources`"),
+                    });
+                }
+            }
+            for rd in &t.context {
+                if let ReadKind::Command(cmd) = &rd.kind {
+                    if !config.commands.contains_key(cmd) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: rd.span,
+                            node: Some(id.clone()),
+                            message: format!("context read references unknown command `{cmd}`"),
+                            fix: format!("define `{cmd}` under `commands:` in config"),
+                        });
+                    }
+                }
+            }
+            if let Some((sspan, spec_ref)) = &t.spec {
+                match spec_ref {
+                    ReadKind::NodeOutput {
+                        node: snode,
+                        output,
+                        ..
+                    } => {
+                        let valid = workflow
+                            .nodes
+                            .get(snode)
+                            .and_then(|n| n.declared_outputs().get(output).copied())
+                            == Some(OutputType::Document(DocumentKind::Spec));
+                        if !valid {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ReadsResolve,
+                                span: *sspan,
+                                node: Some(id.clone()),
+                                message: format!(
+                                    "`spec` reference `nodes.{snode}.{output}` does not resolve to an output of type `spec`"
+                                ),
+                                fix: "point `spec` to a `spec` output or a `spec` input"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    ReadKind::Input { name, .. } => {
+                        let valid = workflow
+                            .inputs
+                            .get(name)
+                            .is_some_and(|i| i.kind == InputType::Document(DocumentKind::Spec));
+                        if !valid {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ReadsResolve,
+                                span: *sspan,
+                                node: Some(id.clone()),
+                                message: format!(
+                                    "`spec` reference `inputs.{name}` does not resolve to an input of type `spec`"
+                                ),
+                                fix: "declare the input with `type: spec`".to_string(),
+                            });
+                        }
+                    }
+                    _ => diags.push(CheckDiagnostic {
+                        rule: CheckRule::ReadsResolve,
+                        span: *sspan,
+                        node: Some(id.clone()),
+                        message: format!("invalid `spec` reference on tasks node `{id}`"),
+                        fix: "use `nodes.<id>.<output>` or `inputs.<name>` of type `spec`"
+                            .to_string(),
+                    }),
+                }
             }
             if let Some((pspan, PromptSource::File(pfile))) = &t.prompt {
                 if let Some(known) = &ctx.known_prompt_files {
@@ -1093,6 +1310,16 @@ fn check_known_names(
                     fix: "declare the workflow or install the pack that provides it".to_string(),
                 });
             }
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::KnownNames,
+                span: node.common.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "node `{id}` uses `kind: call` (workflow `{}`), which is not executed by the engine and is rejected fail-closed",
+                    c.workflow
+                ),
+                fix: "inline the child steps into this workflow until sub-workflow `call` execution is enabled".to_string(),
+            });
         }
         NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
     }
@@ -1411,9 +1638,10 @@ fn compute_walk_for_assignment(
             }
         }
         // Inherit exclusion through required reads.
-        let reqs = required_read_nodes(node);
-        if reqs.iter().any(|dep| !in_walk.contains(dep)) {
-            continue;
+        if let Some(reqs) = checked.required_reads.get(id) {
+            if reqs.iter().any(|dep| !in_walk.contains(dep)) {
+                continue;
+            }
         }
         in_walk.insert(id.clone());
     }
@@ -1532,7 +1760,11 @@ fn check_routes(
             continue;
         };
         let standby_ancestors = checked.ancestors(&standby_id);
-        let mut standby_reqs = required_read_nodes(standby_node);
+        let mut standby_reqs = checked
+            .required_reads
+            .get(&standby_id)
+            .cloned()
+            .unwrap_or_default();
         standby_reqs.extend(predicate_producers(standby_node));
         for (sender_id, reachable) in &senders {
             if *reachable {
@@ -1921,7 +2153,8 @@ fn check_walks(
                     None => Some(true),
                     Some((_, expr, _)) => known_gate_condition(expr, &known),
                 };
-                let required = required_read_nodes(node);
+                let empty_reqs = BTreeSet::new();
+                let required = checked.required_reads.get(id).unwrap_or(&empty_reqs);
                 if condition == Some(false) || !required.is_subset(&possible) {
                     continue;
                 }
@@ -2172,6 +2405,28 @@ fn collect_unguarded_node_refs(expr: &Expr, guarded: &BTreeSet<String>, out: &mu
     }
 }
 
+fn collect_template_node_reads(
+    text: &str,
+    span: SourceSpan,
+    acc: &mut Vec<(SourceSpan, NodeId, bool)>,
+) {
+    if let Ok(exprs) = extract_templates(text) {
+        for e in exprs {
+            let mut refs = Vec::new();
+            collect_refs(&e, &mut refs);
+            for r in refs {
+                if r.root == "nodes" {
+                    if let Some(ns) = r.segments.first() {
+                        if let Ok(nid) = NodeId::parse(ns) {
+                            acc.push((span, nid, r.optional));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Predicates for membership and menu availability need their inputs up front.
 /// A `fits` predicate can depend on later work and reopen the gate.
 fn predicate_producers(node: &Node) -> impl Iterator<Item = NodeId> {
@@ -2191,14 +2446,28 @@ fn predicate_producers(node: &Node) -> impl Iterator<Item = NodeId> {
         .filter_map(|r| NodeId::parse(r.segments.first()?).ok())
 }
 
-fn required_read_nodes(node: &Node) -> BTreeSet<NodeId> {
-    referenced_node_reads(node)
-        .into_iter()
-        .filter_map(|(_, target, optional)| (!optional).then_some(target))
-        .collect()
+fn collect_prompt_source_reads(
+    prompt: &Option<(SourceSpan, PromptSource)>,
+    prompt_files: &BTreeMap<String, String>,
+    acc: &mut Vec<(SourceSpan, NodeId, bool)>,
+) {
+    match prompt {
+        Some((pspan, PromptSource::Inline(txt))) => {
+            collect_template_node_reads(txt, *pspan, acc);
+        }
+        Some((pspan, PromptSource::File(pfile))) => {
+            if let Some(txt) = prompt_files.get(pfile) {
+                collect_template_node_reads(txt, *pspan, acc);
+            }
+        }
+        None => {}
+    }
 }
 
-fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
+fn referenced_node_reads(
+    node: &Node,
+    prompt_files: &BTreeMap<String, String>,
+) -> Vec<(SourceSpan, NodeId, bool)> {
     let mut out = Vec::new();
     let collect_list = |reads: &[crate::workflow::ReadSpec],
                         acc: &mut Vec<(SourceSpan, NodeId, bool)>| {
@@ -2211,27 +2480,12 @@ fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
     match &node.kind {
         NodeKind::Agent(a) => {
             collect_list(&a.context, &mut out);
-            if let Some((pspan, PromptSource::Inline(txt))) = &a.prompt {
-                if let Ok(exprs) = extract_templates(txt) {
-                    for e in exprs {
-                        let mut refs = Vec::new();
-                        collect_refs(&e, &mut refs);
-                        for r in refs {
-                            if r.root == "nodes" {
-                                if let Some(ns) = r.segments.first() {
-                                    if let Ok(nid) = NodeId::parse(ns) {
-                                        out.push((*pspan, nid, r.optional));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            collect_prompt_source_reads(&a.prompt, prompt_files, &mut out);
         }
         NodeKind::Command(c) => collect_list(&c.context, &mut out),
         NodeKind::Tasks(t) => {
             collect_list(&t.context, &mut out);
+            collect_prompt_source_reads(&t.prompt, prompt_files, &mut out);
             if let TaskPlanSource::Ref(plan_ref) = &t.plan {
                 if let Ok(ReadKind::NodeOutput { node, optional, .. }) =
                     crate::workflow::parse_read_string(plan_ref, t.plan_span)
@@ -2244,7 +2498,12 @@ fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
             }
         }
         NodeKind::Gate(g) => collect_list(&g.shows, &mut out),
-        NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+        NodeKind::PullRequest(pr) => {
+            if let Some(title) = &pr.title {
+                collect_template_node_reads(title, node.common.span, &mut out);
+            }
+        }
+        NodeKind::Call(_) => {}
     }
     out
 }

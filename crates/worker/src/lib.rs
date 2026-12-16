@@ -112,11 +112,12 @@ impl WorkerRunner {
         &self.config.worker_token
     }
 
-    /// Claims an explicit `run_id` lease and receives the newly incremented `lease_epoch` fencing token.
-    pub async fn claim_run(
+    /// Claims an explicit `run_id` lease and receives the full [`WorkerClaimResult`]
+    /// (including any one-use `retry_authorization`) alongside dispatch elapsed milliseconds.
+    pub async fn claim_run_full(
         &mut self,
         run_id: &RunId,
-    ) -> Result<(WorkerLeaseRecord, u64), ProtocolError> {
+    ) -> Result<(WorkerClaimResult, u64), ProtocolError> {
         let t0 = Instant::now();
         let res: WorkerClaimResult = self
             .client
@@ -130,6 +131,15 @@ impl WorkerRunner {
             )
             .await?;
         let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok((res, elapsed_ms))
+    }
+
+    /// Claims an explicit `run_id` lease and receives the newly incremented `lease_epoch` fencing token.
+    pub async fn claim_run(
+        &mut self,
+        run_id: &RunId,
+    ) -> Result<(WorkerLeaseRecord, u64), ProtocolError> {
+        let (res, elapsed_ms) = self.claim_run_full(run_id).await?;
         Ok((res.lease, elapsed_ms))
     }
 
@@ -378,7 +388,21 @@ impl WorkerRunner {
         artifact: &CheckpointArtifact,
         warm_paths: &[String],
     ) -> Result<(), ProtocolError> {
-        validate_checkpoint_artifact(artifact, warm_paths, MAX_CHECKPOINT_BYTES).map_err(|e| {
+        Self::validate_checkpoint_with_limit(artifact, warm_paths, MAX_CHECKPOINT_BYTES)
+    }
+
+    /// Validates a filtered portable checkpoint artifact enforcing an explicit `max_checkpoint_bytes` limit.
+    pub fn validate_checkpoint_with_limit(
+        artifact: &CheckpointArtifact,
+        warm_paths: &[String],
+        max_checkpoint_bytes: u64,
+    ) -> Result<(), ProtocolError> {
+        let effective_limit = if max_checkpoint_bytes == 0 {
+            MAX_CHECKPOINT_BYTES
+        } else {
+            max_checkpoint_bytes
+        };
+        validate_checkpoint_artifact(artifact, warm_paths, effective_limit).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Refused,
                 Some("checkpoint_invalid"),

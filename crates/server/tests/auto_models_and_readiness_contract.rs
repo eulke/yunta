@@ -649,14 +649,16 @@ nodes:
     assert_eq!(resume_err.code, ErrorCode::Refused);
     assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
 
+    let other_parent = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({"workflow": "good-wf"}),
+    )
+    .await
+    .unwrap();
     // 5. `merge_queue` repair child run fails closed under `Engine.active_policy`.
-    let head_sha = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-head"))
-        .unwrap()
-        .run(&repo, &["rev-parse", "HEAD"])
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
+    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-head")).unwrap();
     // Exercise policy on a real red check. An unavailable checkout must pause.
     let policy_config = repo.join(".yunta/config.yaml");
     let initial = std::fs::read_to_string(&policy_config).unwrap();
@@ -665,6 +667,11 @@ nodes:
         format!("{initial}\nguards: [reject]\ncommands:\n  reject:\n    cmd: 'exit 1'\n"),
     )
     .unwrap();
+    git.run(&repo, &["add", ".yunta/config.yaml"]).unwrap();
+    git.run(&repo, &["commit", "-m", "Require guard on target"])
+        .unwrap();
+    git.run(&repo, &["branch", "feature"]).unwrap();
+    let head_sha = git.rev_parse(&repo, "HEAD").unwrap();
     let mq_cfg = yunta_domain::merge_queue::MergeQueueConfig {
         max_repairs: 2,
         ..yunta_domain::merge_queue::MergeQueueConfig::default()
@@ -687,7 +694,7 @@ nodes:
             .number
     };
     let missing = open("missing-branch");
-    let existing = open("main");
+    let existing = open("feature");
     let _enqueued = call_rpc(
         &disp,
         &local_admin(),
@@ -720,9 +727,9 @@ nodes:
         "merge_queue.enqueue",
         json!({
             "project_id": "default",
-            "run_id": good_run_id,
+            "run_id": other_parent["id"],
             "pr_number": existing,
-            "branch_name": "main",
+            "branch_name": "feature",
             "target_branch": "main",
             "pr_head_sha": head_sha,
             "approval_basis_sha": head_sha,
@@ -797,14 +804,15 @@ nodes:
         .unwrap();
     let dec_id = gated_run.decisions[0].id.clone();
 
-    // Now install strict policy right before resolving the gate so `exec_loop/session.rs` executes directly.
+    // Now install strict policy right before resolving the gate so continuation policy refuses
+    // before consuming the gate or opening any provider session.
     engine.set_active_policy(Some(OrgPolicy {
         providers_allow: vec!["claude".to_string()],
         models_allow: vec!["claude-opus-4-6".to_string()],
         ..OrgPolicy::default()
     }));
     let opens_before_session = session_opens.load(std::sync::atomic::Ordering::SeqCst);
-    let after_gate = engine
+    let gate_err = engine
         .resolve_decision(
             &yunta_protocol::methods::DecisionResolveParams {
                 run_id: gated_run.id.clone(),
@@ -818,12 +826,17 @@ nodes:
             Actor::person("approver", Surface::Cli),
         )
         .await
-        .unwrap();
+        .expect_err(
+            "tightened org policy must refuse gate continuation before opening any provider session",
+        );
+    assert_eq!(gate_err.code, ErrorCode::Refused);
+    assert_eq!(gate_err.rule.as_deref(), Some("policy_model_pin_required"));
     let opens_after_session = session_opens.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         opens_after_session, opens_before_session,
-        "exec_loop/session.rs must refuse before opening any provider session when active policy denies model"
+        "continuation and session guards must refuse before opening any provider session when active policy denies model"
     );
+    let after_gate = engine.get_run(&gated_run.id).unwrap();
     assert_ne!(after_gate.status, yunta_domain::event::RunStatus::Finished);
 }
 

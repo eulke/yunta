@@ -613,6 +613,7 @@ async fn resolve_run_for_issue_or_pr(
                     cursor: None,
                     limit: Some(100),
                     all: false,
+                    project: None,
                 },
             )
             .await?

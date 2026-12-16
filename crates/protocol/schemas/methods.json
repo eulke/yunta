@@ -315,6 +315,12 @@
           "force": {
             "default": false,
             "type": "boolean"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "title": "ProjectInitParams",
@@ -644,8 +650,16 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `workflow.list`.",
+        "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "WorkflowListParams",
         "type": "object"
       },
       "result_schema": {
@@ -958,6 +972,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "default": null,
             "type": [
@@ -1063,6 +1083,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `workflow.graph`.",
         "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -1455,6 +1481,12 @@
             },
             "default": {},
             "type": "object"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request": {
             "default": null,
@@ -1897,6 +1929,12 @@
             },
             "default": {},
             "type": "object"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request": {
             "default": null,
@@ -2963,6 +3001,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "pull_request": {
@@ -4148,6 +4193,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -4293,6 +4345,12 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -5044,6 +5102,13 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "pull_request": {
@@ -6573,6 +6638,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -7810,6 +7882,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -9021,6 +9100,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "pull_request": {
@@ -10425,6 +10511,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -11608,6 +11701,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -12012,6 +12112,9 @@
               },
               "permissions": {
                 "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
               },
               "project_base": {
                 "type": "string"
@@ -12464,6 +12567,10 @@
             "oneOf": [
               {
                 "properties": {
+                  "ask_always": {
+                    "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
+                    "type": "boolean"
+                  },
                   "base_sha": {
                     "type": "string"
                   },
@@ -12498,8 +12605,22 @@
                     "const": "run_created",
                     "type": "string"
                   },
+                  "merge_repair_item_id": {
+                    "description": "Engine-assigned merge-queue item identifier when spawned as an internal repair child run.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "runner_overrides": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerName"
+                    },
+                    "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
+                    "type": "object"
                   },
                   "spend_project": {
                     "description": "Spend-accounting project key active when this run started.",
@@ -12520,6 +12641,24 @@
                   },
                   "workflow_digest": {
                     "$ref": "#/$defs/Digest"
+                  },
+                  "workflow_pack": {
+                    "description": "Originating pack scope and slug (`\"project:<name>\"`, `\"person:<name>\"`, or `\"repo:<name>\"`)\nrecorded at run creation when the workflow resolved from a pack directory.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "workflow_pack_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Content digest of the originating pack directory captured at run creation."
                   }
                 },
                 "required": [
@@ -13560,6 +13699,16 @@
               },
               {
                 "properties": {
+                  "allowed_approvers": {
+                    "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means an earlier event that must recover approver rules from the workflow).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
                   "commit": {
                     "default": null,
                     "type": [
@@ -13934,6 +14083,83 @@
                   "worker_id",
                   "lease_epoch",
                   "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Explicitly binds a Control-Plane worker interruption failure decision to the\ninterrupted `lease_epoch` and optional `checkpoint_digest`.",
+                "properties": {
+                  "checkpoint_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "kind": {
+                    "const": "worker_interruption_recorded",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "work_spec_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Identifies the interrupted command without logging its contents."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "decision",
+                  "lease_epoch"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Atomically consumes a human-authorized worker retry decision before re-executing\nan interrupted non-repeatable step on `lease_epoch`.",
+                "properties": {
+                  "checkpoint_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "kind": {
+                    "const": "worker_retry_consumed",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "worker_id": {
+                    "$ref": "#/$defs/WorkerId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "worker_id",
+                  "lease_epoch",
+                  "decision"
                 ],
                 "type": "object"
               },
@@ -15581,6 +15807,13 @@
                 },
                 "type": "array"
               },
+              "org_paths_deny": {
+                "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "paths_deny": {
                 "default": [],
                 "items": {
@@ -15626,6 +15859,30 @@
               "scope_requests_mode",
               "scope_requests_max_files"
             ],
+            "type": "object"
+          },
+          "PricingConfig": {
+            "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+            "properties": {
+              "models": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Optional per-model USD cents per one million weighted tokens.",
+                "type": "object"
+              },
+              "weighted_tokens_per_cent": {
+                "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
             "type": "object"
           },
           "ProjectId": {
@@ -16496,6 +16753,10 @@
           },
           "tokens": {
             "$ref": "#/$defs/TokenTotals"
+          },
+          "workflow_outputs": {
+            "additionalProperties": true,
+            "type": "object"
           }
         },
         "required": [
@@ -16807,6 +17068,10 @@
               },
               "tokens": {
                 "$ref": "#/$defs/TokenTotals"
+              },
+              "workflow_outputs": {
+                "additionalProperties": true,
+                "type": "object"
               }
             },
             "required": [
@@ -16970,6 +17235,12 @@
           "open_only": {
             "default": false,
             "type": "boolean"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "run_id": {
             "anyOf": [
@@ -18453,6 +18724,51 @@
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
           },
+          "DecisionNoteParams": {
+            "description": "Parameters for `decision.note`.",
+            "properties": {
+              "decision_id": {
+                "$ref": "#/$defs/DecisionId"
+              },
+              "delegated_actor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DelegatedActor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "part": {
+                "$ref": "#/$defs/Part"
+              },
+              "passage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Passage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "decision_id",
+              "part",
+              "text"
+            ],
+            "type": "object"
+          },
           "DelegatedActor": {
             "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
             "properties": {
@@ -18749,50 +19065,27 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `decision.note`.",
-        "properties": {
-          "decision_id": {
-            "$ref": "#/$defs/DecisionId"
-          },
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
+        "anyOf": [
+          {
+            "properties": {
+              "batch": {
+                "items": {
+                  "$ref": "#/$defs/DecisionNoteParams"
+                },
+                "type": "array"
               }
-            ]
-          },
-          "part": {
-            "$ref": "#/$defs/Part"
-          },
-          "passage": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Passage"
-              },
-              {
-                "type": "null"
-              }
+            },
+            "required": [
+              "batch"
             ],
-            "default": null
+            "type": "object"
           },
-          "run_id": {
-            "$ref": "#/$defs/RunId"
-          },
-          "text": {
-            "type": "string"
+          {
+            "$ref": "#/$defs/DecisionNoteParams"
           }
-        },
-        "required": [
-          "run_id",
-          "decision_id",
-          "part",
-          "text"
         ],
-        "title": "DecisionNoteParams",
-        "type": "object"
+        "description": "Request payload for `decision.note`, accepting either one note or a `{ batch: [...] }` list.",
+        "title": "DecisionNoteRequest"
       },
       "result_schema": {
         "$defs": {
@@ -21229,6 +21522,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -21334,6 +21634,105 @@
           "delivery"
         ],
         "title": "RunView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "decision.mark_opened",
+      "mcp_tool": "decision_mark_opened",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "DecisionId": {
+            "description": "Unique ULID identifier of a decision waiting on a person or rule.",
+            "type": "string"
+          },
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `decision.mark_opened` recording that an actor inspected a review place.",
+        "properties": {
+          "decision_id": {
+            "$ref": "#/$defs/DecisionId"
+          },
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "place": {
+            "type": "string"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "run_id",
+          "decision_id",
+          "place"
+        ],
+        "title": "DecisionMarkOpenedParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
         "type": "object"
       }
     },
@@ -21592,6 +21991,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -21671,6 +22076,12 @@
           },
           "name": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
             "type": [
               "string",
               "null"
@@ -21760,6 +22171,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -21839,6 +22256,12 @@
           },
           "name": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
             "type": [
               "string",
               "null"
@@ -22029,6 +22452,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -22108,6 +22537,12 @@
           },
           "name": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
             "type": [
               "string",
               "null"
@@ -22512,6 +22947,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `config.get`.\n\nWhen `scope` is omitted, returns the merged resolved [`yunta_domain::config::Config`].\nWhen `scope` is `\"project\"` or `\"person\"`, returns [`crate::views::ConfigSourceView`]\nholding the exact YAML text and SHA-256 revision of that layer for checked editing.",
         "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope": {
             "default": null,
             "type": [
@@ -22715,6 +23156,9 @@
               },
               "permissions": {
                 "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
               },
               "project_base": {
                 "type": "string"
@@ -23368,6 +23812,13 @@
                 },
                 "type": "array"
               },
+              "org_paths_deny": {
+                "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "paths_deny": {
                 "default": [],
                 "items": {
@@ -23413,6 +23864,30 @@
               "scope_requests_mode",
               "scope_requests_max_files"
             ],
+            "type": "object"
+          },
+          "PricingConfig": {
+            "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+            "properties": {
+              "models": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Optional per-model USD cents per one million weighted tokens.",
+                "type": "object"
+              },
+              "weighted_tokens_per_cent": {
+                "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
             "type": "object"
           },
           "ProviderConfig": {
@@ -23701,6 +24176,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope": {
             "default": null,
             "type": [
@@ -23844,6 +24325,12 @@
         "properties": {
           "expected": {
             "$ref": "#/$defs/ExpectedRevision"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "scope": {
             "type": "string"
@@ -25088,8 +25575,16 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `schedule.list`.",
+        "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ScheduleListParams",
         "type": "object"
       },
       "result_schema": {
@@ -25126,6 +25621,12 @@
               "overlap": {
                 "$ref": "#/$defs/ScheduleOverlap",
                 "default": "skip"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "workflow": {
                 "type": "string"
@@ -25224,6 +25725,12 @@
             "$ref": "#/$defs/ScheduleOverlap",
             "default": "skip"
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workflow": {
             "type": "string"
           }
@@ -25281,6 +25788,12 @@
             "$ref": "#/$defs/ScheduleOverlap",
             "default": "skip"
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workflow": {
             "type": "string"
           }
@@ -25316,6 +25829,12 @@
         "properties": {
           "name": {
             "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -25375,6 +25894,12 @@
           },
           "name": {
             "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -28469,8 +28994,25 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `metrics.summary`.",
+        "properties": {
+          "project": {
+            "description": "Optional project filter (checked against caller project scope).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "description": "Optional inclusive lower-bound timestamp in Unix milliseconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "MetricsSummaryParams",
         "type": "object"
       },
       "result_schema": {
@@ -29831,6 +30373,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requires_human_reapproval": {
             "default": false,
             "type": "boolean"
@@ -29962,6 +30518,20 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "repair_expected_sha": {
+                "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_run_id": {
+                "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "requires_human_reapproval": {
                 "default": false,
@@ -30169,6 +30739,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requires_human_reapproval": {
             "default": false,
             "type": "boolean"
@@ -30315,6 +30899,20 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "requires_human_reapproval": {
             "default": false,
@@ -30466,6 +31064,20 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "repair_expected_sha": {
+            "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_run_id": {
+            "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "requires_human_reapproval": {
             "default": false,
@@ -30661,6 +31273,20 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "repair_expected_sha": {
+                "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_run_id": {
+                "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "requires_human_reapproval": {
                 "default": false,
@@ -32343,6 +32969,34 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "WorkerRetryAuthorization": {
+            "description": "One-use human retry authorization permitting a worker lease to resume an interrupted\nnon-repeatable step (with optional `checkpoint_digest`) strictly on `lease_epoch`.",
+            "properties": {
+              "checkpoint_digest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision_id": {
+                "type": "string"
+              },
+              "lease_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "decision_id",
+              "lease_epoch"
+            ],
+            "type": "object"
+          },
           "WorkerWorkSpec": {
             "description": "Execution specification dispatched to a standalone `yunta-worker` for a leased run.",
             "properties": {
@@ -32352,6 +33006,14 @@
               "has_network_or_secrets": {
                 "default": false,
                 "type": "boolean"
+              },
+              "max_checkpoint_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "repeatable": {
                 "default": false,
@@ -32399,10 +33061,36 @@
               }
             ]
           },
+          "checkpoint_settled": {
+            "default": false,
+            "description": "The latest checkpoint predates completion or an explicit human acceptance.",
+            "type": "boolean"
+          },
           "lease_epoch": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "lease_ttl_ms": {
+            "default": 1000,
+            "description": "Control plane reaping threshold measured from the last successful lease renewal.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "retry_authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRetryAuthorization"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retry_required": {
+            "default": false,
+            "description": "The current step resumes a durable interruption, even without a checkpoint.",
+            "type": "boolean"
           },
           "run_id": {
             "type": "string"
@@ -32558,6 +33246,12 @@
               "$ref": "#/$defs/WorkerControlSignal"
             },
             "type": "array"
+          },
+          "lease_ttl_ms": {
+            "default": 1000,
+            "description": "Control plane reaping threshold measured from the last successful lease renewal.",
+            "format": "int64",
+            "type": "integer"
           },
           "lease_valid": {
             "type": "boolean"
@@ -32800,6 +33494,9 @@
               },
               "permissions": {
                 "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
               },
               "project_base": {
                 "type": "string"
@@ -33224,6 +33921,10 @@
             "oneOf": [
               {
                 "properties": {
+                  "ask_always": {
+                    "description": "Whether the run was started with `--ask-always` (`RunRequest.ask_always`).",
+                    "type": "boolean"
+                  },
                   "base_sha": {
                     "type": "string"
                   },
@@ -33258,8 +33959,22 @@
                     "const": "run_created",
                     "type": "string"
                   },
+                  "merge_repair_item_id": {
+                    "description": "Engine-assigned merge-queue item identifier when spawned as an internal repair child run.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "runner_overrides": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/RunnerName"
+                    },
+                    "description": "Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.",
+                    "type": "object"
                   },
                   "spend_project": {
                     "description": "Spend-accounting project key active when this run started.",
@@ -33280,6 +33995,24 @@
                   },
                   "workflow_digest": {
                     "$ref": "#/$defs/Digest"
+                  },
+                  "workflow_pack": {
+                    "description": "Originating pack scope and slug (`\"project:<name>\"`, `\"person:<name>\"`, or `\"repo:<name>\"`)\nrecorded at run creation when the workflow resolved from a pack directory.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "workflow_pack_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Content digest of the originating pack directory captured at run creation."
                   }
                 },
                 "required": [
@@ -34320,6 +35053,16 @@
               },
               {
                 "properties": {
+                  "allowed_approvers": {
+                    "description": "Persisted gate approver authorization list (`Some(vec![])` means unrestricted;\n`None` means an earlier event that must recover approver rules from the workflow).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
                   "commit": {
                     "default": null,
                     "type": [
@@ -34694,6 +35437,83 @@
                   "worker_id",
                   "lease_epoch",
                   "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Explicitly binds a Control-Plane worker interruption failure decision to the\ninterrupted `lease_epoch` and optional `checkpoint_digest`.",
+                "properties": {
+                  "checkpoint_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "kind": {
+                    "const": "worker_interruption_recorded",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "work_spec_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Identifies the interrupted command without logging its contents."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "decision",
+                  "lease_epoch"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Atomically consumes a human-authorized worker retry decision before re-executing\nan interrupted non-repeatable step on `lease_epoch`.",
+                "properties": {
+                  "checkpoint_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "kind": {
+                    "const": "worker_retry_consumed",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "worker_id": {
+                    "$ref": "#/$defs/WorkerId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "worker_id",
+                  "lease_epoch",
+                  "decision"
                 ],
                 "type": "object"
               },
@@ -36341,6 +37161,13 @@
                 },
                 "type": "array"
               },
+              "org_paths_deny": {
+                "description": "Organization-mandated protected path patterns that cannot be exempted by `allows_protected_proposal`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "paths_deny": {
                 "default": [],
                 "items": {
@@ -36386,6 +37213,30 @@
               "scope_requests_mode",
               "scope_requests_max_files"
             ],
+            "type": "object"
+          },
+          "PricingConfig": {
+            "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+            "properties": {
+              "models": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Optional per-model USD cents per one million weighted tokens.",
+                "type": "object"
+              },
+              "weighted_tokens_per_cent": {
+                "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
             "type": "object"
           },
           "ProjectId": {
@@ -37802,6 +38653,20 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "repair_expected_sha": {
+                "description": "Expected PR head SHA at the moment the engine spawned `repair_run_id`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repair_run_id": {
+                "description": "Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "requires_human_reapproval": {
                 "default": false,
                 "type": "boolean"
@@ -38477,6 +39342,13 @@
                   }
                 ]
               },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "pull_request": {
                 "anyOf": [
                   {
@@ -39047,6 +39919,54 @@
               "topic",
               "initiative_id",
               "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Run deletion push emitted on `run.delete` and non-dry-run `run.prune`.",
+            "properties": {
+              "kind": {
+                "const": "run_deleted",
+                "type": "string"
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "run_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Push frame emitted when a client's broadcast receiver lagged and must resync state.",
+            "properties": {
+              "kind": {
+                "const": "resync_required",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "reason"
             ],
             "type": "object"
           }

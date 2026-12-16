@@ -520,6 +520,11 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: Some("proj-b".into()),
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();
@@ -659,6 +664,7 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: None,
+                    project: None,
                 })
                 .unwrap(),
             ),
@@ -967,6 +973,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: Some("shared-idem-key".into()),
+                    project: None,
                 })
                 .unwrap(),
             ),
@@ -993,6 +1000,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: Some("shared-idem-key".into()),
+                    project: None,
                 })
                 .unwrap(),
             ),
@@ -1047,8 +1055,12 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
         .await
         .result
         .unwrap();
-    assert_eq!(save_a["revision"].as_str(), Some("draft-pr#1"));
-    assert_eq!(save_b["revision"].as_str(), Some("draft-pr#1"));
+    assert!(save_a["revision"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("draft-pr#1:")));
+    assert!(save_b["revision"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("draft-pr#1:")));
 
     // 3. Local Unix socket with unregistered non-git directory refuses project-scoped RPCs
     //    and rejects relative `project_root` paths!
@@ -1147,6 +1159,11 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("proj-b".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -1265,6 +1282,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now,
         })
         .unwrap();
@@ -1286,6 +1305,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now + 1,
         })
         .unwrap();
@@ -1477,6 +1498,11 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("alpha-repo".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -1565,6 +1591,11 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("alpha-repo".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -2460,6 +2491,8 @@ server:
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now_evict,
         })
         .unwrap();
@@ -2481,6 +2514,8 @@ server:
             human_approved_sha: None,
             merge_sha: None,
             eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
             updated_at_ms: now_evict + 1,
         })
         .unwrap();
@@ -2571,8 +2606,8 @@ server:
                     json!({
                         "pr_number": pr_b.number,
                         "run_id": proj_b_run.id,
-                        "branch_name": "feat-b-inferred",
-                        "target_branch": "main",
+                        "branch_name": pr_b.head_branch,
+                        "target_branch": pr_b.base_branch,
                         "pr_head_sha": "beefcafe"
                     }),
                 ),
@@ -2851,9 +2886,28 @@ server:
     let proj_a_viewer =
         AuthContext::remote_principal("viewer-a".into(), Role::Viewer, Some("proj-a".into()));
 
+    // Restore `repo_a`'s valid test config after section 8's migration probe.
+    std::fs::write(repo_a.join(".yunta/config.yaml"), cfg_a).unwrap();
+
     // 9a. `merge_queue.status` with scoped `proj-a` token rejects explicit `proj-b` AND filters
     //     omitted `project_id: None` strictly to `proj-a` (returning `proj-a`'s own item while
     //     never leaking `proj-b` items).
+    let proj_a_run: RunView = serde_json::from_value(
+        evict_disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(544),
+                    "run.start",
+                    json!({ "workflow": "wf-a", "inputs": {} }),
+                ),
+                Surface::Cli,
+                &proj_a_runner,
+            )
+            .await
+            .result
+            .unwrap(),
+    )
+    .unwrap();
     evict_disp
         .handle_with_auth(
             RpcRequest::new(
@@ -2862,9 +2916,9 @@ server:
                 json!({
                     "project_id": "proj-a",
                     "pr_number": pr_a.number,
-                    "run_id": RunId::from_parts(1_760_000_000_545, 0x545).to_string(),
-                    "branch_name": "feat-a-scoped",
-                    "target_branch": "main",
+                    "run_id": proj_a_run.id.to_string(),
+                    "branch_name": pr_a.head_branch,
+                    "target_branch": pr_a.base_branch,
                     "pr_head_sha": "aaaabbbb"
                 }),
             ),

@@ -297,6 +297,7 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         };
         rpc_raw(&disp_bg, &admin_bg, "run.start", json!(req)).await
     });
@@ -432,6 +433,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -451,6 +453,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -461,6 +464,13 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .blobs()
         .put(b"finished-run-only-payload-bytes", 1024 * 1024)
         .unwrap();
+    if let yunta_store::backend::BlobBackend::Local(ref lb) = **engine.blobs() {
+        lb.set_modified_time(
+            &run_blob,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )
+        .unwrap();
+    }
     engine
         .store_arc()
         .record_object_ref(ObjectRefOwner::Run, finished.id.as_str(), &run_blob)
@@ -697,6 +707,59 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .any(|r| r.method == "run.delete" && r.allowed));
 }
 
+/// A committed deletion invalidates subscribers even when the blob shard refuses cleanup.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn deletion_notifies_before_fallible_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    use yunta_protocol::views::SubscriptionEvent;
+    for method in ["run.delete", "run.prune"] {
+        let (tmp, _, engine, disp) = setup_fixture();
+        let admin = AuthContext::local_admin("local-admin".into());
+        let run: RunView = rpc_ok(&disp, &admin, "run.start", json!({"workflow":"quick"})).await;
+        let blob = engine.blobs().put(b"reclaim me", 1024).unwrap();
+        let yunta_store::backend::BlobBackend::Local(local) = &**engine.blobs() else {
+            unreachable!()
+        };
+        local
+            .set_modified_time(&blob, std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        engine
+            .store_arc()
+            .record_object_ref(ObjectRefOwner::Run, run.id.as_str(), &blob)
+            .unwrap();
+        let shard = tmp.path().join("data/objects").join(&blob.hex()[..2]);
+        let original = std::fs::metadata(&shard).unwrap().permissions();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut rx = disp.subscribe_notifications();
+        let args = if method == "run.delete" {
+            json!({"run_id":run.id})
+        } else {
+            json!({"include_finished":true,"dry_run":false})
+        };
+        let result = rpc_raw(&disp, &admin, method, args).await;
+        std::fs::set_permissions(&shard, original).unwrap();
+        // Privileged test processes may successfully unlink through a read-only directory.
+        if local.size(&blob).is_some() {
+            assert!(result.is_err());
+        }
+        assert!(engine.get_run(&run.id).is_err());
+        let mut deletions = 0;
+        while let Ok(notif) = rx.try_recv() {
+            if matches!(serde_json::from_value::<SubscriptionEvent>(notif.params),
+                Ok(SubscriptionEvent::RunDeleted {run_id,..}) if run_id == run.id)
+            {
+                deletions += 1;
+            }
+        }
+        assert_eq!(
+            deletions, 1,
+            "{method} loses or duplicates a committed deletion"
+        );
+    }
+}
+
 #[tokio::test]
 async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
     let (_tmp, _project, engine, disp) = setup_fixture();
@@ -712,6 +775,7 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: None,
+        project: None,
     };
 
     let waiting: RunView = rpc_ok(&disp, &admin, "run.start", json!(start_wf("gated"))).await;
@@ -726,6 +790,13 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
         .blobs()
         .put(b"closed-run-exclusive-blob-data", 1024 * 1024)
         .unwrap();
+    if let yunta_store::backend::BlobBackend::Local(ref lb) = **engine.blobs() {
+        lb.set_modified_time(
+            &closed_blob,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )
+        .unwrap();
+    }
     engine
         .store_arc()
         .record_object_ref(ObjectRefOwner::Run, closed.id.as_str(), &closed_blob)
@@ -814,6 +885,11 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             work_item_fingerprint: None,
             effective_level: Some(0),
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         },
     };
     engine.store_arc().append(&make_created(&run_a)).unwrap();
@@ -939,6 +1015,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: None,
+                    project: None,
                 }),
             )
             .await
@@ -1052,6 +1129,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: None,
+                    project: None,
                 }),
             )
             .await
@@ -1139,6 +1217,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: None,
+        project: None,
     };
     let gated_req = RunRequest {
         workflow: "gated".into(),
@@ -1150,6 +1229,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: None,
+        project: None,
     };
 
     // 1. Secondary repo finished run with its real engine-created worktree & local branch -> MUST be pruned.
@@ -1169,15 +1249,47 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
     assert!(secondary_engine
         .workspace()
         .local_branch_exists(&sec_branch));
+    let sec_tree_rel = secondary_engine
+        .events_for_run(&sec_run.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|ev| match ev.body {
+            EventBody::TreeLeased { tree, .. } => Some(tree),
+            _ => None,
+        })
+        .expect("secondary run must lease a worktree");
     let sec_wt = secondary_engine
         .workspace()
         .worktrees_root()
-        .join("r")
-        .join(&sec_run.id.as_str()[sec_run.id.as_str().len() - 10..]);
+        .join(&sec_tree_rel);
     assert!(
         sec_wt.is_dir(),
-        "secondary worktree must exist before prune"
+        "secondary worktree must exist before prune at {}",
+        sec_wt.display()
     );
+
+    let mut scoped = admin.clone();
+    scoped.project = Some("default".into());
+    for (actor, include_finished, dry_run) in [
+        (&scoped, true, true),
+        (&admin, false, true),
+        (&scoped, true, false),
+    ] {
+        let excluded: RunPruneResult = rpc_ok(
+            &disp,
+            actor,
+            "run.prune",
+            json!({ "include_finished": include_finished, "dry_run": dry_run }),
+        )
+        .await;
+        assert!(excluded.deleted_runs.is_empty());
+        assert!(
+            excluded.removed_trees.is_empty(),
+            "excluded worktree appears in prune results: {:?}",
+            excluded.removed_trees
+        );
+        assert!(sec_wt.is_dir());
+    }
 
     // 2. Primary finished run sharing its branch with a kept `stopped` run -> branch MUST survive.
     let prim_shared_fin: RunView = rpc_ok(&disp, &admin, "run.start", json!(quick_req)).await;
@@ -1217,10 +1329,16 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         .clone()
         .expect("primary checked-out run must bind a local branch");
     let checked_out_run_wt = engine
-        .workspace()
-        .worktrees_root()
-        .join("r")
-        .join(&prim_checked_out_fin.id.as_str()[prim_checked_out_fin.id.as_str().len() - 10..]);
+        .events_for_run(&prim_checked_out_fin.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|ev| match ev.body {
+            EventBody::TreeLeased { tree, .. } => {
+                Some(engine.workspace().worktrees_root().join(tree))
+            }
+            _ => None,
+        })
+        .expect("primary checked-out run must lease a worktree");
     if checked_out_run_wt.is_dir() {
         // Detach the run's own worktree so an external surviving worktree can check out the branch.
         run_git(&checked_out_run_wt, &["checkout", "--detach"]);

@@ -746,7 +746,8 @@ impl AsyncGitHubClient {
                     },
                 );
             }
-            return Ok(pr.into_record(&[]));
+            let expected_repo = format!("{}/{}", self.config.owner, self.config.repo);
+            return Ok(pr.into_record(&[], Some(&expected_repo)));
         }
         Err(map_github_error(status, &headers, &text, None))
     }
@@ -798,7 +799,8 @@ impl AsyncGitHubClient {
                 self.cache.remove(&url);
             }
             let reviews = self.fetch_reviews(number).await.unwrap_or_default();
-            return Ok(pr.into_record(&reviews));
+            let expected_repo = format!("{}/{}", self.config.owner, self.config.repo);
+            return Ok(pr.into_record(&reviews, Some(&expected_repo)));
         }
         Err(map_github_error(status, &headers, &text, Some(number)))
     }
@@ -814,7 +816,8 @@ impl AsyncGitHubClient {
         } else {
             self.fetch_reviews(number).await?
         };
-        Ok(pr.into_record(&reviews))
+        let expected_repo = format!("{}/{}", self.config.owner, self.config.repo);
+        Ok(pr.into_record(&reviews, Some(&expected_repo)))
     }
 
     /// Fetches all pages of reviews for PR `#number`, caching and conditionally validating
@@ -989,25 +992,45 @@ impl AsyncGitHubClient {
     async fn sync_pr_branch(
         &mut self,
         number: u64,
-        _target_branch: &str,
+        target_branch: &str,
     ) -> Result<String, ForgeError> {
         /// Maximum refresh polls after GitHub's asynchronous `202 Accepted` branch update.
         const MAX_UPDATE_BRANCH_POLLS: u32 = 3;
 
         let pr_url = self.repo_url(&format!("/pulls/{number}"));
-        // Always refresh `prior_sha` via conditional ETag GET before `PUT /update-branch` so
-        // warm-but-stale cached PR snapshots cannot mask a `202 Accepted` async branch update.
-        let prior_sha = Some(self.fetch_pr_head_sha(number).await?);
+        let expected_repo = format!("{}/{}", self.config.owner, self.config.repo);
+        // Always refresh PR metadata via conditional ETag GET before `PUT /update-branch` so
+        // warm-but-stale cached PR snapshots cannot mask a `202 Accepted` async branch update or
+        // a retargeted/fork/closed PR.
+        let (pr_body, _) = self.get_cached_page(&pr_url, Some(number)).await?;
+        let live_pr: GhPullRequest = serde_json::from_str(&pr_body)
+            .map_err(|e| ForgeError::Transport(format!("invalid GitHub PR JSON: {e}")))?;
+        let live_record = live_pr.into_record(&[], Some(&expected_repo));
+        if live_record.is_fork {
+            return Err(ForgeError::Conflict(format!(
+                "refusing to update fork or unverifiable-repository PR #{number}"
+            )));
+        }
+        if matches!(
+            live_record.state,
+            PullRequestState::Merged | PullRequestState::Closed
+        ) {
+            return Err(ForgeError::Conflict(format!(
+                "refusing to update non-open PR #{number}"
+            )));
+        }
+        if live_record.base_branch != target_branch {
+            return Err(ForgeError::Conflict(format!(
+                "PR #{number} base branch is `{}`, expected `{target_branch}`",
+                live_record.base_branch
+            )));
+        }
+        let prior_sha = Some(live_record.head_sha.clone());
 
         let url = self.repo_url(&format!("/pulls/{number}/update-branch"));
+        let payload = json!({ "expected_head_sha": live_record.head_sha });
         let (status, headers, text) = self
-            .send_request(
-                Method::PUT,
-                &url,
-                Some(&json!({})),
-                None,
-                RetryPolicy::Never,
-            )
+            .send_request(Method::PUT, &url, Some(&payload), None, RetryPolicy::Never)
             .await?;
         if !status.is_success() {
             return Err(map_github_error(status, &headers, &text, Some(number)));
@@ -1035,6 +1058,55 @@ impl AsyncGitHubClient {
                 tokio::time::sleep(delay).await;
                 self.cache.remove(&pr_url);
                 refreshed_sha = self.fetch_pr_head_sha(number).await?;
+            }
+            if prior_sha
+                .as_deref()
+                .is_some_and(|prev| refreshed_sha == prev)
+            {
+                // Poll budget elapsed with an unchanged head SHA: confirm via GitHub compare API
+                // whether the PR branch already incorporates `target_branch` (`behind_by == 0`);
+                // otherwise return a retryable Transport error so callers never certify an
+                // unsynchronized tree.
+                let encoded_base: String = target_branch
+                    .chars()
+                    .flat_map(|c| match c {
+                        '%' => "%25".chars().collect::<Vec<_>>(),
+                        '#' => "%23".chars().collect::<Vec<_>>(),
+                        '?' => "%3F".chars().collect::<Vec<_>>(),
+                        ' ' => "%20".chars().collect::<Vec<_>>(),
+                        other => vec![other],
+                    })
+                    .collect();
+                let compare_url =
+                    self.repo_url(&format!("/compare/{encoded_base}...{refreshed_sha}"));
+                let up_to_date = match self
+                    .send_request(
+                        Method::GET,
+                        &compare_url,
+                        None,
+                        None,
+                        RetryPolicy::IdempotentRead,
+                    )
+                    .await
+                {
+                    Ok((cmp_status, _, cmp_text)) if cmp_status.is_success() => {
+                        #[derive(Deserialize)]
+                        struct GhCompareStatus {
+                            #[serde(default)]
+                            behind_by: Option<u64>,
+                        }
+                        serde_json::from_str::<GhCompareStatus>(&cmp_text)
+                            .ok()
+                            .and_then(|c| c.behind_by)
+                            == Some(0)
+                    }
+                    _ => false,
+                };
+                if !up_to_date {
+                    return Err(ForgeError::Transport(format!(
+                        "PR #{number} asynchronous branch sync against `{target_branch}` is still in progress (head remains `{refreshed_sha}`)"
+                    )));
+                }
             }
         }
         Ok(refreshed_sha)
@@ -1108,6 +1180,8 @@ struct GhPullRequest {
     #[serde(default)]
     merged: bool,
     #[serde(default)]
+    merge_commit_sha: Option<String>,
+    #[serde(default)]
     draft: bool,
     head: GhRef,
     base: GhRef,
@@ -1119,12 +1193,22 @@ struct GhRef {
     ref_name: String,
     #[serde(default)]
     sha: String,
+    #[serde(default)]
+    repo: Option<GhRepo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhRepo {
+    #[serde(default)]
+    full_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct GhReview {
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    commit_id: Option<String>,
     #[serde(default)]
     user: Option<GhUser>,
 }
@@ -1133,6 +1217,8 @@ struct GhReview {
 struct GhUser {
     #[serde(default)]
     login: String,
+    #[serde(rename = "type", default)]
+    user_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1141,8 +1227,40 @@ struct GhMergeResponse {
 }
 
 impl GhPullRequest {
-    fn into_record(self, reviews: &[GhReview]) -> PullRequestRecord {
-        let state = derive_pr_state(&self.state, self.merged, self.draft, reviews);
+    fn into_record(self, reviews: &[GhReview], expected_repo: Option<&str>) -> PullRequestRecord {
+        let (state, approved_head_sha, approved_by) = derive_pr_state_and_approval(
+            &self.state,
+            self.merged,
+            self.draft,
+            &self.head.sha,
+            reviews,
+        );
+        let head_full_name = self
+            .head
+            .repo
+            .as_ref()
+            .map(|r| r.full_name.trim())
+            .filter(|s| !s.is_empty());
+        let base_full_name = self
+            .base
+            .repo
+            .as_ref()
+            .map(|r| r.full_name.trim())
+            .filter(|s| !s.is_empty());
+        let is_fork = match (head_full_name, base_full_name) {
+            (Some(head_name), Some(base_name)) => {
+                let same_repo = head_name.eq_ignore_ascii_case(base_name);
+                let matches_expected =
+                    expected_repo.is_none_or(|exp| base_name.eq_ignore_ascii_case(exp.trim()));
+                !(same_repo && matches_expected)
+            }
+            // Fail closed whenever repository ownership cannot be verified on both head and base.
+            _ => true,
+        };
+        let merge_commit_sha = self
+            .merge_commit_sha
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         PullRequestRecord {
             number: self.number,
             url: self.html_url,
@@ -1153,51 +1271,98 @@ impl GhPullRequest {
             body: self.body.unwrap_or_default(),
             state,
             draft: self.draft,
+            approved_head_sha,
+            approved_by,
+            is_fork,
+            merge_commit_sha,
         }
     }
 }
 
-fn derive_pr_state(
+fn eligible_human_reviewer(user: Option<&GhUser>) -> Option<&str> {
+    let user = user?;
+    let login = user.login.trim();
+    if login.is_empty() {
+        return None;
+    }
+    if login.to_ascii_lowercase().ends_with("[bot]") {
+        return None;
+    }
+    if let Some(kind) = user.user_type.as_deref().map(str::trim) {
+        if !kind.is_empty() && !kind.eq_ignore_ascii_case("User") {
+            return None;
+        }
+    }
+    Some(login)
+}
+
+fn derive_pr_state_and_approval(
     state: &str,
     merged: bool,
     draft: bool,
+    head_sha: &str,
     reviews: &[GhReview],
-) -> PullRequestState {
+) -> (PullRequestState, Option<String>, Option<String>) {
     if merged {
-        return PullRequestState::Merged;
+        return (PullRequestState::Merged, None, None);
     }
     if state.eq_ignore_ascii_case("closed") {
-        return PullRequestState::Closed;
+        return (PullRequestState::Closed, None, None);
     }
 
     // Track the latest decisive review (`APPROVED` / `CHANGES_REQUESTED` / `DISMISSED`)
-    // per reviewer login so an approval after requested changes clears the block.
-    let mut latest_by_reviewer: BTreeMap<String, &str> = BTreeMap::new();
+    // per reviewer login together with the reviewed `commit_id` and human eligibility.
+    let mut latest_by_reviewer: BTreeMap<String, (&str, Option<&str>, Option<String>)> =
+        BTreeMap::new();
     for (idx, rev) in reviews.iter().enumerate() {
         let s = rev.state.as_str();
         if !matches!(s, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
             continue;
         }
-        let reviewer = rev
+        let human_login = eligible_human_reviewer(rev.user.as_ref()).map(ToString::to_string);
+        let reviewer_key = rev
             .user
             .as_ref()
-            .map(|u| u.login.clone())
+            .map(|u| u.login.trim().to_string())
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| format!("anon-{idx}"));
-        latest_by_reviewer.insert(reviewer, s);
+        let cid = rev
+            .commit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        latest_by_reviewer.insert(reviewer_key, (s, cid, human_login));
     }
 
     if latest_by_reviewer
         .values()
-        .any(|s| *s == "CHANGES_REQUESTED")
+        .any(|(s, _, _)| *s == "CHANGES_REQUESTED")
     {
-        return PullRequestState::ChangesRequested;
+        return (PullRequestState::ChangesRequested, None, None);
     }
-    // A draft pull request cannot satisfy approval gates until marked ready for review.
-    if !draft && latest_by_reviewer.values().any(|s| *s == "APPROVED") {
-        return PullRequestState::Approved;
+    // A draft pull request cannot satisfy approval gates until marked ready for review,
+    // and only identifiable eligible human reviewers (never bots or anonymous entries)
+    // satisfy approval.
+    if !draft
+        && latest_by_reviewer
+            .values()
+            .any(|(s, _, human)| *s == "APPROVED" && human.is_some())
+    {
+        let head_approver = if head_sha.is_empty() {
+            None
+        } else {
+            latest_by_reviewer.values().find_map(|(s, cid, human)| {
+                if *s == "APPROVED" && *cid == Some(head_sha) {
+                    human.clone()
+                } else {
+                    None
+                }
+            })
+        };
+        let approved_sha = head_approver.as_ref().map(|_| head_sha.to_string());
+        return (PullRequestState::Approved, approved_sha, head_approver);
     }
-    PullRequestState::Open
+    (PullRequestState::Open, None, None)
 }
 
 fn header_str(headers: &HeaderMap, key: reqwest::header::HeaderName) -> Option<String> {
@@ -1376,44 +1541,83 @@ mod tests {
 
     #[test]
     fn derives_pr_state_from_latest_reviewer_verdicts() {
-        let rev = |login: &str, state: &str| GhReview {
+        let rev = |login: &str, state: &str, commit_id: Option<&str>| GhReview {
             state: state.to_string(),
+            commit_id: commit_id.map(String::from),
             user: Some(GhUser {
                 login: login.to_string(),
+                user_type: Some("User".to_string()),
             }),
         };
         assert_eq!(
-            derive_pr_state("open", false, false, &[rev("alice", "CHANGES_REQUESTED")]),
-            PullRequestState::ChangesRequested
-        );
-        // Alice later approves -> clears her earlier request-changes.
-        assert_eq!(
-            derive_pr_state(
+            derive_pr_state_and_approval(
                 "open",
                 false,
                 false,
-                &[rev("alice", "CHANGES_REQUESTED"), rev("alice", "APPROVED"),]
+                "sha-cur",
+                &[rev("alice", "CHANGES_REQUESTED", Some("sha-cur"))]
             ),
-            PullRequestState::Approved
+            (PullRequestState::ChangesRequested, None, None)
+        );
+        // Alice later approves current head -> Approved with approved_head_sha + approved_by.
+        assert_eq!(
+            derive_pr_state_and_approval(
+                "open",
+                false,
+                false,
+                "sha-cur",
+                &[
+                    rev("alice", "CHANGES_REQUESTED", Some("sha-old")),
+                    rev("alice", "APPROVED", Some("sha-cur")),
+                ]
+            ),
+            (
+                PullRequestState::Approved,
+                Some("sha-cur".to_string()),
+                Some("alice".to_string())
+            )
+        );
+        // Stale approval on an earlier commit yields approved_head_sha = None so require_reapproval rejects it.
+        assert_eq!(
+            derive_pr_state_and_approval(
+                "open",
+                false,
+                false,
+                "sha-new",
+                &[rev("alice", "APPROVED", Some("sha-old"))]
+            ),
+            (PullRequestState::Approved, None, None)
         );
         // Draft PR with approval review stays Open (never satisfies approval gates while draft).
         assert_eq!(
-            derive_pr_state("open", false, true, &[rev("alice", "APPROVED")]),
-            PullRequestState::Open
+            derive_pr_state_and_approval(
+                "open",
+                false,
+                true,
+                "sha-cur",
+                &[rev("alice", "APPROVED", Some("sha-cur"))]
+            ),
+            (PullRequestState::Open, None, None)
         );
         // Draft PR with requested changes still surfaces ChangesRequested.
         assert_eq!(
-            derive_pr_state("open", false, true, &[rev("alice", "CHANGES_REQUESTED")]),
-            PullRequestState::ChangesRequested
+            derive_pr_state_and_approval(
+                "open",
+                false,
+                true,
+                "sha-cur",
+                &[rev("alice", "CHANGES_REQUESTED", Some("sha-cur"))]
+            ),
+            (PullRequestState::ChangesRequested, None, None)
         );
         // Merged wins over closed and draft.
         assert_eq!(
-            derive_pr_state("closed", true, true, &[]),
-            PullRequestState::Merged
+            derive_pr_state_and_approval("closed", true, true, "sha-cur", &[]),
+            (PullRequestState::Merged, None, None)
         );
         assert_eq!(
-            derive_pr_state("closed", false, true, &[]),
-            PullRequestState::Closed
+            derive_pr_state_and_approval("closed", false, true, "sha-cur", &[]),
+            (PullRequestState::Closed, None, None)
         );
     }
 
@@ -1618,5 +1822,169 @@ mod tests {
             &HeaderMap::new(),
             r#"{"message":"Resource not accessible by personal access token"}"#,
         ));
+    }
+
+    #[test]
+    fn github_reviews_reject_bots_and_anonymous_approvals_and_detect_forks() {
+        let bot_only = vec![
+            GhReview {
+                state: "APPROVED".into(),
+                commit_id: Some("sha-head".into()),
+                user: Some(GhUser {
+                    login: "dependabot[bot]".into(),
+                    user_type: Some("Bot".into()),
+                }),
+            },
+            GhReview {
+                state: "APPROVED".into(),
+                commit_id: Some("sha-head".into()),
+                user: Some(GhUser {
+                    login: "ci-automation".into(),
+                    user_type: Some("Bot".into()),
+                }),
+            },
+            GhReview {
+                state: "APPROVED".into(),
+                commit_id: Some("sha-head".into()),
+                user: None,
+            },
+        ];
+        assert_eq!(
+            derive_pr_state_and_approval("open", false, false, "sha-head", &bot_only),
+            (PullRequestState::Open, None, None),
+            "bot and anonymous reviews must never produce human approval"
+        );
+
+        let human = vec![GhReview {
+            state: "APPROVED".into(),
+            commit_id: Some("sha-head".into()),
+            user: Some(GhUser {
+                login: "alice".into(),
+                user_type: Some("User".into()),
+            }),
+        }];
+        assert_eq!(
+            derive_pr_state_and_approval("open", false, false, "sha-head", &human),
+            (
+                PullRequestState::Approved,
+                Some("sha-head".into()),
+                Some("alice".into())
+            )
+        );
+
+        let fork_pr = GhPullRequest {
+            number: 7,
+            html_url: "https://github.com/org/repo/pull/7".into(),
+            title: "Fork PR".into(),
+            body: None,
+            state: "open".into(),
+            merged: false,
+            merge_commit_sha: None,
+            draft: false,
+            head: GhRef {
+                ref_name: "feat".into(),
+                sha: "sha-head".into(),
+                repo: Some(GhRepo {
+                    full_name: "attacker/repo".into(),
+                }),
+            },
+            base: GhRef {
+                ref_name: "main".into(),
+                sha: "sha-base".into(),
+                repo: Some(GhRepo {
+                    full_name: "org/repo".into(),
+                }),
+            },
+        };
+        assert!(fork_pr.into_record(&human, Some("org/repo")).is_fork);
+
+        let deleted_fork_pr = GhPullRequest {
+            number: 8,
+            html_url: "https://github.com/org/repo/pull/8".into(),
+            title: "Deleted fork PR".into(),
+            body: None,
+            state: "open".into(),
+            merged: false,
+            merge_commit_sha: None,
+            draft: false,
+            head: GhRef {
+                ref_name: "feat".into(),
+                sha: "sha-head".into(),
+                repo: None,
+            },
+            base: GhRef {
+                ref_name: "main".into(),
+                sha: "sha-base".into(),
+                repo: Some(GhRepo {
+                    full_name: "org/repo".into(),
+                }),
+            },
+        };
+        assert!(
+            deleted_fork_pr
+                .into_record(&human, Some("org/repo"))
+                .is_fork
+        );
+
+        let blank_head_repo_pr = GhPullRequest {
+            number: 9,
+            html_url: "https://github.com/org/repo/pull/9".into(),
+            title: "Blank head repo PR".into(),
+            body: None,
+            state: "open".into(),
+            merged: false,
+            merge_commit_sha: None,
+            draft: false,
+            head: GhRef {
+                ref_name: "feat".into(),
+                sha: "sha-head".into(),
+                repo: Some(GhRepo {
+                    full_name: "   ".into(),
+                }),
+            },
+            base: GhRef {
+                ref_name: "main".into(),
+                sha: "sha-base".into(),
+                repo: Some(GhRepo {
+                    full_name: "org/repo".into(),
+                }),
+            },
+        };
+        assert!(
+            blank_head_repo_pr
+                .into_record(&human, Some("org/repo"))
+                .is_fork
+        );
+
+        let same_repo_merged = GhPullRequest {
+            number: 10,
+            html_url: "https://github.com/org/repo/pull/10".into(),
+            title: "Same repo merged".into(),
+            body: None,
+            state: "closed".into(),
+            merged: true,
+            merge_commit_sha: Some("merge-commit-abc".into()),
+            draft: false,
+            head: GhRef {
+                ref_name: "feat".into(),
+                sha: "sha-head".into(),
+                repo: Some(GhRepo {
+                    full_name: "org/repo".into(),
+                }),
+            },
+            base: GhRef {
+                ref_name: "main".into(),
+                sha: "sha-base".into(),
+                repo: Some(GhRepo {
+                    full_name: "org/repo".into(),
+                }),
+            },
+        };
+        let merged_rec = same_repo_merged.into_record(&human, Some("org/repo"));
+        assert!(!merged_rec.is_fork);
+        assert_eq!(
+            merged_rec.merge_commit_sha.as_deref(),
+            Some("merge-commit-abc")
+        );
     }
 }

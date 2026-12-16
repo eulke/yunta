@@ -263,7 +263,16 @@ pub fn trigger_learning_proposals(
         ));
     }
 
-    // 3. Respect `learning_signal_cursor` in `cursors` and `max_signals_per_batch` (default 100).
+    // 3. Respect `learning_signal_cursor` in `cursors`, `policy.learning_retention_max_days`,
+    //    and `max_signals_per_batch` (default 100).
+    let retention_cutoff_ms = policy
+        .map(|p| p.learning_retention_max_days)
+        .filter(|&days| days > 0)
+        .map(|days| now_ms.saturating_sub(i64::from(days).saturating_mul(ONE_DAY_MS)));
+    if let Some(cutoff) = retention_cutoff_ms {
+        // best-effort: prune expired learning signals beyond organization retention window.
+        let _ = store.prune_learning_before(cutoff);
+    }
     let cursor_seq = store
         .get_cursor(LEARNING_CURSOR_STREAM, LEARNING_CURSOR_READER)
         .map_err(store_err)?;
@@ -278,6 +287,13 @@ pub fn trigger_learning_proposals(
             .list_learning_signals(0, batch_limit)
             .map_err(store_err)?;
     }
+    if let Some(cutoff) = retention_cutoff_ms {
+        signals.retain(|s| s.at_ms >= cutoff);
+    }
+    signals = signals
+        .into_iter()
+        .map(|s| apply_learning_policy(s, policy))
+        .collect();
 
     let max_seen_seq = signals
         .iter()
@@ -510,6 +526,47 @@ fn commit_learning_branch(
     // best-effort: detach temporary worktree from git worktree registry before TempDir drops.
     let _ = git.remove_worktree(project_root, &wt_path);
     commit_res
+}
+
+/// Maximum length of a structured `failure_kind` classification slug permitted when
+/// `policy.learning_raw_comments_allowed` is `false`.
+const MAX_STRUCTURED_FAILURE_KIND_LEN: usize = 64;
+
+/// Returns `true` when `raw` is a structured classifier slug rather than free-form comment text.
+fn is_structured_failure_slug(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_STRUCTURED_FAILURE_KIND_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
+/// Applies both `policy.actor_attribution_ceiling` and `policy.learning_raw_comments_allowed`
+/// to a [`LearningSignal`]. When raw comments are disallowed, any free-form text in
+/// `failure_kind` is replaced with a coarse structured classification.
+#[must_use]
+pub fn apply_learning_policy(
+    mut signal: LearningSignal,
+    policy: Option<&OrgPolicy>,
+) -> LearningSignal {
+    let ceiling = policy.map_or(ActorAttributionCeiling::None, |p| {
+        p.actor_attribution_ceiling
+    });
+    signal = apply_attribution_ceiling(signal, ceiling);
+    let raw_comments_allowed = policy.is_some_and(|p| p.learning_raw_comments_allowed);
+    if !raw_comments_allowed {
+        if let Some(ref fk) = signal.failure_kind {
+            if !is_structured_failure_slug(fk) {
+                signal.failure_kind = match signal.kind {
+                    LearningSignalKind::PrHumanRework => Some("human_rework".to_string()),
+                    LearningSignalKind::PrMergeRepaired => Some("merge_repair".to_string()),
+                    LearningSignalKind::PrReverted => Some("pr_reverted".to_string()),
+                    LearningSignalKind::RunCompleted | LearningSignalKind::PrMergedClean => None,
+                };
+            }
+        }
+    }
+    signal
 }
 
 /// Enforces `policy.actor_attribution_ceiling` on a learning signal:

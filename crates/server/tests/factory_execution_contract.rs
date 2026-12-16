@@ -140,6 +140,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -332,6 +333,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -593,6 +595,11 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         };
         let finished = Event {
@@ -772,6 +779,11 @@ commands:
     .unwrap();
     std::fs::write(project.join("ok.flag"), "green\n").unwrap();
     std::fs::write(
+        project.join(".yunta/workflows/default.yaml"),
+        "version: 1\ndescription: Default finished parent run\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
         project.join(".yunta/workflows/merge-repair.yaml"),
         "version: 1\ndescription: Repair\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  r:\n    kind: command\n    run: junit-guard\n",
     )
@@ -790,11 +802,18 @@ commands:
     .trim()
     .to_string();
 
+    let st = std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["branch", "feat/pr-1"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
     let forge = Arc::new(InMemoryForge::new());
     let pr1 = forge
         .open_pull_request(
             &PullRequestSpec {
-                head_branch: "main".into(),
+                head_branch: "feat/pr-1".into(),
                 base_branch: "main".into(),
                 title: "PR 1".into(),
                 body: "passes guard".into(),
@@ -824,13 +843,25 @@ commands:
         }
     );
 
+    let parent_run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "default".into(),
+                ..RunRequest::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_run.status, yunta_domain::event::RunStatus::Finished);
+
     // 1. Enqueue PR #1 and reconcile with REAL DeliveryJudge (no hardcoded bool!).
     let item1 = engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse("01J00000000000000000000101").unwrap(),
+            run_id: parent_run.id.clone(),
             pr_number: pr1.number,
-            branch_name: "main".into(),
+            branch_name: "feat/pr-1".into(),
             target_branch: "main".into(),
             pr_head_sha: head_sha.clone(),
         })
@@ -887,6 +918,16 @@ commands:
         .status()
         .unwrap();
 
+    let parent_run_2 = engine
+        .start_run(
+            &RunRequest {
+                workflow: "default".into(),
+                ..RunRequest::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
     let pr2 = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -902,7 +943,7 @@ commands:
     engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse("01J00000000000000000000102").unwrap(),
+            run_id: parent_run_2.id.clone(),
             pr_number: pr2.number,
             branch_name: "broken-pr".into(),
             target_branch: "main".into(),
@@ -918,7 +959,14 @@ commands:
             "limits: {judgment_timeout: 1s}\nguards: [junit-guard]",
         )
         .replace("test -f ok.flag", "mkfifo blocked && cat blocked");
-    std::fs::write(&config_path, blocked).unwrap();
+    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-target")).unwrap();
+    let commit_guards = |contents: String| {
+        std::fs::write(&config_path, contents).unwrap();
+        git.run(&project, &["add", ".yunta/config.yaml"]).unwrap();
+        git.run(&project, &["commit", "-m", "Update target guard"])
+            .unwrap();
+    };
+    commit_guards(blocked);
     let before = engine.list_runs().unwrap().len();
     let paused = engine
         .merge_queue_reconcile_next(Some("default"))
@@ -934,7 +982,7 @@ commands:
         format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
         config.replace("guards: [junit-guard]", "guards: [missing]"),
     ] {
-        std::fs::write(&config_path, invalid).unwrap();
+        commit_guards(invalid);
         engine.merge_queue_resume(&paused.item_id).unwrap();
         let retry = engine
             .merge_queue_reconcile_next(Some("default"))
@@ -945,7 +993,7 @@ commands:
         assert_eq!(retry.repair_count, 0);
         assert_eq!(engine.list_runs().unwrap().len(), before);
     }
-    std::fs::write(config_path, config).unwrap();
+    commit_guards(config);
     engine.merge_queue_resume(&paused.item_id).unwrap();
     let repaired = engine
         .merge_queue_reconcile_next(Some("default"))
@@ -985,6 +1033,16 @@ nodes:
 "#,
     )
     .unwrap();
+    let parent_run_3 = engine
+        .start_run(
+            &RunRequest {
+                workflow: "default".into(),
+                ..RunRequest::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
     let pr3 = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -1000,7 +1058,7 @@ nodes:
     engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse("01J00000000000000000000103").unwrap(),
+            run_id: parent_run_3.id.clone(),
             pr_number: pr3.number,
             branch_name: "broken-pr".into(),
             target_branch: "main".into(),
@@ -1121,6 +1179,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1208,6 +1267,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1268,6 +1328,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1290,6 +1351,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1828,6 +1890,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
         )
         .await
@@ -2041,14 +2104,6 @@ async fn session_rag_enforces_network_none_and_declared_knowledge_rag_sources() 
     std::fs::write(
         project.join(".yunta/config.yaml"),
         r#"version: 1
-knowledge:
-  sources:
-    corp-rag:
-      kind: rag
-      endpoint: "https://127.0.0.1:443/search"
-    secret-rag:
-      kind: rag
-      endpoint: "https://127.0.0.1:443/search"
 runners:
   reader:
     provider: codex
@@ -2140,6 +2195,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )

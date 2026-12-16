@@ -61,6 +61,11 @@ fn run_created_event(run: &RunId) -> Event {
             work_item_fingerprint: None,
             effective_level: None,
             spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         },
     }
 }
@@ -295,6 +300,40 @@ fn postgres_real_migrations_events_concurrency_gc_and_p95() {
     assert_eq!(envelope["payload"]["decision"], "dec-42");
     assert_eq!(envelope["payload"]["decision_id"], "dec-42");
 
+    // Opposite batch order must not invert the fingerprint and public-event locks.
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (batch, keys) in [(0u128, ["alpha", "beta"]), (1, ["beta", "alpha"])] {
+            let barrier = &barrier;
+            let store = &pg_isolated;
+            scope.spawn(move || {
+                let items = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, key)| {
+                        let id = RunId::from_parts(1_700_000_501_000, batch * 2 + idx as u128);
+                        yunta_store::sqlite::PreparedIngestItem::prepare(
+                            key.into(),
+                            1_700_000_501_000,
+                            60_000,
+                            run_created_event(&id),
+                            &[],
+                            "default".into(),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                barrier.wait();
+                let outcomes = store.ingest_incident_and_create_run_batch(items).unwrap();
+                assert_eq!(outcomes.len(), 2);
+                for outcome in outcomes {
+                    outcome.unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(pg_isolated.list_runs().unwrap().len(), 2);
+
     // 3d. Verify concurrent same-fingerprint incident dedup (advisory lock prevents PK errors)
     //     and `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
     let results: Vec<IncidentCheck> = std::thread::scope(|scope| {
@@ -475,8 +514,18 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(remaining_refs.contains(&ingest_blob));
 
     assert_eq!(pg.run_counts().snapshot(), (3, 0));
-    let deleted = pg
-        .delete_runs_records(std::slice::from_ref(&run_u))
+    assert!(matches!(
+        pg.delete_runs_records_with_public_event(std::slice::from_ref(&run_u), true, None),
+        Err(StoreError::RunActive { .. })
+    ));
+    pg.append_next_batch(
+        &run_u,
+        Timestamp::from_millis(1_700_000_000_100),
+        vec![(Actor::engine(), EventBody::RunClosed)],
+    )
+    .unwrap();
+    let (deleted, _) = pg
+        .delete_runs_records_with_public_event(std::slice::from_ref(&run_u), false, None)
         .unwrap();
     assert_eq!(deleted, vec![run_u.clone()]);
     assert_eq!(pg.run_counts().snapshot(), (2, 0));
@@ -485,6 +534,251 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     let live_refs = pg.referenced_objects().unwrap();
     assert!(!live_refs.contains(&run_blob));
     assert!(live_refs.contains(&ingest_blob));
+}
+
+fn check_run_admission(store: &yunta_store::backend::ControlStore) {
+    use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem};
+    let prepare = |key: &str, n| {
+        let id = RunId::from_parts(1_700_000_310_000, n);
+        let mut created = run_created_event(&id);
+        if let EventBody::RunCreated { config, .. } = &mut created.body {
+            config.limits.parallel_runs = 1;
+        }
+        PreparedIngestItem::prepare(
+            key.into(),
+            1_700_000_310_000,
+            60_000,
+            created,
+            &[],
+            "default".into(),
+        )
+        .unwrap()
+    };
+    let outcomes = store
+        .ingest_incident_and_create_run_batch(vec![
+            prepare("first", 1),
+            prepare("second", 2),
+            prepare("first", 3),
+        ])
+        .unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [
+                Ok((IncidentCheck::Accepted, _)),
+                Err(StoreError::ParallelRuns),
+                Ok((
+                    IncidentCheck::Deduplicated {
+                        occurrence_count: 2,
+                        ..
+                    },
+                    _
+                ))
+            ]
+        ),
+        "the first item reserves the last slot but duplicates still count"
+    );
+    assert_eq!(store.count_running_runs().unwrap(), 1);
+    let first = RunId::from_parts(1_700_000_310_000, 1);
+    store
+        .append_next_batch(
+            &first,
+            Timestamp::from_millis(1_700_000_310_001),
+            vec![(Actor::engine(), EventBody::RunClosed)],
+        )
+        .unwrap();
+    let retried = store
+        .ingest_incident_and_create_run_batch(vec![prepare("second", 2)])
+        .unwrap();
+    assert!(
+        matches!(retried.as_slice(), [Ok((IncidentCheck::Accepted, _))]),
+        "rejected items must roll back their incident registration"
+    );
+    let second = RunId::from_parts(1_700_000_310_000, 2);
+    let at = Timestamp::from_millis(1_700_000_310_002);
+    assert!(matches!(
+        store.delete_runs_records_with_public_event(std::slice::from_ref(&second), true, None),
+        Err(StoreError::RunActive { .. })
+    ));
+    store
+        .append_next_batch(
+            &second,
+            at,
+            vec![(
+                Actor::engine(),
+                EventBody::RunStopped {
+                    reason: yunta_domain::event::StopReason::Person,
+                },
+            )],
+        )
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let third = RunId::from_parts(1_700_000_310_000, 4);
+    let (resumed, started) = std::thread::scope(|scope| {
+        let resume = scope.spawn(|| {
+            barrier.wait();
+            store.append_admitted_batch(
+                &second,
+                at,
+                vec![
+                    (
+                        Actor::engine(),
+                        EventBody::GrantRecorded {
+                            cap: yunta_domain::event::CapKind::Tokens,
+                            amount: 1,
+                        },
+                    ),
+                    (
+                        Actor::engine(),
+                        EventBody::RunResumed {
+                            runner_override: None,
+                        },
+                    ),
+                ],
+                1,
+            )
+        });
+        barrier.wait();
+        let start = store.append_admitted_batch(
+            &third,
+            at,
+            vec![(Actor::engine(), run_created_event(&third).body)],
+            1,
+        );
+        (resume.join().unwrap(), start)
+    });
+    assert!(matches!(
+        (&resumed, &started),
+        (Ok(Some(_)), Err(StoreError::ParallelRuns)) | (Err(StoreError::ParallelRuns), Ok(Some(_)))
+    ));
+    assert_eq!(store.count_running_runs().unwrap(), 1);
+    assert_eq!(
+        store.events_for_run(&second).unwrap().len(),
+        if resumed.is_ok() { 4 } else { 2 }
+    );
+}
+
+#[test]
+fn sqlite_run_admission() {
+    check_run_admission(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+}
+
+#[test]
+fn postgres_run_admission() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+        dsn,
+        schema: unique_test_schema("admission"),
+        ..PostgresConfig::default()
+    })
+    .unwrap();
+    check_run_admission(&store);
+}
+
+#[test]
+fn postgres_claims_skip_corrupt_rows_and_never_inherit_completed_commands() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let pg = PostgresStore::connect(PostgresConfig {
+        dsn,
+        schema: unique_test_schema("claims"),
+        ..PostgresConfig::default()
+    })
+    .unwrap();
+    let bad = RunId::from_parts(1_700_000_300_000, 41);
+    let good = RunId::from_parts(1_700_000_300_000, 42);
+    let worker = yunta_domain::id::WorkerId::from_parts(1_700_000_300_000, 1);
+    for id in [&bad, &good] {
+        pg.append(&run_created_event(id)).unwrap();
+    }
+    let mut row = yunta_store::traits::WorkerQueueRow {
+        run_id: bad.to_string(),
+        project_id: "untrusted".into(),
+        pool: "pool".into(),
+        priority: yunta_domain::cluster::QueuePriority::Normal,
+        enqueued_at_ms: 1,
+        is_merge_repair: false,
+        source_bundle_digest: None,
+        base_sha: None,
+        work_spec_json: Some("{".into()),
+    };
+    pg.enqueue_worker_run(&row).unwrap();
+    assert!(pg
+        .claim_explicit_queued_run_atomic(bad.as_str(), worker.as_str(), 2, None)
+        .is_err());
+    row.run_id = good.to_string();
+    row.enqueued_at_ms = 3;
+    row.work_spec_json = Some(r#"{"command":"echo once","has_network_or_secrets":true}"#.into());
+    pg.enqueue_worker_run(&row).unwrap();
+    let claim_next = || {
+        pg.claim_next_queued_run_atomic(
+            "pool",
+            Some("default"),
+            worker.as_str(),
+            4,
+            &BTreeMap::new(),
+            Some(1),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let claim = claim_next();
+    assert_eq!(claim.run_id, good.as_str());
+    assert_eq!(claim.work_spec.unwrap().command, "echo once");
+    assert_eq!(
+        pg.release_worker_lease_atomic(
+            &good,
+            worker.as_str(),
+            1,
+            Some(1),
+            Timestamp::from_millis(5),
+            vec![(
+                Actor::engine(),
+                EventBody::WorkerReleased {
+                    worker_id: worker.clone(),
+                    lease_epoch: yunta_domain::id::LeaseEpoch(1),
+                    reason: yunta_domain::event::WorkerReleaseReason::Completed,
+                }
+            )],
+            vec![],
+            None,
+        )
+        .unwrap(),
+        yunta_store::traits::AtomicLeaseTransition::Applied
+    );
+    row.work_spec_json = None;
+    pg.enqueue_worker_run(&row).unwrap();
+    let empty = claim_next();
+    assert!(empty.work_spec.is_none());
+    assert!(pg
+        .get_worker_lease_with_meta(good.as_str())
+        .unwrap()
+        .unwrap()
+        .work_spec_json
+        .is_none());
+    assert_eq!(pg.list_worker_queue(Some("pool")).unwrap().len(), 1);
+    pg.enqueue_worker_run(&row).unwrap();
+    pg.append(&Event {
+        run: good.clone(),
+        seq: Seq::new(3).unwrap(),
+        at: Timestamp::from_millis(6),
+        actor: Actor::engine(),
+        body: EventBody::RunFinished {
+            outcome: yunta_domain::event::RunOutcome::Delivered,
+            receipt: Digest::of_bytes(b"finished"),
+        },
+    })
+    .unwrap();
+    assert!(pg
+        .get_worker_lease_with_meta(good.as_str())
+        .unwrap()
+        .is_none());
+    let remaining = pg.list_worker_queue(Some("pool")).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].run_id, bad.as_str());
 }
 
 #[tokio::test]
@@ -513,6 +807,7 @@ async fn postgres_real_listen_notify_cross_connection_delivery() {
     .await
     .expect("start PgPubSub");
     let mut rx = pubsub.subscribe();
+    let mut voice_rx = pubsub.subscribe_voice();
 
     let run = RunId::from_parts(1_700_000_300_000, 42);
     pg.append(&run_created_event(&run)).unwrap();
@@ -521,11 +816,24 @@ async fn postgres_real_listen_notify_cross_connection_delivery() {
     pg.notify(PG_CHANNEL_WORKER_CONTROL, "{\"kind\":\"interrupt\"}")
         .unwrap();
 
+    for index in 0..600 {
+        pg.notify(PG_CHANNEL_VOICE, &index.to_string()).unwrap();
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match voice_rx.recv().await {
+                Ok(note) if note.payload == "599" => return true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .expect("voice flood arrives before checking the state receiver"));
     let mut seen_run = false;
-    let mut seen_voice = false;
     let mut seen_control = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !(seen_run && seen_voice && seen_control) {
+    while !(seen_run && seen_control) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let note = tokio::time::timeout(remaining, rx.recv())
             .await
@@ -533,8 +841,6 @@ async fn postgres_real_listen_notify_cross_connection_delivery() {
             .expect("pubsub channel closed");
         if note.channel == PG_CHANNEL_RUN_EVENTS && note.payload.contains(run.as_str()) {
             seen_run = true;
-        } else if note.channel == PG_CHANNEL_VOICE && note.payload.contains("voice") {
-            seen_voice = true;
         } else if note.channel == PG_CHANNEL_WORKER_CONTROL && note.payload.contains("interrupt") {
             seen_control = true;
         }
@@ -792,6 +1098,285 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         );
         assert_eq!(restored_b.last_seq, 2);
     });
+
+    // Verify explicit-BIGINT PostgreSQL gateway usage, scoped schedule claiming, and fenced
+    // workflow draft deletion statements execute cleanly against live PostgreSQL.
+    let (tot1, ok1) = pg
+        .add_gateway_run_usage("pg-gw-run", 400, 1_700_000_000_200, Some(1_000))
+        .unwrap();
+    assert!(ok1 && tot1 == 400);
+    let (tot2, ok2) = pg
+        .add_gateway_run_usage("pg-gw-run", 700, 1_700_000_000_201, Some(1_000))
+        .unwrap();
+    assert!(!ok2 && tot2 == 400, "cap breach must reject reservation");
+    let settled = pg
+        .settle_gateway_run_usage("pg-gw-run", 400, 250, 1_700_000_000_202)
+        .unwrap();
+    assert_eq!(settled, 250);
+    let settled_fresh = pg
+        .settle_gateway_run_usage("pg-gw-run-fresh", 500, 100, 1_700_000_000_203)
+        .unwrap();
+    assert_eq!(
+        settled_fresh, 100,
+        "fresh settle clamps 0 - reserved at 0 then adds observed (matching SQLite)"
+    );
+    // Existing row with current < reserved clamps (current - reserved) at 0 before adding observed.
+    let settled_underflow = pg
+        .settle_gateway_run_usage("pg-gw-run-fresh", 500, 75, 1_700_000_000_203)
+        .unwrap();
+    assert_eq!(
+        settled_underflow, 75,
+        "existing row settle clamps negative current - reserved at 0 before adding observed"
+    );
+    let floor = pg
+        .seed_gateway_run_usage_floor("pg-gw-run", 600, 1_700_000_000_204)
+        .unwrap();
+    assert_eq!(floor, 600);
+
+    assert!(pg
+        .upsert_schedule_scoped(
+            "pg-sched",
+            "proj-a",
+            Some("proj-a"),
+            "{\"name\":\"pg-sched\"}"
+        )
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-b"), None)
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::ForbiddenOwner("proj-a".to_string())
+    );
+    assert!(matches!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"), Some(1))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::Claimed {
+            ref project_id,
+            generation: 1,
+            ..
+        } if project_id == "proj-a"
+    ));
+    assert_eq!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"), Some(1))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed
+    );
+    // Same-project edit preserves higher last_fired_ms inside the write transaction.
+    let edited_json = pg
+        .upsert_schedule_scoped(
+            "pg-sched",
+            "proj-a",
+            Some("proj-a"),
+            "{\"name\":\"pg-sched\",\"last_fired_ms\":100}",
+        )
+        .unwrap()
+        .expect("same-project edit must succeed");
+    assert!(
+        edited_json.contains("1700000000300"),
+        "same-project upsert must preserve higher last_fired_ms: {edited_json}"
+    );
+    assert!(pg
+        .enqueue_schedule_slot(
+            "pg-sched",
+            "proj-a",
+            1,
+            1_700_000_000_300,
+            1_700_000_000_305
+        )
+        .unwrap());
+    assert_eq!(pg.list_queued_schedule_slots().unwrap().len(), 1);
+    // Reassigning ownership to proj-b atomically bumps generation and purges queued slots.
+    assert!(pg
+        .upsert_schedule_scoped(
+            "pg-sched",
+            "proj-b",
+            None,
+            "{\"name\":\"pg-sched\",\"project\":\"proj-b\"}"
+        )
+        .unwrap()
+        .is_some());
+    assert!(pg.list_queued_schedule_slots().unwrap().is_empty());
+    let (_, _, new_gen) = pg
+        .get_schedule_with_generation("pg-sched")
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_gen, 2);
+    // Stale generation claim and enqueue are rejected cleanly.
+    assert_eq!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_301, Some("proj-b"), Some(1))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::StaleGeneration
+    );
+    assert!(!pg
+        .enqueue_schedule_slot(
+            "pg-sched",
+            "proj-a",
+            1,
+            1_700_000_000_301,
+            1_700_000_000_306
+        )
+        .unwrap());
+
+    let draft = yunta_store::server_state::PersistedWorkflowDraftPr {
+        project_id: "proj-a".to_string(),
+        workflow_name: "fix".to_string(),
+        branch_name: "yunta/workflow/fix".to_string(),
+        pr_number: 42,
+        revision: "draft-pr#42:abc".to_string(),
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        pending_head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        updated_at_ms: 1_700_000_000_400,
+    };
+    assert!(pg.cas_upsert_workflow_draft_pr(&draft, None).unwrap());
+    let loaded_draft = pg.get_workflow_draft_pr("proj-a", "fix").unwrap().unwrap();
+    assert_eq!(
+        loaded_draft.head_sha,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(
+        loaded_draft.pending_head_sha,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+    assert!(!pg
+        .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:wrong")
+        .unwrap());
+    assert!(pg
+        .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:abc")
+        .unwrap());
+
+    assert!(pg.is_object_referenced(&Digest::of_bytes(b"wf")).unwrap());
+    assert!(!pg
+        .is_object_referenced(&Digest::of_bytes(b"unreferenced-pg-blob"))
+        .unwrap());
+
+    // Verify PostgreSQL `append_fenced_worker_events` decodes `actor_json::text` and
+    // `body_json::text` cleanly when atomically consuming `WorkerRetryConsumed`, succeeding
+    // once and rejecting duplicate consumption with `StoreError::RetryAuthorizationConsumed`.
+    {
+        let retry_run = RunId::from_parts(1_700_000_009_000, 91);
+        pg.append(&run_created_event(&retry_run)).unwrap();
+        let wid = yunta_domain::id::WorkerId::from_parts(1_700_000_009_000, 1);
+        let cp_dig = Digest::of_bytes(b"pg-interrupted-cp");
+        let dec_id = yunta_domain::id::DecisionId::from_parts(1_700_000_009_000, 7);
+        let lease1 = match pg
+            .claim_explicit_queued_run_atomic(
+                retry_run.as_str(),
+                wid.as_str(),
+                1_700_000_009_000,
+                Some(1),
+            )
+            .unwrap()
+        {
+            yunta_store::traits::ExplicitClaimOutcome::Claimed(claim) => Some(claim.lease),
+            _ => None,
+        }
+        .expect("expected an active lease");
+        assert_eq!(lease1.lease_epoch, 1);
+        pg.append_fenced_worker_events(
+            &retry_run,
+            wid.as_str(),
+            1,
+            &Actor::engine(),
+            Timestamp::from_millis(1_700_000_009_010),
+            &[EventBody::CheckpointSaved {
+                digest: cp_dig.clone(),
+                refs: Vec::new(),
+            }],
+        )
+        .unwrap()
+        .expect("fenced CheckpointSaved must commit");
+        assert_eq!(
+            pg.release_worker_lease_atomic(
+                &retry_run,
+                wid.as_str(),
+                1,
+                Some(2),
+                Timestamp::from_millis(1_700_000_009_020),
+                vec![(
+                    Actor::engine(),
+                    EventBody::WorkerReleased {
+                        worker_id: wid.clone(),
+                        lease_epoch: yunta_domain::id::LeaseEpoch(1),
+                        reason: yunta_domain::event::WorkerReleaseReason::Parked,
+                    },
+                )],
+                vec![(
+                    Actor::engine(),
+                    EventBody::WorkerInterruptionRecorded {
+                        decision: dec_id.clone(),
+                        lease_epoch: yunta_domain::id::LeaseEpoch(1),
+                        checkpoint_digest: Some(cp_dig.clone()),
+                        work_spec_digest: None,
+                    },
+                )],
+                None,
+            )
+            .unwrap(),
+            yunta_store::traits::AtomicLeaseTransition::Applied
+        );
+        pg.append(&Event {
+            run: retry_run.clone(),
+            seq: Seq::new(5).unwrap(),
+            at: Timestamp::from_millis(1_700_000_009_030),
+            actor: Actor::person("ops", yunta_domain::event::Surface::Cli),
+            body: EventBody::DecisionResolved {
+                decision: dec_id.clone(),
+                option: yunta_domain::id::OptionId::parse("retry").unwrap(),
+                text: None,
+                how: yunta_domain::event::DecisionResolutionHow::Person,
+            },
+        })
+        .unwrap();
+        let lease2 = match pg
+            .claim_explicit_queued_run_atomic(
+                retry_run.as_str(),
+                wid.as_str(),
+                1_700_000_009_040,
+                Some(1),
+            )
+            .unwrap()
+        {
+            yunta_store::traits::ExplicitClaimOutcome::Claimed(claim) => Some(claim.lease),
+            _ => None,
+        }
+        .expect("expected an active lease");
+        assert_eq!(lease2.lease_epoch, 2);
+        let consume_ev = EventBody::WorkerRetryConsumed {
+            worker_id: wid.clone(),
+            lease_epoch: yunta_domain::id::LeaseEpoch(2),
+            decision: dec_id.clone(),
+            checkpoint_digest: Some(cp_dig.clone()),
+        };
+        let first_consume = pg
+            .append_fenced_worker_events(
+                &retry_run,
+                wid.as_str(),
+                2,
+                &Actor::engine(),
+                Timestamp::from_millis(1_700_000_009_050),
+                std::slice::from_ref(&consume_ev),
+            )
+            .unwrap();
+        assert!(
+            first_consume.is_some(),
+            "first PostgreSQL WorkerRetryConsumed append must succeed cleanly"
+        );
+        let second_consume = pg.append_fenced_worker_events(
+            &retry_run,
+            wid.as_str(),
+            2,
+            &Actor::engine(),
+            Timestamp::from_millis(1_700_000_009_060),
+            &[consume_ev],
+        );
+        assert!(
+            matches!(
+                second_consume,
+                Err(yunta_store::traits::StoreError::RetryAuthorizationConsumed(_))
+            ),
+            "duplicate PostgreSQL WorkerRetryConsumed must fail with RetryAuthorizationConsumed: {second_consume:?}"
+        );
+    }
 
     // Admin apply path runs under pg_advisory_lock and recovers projections cleanly.
     let post = PostgresStore::apply_admin_migrations(cfg, true).unwrap();

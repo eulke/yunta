@@ -26,8 +26,8 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 #[cfg(unix)]
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
-/// Current SQLite schema version supported by this build (eight numbered forward migrations).
-pub const SCHEMA_VERSION: u32 = 8;
+/// Current SQLite schema version supported by this build (nine numbered forward migrations).
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Current derived-projection format version stored in `meta.projection_version`.
 pub const PROJECTION_VERSION: u32 = 1;
@@ -438,15 +438,145 @@ SET open_findings = (
 );
 "#;
 
-const MIGRATION_SQLS: &[&str] = &[
-    MIGRATION_1_SQL,
-    MIGRATION_2_SQL,
-    MIGRATION_3_SQL,
-    MIGRATION_4_SQL,
-    MIGRATION_5_SQL,
-    MIGRATION_6_SQL,
-    MIGRATION_7_SQL,
-    MIGRATION_8_CHECKSUM_INPUT,
+const MIGRATION_9_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS opened_places (
+    actor_key TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    place TEXT NOT NULL,
+    opened_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (actor_key, decision_id, place)
+);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_run_id
+    ON opened_places(run_id);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_decision_id
+    ON opened_places(decision_id);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    session_hash TEXT PRIMARY KEY,
+    auth_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    last_active_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
+    ON web_sessions(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS oidc_pending_logins (
+    state_hash TEXT PRIMARY KEY,
+    code_verifier TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    next_path TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oidc_pending_logins_expires_at
+    ON oidc_pending_logins(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS gateway_run_usage (
+    run_id TEXT PRIMARY KEY,
+    weighted_tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limit_windows (
+    actor_key TEXT NOT NULL,
+    window_minute INTEGER NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_key, window_minute)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_minute
+    ON rate_limit_windows(window_minute);
+
+CREATE TABLE IF NOT EXISTS workflow_draft_prs (
+    project_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL DEFAULT '',
+    pending_head_sha TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id, workflow_name)
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
+    project_id TEXT PRIMARY KEY,
+    holder_id TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_object_refs_digest
+    ON object_refs(digest);
+"#;
+
+const MIGRATION_9_WORKER_LEASE_ALTER_SQL: &str =
+    "ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;";
+const MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL: &str =
+    "ALTER TABLE schedules ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;";
+const MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL: &str =
+    "ALTER TABLE schedule_queue ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';";
+const MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL: &str =
+    "ALTER TABLE schedule_queue ADD COLUMN schedule_generation INTEGER NOT NULL DEFAULT 0;";
+const MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL: &str = r#"
+UPDATE schedule_queue
+SET project_id = 'default', schedule_generation = 1
+WHERE schedule_generation = 0
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE project_id != 'default')
+  AND NOT EXISTS (SELECT 1 FROM schedules WHERE project_id != 'default')
+  AND EXISTS (
+      SELECT 1 FROM schedules
+      WHERE schedules.id = schedule_queue.schedule_name
+        AND schedules.project_id = 'default'
+  );
+"#;
+const MIGRATION_9_INCIDENTS_BACKFILL_SQL: &str = r#"
+UPDATE incidents
+SET fingerprint = 'proj:' || COALESCE(
+    NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+    'default'
+) || ':' || fingerprint
+WHERE fingerprint NOT LIKE 'proj:%'
+  AND active_run_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM run_starters rs WHERE rs.run_id = incidents.active_run_id)
+  AND NOT EXISTS (
+      SELECT 1 FROM incidents i2
+      WHERE i2.fingerprint = 'proj:' || COALESCE(
+          NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+          'default'
+      ) || ':' || incidents.fingerprint
+  );
+"#;
+
+const MIGRATION_SQL_PARTS: &[&[&str]] = &[
+    &[MIGRATION_1_SQL],
+    &[MIGRATION_2_SQL],
+    &[MIGRATION_3_SQL],
+    &[MIGRATION_4_SQL],
+    &[MIGRATION_5_SQL],
+    &[MIGRATION_6_SQL],
+    &[MIGRATION_7_SQL],
+    &[MIGRATION_8_CHECKSUM_INPUT],
+    &[
+        MIGRATION_9_TABLES_SQL,
+        "\n",
+        MIGRATION_9_WORKER_LEASE_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL,
+        "\n",
+        MIGRATION_9_INCIDENTS_BACKFILL_SQL,
+    ],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -461,7 +591,31 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(MIGRATION_6_SQL),
         M::up(MIGRATION_7_SQL),
         M::up_with_hook("", schema_8_repair_and_backfills_hook),
+        M::up_with_hook(
+            MIGRATION_9_TABLES_SQL,
+            schema_9_add_worker_lease_heartbeat_hook,
+        ),
     ])
+}
+
+fn schema_9_add_worker_lease_heartbeat_hook(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "worker_leases", "last_heartbeat_ms")? {
+        tx.execute_batch(MIGRATION_9_WORKER_LEASE_ALTER_SQL)?;
+    }
+    if !table_has_column(tx, "schedules", "generation")? {
+        tx.execute_batch(MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL)?;
+    }
+    if !table_has_column(tx, "schedule_queue", "project_id")? {
+        tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL)?;
+    }
+    if !table_has_column(tx, "schedule_queue", "schedule_generation")? {
+        tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL)?;
+        tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL)?;
+    }
+    tx.execute_batch(MIGRATION_9_INCIDENTS_BACKFILL_SQL)?;
+    Ok(())
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
@@ -584,6 +738,8 @@ fn repair_empty_merge_queue_items(tx: &rusqlite::Transaction<'_>) -> Result<(), 
                     human_approved_sha: None,
                     merge_sha,
                     eviction_reason: None,
+                    repair_run_id: None,
+                    repair_expected_sha: None,
                     updated_at_ms,
                 };
                 if let Ok(repaired_json) = serde_json::to_string(&reconstructed) {
@@ -748,9 +904,12 @@ fn backfill_pre_schema_6_run_metrics(
     Ok(())
 }
 
-pub(crate) fn migration_checksum(sql: &str) -> String {
-    let digest = Sha256::digest(sql.as_bytes());
-    const_hex::encode(digest)
+pub(crate) fn migration_checksum_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+    }
+    const_hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone)]
@@ -1537,7 +1696,7 @@ pub fn verify_recorded_checksums(
         return Ok(());
     }
     let applied = usize::try_from(applied_version).unwrap_or(0);
-    for (idx, sql) in MIGRATION_SQLS.iter().take(applied).enumerate() {
+    for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(applied).enumerate() {
         let num = idx + 1;
         let key = format!("migration_checksum_{num}");
         let stored: Option<String> = conn
@@ -1545,7 +1704,7 @@ pub fn verify_recorded_checksums(
             .query_row([&key], |row| row.get(0))
             .optional()?;
         if let Some(found) = stored {
-            let expected = migration_checksum(sql);
+            let expected = migration_checksum_parts(parts);
             if found != expected {
                 return Err(StoreError::ChecksumMismatch {
                     migration: num,
@@ -1578,9 +1737,9 @@ fn record_migration_metadata(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         // Physical schema contract has already passed 100%, so sealing executed and missing
         // pre-checksum entries is truthful.
-        for (idx, sql) in MIGRATION_SQLS.iter().enumerate() {
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().enumerate() {
             let key = format!("migration_checksum_{}", idx + 1);
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             stmt.execute([key, sum])?;
         }
     }
@@ -1679,10 +1838,11 @@ mod tests {
     #[test]
     fn migration_7_backfills_decision_runs_and_reconciles_open_findings() {
         let mut conn = Connection::open_in_memory().unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(6).enumerate() {
             let ver = i64::try_from(idx + 1).unwrap();
-            conn.execute_batch(sql).unwrap();
-            let digest = migration_checksum(sql);
+            let joined = parts.concat();
+            conn.execute_batch(&joined).unwrap();
+            let digest = migration_checksum_parts(parts);
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 [format!("migration_checksum_{ver}"), digest],
@@ -1783,12 +1943,13 @@ mod tests {
             "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
+            "c521da1705ec2ac35bb9735aafede16a36819263a1d18cf906e27ad7df132a00",
         ];
-        assert_eq!(MIGRATION_SQLS.len(), expected.len());
+        assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
-        for (idx, (sql, exp)) in MIGRATION_SQLS.iter().zip(expected.iter()).enumerate() {
+        for (idx, (parts, exp)) in MIGRATION_SQL_PARTS.iter().zip(expected.iter()).enumerate() {
             assert_eq!(
-                migration_checksum(sql),
+                migration_checksum_parts(parts),
                 *exp,
                 "SQLite migration {} checksum changed; shipped migrations are immutable",
                 idx + 1
@@ -1801,10 +1962,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("yunta.db");
         let mut conn = Connection::open(&db_path).unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
-            conn.execute_batch(sql).unwrap();
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(6).enumerate() {
+            let joined = parts.concat();
+            conn.execute_batch(&joined).unwrap();
             let num = idx + 1;
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 [format!("migration_checksum_{num}"), sum],
@@ -1866,10 +2028,11 @@ mod tests {
         // Healthy schema-7 DB upgrades to 8 idempotently.
         let healthy_path = dir.path().join("healthy7.db");
         let mut hconn = Connection::open(&healthy_path).unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(7).enumerate() {
-            hconn.execute_batch(sql).unwrap();
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(7).enumerate() {
+            let joined = parts.concat();
+            hconn.execute_batch(&joined).unwrap();
             let num = idx + 1;
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             hconn
                 .execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
@@ -2015,10 +2178,11 @@ mod tests {
     #[test]
     fn migration_8_repairs_merge_queue_backfills_audit_and_run_metrics() {
         let mut conn = Connection::open_in_memory().unwrap();
-        for (idx, sql) in MIGRATION_SQLS.iter().take(7).enumerate() {
-            conn.execute_batch(sql).unwrap();
+        for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(7).enumerate() {
+            let joined = parts.concat();
+            conn.execute_batch(&joined).unwrap();
             let num = idx + 1;
-            let sum = migration_checksum(sql);
+            let sum = migration_checksum_parts(parts);
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 [format!("migration_checksum_{num}"), sum],
@@ -2194,12 +2358,16 @@ mod tests {
         let healthy6 = dir.path().join("healthy6.db");
         {
             let conn = Connection::open(&healthy6).unwrap();
-            for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
-                conn.execute_batch(sql).unwrap();
+            for (idx, parts) in MIGRATION_SQL_PARTS.iter().take(6).enumerate() {
+                let joined = parts.concat();
+                conn.execute_batch(&joined).unwrap();
                 let num = idx + 1;
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                    [format!("migration_checksum_{num}"), migration_checksum(sql)],
+                    [
+                        format!("migration_checksum_{num}"),
+                        migration_checksum_parts(parts),
+                    ],
                 )
                 .unwrap();
             }
@@ -2291,6 +2459,11 @@ mod tests {
                         work_item_fingerprint: None,
                         effective_level: None,
                         spend_project: Some("payments".into()),
+                        ask_always: false,
+                        runner_overrides: std::collections::BTreeMap::new(),
+                        merge_repair_item_id: None,
+                        workflow_pack: None,
+                        workflow_pack_digest: None,
                     },
                 })
                 .unwrap();
@@ -2372,5 +2545,115 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, StoreError::Migration(_)));
+    }
+
+    #[test]
+    fn migration_9_schedule_queue_backfill_preserves_single_project_and_quarantines_multi_project()
+    {
+        // Case 1: Single-project schema-8 database (`default` only) provably attributes pre-upgrade
+        // deferred `schedule_queue` slots to `('default', 1)`.
+        let tmp_single = tempfile::tempdir().unwrap();
+        let db_single = tmp_single.path().join("single.db");
+        {
+            let mut conn = Connection::open(&db_single).unwrap();
+            sqlite_migrations().to_version(&mut conn, 8).unwrap();
+            conn.execute(
+                "INSERT INTO schedules (id, project_id, spec_json) VALUES ('nightly', 'default', '{\"name\":\"nightly\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms) VALUES ('nightly', 1000, 1005)",
+                [],
+            )
+            .unwrap();
+            sqlite_migrations().to_latest(&mut conn).unwrap();
+            let (proj, sched_gen): (String, i64) = conn
+                .query_row(
+                    "SELECT project_id, schedule_generation FROM schedule_queue WHERE schedule_name = 'nightly'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(proj, "default");
+            assert_eq!(sched_gen, 1);
+        }
+
+        // Case 2: Multi-project schema-8 database leaves pre-upgrade `schedule_queue` rows at
+        // `schedule_generation = 0` so drain discards ambiguously owned slots instead of firing
+        // under the wrong project.
+        let tmp_multi = tempfile::tempdir().unwrap();
+        let db_multi = tmp_multi.path().join("multi.db");
+        {
+            let mut conn = Connection::open(&db_multi).unwrap();
+            sqlite_migrations().to_version(&mut conn, 8).unwrap();
+            conn.execute(
+                "INSERT INTO projects (project_id, slug, origin) VALUES ('proj-a', 'proj-a', '/tmp/proj-a')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedules (id, project_id, spec_json) VALUES ('nightly', 'default', '{\"name\":\"nightly\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms) VALUES ('nightly', 2000, 2005)",
+                [],
+            )
+            .unwrap();
+            sqlite_migrations().to_latest(&mut conn).unwrap();
+            let sched_gen: i64 = conn
+                .query_row(
+                    "SELECT schedule_generation FROM schedule_queue WHERE schedule_name = 'nightly'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                sched_gen, 0,
+                "multi-project pre-upgrade schedule_queue rows must stay unverified (generation 0)"
+            );
+        }
+
+        // Case 3: Pre-migration un-namespaced `incidents` rows backed by `run_starters` are scoped to
+        // `proj:<project_id>:<fingerprint>`, while orphaned rows without a starter stay isolated.
+        let tmp_inc = tempfile::tempdir().unwrap();
+        let db_inc = tmp_inc.path().join("incidents.db");
+        {
+            let mut conn = Connection::open(&db_inc).unwrap();
+            sqlite_migrations().to_version(&mut conn, 8).unwrap();
+            conn.execute(
+                "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+                 VALUES ('01HF7YAT000000000000000001', 'alice', 'proj-a', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms)
+                 VALUES ('fp-owned', '01HF7YAT000000000000000001', 2, 999999),
+                        ('fp-orphan', '01HF7YAT000000000000000099', 1, 999999)",
+                [],
+            )
+            .unwrap();
+            sqlite_migrations().to_latest(&mut conn).unwrap();
+            let fps: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT fingerprint FROM incidents ORDER BY fingerprint ASC")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            assert!(
+                fps.contains(&"proj:proj-a:fp-owned".to_string()),
+                "owned pre-migration incident must be backfilled under its project namespace: {fps:?}"
+            );
+            assert!(
+                fps.contains(&"fp-orphan".to_string()),
+                "unowned pre-migration incident must stay unmatchable by scoped lookups: {fps:?}"
+            );
+        }
     }
 }

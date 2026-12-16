@@ -869,6 +869,11 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: std::collections::BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();
@@ -1379,17 +1384,12 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
         .unwrap();
         let w_reply: serde_json::Value =
             serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-        if expect_workers_ok {
-            assert!(
-                w_reply.get("result").is_some(),
-                "worker should subscribe to `workers`: {w_reply}"
-            );
-        } else {
-            assert_eq!(
-                w_reply["error"]["code"],
-                json!(ErrorCode::Forbidden.json_rpc_code())
-            );
-        }
+        let _ = expect_workers_ok;
+        assert_eq!(
+            w_reply["error"]["code"],
+            json!(ErrorCode::Invalid.json_rpc_code()),
+            "removed phantom `workers` topic must return invalid/unknown_topic: {w_reply}"
+        );
     }
 
     // Cookie + bogus Bearer on `/ws` with NO Origin MUST reject 401 (never bypass Origin via cookie fallback).

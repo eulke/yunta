@@ -63,7 +63,7 @@ pub use crate::postgres::leader::{
 };
 pub use crate::postgres::migrations::{POSTGRES_MIGRATION_1_SQL, POSTGRES_SCHEMA_VERSION};
 pub use crate::postgres::pubsub::{
-    PgNotification, PgPubSub, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
+    PgNotification, PgPubSub, PG_CHANNEL_RECONNECTED, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
 };
 
 /// Default maximum pooled PostgreSQL connections per Control Plane instance.
@@ -531,6 +531,21 @@ impl PostgresStore {
         })
     }
 
+    /// Returns `true` when `digest` is currently referenced by any row in `object_refs`.
+    pub fn is_object_referenced(&self, digest: &Digest) -> Result<bool, StoreError> {
+        let pool = self.pool.clone();
+        let d = digest.as_str().to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT 1 FROM object_refs WHERE digest = $1 LIMIT 1")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&d]).await.map_err(pg_err)?;
+            Ok(row.is_some())
+        })
+    }
+
     /// Returns the set of all object digests that remain referenced in `object_refs` if
     /// run-owned rows (`owner_kind IN ('run', 'worker_upload')`) for `excluded_runs` were removed.
     pub fn referenced_objects_excluding_runs(
@@ -565,20 +580,12 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically removes all database records belonging to `run_ids` in one PostgreSQL
-    /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
-    /// then refreshes lock-free [`RunStatusCounts`].
-    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        self.delete_runs_records_with_public_event(run_ids, None)
-            .map(|(deleted, _)| deleted)
-    }
-
-    /// Atomically removes all database records belonging to `run_ids` AND (when `event_meta`
-    /// is provided) appends the corresponding `public_events` + `outbox` rows inside the exact
-    /// same PostgreSQL transaction so run deletions can never commit without their audit event.
+    /// Rechecks eligibility in the deletion transaction, before deleting any
+    /// lease or history. A concurrent resume cancels deletion.
     pub fn delete_runs_records_with_public_event(
         &self,
         run_ids: &[RunId],
+        allow_stopped: bool,
         event_meta: Option<(i64, &str, serde_json::Value)>,
     ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
         if run_ids.is_empty() && event_meta.is_none() {
@@ -586,7 +593,9 @@ impl PostgresStore {
         }
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
-        let ids: Vec<RunId> = run_ids.to_vec();
+        let mut ids: Vec<RunId> = run_ids.to_vec();
+        ids.sort();
+        ids.dedup();
         let owned_event = event_meta.map(|(at_ms, kind, val)| (at_ms, kind.to_string(), val));
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
@@ -595,22 +604,14 @@ impl PostgresStore {
             for run_id in &ids {
                 let rid = run_id.as_str();
                 lock_run_xact(&tx, rid).await?;
-                let exists_run = tx
-                    .query_opt("SELECT 1 FROM runs WHERE run_id = $1 LIMIT 1", &[&rid])
+                let Some(row) = tx
+                    .query_opt("SELECT status FROM runs WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?
-                    .is_some();
-                let exists = if exists_run {
-                    true
-                } else {
-                    tx.query_opt("SELECT 1 FROM events WHERE run_id = $1 LIMIT 1", &[&rid])
-                        .await
-                        .map_err(pg_err)?
-                        .is_some()
-                };
-                if !exists {
+                else {
                     continue;
-                }
+                };
+                crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
                 tx.execute("DELETE FROM events WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
@@ -648,7 +649,16 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
+                tx.execute("SELECT 1 FROM incidents WHERE active_run_id = $1 ORDER BY fingerprint FOR UPDATE", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM opened_places WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM gateway_run_usage WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
                 tx.execute(
@@ -901,7 +911,7 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items)
+        self.append_batch_internal(run, None, at, items, None, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -913,25 +923,493 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None)
     }
 
-    fn append_batch_internal(
+    /// Atomically releases a stale active worker lease (fenced by `lease_epoch` and
+    /// `stale_cutoff_ms`), appends `events` when the run is still non-terminal, and optionally
+    /// re-enqueues `requeue_row` inside one serialized PostgreSQL transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reap_stale_worker_lease_atomic(
         &self,
         run: &RunId,
+        lease_epoch: u64,
+        stale_cutoff_ms: i64,
         expected_last_seq: Option<u64>,
         at: Timestamp,
-        items: Vec<(Actor, EventBody)>,
-    ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
+        events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
+        let pool = self.pool.clone();
+        let run_counts = Arc::clone(&self.run_counts);
+        let run_clone = run.clone();
+        let epoch_i = i64::try_from(lease_epoch).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+            lock_run_xact(&tx, run_clone.as_str()).await?;
+            let matching_lease = tx
+                .query_opt(
+                    "SELECT 1 FROM worker_leases
+                     WHERE run_id = $1 AND lease_epoch = $2::BIGINT AND active = TRUE
+                       AND GREATEST(last_heartbeat_ms, leased_at_ms) < $3::BIGINT
+                     FOR UPDATE",
+                    &[&run_clone.as_str(), &epoch_i, &stale_cutoff_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if matching_lease.is_none() {
+                return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+            }
+            let existing = tx
+                .query_opt(
+                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            if let (Some(exp_seq), Some(row)) = (expected_last_seq, existing.as_ref()) {
+                let last_seq_i: i64 = row.get(1);
+                let live_seq = u64::try_from(last_seq_i).unwrap_or(0);
+                if live_seq != exp_seq {
+                    return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+                }
+            }
+            let released = tx
+                .execute(
+                    "UPDATE worker_leases SET active = FALSE
+                     WHERE run_id = $1 AND lease_epoch = $2::BIGINT AND active = TRUE
+                       AND GREATEST(last_heartbeat_ms, leased_at_ms) < $3::BIGINT",
+                    &[&run_clone.as_str(), &epoch_i, &stale_cutoff_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if released == 0 {
+                return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+            }
+            let mut last_appended: Option<Event> = None;
+            if let Some(row) = existing {
+                let status_s: String = row.get(0);
+                let last_seq_i: i64 = row.get(1);
+                if status_s == "running" || status_s == "waiting" {
+                    let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+                    for (actor, body) in events {
+                        let ev = Event {
+                            run: run_clone.clone(),
+                            seq: Seq::new(next_seq)?,
+                            at,
+                            actor,
+                            body,
+                        };
+                        insert_event_and_projections_in_tx(&tx, &ev).await?;
+                        last_appended = Some(ev);
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                    if let Some(ref wq_row) = requeue_row {
+                        let prio_s = serde_json::to_string(&wq_row.priority)?;
+                        let bundle_s = wq_row.source_bundle_digest.as_ref().map(Digest::as_str);
+                        tx.execute(
+                            "INSERT INTO worker_queue
+                             (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                              source_bundle_digest, base_sha, work_spec_json)
+                             VALUES ($1, $2, $3, $4, $5::BIGINT, $6, $7, $8, $9)
+                             ON CONFLICT (run_id) DO UPDATE SET
+                               project_id = EXCLUDED.project_id,
+                               pool = EXCLUDED.pool,
+                               priority = EXCLUDED.priority,
+                               enqueued_at_ms = EXCLUDED.enqueued_at_ms,
+                               is_merge_repair = EXCLUDED.is_merge_repair,
+                               source_bundle_digest = EXCLUDED.source_bundle_digest,
+                               base_sha = EXCLUDED.base_sha,
+                               work_spec_json = EXCLUDED.work_spec_json",
+                            &[
+                                &wq_row.run_id,
+                                &wq_row.project_id,
+                                &wq_row.pool,
+                                &prio_s,
+                                &wq_row.enqueued_at_ms,
+                                &wq_row.is_merge_repair,
+                                &bundle_s,
+                                &wq_row.base_sha,
+                                &wq_row.work_spec_json,
+                            ],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    }
+                } else {
+                    tx.execute(
+                        "DELETE FROM worker_queue WHERE run_id = $1",
+                        &[&run_clone.as_str()],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                }
+            }
+            if let Some(ref last) = last_appended {
+                notify_run_event_in_tx(&tx, last).await?;
+            }
+            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            tx.commit().await.map_err(pg_err)?;
+            run_counts.store(counts.0, counts.1);
+            Ok(crate::traits::AtomicLeaseTransition::Applied)
+        })
+    }
+
+    /// Atomically releases an active worker lease, appends `always_events` for non-final runs,
+    /// and when the run is still `running` or `waiting`, appends `active_only_events` and
+    /// optionally re-enqueues `requeue_row` inside a single PostgreSQL transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        expected_last_seq: Option<u64>,
+        at: Timestamp,
+        always_events: Vec<(Actor, EventBody)>,
+        active_only_events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
+        let pool = self.pool.clone();
+        let run_counts = Arc::clone(&self.run_counts);
+        let run_clone = run.clone();
+        let wid = worker_id.to_string();
+        let epoch_i = i64::try_from(lease_epoch).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+            lock_run_xact(&tx, run_clone.as_str()).await?;
+            let matching_lease = tx
+                .query_opt(
+                    "SELECT 1 FROM worker_leases
+                     WHERE run_id = $1 AND worker_id = $2 AND lease_epoch = $3::BIGINT AND active = TRUE
+                     FOR UPDATE",
+                    &[&run_clone.as_str(), &wid, &epoch_i],
+                )
+                .await
+                .map_err(pg_err)?;
+            if matching_lease.is_none() {
+                return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+            }
+            let existing = tx
+                .query_opt(
+                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            if let (Some(exp_seq), Some(row)) = (expected_last_seq, existing.as_ref()) {
+                let last_seq_i: i64 = row.get(1);
+                let live_seq = u64::try_from(last_seq_i).unwrap_or(0);
+                if live_seq != exp_seq {
+                    return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+                }
+            }
+            let released = tx
+                .execute(
+                    "UPDATE worker_leases SET active = FALSE
+                     WHERE run_id = $1 AND worker_id = $2 AND lease_epoch = $3::BIGINT AND active = TRUE",
+                    &[&run_clone.as_str(), &wid, &epoch_i],
+                )
+                .await
+                .map_err(pg_err)?;
+            if released == 0 {
+                return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+            }
+            let mut last_appended: Option<Event> = None;
+            if let Some(row) = existing {
+                let status_s: String = row.get(0);
+                let last_seq_i: i64 = row.get(1);
+                let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+                if status_s != "finished" && status_s != "closed" {
+                    for (actor, body) in always_events {
+                        let ev = Event {
+                            run: run_clone.clone(),
+                            seq: Seq::new(next_seq)?,
+                            at,
+                            actor,
+                            body,
+                        };
+                        insert_event_and_projections_in_tx(&tx, &ev).await?;
+                        last_appended = Some(ev);
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                }
+                if status_s == "running" || status_s == "waiting" {
+                    for (actor, body) in active_only_events {
+                        let ev = Event {
+                            run: run_clone.clone(),
+                            seq: Seq::new(next_seq)?,
+                            at,
+                            actor,
+                            body,
+                        };
+                        insert_event_and_projections_in_tx(&tx, &ev).await?;
+                        last_appended = Some(ev);
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                    if let Some(ref wq_row) = requeue_row {
+                        let prio_s = serde_json::to_string(&wq_row.priority)?;
+                        let bundle_s = wq_row.source_bundle_digest.as_ref().map(Digest::as_str);
+                        tx.execute(
+                            "INSERT INTO worker_queue
+                             (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                              source_bundle_digest, base_sha, work_spec_json)
+                             VALUES ($1, $2, $3, $4, $5::BIGINT, $6, $7, $8, $9)
+                             ON CONFLICT (run_id) DO UPDATE SET
+                               project_id = EXCLUDED.project_id,
+                               pool = EXCLUDED.pool,
+                               priority = EXCLUDED.priority,
+                               enqueued_at_ms = EXCLUDED.enqueued_at_ms,
+                               is_merge_repair = EXCLUDED.is_merge_repair,
+                               source_bundle_digest = EXCLUDED.source_bundle_digest,
+                               base_sha = EXCLUDED.base_sha,
+                               work_spec_json = EXCLUDED.work_spec_json",
+                            &[
+                                &wq_row.run_id,
+                                &wq_row.project_id,
+                                &wq_row.pool,
+                                &prio_s,
+                                &wq_row.enqueued_at_ms,
+                                &wq_row.is_merge_repair,
+                                &bundle_s,
+                                &wq_row.base_sha,
+                                &wq_row.work_spec_json,
+                            ],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    }
+                } else {
+                    tx.execute(
+                        "DELETE FROM worker_queue WHERE run_id = $1",
+                        &[&run_clone.as_str()],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                }
+            }
+            if let Some(ref last) = last_appended {
+                notify_run_event_in_tx(&tx, last).await?;
+            }
+            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            tx.commit().await.map_err(pg_err)?;
+            run_counts.store(counts.0, counts.1);
+            Ok(crate::traits::AtomicLeaseTransition::Applied)
+        })
+    }
+
+    /// Appends `WorkerLeased` only while `(run, worker_id, lease_epoch)` remains the active lease
+    /// AND `runs.status` is still `running` or `waiting`, preventing publication onto stopped runs.
+    pub fn append_worker_leased_if_active_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        at: Timestamp,
+        body: EventBody,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool.clone();
+        let run_clone = run.clone();
+        let wid = worker_id.to_string();
+        let epoch_i = i64::try_from(lease_epoch).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+            lock_run_xact(&tx, run_clone.as_str()).await?;
+            let lease_row = tx
+                .query_opt(
+                    "SELECT 1 FROM worker_leases
+                     WHERE run_id = $1 AND worker_id = $2 AND lease_epoch = $3::BIGINT AND active = TRUE
+                     FOR UPDATE",
+                    &[&run_clone.as_str(), &wid, &epoch_i],
+                )
+                .await
+                .map_err(pg_err)?;
+            if lease_row.is_none() {
+                return Ok(false);
+            }
+            let existing = tx
+                .query_opt(
+                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            let Some(row) = existing else {
+                return Ok(false);
+            };
+            let status_s: String = row.get(0);
+            let last_seq_i: i64 = row.get(1);
+            if status_s != "running" && status_s != "waiting" {
+                return Ok(false);
+            }
+            let next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+            let ev = Event {
+                run: run_clone.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor: Actor::engine(),
+                body,
+            };
+            insert_event_and_projections_in_tx(&tx, &ev).await?;
+            notify_run_event_in_tx(&tx, &ev).await?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(true)
+        })
+    }
+
+    /// Stops the run and fences its active lease in one transaction. Both claim
+    /// paths check status, so unclaimed work stays queued until resume.
+    pub fn stop_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+        reason: yunta_domain::event::StopReason,
+        fence: crate::traits::WorkerStopFence,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
         let run_clone = run.clone();
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+            lock_run_xact(&tx, run_clone.as_str()).await?;
+            let existing = tx
+                .query_opt(
+                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            let Some(row) = existing else {
+                return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+            };
+            let status_s: String = row.get(0);
+            let last_seq_i: i64 = row.get(1);
+            if status_s == "finished" || status_s == "closed" {
+                return Err(StoreError::RunFinalized { run: run_clone });
+            }
+            let active_lease = tx
+                .query_opt(
+                    "SELECT worker_id, lease_epoch FROM worker_leases
+                     WHERE run_id = $1 AND active = TRUE FOR UPDATE",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            if !fence.matches(active_lease.as_ref().map(|row| row.get(1)), last_seq_i) {
+                return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+            }
+            tx.execute(
+                "UPDATE worker_leases SET active = FALSE WHERE run_id = $1 AND active = TRUE",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+            let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+            let mut last_appended: Option<Event> = None;
+            if let Some(lr) = active_lease {
+                let wid_s: String = lr.get(0);
+                let epoch_i: i64 = lr.get(1);
+                let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
+                let wid = yunta_domain::id::WorkerId::parse(&wid_s)
+                    .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
+                let rel_ev = Event {
+                    run: run_clone.clone(),
+                    seq: Seq::new(next_seq)?,
+                    at,
+                    actor: Actor::engine(),
+                    body: EventBody::WorkerReleased {
+                        worker_id: wid,
+                        lease_epoch: yunta_domain::id::LeaseEpoch(epoch_u),
+                        reason: yunta_domain::event::WorkerReleaseReason::Parked,
+                    },
+                };
+                insert_event_and_projections_in_tx(&tx, &rel_ev).await?;
+                last_appended = Some(rel_ev);
+                next_seq = next_seq.saturating_add(1);
+            }
+            for (actor, body) in fence.events {
+                let event = Event {
+                    run: run_clone.clone(),
+                    seq: Seq::new(next_seq)?,
+                    at,
+                    actor,
+                    body,
+                };
+                insert_event_and_projections_in_tx(&tx, &event).await?;
+                last_appended = Some(event);
+                next_seq = next_seq.saturating_add(1);
+            }
+            if status_s != "stopped" {
+                let stop_ev = Event {
+                    run: run_clone.clone(),
+                    seq: Seq::new(next_seq)?,
+                    at,
+                    actor,
+                    body: EventBody::RunStopped { reason },
+                };
+                insert_event_and_projections_in_tx(&tx, &stop_ev).await?;
+                last_appended = Some(stop_ev);
+            }
+            if let Some(ref last) = last_appended {
+                notify_run_event_in_tx(&tx, last).await?;
+            }
+            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            tx.commit().await.map_err(pg_err)?;
+            run_counts.store(counts.0, counts.1);
+            Ok(crate::traits::AtomicLeaseTransition::Applied)
+        })
+    }
+
+    /// Atomically closes a non-final run, deactivates any active worker lease, removes any
+    /// `worker_queue` entry, and appends `WorkerReleased` (when active) + `RunClosed` in one
+    /// PostgreSQL transaction ordered `(seed 2 -> seed 0)` so concurrent claims cannot slip in.
+    pub fn close_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let pool = self.pool.clone();
+        let run_counts = Arc::clone(&self.run_counts);
+        let run_clone = run.clone();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
             lock_run_xact(&tx, run_clone.as_str()).await?;
             let existing = tx
                 .query_opt(
@@ -948,6 +1426,101 @@ impl PostgresStore {
             if status_s == "finished" || status_s == "closed" {
                 return Err(StoreError::RunFinalized { run: run_clone });
             }
+            let active_lease = tx
+                .query_opt(
+                    "SELECT worker_id, lease_epoch FROM worker_leases
+                     WHERE run_id = $1 AND active = TRUE FOR UPDATE",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+            let fenced_lease = if let Some(lr) = active_lease {
+                let wid_s: String = lr.get(0);
+                let epoch_i: i64 = lr.get(1);
+                let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
+                let wid = yunta_domain::id::WorkerId::parse(&wid_s)
+                    .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
+                let rel_ev = Event {
+                    run: run_clone.clone(),
+                    seq: Seq::new(next_seq)?,
+                    at,
+                    actor: Actor::engine(),
+                    body: EventBody::WorkerReleased {
+                        worker_id: wid,
+                        lease_epoch: yunta_domain::id::LeaseEpoch(epoch_u),
+                        reason: yunta_domain::event::WorkerReleaseReason::Preempted,
+                    },
+                };
+                insert_event_and_projections_in_tx(&tx, &rel_ev).await?;
+                next_seq = next_seq.saturating_add(1);
+                Some((wid_s, epoch_u))
+            } else {
+                None
+            };
+            let close_ev = Event {
+                run: run_clone.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor,
+                body: EventBody::RunClosed,
+            };
+            insert_event_and_projections_in_tx(&tx, &close_ev).await?;
+            notify_run_event_in_tx(&tx, &close_ev).await?;
+            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            tx.commit().await.map_err(pg_err)?;
+            run_counts.store(counts.0, counts.1);
+            Ok(fenced_lease)
+        })
+    }
+
+    pub(crate) fn append_batch_internal(
+        &self,
+        run: &RunId,
+        expected_last_seq: Option<u64>,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        enqueue_worker: Option<crate::traits::WorkerQueueRow>,
+        parallel_runs: Option<u32>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        if items.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let pool = self.pool.clone();
+        let run_counts = Arc::clone(&self.run_counts);
+        let run_clone = run.clone();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            if parallel_runs.is_some() {
+                lock_run_admission(&tx).await?;
+            }
+            if enqueue_worker.is_some() {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
+            lock_run_xact(&tx, run_clone.as_str()).await?;
+            let existing = tx
+                .query_opt(
+                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            let (status_s, last_seq_i): (String, i64) = match existing {
+                Some(row) => (row.get(0), row.get(1)),
+                None if parallel_runs.is_some() && expected_last_seq == Some(0) => {
+                    (String::new(), 0)
+                }
+                None => return Ok(None),
+            };
+            if status_s == "finished" || status_s == "closed" {
+                return Err(StoreError::RunFinalized { run: run_clone });
+            }
             let current_last_seq = u64::try_from(last_seq_i).unwrap_or(0);
             if let Some(expected_seq) = expected_last_seq {
                 if current_last_seq != expected_seq {
@@ -957,6 +1530,12 @@ impl PostgresStore {
                         got: expected_seq.saturating_add(1),
                     });
                 }
+            }
+            if let Some(limit) = parallel_runs {
+                crate::traits::check_run_admission(
+                    count_live_and_waiting_on_tx(&tx).await?.0,
+                    limit,
+                )?;
             }
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
@@ -978,6 +1557,47 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &ev).await?;
                 appended.push(ev);
                 next_seq = next_seq.saturating_add(1);
+            }
+            if let Some(ref wq_row) = enqueue_worker {
+                let active_lease = tx
+                    .query_opt(
+                        "SELECT 1 FROM worker_leases WHERE run_id = $1 AND active = TRUE",
+                        &[&wq_row.run_id],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if active_lease.is_none() {
+                    let prio_s = serde_json::to_string(&wq_row.priority)?;
+                    let bundle_s = wq_row.source_bundle_digest.as_ref().map(Digest::as_str);
+                    tx.execute(
+                        "INSERT INTO worker_queue
+                         (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                          source_bundle_digest, base_sha, work_spec_json)
+                         VALUES ($1, $2, $3, $4, $5::BIGINT, $6, $7, $8, $9)
+                         ON CONFLICT (run_id) DO UPDATE SET
+                           project_id = EXCLUDED.project_id,
+                           pool = EXCLUDED.pool,
+                           priority = EXCLUDED.priority,
+                           enqueued_at_ms = EXCLUDED.enqueued_at_ms,
+                           is_merge_repair = EXCLUDED.is_merge_repair,
+                           source_bundle_digest = EXCLUDED.source_bundle_digest,
+                           base_sha = EXCLUDED.base_sha,
+                           work_spec_json = EXCLUDED.work_spec_json",
+                        &[
+                            &wq_row.run_id,
+                            &wq_row.project_id,
+                            &wq_row.pool,
+                            &prio_s,
+                            &wq_row.enqueued_at_ms,
+                            &wq_row.is_merge_repair,
+                            &bundle_s,
+                            &wq_row.base_sha,
+                            &wq_row.work_spec_json,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                }
             }
             if let Some(last) = appended.last() {
                 notify_run_event_in_tx(&tx, last).await?;
@@ -1013,6 +1633,12 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
             lock_run_xact(&tx, run_clone.as_str()).await?;
             let lease_row = tx
                 .query_opt(
@@ -1026,10 +1652,6 @@ impl PostgresStore {
             if lease_row.is_none() {
                 return Ok(None);
             }
-            if bodies_vec.is_empty() {
-                tx.commit().await.map_err(pg_err)?;
-                return Ok(Some(Vec::new()));
-            }
             let existing = tx
                 .query_opt(
                     "SELECT status, last_seq FROM runs WHERE run_id = $1",
@@ -1042,8 +1664,78 @@ impl PostgresStore {
             };
             let status_s: String = row.get(0);
             let last_seq_i: i64 = row.get(1);
+            if status_s == "stopped" {
+                return Ok(None);
+            }
             if status_s == "finished" || status_s == "closed" {
                 return Err(StoreError::RunFinalized { run: run_clone });
+            }
+            if bodies_vec.is_empty() {
+                tx.commit().await.map_err(pg_err)?;
+                return Ok(Some(Vec::new()));
+            }
+            let has_retry_consume = bodies_vec
+                .iter()
+                .any(|b| matches!(b, EventBody::WorkerRetryConsumed { .. }));
+            if has_retry_consume {
+                if status_s != "running" && status_s != "waiting" {
+                    return Err(StoreError::RetryAuthorizationConsumed(format!(
+                        "cannot consume worker retry authorization for `{status_s}` run `{run_clone}`"
+                    )));
+                }
+                let ev_rows = tx
+                    .query(
+                        "SELECT seq, at_ms, actor_json::text, body_json::text
+                         FROM events WHERE run_id = $1 ORDER BY seq ASC",
+                        &[&run_clone.as_str()],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                let mut existing_events = Vec::with_capacity(ev_rows.len() + bodies_vec.len());
+                for r in ev_rows {
+                    let seq_i: i64 = r.get(0);
+                    let at_ms: i64 = r.get(1);
+                    let actor_json: String = r.get(2);
+                    let body_json: String = r.get(3);
+                    existing_events.push(Event {
+                        run: run_clone.clone(),
+                        seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+                        at: Timestamp::from_millis(at_ms),
+                        actor: serde_json::from_str(&actor_json)?,
+                        body: deserialize_event_body(&body_json)?,
+                    });
+                }
+                let mut sim_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+                for body in &bodies_vec {
+                    if let EventBody::WorkerRetryConsumed {
+                        worker_id: ev_wid,
+                        lease_epoch: ev_ep,
+                        decision,
+                        checkpoint_digest,
+                    } = body
+                    {
+                        if ev_wid.as_str() != wid || ev_ep.0 != expected_epoch {
+                            return Err(StoreError::RetryAuthorizationConsumed(format!(
+                                "retry consumption worker/epoch mismatch for run `{run_clone}`"
+                            )));
+                        }
+                        yunta_domain::cluster::validate_worker_retry_consumption(
+                            &existing_events,
+                            expected_epoch,
+                            decision,
+                            checkpoint_digest.as_ref(),
+                        )
+                        .map_err(StoreError::RetryAuthorizationConsumed)?;
+                    }
+                    existing_events.push(Event {
+                        run: run_clone.clone(),
+                        seq: Seq::new(sim_seq)?,
+                        at,
+                        actor: actor_clone.clone(),
+                        body: body.clone(),
+                    });
+                    sim_seq = sim_seq.saturating_add(1);
+                }
             }
             let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
             let mut finalized = false;
@@ -1090,6 +1782,14 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let mut tx = client.transaction().await.map_err(pg_err)?;
+            lock_run_admission(&tx).await?;
+            // A savepoint retains its locks on success. Reserve every fingerprint
+            // before any item takes the public-event lock, in the same order on all pods.
+            let fingerprints: Vec<_> = items
+                .iter()
+                .map(|item| crate::sqlite::scoped_incident_key(&item.project_id, &item.fingerprint))
+                .collect();
+            lock_incident_fingerprints(&tx, &fingerprints).await?;
             let mut outcomes = Vec::with_capacity(items.len());
             for item in items {
                 let sp = tx.savepoint("ingest_item").await.map_err(pg_err)?;
@@ -1126,7 +1826,11 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
-            let res = check_or_record_incident_pg(&tx, &fp, &run_id, now_ms, cooldown_ms).await?;
+            lock_incident_fingerprints(&tx, &[crate::sqlite::scoped_incident_key("default", &fp)])
+                .await?;
+            let res =
+                check_or_record_incident_pg(&tx, "default", &fp, &run_id, now_ms, cooldown_ms)
+                    .await?;
             tx.commit().await.map_err(pg_err)?;
             Ok(res)
         })
@@ -1423,6 +2127,19 @@ impl EventStore for PostgresStore {
         })
     }
 
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        let pool = self.pool.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT COUNT(*) FROM runs WHERE status = 'running'")
+                .await
+                .map_err(pg_err)?;
+            let count: i64 = client.query_one(&stmt, &[]).await.map_err(pg_err)?.get(0);
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
         let pool = self.pool.clone();
         self.block_on(async move {
@@ -1443,12 +2160,35 @@ impl EventStore for PostgresStore {
                 let node_s: String = row.get(3);
                 let opened_ms: i64 = row.get(4);
                 let expires_ms: Option<i64> = row.get(5);
-                let kind: DecisionKind = serde_json::from_str(&format!("\"{kind_s}\""))?;
+                let kind: DecisionKind = match serde_json::from_str(&format!("\"{kind_s}\"")) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        tracing::warn!(
+                            decision_id = %dec_s,
+                            kind = %kind_s,
+                            error = %err,
+                            "skipping unreadable postgres decisions row"
+                        );
+                        continue;
+                    }
+                };
+                let (Ok(decision), Ok(run), Ok(node)) = (
+                    DecisionId::parse(&dec_s),
+                    RunId::parse(&run_s),
+                    NodePath::parse(&node_s),
+                ) else {
+                    tracing::warn!(
+                        decision_id = %dec_s,
+                        run_id = %run_s,
+                        "skipping postgres decisions row with invalid identifiers"
+                    );
+                    continue;
+                };
                 out.push(OpenDecisionRow {
-                    decision: DecisionId::parse(dec_s)?,
-                    run: RunId::parse(run_s)?,
+                    decision,
+                    run,
                     kind,
-                    node: NodePath::parse(node_s)?,
+                    node,
                     opened_at: Timestamp::from_millis(opened_ms),
                     expires_at: expires_ms.map(Timestamp::from_millis),
                 });
@@ -1801,6 +2541,7 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
             | EventBody::DecisionResolved { .. }
             | EventBody::BranchBound { .. }
             | EventBody::BranchRebound { .. }
+            | EventBody::TreeLeased { .. }
             | EventBody::RunFinished { .. }
             | EventBody::RunClosed
             | EventBody::NodeRouted { .. }
@@ -1812,7 +2553,7 @@ fn is_steady_state_projection(body: &EventBody) -> bool {
     )
 }
 
-async fn lock_run_xact(
+pub(super) async fn lock_run_xact(
     tx: &deadpool_postgres::Transaction<'_>,
     run_id: &str,
 ) -> Result<(), StoreError> {
@@ -1876,6 +2617,25 @@ async fn insert_event_and_projections_with_state_in_tx(
     .await
     .map_err(pg_err)?;
 
+    // Only live terminal appends fence leases. Projection rebuilds replay history.
+    if matches!(
+        ev.body,
+        EventBody::RunFinished { .. } | EventBody::RunClosed
+    ) {
+        let run = &ev.run;
+        tx.execute(
+            "UPDATE worker_leases SET active = FALSE WHERE run_id = $1 AND active = TRUE",
+            &[&run.as_str()],
+        )
+        .await
+        .map_err(pg_err)?;
+        tx.execute(
+            "DELETE FROM worker_queue WHERE run_id = $1",
+            &[&run.as_str()],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
     apply_event_projections_in_tx(tx, ev, next_state, digests).await?;
 
     if let Some(pub_ev) = public_event {
@@ -2150,6 +2910,20 @@ async fn apply_event_projections_in_tx(
                 .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
+        EventBody::TreeLeased { tree, .. } => {
+            let wt_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO active_worktrees (worktree_rel_path, run_id)
+                     VALUES ($1, $2)
+                     ON CONFLICT (worktree_rel_path) DO UPDATE SET run_id = EXCLUDED.run_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&wt_stmt, &[&tree, &run_s])
+                .await
+                .map_err(pg_err)?;
+            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
+        }
         EventBody::RunFinished { .. } | EventBody::RunClosed => {
             let del_dec = tx
                 .prepare_cached("DELETE FROM decisions WHERE run_id = $1")
@@ -2367,12 +3141,25 @@ async fn notify_run_event_in_tx(
     Ok(())
 }
 
+// Take the admission lock before fingerprint, run and public-event locks. The
+// count uses a separate statement so it sees the preceding holder's commit.
+async fn lock_run_admission(tx: &deadpool_postgres::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('yunta_run_admission'), 0)",
+        &[],
+    )
+    .await
+    .map_err(pg_err)?;
+    Ok(())
+}
+
 async fn apply_prepared_ingest_pg(
     tx: &deadpool_postgres::Transaction<'_>,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
     let check = check_or_record_incident_pg(
         tx,
+        &item.project_id,
         &item.fingerprint,
         &item.created.run,
         item.now_ms,
@@ -2394,6 +3181,12 @@ async fn apply_prepared_ingest_pg(
                 .map_err(pg_err)?;
         }
         return Ok((check, Vec::new()));
+    }
+    if let EventBody::RunCreated { config, .. } = &item.created.body {
+        crate::traits::check_run_admission(
+            count_live_and_waiting_on_tx(tx).await?.0,
+            config.limits.parallel_runs,
+        )?;
     }
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
@@ -2422,26 +3215,42 @@ async fn apply_prepared_ingest_pg(
     Ok((IncidentCheck::Accepted, follow_committed))
 }
 
+async fn lock_incident_fingerprints(
+    tx: &deadpool_postgres::Transaction<'_>,
+    keys: &[String],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(k) FROM
+            (SELECT DISTINCT hashtextextended(fp, 1) AS k FROM unnest($1::text[]) AS t(fp) ORDER BY k) AS keys",
+        &[&keys],
+    ).await.map_err(pg_err)?;
+    // A prune deletes incidents in run order before publishing its outbox event.
+    // Take the same row locks before any item in this batch can publish.
+    tx.execute(
+        "SELECT 1 FROM incidents WHERE fingerprint = ANY($1::text[])
+         ORDER BY active_run_id, fingerprint FOR UPDATE",
+        &[&keys],
+    )
+    .await
+    .map_err(pg_err)?;
+    Ok(())
+}
+
 async fn check_or_record_incident_pg(
     tx: &deadpool_postgres::Transaction<'_>,
+    project_id: &str,
     fingerprint: &str,
     candidate_run_id: &RunId,
     now_ms: i64,
     cooldown_ms: i64,
 ) -> Result<IncidentCheck, StoreError> {
-    // Serialize concurrent first-time inserts on the same fingerprint so two
-    // simultaneous webhooks cleanly deduplicate rather than colliding on PK.
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))",
-        &[&fingerprint],
-    )
-    .await
-    .map_err(pg_err)?;
+    let norm_proj = crate::sqlite::normalize_incident_project(project_id);
+    let scoped_fp = crate::sqlite::scoped_incident_key(norm_proj, fingerprint);
     let existing = tx
         .query_opt(
             "SELECT active_run_id, occurrence_count, cooldown_until_ms
              FROM incidents WHERE fingerprint = $1 FOR UPDATE",
-            &[&fingerprint],
+            &[&scoped_fp],
         )
         .await
         .map_err(pg_err)?;
@@ -2450,30 +3259,48 @@ async fn check_or_record_incident_pg(
         let active_run: Option<String> = row.get(0);
         let count_i: i64 = row.get(1);
         let cooldown_until: Option<i64> = row.get(2);
-        let active_is_live = if let Some(ref rid) = active_run {
-            let st: Option<String> = tx
-                .query_opt("SELECT status FROM runs WHERE run_id = $1", &[&rid])
+        let (active_is_live, active_belongs_to_project) = if let Some(ref rid) = active_run {
+            let run_row = tx
+                .query_opt(
+                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
+                     FROM runs r
+                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                     WHERE r.run_id = $1",
+                    &[&rid],
+                )
                 .await
-                .map_err(pg_err)?
-                .map(|r| r.get(0));
-            matches!(
-                st.as_deref(),
-                Some("running" | "waiting" | "stopped") | None
-            )
+                .map_err(pg_err)?;
+            match run_row {
+                Some(r) => {
+                    let st: String = r.get(0);
+                    let run_proj: String = r.get(1);
+                    (
+                        run_proj == norm_proj
+                            && matches!(st.as_str(), "running" | "waiting" | "stopped"),
+                        run_proj == norm_proj,
+                    )
+                }
+                None => (true, true),
+            }
         } else {
-            false
+            (false, false)
         };
         let in_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
         if active_is_live || in_cooldown {
             let next_count = count_i.saturating_add(1);
             tx.execute(
                 "UPDATE incidents SET occurrence_count = $2 WHERE fingerprint = $1",
-                &[&fingerprint, &next_count],
+                &[&scoped_fp, &next_count],
             )
             .await
             .map_err(pg_err)?;
+            let active_id = if active_belongs_to_project {
+                active_run.and_then(|s| RunId::parse(s).ok())
+            } else {
+                None
+            };
             return Ok(IncidentCheck::Deduplicated {
-                active_run_id: active_run.and_then(|s| RunId::parse(s).ok()),
+                active_run_id: active_id,
                 occurrence_count: u64::try_from(next_count).unwrap_or(1),
             });
         }
@@ -2481,7 +3308,7 @@ async fn check_or_record_incident_pg(
             "UPDATE incidents
              SET active_run_id = $2, occurrence_count = occurrence_count + 1, cooldown_until_ms = $3
              WHERE fingerprint = $1",
-            &[&fingerprint, &candidate_run_id.as_str(), &next_cooldown],
+            &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
         )
         .await
         .map_err(pg_err)?;
@@ -2491,7 +3318,7 @@ async fn check_or_record_incident_pg(
     tx.execute(
         "INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms)
          VALUES ($1, $2, 1, $3)",
-        &[&fingerprint, &candidate_run_id.as_str(), &next_cooldown],
+        &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
     )
     .await
     .map_err(pg_err)?;

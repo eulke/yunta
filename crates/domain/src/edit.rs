@@ -231,6 +231,7 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                 return Err(EditError::NodeNotFound(id.clone()));
             }
             nodes_map.remove(id.as_str());
+            cleanup_removed_node_references(&root_map, id.as_str());
             Ok(yaml_file.to_string())
         }
         WorkflowEdit::RenameNode { from, to } => {
@@ -500,8 +501,58 @@ fn build_new_node_mapping(kind: &str, detail: &str, flow: bool) -> Mapping {
     map
 }
 
+/// Workflow keys whose values are always YAML strings and must never be coerced into
+/// sequences, mappings, booleans, or integers by `WorkflowEdit::SetKey`.
+const STRING_TYPED_WORKFLOW_KEYS: &[&str] = &[
+    "description",
+    "message",
+    "title",
+    "prompt",
+    "label",
+    "summary",
+    "workflow",
+    "run",
+    "base",
+    "cmd",
+    "script",
+    "when",
+    "requires",
+    "fits",
+    "plan",
+    "spec",
+    "id",
+    "name",
+    "runner",
+    "environment",
+    "recommended_by",
+    "on_expiry",
+    "to",
+    "type",
+    "default",
+    "proves",
+];
+
 fn set_key_value(target: &Mapping, key: &str, value: &str) {
     let trimmed = value.trim();
+    if key == "prompt" && trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let parsed = YamlFile::parse(trimmed);
+        if parsed.errors().is_empty() && crate::yaml::parse_yaml(trimmed).is_ok() {
+            if let Some(doc) = parsed.tree().document() {
+                if let Some(map) = doc.as_mapping() {
+                    if map.get("file").is_some() {
+                        target.set(key, map);
+                        return;
+                    }
+                }
+            }
+        }
+        target.set(key, value);
+        return;
+    }
+    if STRING_TYPED_WORKFLOW_KEYS.contains(&key) {
+        target.set(key, value);
+        return;
+    }
     let looks_structured = (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'));
     if looks_structured {
@@ -530,8 +581,152 @@ fn set_key_value(target: &Mapping, key: &str, value: &str) {
     }
 }
 
+fn text_references_node(raw: &str, id: &str) -> bool {
+    let needle_node = format!("nodes.{id}.");
+    let needle_gate = format!("gates.{id}");
+    rewrite_expr_text(raw, id, "__yunta_removed__").is_some()
+        || raw.contains(&needle_node)
+        || raw == needle_gate
+}
+
+fn cleanup_removed_node_references(root_map: &Mapping, removed: &str) {
+    if let Some(outputs_map) = root_map.get_mapping("outputs") {
+        let keys_to_remove: Vec<String> = outputs_map
+            .iter()
+            .filter_map(|(k, v)| {
+                let kstr = k.as_scalar()?.as_string();
+                let vstr = v.as_scalar()?.as_string();
+                text_references_node(&vstr, removed).then_some(kstr)
+            })
+            .collect();
+        for key in keys_to_remove {
+            outputs_map.remove(key.as_str());
+        }
+    }
+    if let Some(defaults_map) = root_map.get_mapping("defaults") {
+        cleanup_on_failure_refs(&defaults_map, removed);
+    }
+    let Some(nodes_map) = root_map.get_mapping("nodes") else {
+        return;
+    };
+    for (_, val) in nodes_map.iter() {
+        let Some(nmap) = val.as_mapping() else {
+            continue;
+        };
+        if let Some(after_seq) = nmap.get_sequence("after") {
+            let remove_indices: Vec<usize> = after_seq
+                .values()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    item.as_scalar()
+                        .filter(|s| s.as_string() == removed)
+                        .map(|_| idx)
+                })
+                .collect();
+            for idx in remove_indices.into_iter().rev() {
+                after_seq.remove(idx);
+            }
+            if after_seq.is_empty() {
+                nmap.remove("after");
+            }
+        }
+        if nmap
+            .get("recommended_by")
+            .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == removed))
+        {
+            nmap.remove("recommended_by");
+        }
+        if let Some(opts_seq) = nmap.get_sequence("options") {
+            for opt in opts_seq.values() {
+                if let Some(omap) = opt.as_mapping() {
+                    if omap
+                        .get("to")
+                        .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == removed))
+                    {
+                        omap.remove("to");
+                        omap.remove("max");
+                    }
+                }
+            }
+        }
+        cleanup_on_failure_refs(nmap, removed);
+        for seq_key in ["shows", "context"] {
+            if let Some(seq) = nmap.get_sequence(seq_key) {
+                let remove_indices: Vec<usize> = seq
+                    .values()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        let matches = item
+                            .as_scalar()
+                            .is_some_and(|s| text_references_node(&s.as_string(), removed))
+                            || item.as_mapping().is_some_and(|m| {
+                                m.get("read")
+                                    .or_else(|| m.get("from"))
+                                    .and_then(|v| v.as_scalar().map(|s| s.as_string()))
+                                    .is_some_and(|s| text_references_node(&s, removed))
+                            });
+                        matches.then_some(idx)
+                    })
+                    .collect();
+                for idx in remove_indices.into_iter().rev() {
+                    seq.remove(idx);
+                }
+                if seq.is_empty() {
+                    nmap.remove(seq_key);
+                }
+            }
+        }
+        for scalar_key in ["spec", "plan"] {
+            if nmap
+                .get(scalar_key)
+                .and_then(|n| n.as_scalar().map(|s| s.as_string()))
+                .is_some_and(|s| text_references_node(&s, removed))
+            {
+                nmap.remove(scalar_key);
+            }
+        }
+    }
+}
+
+fn cleanup_on_failure_refs(container: &Mapping, removed: &str) {
+    let Some(fail_map) = container.get_mapping("on_failure") else {
+        return;
+    };
+    let mut keys_to_remove = Vec::new();
+    for (k, route) in fail_map.iter() {
+        let Some(kstr) = k.as_scalar().map(|s| s.as_string()) else {
+            continue;
+        };
+        if let Some(rmap) = route.as_mapping() {
+            if rmap
+                .get("to")
+                .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == removed))
+            {
+                keys_to_remove.push(kstr);
+            }
+        }
+    }
+    for key in keys_to_remove {
+        fail_map.remove(key.as_str());
+    }
+}
+
 fn rewrite_node_references(root_map: &Mapping, from: &str, to: &str) {
     rewrite_mapping_entry_refs(root_map, "outputs", from, to);
+    if let Some(defaults_map) = root_map.get_mapping("defaults") {
+        if let Some(fail_map) = defaults_map.get_mapping("on_failure") {
+            for (_, route) in fail_map.iter() {
+                if let Some(rmap) = route.as_mapping() {
+                    if rmap
+                        .get("to")
+                        .is_some_and(|n| n.as_scalar().is_some_and(|s| s.as_string() == from))
+                    {
+                        rmap.set("to", to);
+                    }
+                }
+            }
+        }
+    }
     let Some(nodes_map) = root_map.get_mapping("nodes") else {
         return;
     };
@@ -1100,5 +1295,84 @@ permissions:
                 .as_deref(),
             Some("claude-opus-custom-pin")
         );
+    }
+
+    #[test]
+    fn set_key_preserves_strings_and_remove_node_cleans_dangling_refs() {
+        let src = r#"version: 1
+description: Initial
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+outputs:
+  summary: nodes.plan.notes
+nodes:
+  plan:
+    kind: agent
+    prompt: Plan it.
+    outputs: { notes: text, rec: recommendation }
+  approve:
+    kind: gate
+    after: [plan]
+    recommended_by: plan
+    shows: [nodes.plan.notes]
+    message: Confirm
+    options:
+      - { id: ship, label: Ship }
+      - { id: redo, label: Redo, to: plan, max: 2 }
+  pr:
+    kind: pull_request
+    after: [approve]
+    title: Original title
+"#;
+        let edited = apply_edits(
+            src,
+            &[
+                WorkflowEdit::SetKey {
+                    node: None,
+                    key: "description".to_string(),
+                    value: "[wip] rollout".to_string(),
+                },
+                WorkflowEdit::SetKey {
+                    node: Some("approve".to_string()),
+                    key: "message".to_string(),
+                    value: "true".to_string(),
+                },
+                WorkflowEdit::SetKey {
+                    node: Some("pr".to_string()),
+                    key: "title".to_string(),
+                    value: "12345".to_string(),
+                },
+                WorkflowEdit::RemoveNode {
+                    id: "plan".to_string(),
+                },
+            ],
+        )
+        .expect("edits must succeed");
+        let wf = parse_workflow(&edited).expect("edited workflow must parse cleanly");
+        assert_eq!(wf.description.as_deref(), Some("[wip] rollout"));
+        assert!(wf.outputs.is_empty());
+        let approve = wf
+            .nodes
+            .get(&crate::id::NodeId::parse("approve").unwrap())
+            .unwrap();
+        assert!(approve.common.after.is_empty());
+        if let crate::workflow::NodeKind::Gate(g) = &approve.kind {
+            assert_eq!(g.message.as_deref(), Some("true"));
+            assert!(g.recommended_by.is_none());
+            assert!(g.shows.is_empty());
+            assert!(g.options.iter().all(|o| o.to.is_none() && o.max.is_none()));
+        } else {
+            panic!("expected gate");
+        }
+        let pr = wf
+            .nodes
+            .get(&crate::id::NodeId::parse("pr").unwrap())
+            .unwrap();
+        if let crate::workflow::NodeKind::PullRequest(pr_node) = &pr.kind {
+            assert_eq!(pr_node.title.as_deref(), Some("12345"));
+        } else {
+            panic!("expected pull_request");
+        }
     }
 }

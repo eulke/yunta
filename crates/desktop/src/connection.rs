@@ -1028,6 +1028,7 @@ impl DaemonConnection {
                                     cursor: None,
                                     limit: None,
                                     all: true,
+                                    project: None,
                                 }),
                             )
                             .await
@@ -1058,6 +1059,7 @@ impl DaemonConnection {
                     let mut applied = false;
                     let mut refresh_mq = false;
                     let mut refresh_init = false;
+                    let mut resync_all = false;
                     store.update(cx, |s, cx| {
                         match update {
                             PumpUpdate::Event { epoch, event } if epoch == active_epoch => {
@@ -1068,6 +1070,9 @@ impl DaemonConnection {
                                     SubscriptionEvent::InitiativesChanged { .. }
                                 ) {
                                     refresh_init = true;
+                                } else if matches!(*event, SubscriptionEvent::ResyncRequired { .. })
+                                {
+                                    resync_all = true;
                                 }
                                 s.apply_subscription_event(*event);
                             }
@@ -1085,12 +1090,16 @@ impl DaemonConnection {
                     if applied {
                         // best-effort: sync active run watches and review docs without clobbering open control-plane tabs.
                         let _ = entity.update(cx, |conn, cx| {
-                            conn.sync_active_session_for_push(cx);
-                            if refresh_mq {
-                                conn.load_merge_queue(cx);
-                            }
-                            if refresh_init {
-                                conn.load_initiatives(cx);
+                            if resync_all {
+                                conn.refresh_all(cx);
+                            } else {
+                                conn.sync_active_session_for_push(cx);
+                                if refresh_mq {
+                                    conn.load_merge_queue(cx);
+                                }
+                                if refresh_init {
+                                    conn.load_initiatives(cx);
+                                }
                             }
                         });
                     }
@@ -1158,6 +1167,7 @@ impl DaemonConnection {
                                     cursor: None,
                                     limit: None,
                                     all: true,
+                                    project: None,
                                 }),
                             )
                             .await
@@ -2474,6 +2484,7 @@ impl DaemonConnection {
                             json!(ProjectInitParams {
                                 force: false,
                                 dry_run: true,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -2594,6 +2605,7 @@ impl DaemonConnection {
                             json!(ProjectInitParams {
                                 force,
                                 dry_run: false,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -2618,6 +2630,7 @@ impl DaemonConnection {
                             Method::ConfigGet,
                             json!(ConfigGetParams {
                                 scope: Some("project".to_string()),
+                                project: None,
                             }),
                         )
                         .await
@@ -3369,6 +3382,7 @@ impl DaemonConnection {
                                 name: Some(name),
                                 source: Some(source),
                                 profile: None,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -3554,6 +3568,7 @@ impl DaemonConnection {
                     }
                     let params = json!(ConfigGetParams {
                         scope: Some(scope.api_scope().to_string()),
+                        project: None,
                     });
                     let val = transport.invoke(Method::ConfigGet, params).await?;
                     let view = match serde_json::from_value::<ConfigGetResult>(val.clone()) {
@@ -3687,6 +3702,7 @@ impl DaemonConnection {
                                 scope: scope.api_scope().to_string(),
                                 source,
                                 expected,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -3698,6 +3714,7 @@ impl DaemonConnection {
                             Method::ConfigGet,
                             json!(ConfigGetParams {
                                 scope: Some(scope.api_scope().to_string()),
+                                project: None,
                             }),
                         )
                         .await

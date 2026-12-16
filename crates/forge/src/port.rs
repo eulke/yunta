@@ -66,6 +66,19 @@ pub struct PullRequestRecord {
     pub body: String,
     pub state: PullRequestState,
     pub draft: bool,
+    /// Commit SHA explicitly approved by the latest qualifying human review, when known.
+    #[serde(default)]
+    pub approved_head_sha: Option<String>,
+    /// Login of the human reviewer who approved `approved_head_sha`, when known.
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    /// True when the PR head branch lives in a fork repository distinct from the base repository.
+    #[serde(default)]
+    pub is_fork: bool,
+    /// Authoritative merge commit SHA reported by the forge once merged (distinct from `head_sha`
+    /// under squash, rebase, or merge-commit strategies).
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
 }
 
 /// Signed commit verification status published by a Yunta team server (for example `yunta/verified`).
@@ -132,6 +145,11 @@ pub trait ForgePort: Send + Sync {
             )));
         }
         Ok(format!("merge-{number}-{expected_head_sha}"))
+    }
+
+    /// True only for in-memory test doubles whose `sync_pr_branch` synthesizes non-Git SHAs.
+    fn uses_synthetic_sync_shas(&self) -> bool {
+        false
     }
 }
 
@@ -254,6 +272,8 @@ struct InMemoryForgeState {
     get_calls: BTreeMap<u64, u64>,
     comments: BTreeMap<u64, Vec<String>>,
     checks: BTreeMap<u64, Vec<CommitCheckSpec>>,
+    next_get_transport_err: BTreeMap<u64, String>,
+    next_merge_after_commit_transport_err: BTreeMap<u64, String>,
 }
 
 impl InMemoryForge {
@@ -287,6 +307,7 @@ impl InMemoryForge {
     }
 
     /// Transitions pull request `#number` to `state` (used by tests to simulate reviews/merges).
+    /// When transitioning to `Approved`, records `approved_head_sha = Some(pr.head_sha)`.
     pub fn set_state(&self, number: u64, state: PullRequestState) -> Result<(), ForgeError> {
         let mut guard = self
             .inner
@@ -297,6 +318,124 @@ impl InMemoryForge {
             .get_mut(&number)
             .ok_or(ForgeError::NotFound { number })?;
         pr.state = state;
+        if state == PullRequestState::Approved {
+            pr.approved_head_sha = Some(pr.head_sha.clone());
+            if pr.approved_by.is_none() {
+                pr.approved_by = Some("in-memory-reviewer".to_string());
+            }
+        } else if state == PullRequestState::ChangesRequested {
+            pr.approved_head_sha = None;
+            pr.approved_by = None;
+        } else if state == PullRequestState::Merged && pr.merge_commit_sha.is_none() {
+            pr.merge_commit_sha = Some(format!("merge-pr{number}-{}", pr.head_sha));
+        }
+        Ok(())
+    }
+
+    /// Transitions pull request `#number` to `Approved` with an explicit reviewer login (or `None`
+    /// to test unidentified/bot approvals failing closed).
+    pub fn approve_with_reviewer(
+        &self,
+        number: u64,
+        approved_by: Option<String>,
+    ) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.state = PullRequestState::Approved;
+        pr.approved_head_sha = Some(pr.head_sha.clone());
+        pr.approved_by = approved_by;
+        Ok(())
+    }
+
+    /// Marks whether pull request `#number` originates from a cross-repository fork.
+    pub fn set_is_fork(&self, number: u64, is_fork: bool) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.is_fork = is_fork;
+        Ok(())
+    }
+
+    /// Retargets pull request `#number` to a different base branch (used by tests to simulate
+    /// post-enqueue PR base retargeting).
+    pub fn set_base_branch(
+        &self,
+        number: u64,
+        base_branch: impl Into<String>,
+    ) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.base_branch = base_branch.into();
+        Ok(())
+    }
+
+    /// Overrides the recorded `merge_commit_sha` on pull request `#number`.
+    pub fn set_merge_commit_sha(
+        &self,
+        number: u64,
+        merge_commit_sha: Option<String>,
+    ) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.merge_commit_sha = merge_commit_sha;
+        Ok(())
+    }
+
+    /// Causes the next `get_pull_request(number)` call to return `ForgeError::Transport`.
+    pub fn fail_next_get_pr_with_transport(&self, number: u64, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.next_get_transport_err.insert(number, msg.into());
+        }
+    }
+
+    /// Causes the next `merge_pull_request_strict(number, ..)` call to commit the merge on the
+    /// forge and then return `ForgeError::Transport`, simulating an ambiguous merge timeout.
+    pub fn fail_next_merge_after_commit_with_transport(&self, number: u64, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .next_merge_after_commit_transport_err
+                .insert(number, msg.into());
+        }
+    }
+
+    /// Sets `approved_head_sha` directly (used by tests to simulate stale approval on an older SHA).
+    pub fn set_approved_head_sha(
+        &self,
+        number: u64,
+        approved_head_sha: Option<String>,
+    ) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.approved_head_sha = approved_head_sha;
         Ok(())
     }
 
@@ -355,6 +494,10 @@ impl ForgePort for InMemoryForge {
             body: spec.body.clone(),
             state: PullRequestState::Open,
             draft: spec.draft,
+            approved_head_sha: None,
+            approved_by: None,
+            is_fork: false,
+            merge_commit_sha: None,
         };
         guard.prs.insert(number, rec.clone());
         Ok(rec)
@@ -393,6 +536,9 @@ impl ForgePort for InMemoryForge {
             .lock()
             .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
         *guard.get_calls.entry(number).or_insert(0) += 1;
+        if let Some(err_msg) = guard.next_get_transport_err.remove(&number) {
+            return Err(ForgeError::Transport(err_msg));
+        }
         guard
             .prs
             .get(&number)
@@ -457,6 +603,13 @@ impl ForgePort for InMemoryForge {
             .entry(target_branch.to_string())
             .or_insert_with(|| format!("base-{target_branch}-0"))
             .clone();
+        if guard.pr_synced_base.get(&number) == Some(&target_head) {
+            let pr = guard
+                .prs
+                .get(&number)
+                .ok_or(ForgeError::NotFound { number })?;
+            return Ok(pr.head_sha.clone());
+        }
         guard.sync_seq = guard.sync_seq.saturating_add(1);
         let seq = guard.sync_seq;
         let pr = guard
@@ -505,11 +658,19 @@ impl ForgePort for InMemoryForge {
         let merge_sha = format!("merge-pr{number}-{expected_head_sha}");
         if let Some(slot) = guard.prs.get_mut(&number) {
             slot.state = PullRequestState::Merged;
+            slot.merge_commit_sha = Some(merge_sha.clone());
         }
         guard
             .branch_heads
             .insert(pr.base_branch.clone(), merge_sha.clone());
+        if let Some(err_msg) = guard.next_merge_after_commit_transport_err.remove(&number) {
+            return Err(ForgeError::Transport(err_msg));
+        }
         Ok(merge_sha)
+    }
+
+    fn uses_synthetic_sync_shas(&self) -> bool {
+        true
     }
 }
 

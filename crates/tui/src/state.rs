@@ -2800,6 +2800,34 @@ impl TuiApp {
                         _ => merged.push(incoming),
                     }
                 }
+                let live_ids: BTreeSet<RunId> = merged.iter().map(|r| r.id.clone()).collect();
+                self.run_graphs.retain(|rid, _| live_ids.contains(rid));
+                self.run_graph_revisions
+                    .retain(|rid, _| live_ids.contains(rid));
+                self.in_flight_run_graphs
+                    .retain(|rid| live_ids.contains(rid));
+                if let Some(active) = self.active_run.as_ref() {
+                    if let Some(fresh) = merged.iter().find(|r| r.id == active.id) {
+                        if fresh.revision >= active.revision {
+                            self.active_run = Some(fresh.clone());
+                        }
+                    } else {
+                        self.active_run = None;
+                        if matches!(
+                            self.screen,
+                            ScreenId::RunMap | ScreenId::LiveSession | ScreenId::PlanReview
+                        ) {
+                            self.screen = ScreenId::Runs;
+                        }
+                    }
+                }
+                if self
+                    .plan_review
+                    .as_ref()
+                    .is_some_and(|pr| !live_ids.contains(&pr.decision.run))
+                {
+                    self.plan_review = None;
+                }
                 self.runs = merged;
                 self.sync_selected_run_after_filter();
                 effects.extend(self.preview_fetch_effects_for_selected());
@@ -5491,6 +5519,7 @@ pub fn seeded_app() -> TuiApp {
         id: run_waiting_id.clone(),
         revision: 4,
         workflow: "fragua".into(),
+        project: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         outcome: None,
@@ -5565,6 +5594,7 @@ pub fn seeded_app() -> TuiApp {
         id: run_running_id.clone(),
         revision: 3,
         workflow: "bugfix-repro".into(),
+        project: None,
         status: RunStatus::Running,
         stop_reason: None,
         outcome: None,
@@ -5600,6 +5630,7 @@ pub fn seeded_app() -> TuiApp {
         id: run_stopped_id,
         revision: 2,
         workflow: "test-coverage".into(),
+        project: None,
         status: RunStatus::Stopped,
         stop_reason: Some(yunta_domain::event::StopReason::Person),
         outcome: None,

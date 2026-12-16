@@ -53,6 +53,58 @@ impl LocalBlobStore {
     pub fn size(&self, digest: &Digest) -> Option<u64> {
         fs::metadata(self.path_for(digest)).ok().map(|m| m.len())
     }
+
+    /// Sets the filesystem modification timestamp on an existing blob (for deterministic GC tests).
+    pub fn set_modified_time(
+        &self,
+        digest: &Digest,
+        modified: SystemTime,
+    ) -> Result<(), StoreError> {
+        let target = self.path_for(digest);
+        let file = fs::OpenOptions::new().write(true).open(&target)?;
+        file.set_modified(modified)?;
+        Ok(())
+    }
+
+    fn touch_mtime(path: &Path) -> std::io::Result<()> {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_modified(SystemTime::now())
+    }
+
+    /// Atomically verifies under `write_lock` that `digest` is at least `grace` old and deletes
+    /// it only when still stale, preventing garbage collection from racing a concurrent
+    /// deduplicated [`BlobStore::put`] that refreshes the file's modification timestamp.
+    pub fn delete_if_older_than(
+        &self,
+        digest: &Digest,
+        grace: Duration,
+    ) -> Result<bool, StoreError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("blob store write lock poisoned")))?;
+        let target = self.path_for(digest);
+        let meta = match fs::metadata(&target) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        let Ok(modified) = meta.modified() else {
+            return Ok(false);
+        };
+        let Some(age) = SystemTime::now().duration_since(modified).ok() else {
+            return Ok(false);
+        };
+        if age < grace {
+            return Ok(false);
+        }
+        match fs::remove_file(&target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StoreError::Io(err)),
+        }
+    }
 }
 
 impl BlobStore for LocalBlobStore {
@@ -66,11 +118,11 @@ impl BlobStore for LocalBlobStore {
         }
         let digest = Digest::of_bytes(bytes);
         let target = self.path_for(&digest);
-        if target.is_file() {
-            return Ok(digest);
-        }
-        let _guard = self.write_lock.lock().ok();
-        if target.is_file() {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("blob store write lock poisoned")))?;
+        if target.is_file() && Self::touch_mtime(&target).is_ok() {
             return Ok(digest);
         }
         let parent = target.parent().unwrap_or(&self.root);
@@ -85,12 +137,15 @@ impl BlobStore for LocalBlobStore {
 
     fn get(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         let target = self.path_for(digest);
-        if !target.is_file() {
-            return Err(StoreError::ObjectNotFound {
-                digest: digest.clone(),
-            });
-        }
-        let bytes = fs::read(&target)?;
+        let bytes = match fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::ObjectNotFound {
+                    digest: digest.clone(),
+                });
+            }
+            Err(err) => return Err(StoreError::Io(err)),
+        };
         let actual = Digest::of_bytes(&bytes);
         if &actual != digest {
             return Err(StoreError::DigestMismatch {
@@ -106,12 +161,16 @@ impl BlobStore for LocalBlobStore {
     }
 
     fn delete(&self, digest: &Digest) -> Result<bool, StoreError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("blob store write lock poisoned")))?;
         let target = self.path_for(digest);
-        if !target.is_file() {
-            return Ok(false);
+        match fs::remove_file(&target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StoreError::Io(err)),
         }
-        fs::remove_file(&target)?;
-        Ok(true)
     }
 
     fn list(&self) -> Result<Vec<Digest>, StoreError> {
@@ -173,5 +232,56 @@ mod tests {
         ));
         assert!(store.delete(&d1).unwrap());
         assert!(!store.exists(&d1));
+    }
+
+    #[test]
+    fn delete_if_older_than_respects_dedup_mtime_refresh_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalBlobStore::open(dir.path().join("objects")).unwrap();
+
+        let digest = store.put(b"dedup-payload", 1024).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(600);
+        store.set_modified_time(&digest, old).unwrap();
+
+        // Deduplicated re-write refreshes mtime under `write_lock`.
+        let again = store.put(b"dedup-payload", 1024).unwrap();
+        assert_eq!(again, digest);
+        assert!(
+            !store
+                .delete_if_older_than(&digest, Duration::from_secs(300))
+                .unwrap(),
+            "freshly deduplicated blob must not be deleted by conditional GC"
+        );
+        assert!(store.exists(&digest));
+
+        // Once aged past grace with no concurrent refresh, conditional delete removes it.
+        store.set_modified_time(&digest, old).unwrap();
+        assert!(
+            store
+                .delete_if_older_than(&digest, Duration::from_secs(300))
+                .unwrap(),
+            "aged blob must be deleted when older than grace window"
+        );
+        assert!(!store.exists(&digest));
+    }
+
+    #[test]
+    fn local_blob_store_get_propagates_non_not_found_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalBlobStore::open(dir.path().join("objects")).unwrap();
+
+        let missing = Digest::of_bytes(b"definitely-missing");
+        assert!(
+            matches!(store.get(&missing), Err(StoreError::ObjectNotFound { .. })),
+            "absent blob file must map to ObjectNotFound"
+        );
+
+        let unreadable_digest = Digest::of_bytes(b"blocked-by-directory");
+        let target_path = store.path_for(&unreadable_digest);
+        fs::create_dir_all(&target_path).unwrap();
+        assert!(
+            matches!(store.get(&unreadable_digest), Err(StoreError::Io(_))),
+            "non-NotFound filesystem read failure must return StoreError::Io rather than ObjectNotFound"
+        );
     }
 }

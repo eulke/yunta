@@ -124,6 +124,12 @@ pub struct MergeQueueItem {
     pub merge_sha: Option<String>,
     #[serde(default)]
     pub eviction_reason: Option<String>,
+    /// Engine-spawned `yunta/merge-repair` child run currently bound to this queue item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_run_id: Option<String>,
+    /// Expected PR head SHA at the moment the engine spawned `repair_run_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_expected_sha: Option<String>,
     pub updated_at_ms: i64,
 }
 

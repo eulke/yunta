@@ -12,9 +12,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, PublicKeyUse};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha256};
 use tokio::sync::RwLock;
 use url::{Host, Url};
 use yunta_domain::rag::{is_cloud_metadata_ip, is_non_global_ip};
@@ -40,6 +43,9 @@ const OIDC_HTTP_TIMEOUT_SECS: u64 = 10;
 
 /// Default allowed clock skew in seconds when validating `exp` and `nbf` JWT timestamps.
 const DEFAULT_CLOCK_SKEW_SECS: i64 = 30;
+
+/// Number of cryptographically random bytes used to build OIDC PKCE code verifiers (256 bits).
+const PKCE_VERIFIER_ENTROPY_BYTES: usize = 32;
 
 /// Server-side OIDC verification configuration.
 #[derive(Debug, Clone)]
@@ -182,11 +188,32 @@ impl OidcDiscoveryView {
 struct OpenIdProviderMetadata {
     issuer: String,
     jwks_uri: String,
+    #[serde(default)]
+    authorization_endpoint: Option<String>,
+    #[serde(default)]
+    token_endpoint: Option<String>,
+}
+
+/// Discovered OIDC endpoints required for interactive browser authorization-code + PKCE login.
+#[derive(Debug, Clone)]
+pub struct OidcBrowserEndpoints {
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcTokenResponse {
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
 }
 
 #[derive(Default)]
 struct CachedJwks {
     jwks_uri: Option<String>,
+    authorization_endpoint: Option<String>,
+    token_endpoint: Option<String>,
     discovered_at_ms: i64,
     keys: Vec<Jwk>,
     fetched_at_ms: i64,
@@ -237,6 +264,8 @@ impl OidcVerifier {
             http,
             cache: RwLock::new(CachedJwks {
                 jwks_uri: None,
+                authorization_endpoint: None,
+                token_endpoint: None,
                 discovered_at_ms: i64::MAX / 2,
                 keys,
                 fetched_at_ms: i64::MAX / 2,
@@ -252,6 +281,241 @@ impl OidcVerifier {
         &self.config
     }
 
+    /// Generates a cryptographically random PKCE `(code_verifier, code_challenge_s256)` pair.
+    pub fn generate_pkce_pair() -> Result<(String, String), ProtocolError> {
+        let mut rnd = [0u8; PKCE_VERIFIER_ENTROPY_BYTES];
+        getrandom::fill(&mut rnd).map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("entropy_unavailable"),
+                format!("OS cryptographic randomness unavailable: {err}"),
+            )
+        })?;
+        let verifier = URL_SAFE_NO_PAD.encode(rnd);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        Ok((verifier, challenge))
+    }
+
+    /// Discovers (or returns cached) `authorization_endpoint` and `token_endpoint` for
+    /// interactive browser OIDC authorization-code + PKCE login.
+    pub async fn discover_browser_endpoints(
+        &self,
+        now_ms: i64,
+    ) -> Result<OidcBrowserEndpoints, ProtocolError> {
+        {
+            let guard = self.cache.read().await;
+            let fresh = guard.static_keys
+                || now_ms.saturating_sub(guard.discovered_at_ms) < JWKS_CACHE_TTL_MS;
+            if fresh {
+                if let (Some(auth), Some(tok)) = (
+                    guard.authorization_endpoint.as_ref(),
+                    guard.token_endpoint.as_ref(),
+                ) {
+                    return Ok(OidcBrowserEndpoints {
+                        authorization_endpoint: auth.clone(),
+                        token_endpoint: tok.clone(),
+                    });
+                }
+            }
+        }
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let (jwks_uri, auth_ep, token_ep) = self.fetch_discovery_metadata().await?;
+        let auth_url = auth_ep.ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_discovery_incomplete"),
+                "OIDC discovery metadata does not advertise `authorization_endpoint`",
+            )
+        })?;
+        let token_url = token_ep.ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_discovery_incomplete"),
+                "OIDC discovery metadata does not advertise `token_endpoint`",
+            )
+        })?;
+        {
+            let mut guard = self.cache.write().await;
+            guard.jwks_uri = Some(jwks_uri);
+            guard.authorization_endpoint = Some(auth_url.clone());
+            guard.token_endpoint = Some(token_url.clone());
+            guard.discovered_at_ms = now_ms;
+        }
+        Ok(OidcBrowserEndpoints {
+            authorization_endpoint: auth_url,
+            token_endpoint: token_url,
+        })
+    }
+
+    /// Builds the OIDC provider authorization redirect URL using PKCE `S256`.
+    pub fn build_authorize_url(
+        &self,
+        authorization_endpoint: &str,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+    ) -> Result<String, ProtocolError> {
+        let Some(client_id) = self.config.client_id.as_deref() else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_client_id_missing"),
+                "configure `YUNTA_OIDC_CLIENT_ID` to enable browser OIDC login",
+            ));
+        };
+        let mut parsed = Url::parse(authorization_endpoint).map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_discovery_invalid"),
+                format!("invalid OIDC `authorization_endpoint`: {err}"),
+            )
+        })?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", "openid profile email")
+            .append_pair("state", state)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256");
+        Ok(parsed.to_string())
+    }
+
+    /// Exchanges an interactive browser authorization `code` + PKCE `code_verifier` at
+    /// the provider's `token_endpoint` and verifies the returned JWT into a remote [`AuthContext`].
+    pub async fn exchange_authorization_code(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+        now_ms: i64,
+    ) -> Result<AuthContext, ProtocolError> {
+        let Some(client_id) = self.config.client_id.as_deref() else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_client_id_missing"),
+                "configure `YUNTA_OIDC_CLIENT_ID` to enable browser OIDC login",
+            ));
+        };
+        let endpoints = self.discover_browser_endpoints(now_ms).await?;
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id),
+            ("code_verifier", code_verifier),
+        ];
+        let resp = self
+            .http
+            .post(&endpoints.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("oidc_token_exchange_failed"),
+                    format!("failed exchanging OIDC authorization code: {err}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(unauth(
+                "oidc_token_exchange_failed",
+                format!(
+                    "OIDC token endpoint returned HTTP {}",
+                    resp.status().as_u16()
+                ),
+            ));
+        }
+        let body: OidcTokenResponse = resp.json().await.map_err(|err| {
+            unauth(
+                "oidc_token_exchange_invalid",
+                format!("invalid OIDC token endpoint response: {err}"),
+            )
+        })?;
+        if let Some(id_token) = body
+            .id_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            // OpenID Connect Core 1.0 requires `id_token` `aud` to match the relying-party `client_id`.
+            return self
+                .verify_jwt_with_audience(id_token, client_id, now_ms)
+                .await;
+        }
+        let access_token = body
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                unauth(
+                    "oidc_token_missing",
+                    "OIDC token endpoint returned neither `id_token` nor `access_token`",
+                )
+            })?;
+        self.verify_jwt_with_audience(access_token, &self.config.audience, now_ms)
+            .await
+    }
+
+    async fn fetch_discovery_metadata(
+        &self,
+    ) -> Result<(String, Option<String>, Option<String>), ProtocolError> {
+        let discovery_url = format!("{}/.well-known/openid-configuration", self.config.issuer);
+        let resp = self.http.get(&discovery_url).send().await.map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_discovery_failed"),
+                format!("failed to fetch OIDC discovery `{discovery_url}`: {err}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_discovery_failed"),
+                format!(
+                    "OIDC discovery `{discovery_url}` returned HTTP {}",
+                    resp.status().as_u16()
+                ),
+            ));
+        }
+        let meta: OpenIdProviderMetadata = resp.json().await.map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_discovery_invalid"),
+                format!("invalid OIDC discovery JSON: {err}"),
+            )
+        })?;
+        if meta.issuer.trim().trim_end_matches('/') != self.config.issuer {
+            return Err(unauth(
+                "oidc_issuer_mismatch",
+                format!(
+                    "OIDC discovery issuer `{}` does not match configured issuer `{}`",
+                    meta.issuer, self.config.issuer
+                ),
+            ));
+        }
+        let jwks_uri = validate_oidc_endpoint_url(&meta.jwks_uri, &self.config.issuer, "jwks_uri")?;
+        let authorization_endpoint = match meta.authorization_endpoint.as_deref() {
+            Some(ep) if !ep.trim().is_empty() => Some(validate_oidc_endpoint_url(
+                ep,
+                &self.config.issuer,
+                "authorization_endpoint",
+            )?),
+            _ => None,
+        };
+        let token_endpoint = match meta.token_endpoint.as_deref() {
+            Some(ep) if !ep.trim().is_empty() => Some(validate_oidc_endpoint_url(
+                ep,
+                &self.config.issuer,
+                "token_endpoint",
+            )?),
+            _ => None,
+        };
+        Ok((jwks_uri, authorization_endpoint, token_endpoint))
+    }
+
     /// Returns `true` when `token` looks like a three-segment compact JWS (`header.payload.sig`).
     #[must_use]
     pub fn looks_like_jwt(token: &str) -> bool {
@@ -263,10 +527,21 @@ impl OidcVerifier {
         a && b && c && d
     }
 
-    /// Verifies an external OIDC JWT bearer token via `jsonwebtoken` and maps it to a remote [`AuthContext`].
+    /// Verifies an external OIDC JWT bearer token via `jsonwebtoken` against the configured API
+    /// `audience` and maps it to a remote [`AuthContext`].
     pub async fn verify_bearer(
         &self,
         raw_token: &str,
+        now_ms: i64,
+    ) -> Result<AuthContext, ProtocolError> {
+        self.verify_jwt_with_audience(raw_token, &self.config.audience, now_ms)
+            .await
+    }
+
+    async fn verify_jwt_with_audience(
+        &self,
+        raw_token: &str,
+        expected_audience: &str,
         now_ms: i64,
     ) -> Result<AuthContext, ProtocolError> {
         if raw_token.len() > MAX_JWT_BYTES {
@@ -331,7 +606,7 @@ impl OidcVerifier {
                 "OIDC JWT signature verification failed",
             ));
         };
-        self.validate_claims(&claims, raw_token, now_ms)
+        self.validate_claims(&claims, raw_token, expected_audience, now_ms)
     }
 
     async fn resolve_candidate_keys(
@@ -396,46 +671,11 @@ impl OidcVerifier {
             }
         };
 
-        let (jwks_uri, discovered_uri) = if let Some(uri) = cached_jwks_uri {
+        let (jwks_uri, discovered_meta) = if let Some(uri) = cached_jwks_uri {
             (uri, None)
         } else {
-            let discovery_url = format!("{}/.well-known/openid-configuration", self.config.issuer);
-            let resp = self.http.get(&discovery_url).send().await.map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("oidc_discovery_failed"),
-                    format!("failed to fetch OIDC discovery `{discovery_url}`: {err}"),
-                )
-            })?;
-            if !resp.status().is_success() {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("oidc_discovery_failed"),
-                    format!(
-                        "OIDC discovery `{discovery_url}` returned HTTP {}",
-                        resp.status().as_u16()
-                    ),
-                ));
-            }
-            let meta: OpenIdProviderMetadata = resp.json().await.map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("oidc_discovery_invalid"),
-                    format!("invalid OIDC discovery JSON: {err}"),
-                )
-            })?;
-            if meta.issuer.trim().trim_end_matches('/') != self.config.issuer {
-                return Err(unauth(
-                    "oidc_issuer_mismatch",
-                    format!(
-                        "OIDC discovery issuer `{}` does not match configured issuer `{}`",
-                        meta.issuer, self.config.issuer
-                    ),
-                ));
-            }
-            let validated =
-                validate_oidc_endpoint_url(&meta.jwks_uri, &self.config.issuer, "jwks_uri")?;
-            (validated.clone(), Some(validated))
+            let (validated, auth_ep, token_ep) = self.fetch_discovery_metadata().await?;
+            (validated.clone(), Some((validated, auth_ep, token_ep)))
         };
 
         let resp = match self.http.get(&jwks_uri).send().await {
@@ -469,8 +709,10 @@ impl OidcVerifier {
             )
         })?;
         let mut guard = self.cache.write().await;
-        if let Some(uri) = discovered_uri {
+        if let Some((uri, auth_ep, token_ep)) = discovered_meta {
             guard.jwks_uri = Some(uri);
+            guard.authorization_endpoint = auth_ep;
+            guard.token_endpoint = token_ep;
             guard.discovered_at_ms = now_ms;
         }
         guard.keys = doc.keys;
@@ -482,6 +724,7 @@ impl OidcVerifier {
         &self,
         claims: &serde_json::Value,
         raw_token: &str,
+        expected_audience: &str,
         now_ms: i64,
     ) -> Result<AuthContext, ProtocolError> {
         let Some(obj) = claims.as_object() else {
@@ -507,20 +750,17 @@ impl OidcVerifier {
         }
 
         let aud_matches = match obj.get("aud") {
-            Some(serde_json::Value::String(s)) => s == &self.config.audience,
+            Some(serde_json::Value::String(s)) => s == expected_audience,
             Some(serde_json::Value::Array(items)) => items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
-                .any(|s| s == self.config.audience),
+                .any(|s| s == expected_audience),
             _ => false,
         };
         if !aud_matches {
             return Err(unauth(
                 "invalid_audience",
-                format!(
-                    "OIDC token audience does not include `{}`",
-                    self.config.audience
-                ),
+                format!("OIDC token audience does not include `{expected_audience}`"),
             ));
         }
 

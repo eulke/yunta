@@ -135,6 +135,11 @@ fn build_drifted_maintenance_context(
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: Some("default".into()),
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             };
             store.append(&ev).unwrap();
@@ -266,6 +271,7 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             },
         )
         .await
@@ -530,6 +536,7 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             },
         )
         .await
@@ -940,6 +947,7 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             },
             Some("proj-atomic"),
             Actor::person("alice", Surface::Cli),
@@ -1009,6 +1017,7 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )

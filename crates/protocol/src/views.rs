@@ -57,6 +57,9 @@ pub struct RunView {
     pub worker_recovery: Option<WorkerRecoveryView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item_fingerprint: Option<String>,
+    /// Canonical project key that owns this run (when registered or recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Folded summary of worker failover recovery after `worker_lost`.
@@ -455,6 +458,15 @@ pub enum SubscriptionEvent {
         initiative_id: String,
         state: yunta_domain::initiative::InitiativeState,
     },
+    /// Run deletion push emitted on `run.delete` and non-dry-run `run.prune`.
+    RunDeleted {
+        topic: String,
+        run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Push frame emitted when a client's broadcast receiver lagged and must resync state.
+    ResyncRequired { topic: String, reason: String },
 }
 
 impl SubscriptionEvent {
@@ -466,7 +478,9 @@ impl SubscriptionEvent {
             | Self::RunVoice { topic, .. }
             | Self::DecisionsChanged { topic, .. }
             | Self::MergeQueueChanged { topic, .. }
-            | Self::InitiativesChanged { topic, .. } => topic.as_str(),
+            | Self::InitiativesChanged { topic, .. }
+            | Self::RunDeleted { topic, .. }
+            | Self::ResyncRequired { topic, .. } => topic.as_str(),
         }
     }
 
@@ -853,7 +867,7 @@ pub struct PreflightReport {
 }
 
 /// Result of `run.verify` validating receipt integrity and delivery verdicts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VerifyReport {
     pub run_id: RunId,
     pub ok: bool,

@@ -19,16 +19,15 @@ use yunta_domain::event::{
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
     Digest, NodeId, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind,
+    Timestamp,
 };
 use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
-    WorktreeNamingConfig,
+    WorkspaceVarSpec, WorktreeNamingConfig,
 };
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
-use yunta_exec::judge::{
-    judge_phase, CheckSpec, CheckStatus, CheckVerdict, JudgeOptions, JudgmentPhase,
-};
+use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::proxy::EgressProxy;
@@ -108,16 +107,32 @@ pub fn execute_lease_tree(
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "run".to_string());
-        let short_id = short_run_id(run_id);
+        let naming_vars: BTreeMap<String, WorkspaceVarSpec> = state
+            .config
+            .workspace
+            .vars
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    WorkspaceVarSpec {
+                        from: None,
+                        map: BTreeMap::new(),
+                        default: Some(v.clone()),
+                        expr: None,
+                    },
+                )
+            })
+            .collect();
         let naming_cfg = WorkspaceNamingConfig {
-            vars: BTreeMap::new(),
+            vars: naming_vars,
             branch: BranchNamingConfig {
                 template: state.config.workspace.branch_template.clone(),
                 edit_template: Some(state.config.workspace.edit_branch_template.clone()),
                 ..BranchNamingConfig::default()
             },
             worktree: WorktreeNamingConfig {
-                rel_path: format!("r/{short_id}"),
+                rel_path: state.config.workspace.worktree_template.clone(),
                 ..WorktreeNamingConfig::default()
             },
         };
@@ -126,9 +141,13 @@ pub fn execute_lease_tree(
             workflow_name,
             run_id: run_id.to_string(),
             edit_id: None,
-            work_item_key: None,
-            work_item_title: state.inputs.get("request").cloned(),
-            work_item_issue_type: None,
+            work_item_key: state.inputs.get("work_item_id").cloned(),
+            work_item_title: state
+                .inputs
+                .get("work_item_title")
+                .or_else(|| state.inputs.get("request"))
+                .cloned(),
+            work_item_issue_type: state.inputs.get("issue_type").cloned(),
         };
         let local_branches: BTreeSet<String> = engine
             .workspace()
@@ -311,15 +330,31 @@ pub async fn execute_run_command(
         (Some(NetworkSpec::None), _) => Some(NetworkSpec::None),
         (Some(NetworkSpec::Open), _) => Some(NetworkSpec::Open),
         (Some(NetworkSpec::Hosts(node_hosts)), def_hosts) => {
-            let mut combined = node_hosts.clone();
-            for h in def_hosts {
-                if !combined.contains(h) {
-                    combined.push(h.clone());
+            if def_hosts
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case("open"))
+            {
+                Some(NetworkSpec::Open)
+            } else {
+                let mut combined = node_hosts.clone();
+                for h in def_hosts {
+                    if !combined.contains(h) {
+                        combined.push(h.clone());
+                    }
                 }
+                Some(NetworkSpec::Hosts(combined))
             }
-            Some(NetworkSpec::Hosts(combined))
         }
-        (None, def_hosts) if !def_hosts.is_empty() => Some(NetworkSpec::Hosts(def_hosts.to_vec())),
+        (None, def_hosts) if !def_hosts.is_empty() => {
+            if def_hosts
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case("open"))
+            {
+                Some(NetworkSpec::Open)
+            } else {
+                Some(NetworkSpec::Hosts(def_hosts.to_vec()))
+            }
+        }
         (None, _) => None,
     };
     let mut merged_secrets = cmd_node.map(|c| c.secrets.clone()).unwrap_or_default();
@@ -655,8 +690,10 @@ pub struct OpenGateRequest<'a> {
     pub node: NodePath,
     pub visit: u32,
     pub menu: Vec<DecisionOption>,
+    pub expires_at: Option<Timestamp>,
     pub auto_answer: Option<(OptionId, DecisionResolutionHow)>,
     pub discarded_auto: Option<String>,
+    pub allowed_approvers: Option<Vec<String>>,
 }
 
 /// Builds the deterministic event sequence for opening a gate node (and resolving/finishing it
@@ -671,8 +708,10 @@ pub(crate) fn build_open_gate_events(
     base_commit: String,
     diff_digest: Option<Digest>,
     menu: Vec<DecisionOption>,
+    expires_at: Option<Timestamp>,
     auto_answer: Option<(OptionId, DecisionResolutionHow)>,
     discarded_auto: Option<String>,
+    allowed_approvers: Option<Vec<String>>,
 ) -> (Vec<(Actor, EventBody)>, bool) {
     let mut batch = Vec::with_capacity(if auto_answer.is_some() { 4 } else { 2 });
     batch.push((
@@ -694,9 +733,10 @@ pub(crate) fn build_open_gate_events(
             node: node.clone(),
             menu,
             commit: Some(base_commit),
-            expires_at: None,
+            expires_at,
             parked_session: None,
             discarded_auto,
+            allowed_approvers,
         },
     ));
     let waited = if let Some((opt, how)) = auto_answer {
@@ -734,8 +774,10 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         node,
         visit,
         menu,
+        expires_at,
         auto_answer,
         discarded_auto,
+        allowed_approvers,
     } = req;
     let base_commit = state.head_commit.clone();
     let diff_digest = if state.last_seq > 1 || state.has_changes() {
@@ -773,8 +815,10 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         base_commit,
         diff_digest,
         menu,
+        expires_at,
         auto_answer,
         discarded_auto,
+        allowed_approvers,
     );
     engine.append_next_events(run_id, batch)?;
     Ok(waited)
@@ -913,59 +957,23 @@ pub async fn execute_delivery_judge(
             .join("r")
             .join(short_run_id(run_id))
             .join(format!("judge-{delivery_point}-{nonce}"));
-        let helper = super::confinement::resolve_helper_binary();
-        let conf_res = build_command_confinement(&CommandConfinementInput {
-            tree: &judge_tree_path,
-            project_root: engine.project_root(),
-            data_dir: engine.data_dir(),
-            session_dir: &sess_dir,
-            session_mark: &format!("judge-{run_id}-{delivery_point}-{nonce}"),
-            step_id: Some(step.as_str()),
-            writable_tree: true,
-            config: &state.config,
-            secrets: &BTreeMap::new(),
-            proxy: None,
-            external_sandbox: engine.is_external_sandbox(),
-            helper_binary: helper,
-        })
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()));
-        let mut conf = match conf_res {
-            Ok(c) => c,
-            Err(err) => {
-                if let Some(ref lease) = virgin_lease {
-                    crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
-                }
-                if let Some(jt) = delivery_jt.take() {
-                    // best-effort: clean up temporary judgment tree after error while still holding its lease.
-                    let _ = engine.workspace().remove_tree(&jt.path);
-                    drop(jt);
-                }
-                return Err(err);
-            }
-        };
-        if let Some(ref lease) = virgin_lease {
-            super::confinement::apply_env_endpoints(
-                &mut conf,
-                &lease.sandbox_endpoints,
-                &lease.env_vars,
-            );
-        }
-
-        let redactor = engine.active_redactor();
-        let report_res = judge_phase(
+        let env_endpoints = virgin_lease
+            .as_ref()
+            .map(|l| (l.sandbox_endpoints.clone(), l.env_vars.clone()));
+        let report_res = crate::exec_loop::closing::judge_specs_with_command_specs(
+            engine,
             JudgmentPhase::Delivery,
             &runnable_specs,
-            &conf,
-            &JudgeOptions {
-                session_mark: &format!("judge-{run_id}-{delivery_point}-{nonce}"),
-                timeout: state.config.limits.judgment_timeout(),
-                inline_limit: effective_inline_limit(&state.config),
-                redactor: &redactor,
-                clone_ms,
-            },
+            &judge_tree_path,
+            &sess_dir,
+            &format!("judge-{run_id}-{delivery_point}-{nonce}"),
+            Some(step.as_str()),
+            &state.config,
+            env_endpoints.as_ref(),
+            state.config.limits.judgment_timeout(),
+            clone_ms,
         )
-        .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()));
+        .await;
         let report = match report_res {
             Ok(r) => r,
             Err(err) => {
@@ -1119,50 +1127,26 @@ pub async fn execute_delivery_judge(
                             .join("r")
                             .join(short_run_id(run_id))
                             .join(format!("judge-{delivery_point}-{nonce}-s{pass}"));
-                        let stab_conf_res = build_command_confinement(&CommandConfinementInput {
-                            tree: stab_tree_path,
-                            project_root: engine.project_root(),
-                            data_dir: engine.data_dir(),
-                            session_dir: &stab_sess_dir,
-                            session_mark: &format!(
-                                "judge-{run_id}-{delivery_point}-{nonce}-s{pass}"
-                            ),
-                            step_id: Some(step.as_str()),
-                            writable_tree: true,
-                            config: &state.config,
-                            secrets: &BTreeMap::new(),
-                            proxy: None,
-                            external_sandbox: engine.is_external_sandbox(),
-                            helper_binary: super::confinement::resolve_helper_binary(),
-                        });
-                        let next_verdict = match stab_conf_res {
-                            Ok(mut stab_conf) => {
-                                if let Some(ref lease) = virgin_lease {
-                                    super::confinement::apply_env_endpoints(
-                                        &mut stab_conf,
-                                        &lease.sandbox_endpoints,
-                                        &lease.env_vars,
-                                    );
-                                }
-                                let stab_rep = judge_phase(
-                                    JudgmentPhase::Delivery,
-                                    std::slice::from_ref(spec),
-                                    &stab_conf,
-                                    &JudgeOptions {
-                                        session_mark: &format!(
-                                            "judge-{run_id}-{delivery_point}-{nonce}-s{pass}"
-                                        ),
-                                        timeout: state.config.limits.judgment_timeout(),
-                                        inline_limit: effective_inline_limit(&state.config),
-                                        redactor: &redactor,
-                                        clone_ms: 0,
-                                    },
-                                )
-                                .await;
-                                stab_rep.ok().and_then(|r| r.verdicts.into_iter().next())
-                            }
-                            Err(_) => None,
-                        };
+                        let stab_env = virgin_lease
+                            .as_ref()
+                            .map(|l| (l.sandbox_endpoints.clone(), l.env_vars.clone()));
+                        let next_verdict =
+                            crate::exec_loop::closing::judge_specs_with_command_specs(
+                                engine,
+                                JudgmentPhase::Delivery,
+                                std::slice::from_ref(spec),
+                                stab_tree_path,
+                                &stab_sess_dir,
+                                &format!("judge-{run_id}-{delivery_point}-{nonce}-s{pass}"),
+                                Some(step.as_str()),
+                                &state.config,
+                                stab_env.as_ref(),
+                                state.config.limits.judgment_timeout(),
+                                0,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.verdicts.into_iter().next());
                         if let Some(jt) = stab_jt {
                             // best-effort: clean up temporary stability pass worktree.
                             let _ = engine.workspace().remove_tree(&jt.path);
@@ -1320,6 +1304,7 @@ pub async fn execute_delivery_judge(
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         )?;
         return Ok(true);
@@ -1378,6 +1363,57 @@ pub async fn execute_open_pull_request(
         .or_else(|| engine.run_branch_name(run_id))
         .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
 
+    let pr_node = NodeId::parse(node.as_str())
+        .ok()
+        .and_then(|nid| checked.workflow.nodes.get(&nid))
+        .and_then(|n| match &n.kind {
+            NodeKind::PullRequest(pr) => Some(pr),
+            _ => None,
+        });
+
+    let base_branch = engine
+        .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
+        .await;
+    let draft = pr_node.is_some_and(|p| p.draft);
+    let rendered = pr_node
+        .and_then(|p| p.title.as_deref())
+        .or(state.config.forge.title.as_deref())
+        .map(|template| {
+            crate::exec_loop::prompt::render_prompt_templates_strict(
+                template,
+                state,
+                checked,
+                Some(&node),
+                None,
+            )
+        })
+        .transpose();
+    let title = match rendered {
+        Ok(Some(title)) => title,
+        Ok(None) => state
+            .inputs
+            .get("request")
+            .cloned()
+            .unwrap_or_else(|| format!("Yunta run {}", run_id.as_str())),
+        Err(err) => {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure: Failure::Forge {
+                        action: "render_pull_request_title".to_string(),
+                        response: err,
+                        no_changes: false,
+                    },
+                    retry_at: None,
+                },
+            )?;
+            return Ok(());
+        }
+    };
+
     let existing_pr = engine.existing_pr_for_run(run_id);
 
     if let Some(tree) = engine.run_worktree_path(run_id) {
@@ -1391,6 +1427,32 @@ pub async fn execute_open_pull_request(
                 },
             )?;
             head_branch = rebound;
+        }
+        if let Some(pol) = engine.active_policy() {
+            if head_branch == base_branch
+                || yunta_domain::merge_queue::is_protected_branch(&head_branch)
+            {
+                if let Err(msg) = yunta_domain::merge_queue::verify_direct_push_allowed(
+                    &head_branch,
+                    pol.merge_queue_direct_push_allowed,
+                ) {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Forge {
+                                action: format!("push `{head_branch}`"),
+                                response: msg,
+                                no_changes: false,
+                            },
+                            retry_at: None,
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
         }
         // Push bound branch if the configured git remote exists in this repo, using an
         // explicit `--force-with-lease=refs/heads/<branch>:<last_pushed_sha>` on PR updates
@@ -1506,24 +1568,6 @@ pub async fn execute_open_pull_request(
             engine.record_run_pushed_sha(run_id, &head_branch, &head_commit);
         }
     }
-
-    let pr_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
-        .and_then(|n| match &n.kind {
-            NodeKind::PullRequest(pr) => Some(pr),
-            _ => None,
-        });
-
-    let base_branch = engine
-        .resolve_default_base_branch_async(pr_node.and_then(|p| p.base.as_deref()))
-        .await;
-    let draft = pr_node.is_some_and(|p| p.draft);
-    let raw_title = pr_node
-        .and_then(|p| p.title.clone())
-        .or_else(|| state.inputs.get("request").cloned())
-        .unwrap_or_else(|| format!("Yunta run {}", run_id.as_str()));
-    let title = crate::exec_loop::prompt::render_prompt_templates(&raw_title, state, checked, None);
 
     let wf_name = state
         .workflow
@@ -2273,6 +2317,26 @@ fn build_and_store_receipt(
     }
 
     let knowledge_pins = engine.knowledge().current_pins().unwrap_or_default();
+    let mut workflow_outputs = BTreeMap::new();
+    if let Some(wf) = engine.workflow_for_run(run_id) {
+        for (out_name, (_, target_ref)) in &wf.outputs {
+            let trimmed = target_ref.trim().trim_end_matches('?');
+            if let Some(rest) = trimmed.strip_prefix("nodes.") {
+                if let Some((nid, node_out)) = rest.split_once('.') {
+                    if let (Ok(np), Ok(on)) = (NodePath::parse(nid), OutputName::parse(node_out)) {
+                        if let Some(ns) = state.nodes.get(&np) {
+                            if let Some(val) = ns.outputs.get(&on) {
+                                workflow_outputs.insert(out_name.clone(), val.clone());
+                            } else if let Some(d) = ns.documents.get(&on) {
+                                workflow_outputs
+                                    .insert(out_name.clone(), serde_json::json!(d.as_str()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let receipt = Receipt {
         run: run_id.clone(),
         through: through_seq,
@@ -2283,6 +2347,7 @@ fn build_and_store_receipt(
         tokens: state.tokens,
         cited_objects: cited_set.into_iter().collect(),
         knowledge_pins,
+        workflow_outputs,
         created_at: engine.now(),
     };
     let raw = serde_json::to_vec_pretty(&receipt).unwrap_or_default();
@@ -2378,13 +2443,17 @@ fn collect_delivery_checks(
     for inv_id in &checked.invariants {
         if let Some(node) = checked.workflow.nodes.get(inv_id) {
             if let NodeKind::Command(c) = &node.kind {
-                let (cmd, cmd_spec) = if let Some((_, s)) = &c.script {
-                    (Some(s.clone()), None)
+                let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
+                    (Some(s.clone()), None, None)
                 } else if let Some((_, name)) = &c.run {
                     let def = state.config.commands.get(name);
-                    (def.map(|d| d.cmd.clone()), def)
+                    (
+                        def.map(|d| d.cmd.clone()),
+                        def,
+                        Some(name.as_str().to_string()),
+                    )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 if let Some(command) = cmd {
                     let env_opt = c
@@ -2409,6 +2478,7 @@ fn collect_delivery_checks(
                         flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
                         repeatable: cmd_spec.is_some_and(|d| d.repeatable),
                         environment: env_opt,
+                        command_name: cmd_name,
                     });
                 }
             }
@@ -2430,6 +2500,7 @@ fn collect_delivery_checks(
                 flake_sensitive: cmd_def.flake_sensitive,
                 repeatable: cmd_def.repeatable,
                 environment: cmd_def.environment.as_ref().map(|e| e.as_str().to_string()),
+                command_name: Some(guard_name.as_str().to_string()),
             });
         }
     }
@@ -2495,7 +2566,7 @@ pub fn emit_run_stopped(
     reason: StopReason,
 ) -> Result<(), ProtocolError> {
     engine.release_all_leases_for_run(run_id);
-    engine.append_next_event(run_id, Actor::engine(), EventBody::RunStopped { reason })
+    engine.stop_and_fence_workers(run_id, Actor::engine(), reason)
 }
 
 /// Discard evidence from the earlier green check when a required pass cannot run.
@@ -2556,47 +2627,21 @@ async fn run_single_base_flake_pass(
         .join("r")
         .join(short_run_id(run_id))
         .join(format!("baseflake-{nonce}-p{pass}"));
-    let mut conf = match build_command_confinement(&CommandConfinementInput {
-        tree: &jt.path,
-        project_root: engine.project_root(),
-        data_dir: engine.data_dir(),
-        session_dir: &sess_dir,
-        session_mark: &format!("bf-{run_id}-{nonce}-p{pass}"),
-        step_id: Some("base-flake"),
-        writable_tree: true,
-        config: &state.config,
-        secrets: &BTreeMap::new(),
-        proxy: None,
-        external_sandbox: engine.is_external_sandbox(),
-        helper_binary: super::confinement::resolve_helper_binary(),
-    }) {
-        Ok(c) => c,
-        Err(_) => {
-            // best-effort: clean up temporary base-flake worktree on confinement error.
-            let _ = engine.workspace().remove_tree(&jt.path);
-            drop(jt);
-            return None;
-        }
-    };
-    if let Some(ref lease) = virgin_lease {
-        super::confinement::apply_env_endpoints(
-            &mut conf,
-            &lease.sandbox_endpoints,
-            &lease.env_vars,
-        );
-    }
-    let redactor = engine.active_redactor();
-    let res = judge_phase(
+    let env_bindings = virgin_lease
+        .as_ref()
+        .map(|lease| (lease.sandbox_endpoints.clone(), lease.env_vars.clone()));
+    let res = super::closing::judge_specs_with_command_specs(
+        engine,
         JudgmentPhase::Delivery,
         std::slice::from_ref(spec),
-        &conf,
-        &JudgeOptions {
-            session_mark: &format!("bf-{run_id}-{nonce}-p{pass}"),
-            timeout: state.config.limits.judgment_timeout(),
-            inline_limit: effective_inline_limit(&state.config),
-            redactor: &redactor,
-            clone_ms: 0,
-        },
+        &jt.path,
+        &sess_dir,
+        &format!("bf-{run_id}-{nonce}-p{pass}"),
+        Some("base-flake"),
+        &state.config,
+        env_bindings.as_ref(),
+        state.config.limits.judgment_timeout(),
+        0,
     )
     .await
     .ok();
@@ -2711,6 +2756,11 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .expect("seed run created");
@@ -2763,7 +2813,53 @@ mod tests {
             flake_sensitive: true,
             repeatable: true,
             environment: None,
+            command_name: Some("flaky_suite".to_string()),
         };
+        // A red JUnit compile guard can be cleared by the base comparison below.
+        // A separate command confinement must still run every required guard.
+        let mut isolated = state.config.clone();
+        isolated.commands.insert(
+            yunta_domain::id::CommandName::parse("check").unwrap(),
+            yunta_domain::config::CommandSpec {
+                cmd: spec.command.clone(),
+                secrets: vec![yunta_domain::id::SecretName::parse("TEST_GUARD_TOKEN").unwrap()],
+                network: Vec::new(),
+                repeatable: true,
+                flake_sensitive: true,
+                report: yunta_domain::config::CommandReportFormat::JunitXml,
+                environment: None,
+            },
+        );
+        let checks = [
+            CheckSpec {
+                is_compile_fast_fail: true,
+                command_name: Some("check".into()),
+                ..spec.clone()
+            },
+            CheckSpec {
+                id: "guard:required".into(),
+                command: "exit 9".into(),
+                is_guard: true,
+                ..Default::default()
+            },
+        ];
+        let report = super::super::closing::judge_specs_with_command_specs(
+            &engine,
+            JudgmentPhase::Delivery,
+            &checks,
+            &project,
+            &td.path().join("isolated"),
+            "isolated",
+            None,
+            &isolated,
+            None,
+            isolated.limits.judgment_timeout(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.verdicts[0].status, CheckStatus::Red);
+        assert_eq!(report.verdicts[1].exit_code, Some(9));
         let mut timed = state.clone();
         timed.config.limits.judgment_timeout = yunta_domain::id::DurationSpec(1);
         let partial = CheckSpec {
@@ -2789,7 +2885,7 @@ mod tests {
                 "default",
                 &spec.id,
                 false,
-                &xml_p1,
+                report.verdicts[0].report_xml.as_deref().unwrap(),
                 &[xml_p1.as_str(), xml_p2.as_str()],
             )
             .expect("diagnose guard flakiness");
@@ -2845,6 +2941,11 @@ mod tests {
                     work_item_fingerprint: None,
                     effective_level: None,
                     spend_project: None,
+                    ask_always: false,
+                    runner_overrides: BTreeMap::new(),
+                    merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                     config: Box::new(yunta_domain::config::Config::default()),
                 },
             })

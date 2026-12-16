@@ -434,6 +434,7 @@ impl LocalDaemon {
                                 LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES),
                             );
                             let mut notif_rx = svc_conn.subscribe_notifications();
+                            let mut voice_rx = svc_conn.subscribe_voice();
                             let mut subscribed: HashSet<String> = HashSet::new();
                             let mut surface = Surface::Cli;
                             let mut local_project_ctx: Option<LocalProjectContext> = None;
@@ -578,7 +579,47 @@ impl LocalDaemon {
                                                     }
                                                 }
                                             }
-                                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                                if !subscribed.is_empty() {
+                                                    let resync = yunta_protocol::views::SubscriptionEvent::ResyncRequired {
+                                                        topic: "*".to_string(),
+                                                        reason: "broadcast_lagged".to_string(),
+                                                    }
+                                                    .into_notification();
+                                                    if write_json_line(&mut write_half, &resync).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(broadcast::error::RecvError::Closed) => break,
+                                        }
+                                    }
+                                    voice_pushed = voice_rx.recv() => {
+                                        match voice_pushed {
+                                            Ok(notif) => {
+                                                let local_auth = crate::auth::AuthContext::local_admin(
+                                                    "local".to_string(),
+                                                );
+                                                if let Some(filtered) = svc_conn
+                                                    .filter_notification_for_auth(
+                                                        &local_auth,
+                                                        &subscribed,
+                                                        notif,
+                                                    )
+                                                {
+                                                    if write_json_line(&mut write_half, &filtered).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                                if subscribed.iter().any(|topic| topic.ends_with("/voice")) {
+                                                    let resync = crate::dispatch::voice_resync();
+                                                    if write_json_line(&mut write_half, &resync).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                             Err(broadcast::error::RecvError::Closed) => break,
                                         }
                                     }

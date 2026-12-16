@@ -76,16 +76,46 @@ pub fn expand_home_path(raw: &str, host_home: &Path) -> PathBuf {
 }
 
 /// Returns the unconditional repository-relative protected path patterns (`.git`, `.yunta`,
-/// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) that can never be exempted by
-/// `JudgeChange` approval.
+/// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) for non-exemptible contexts.
 pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
+    let mut patterns = hard_unconditional_protected_patterns(config);
+    for p in &config.permissions.paths_deny {
+        if !patterns.contains(p) {
+            patterns.push(p.clone());
+        }
+    }
+    patterns
+}
+
+/// Returns strictly non-exemptible protected path patterns (`.git`, `.yunta`, `AGENTS.md`,
+/// `CLAUDE.md`, and organization-mandated `permissions.org_paths_deny`) that can never be
+/// waived by human `JudgeChange` approval or `allows_protected_proposal`.
+pub(crate) fn hard_unconditional_protected_patterns(config: &Config) -> Vec<String> {
     let mut patterns = vec![
         ".git".to_string(),
         ".yunta".to_string(),
         "AGENTS.md".to_string(),
         "CLAUDE.md".to_string(),
     ];
-    patterns.extend(config.permissions.paths_deny.iter().cloned());
+    for p in &config.permissions.org_paths_deny {
+        if !patterns.contains(p) {
+            patterns.push(p.clone());
+        }
+    }
+    patterns
+}
+
+/// Returns project-scoped protected patterns (`config.judges` plus project-only
+/// `permissions.paths_deny` excluding organization-mandated `org_paths_deny`) that remain
+/// protected by default and may be exempted only for exact paths explicitly approved via a
+/// human `JudgeChange` decision.
+pub(crate) fn exemptible_protected_patterns(config: &Config) -> Vec<String> {
+    let mut patterns = config.judges.clone();
+    for p in &config.permissions.paths_deny {
+        if !config.permissions.org_paths_deny.contains(p) && !patterns.contains(p) {
+            patterns.push(p.clone());
+        }
+    }
     patterns
 }
 
@@ -100,23 +130,25 @@ fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
     }
 }
 
-/// Expands unconditional protected paths plus `config.judges` inside `tree`, omitting only
-/// judge paths explicitly matched by `approved_judge_paths` (never exempting `.git`,
-/// `.yunta`, `AGENTS.md`, `CLAUDE.md`, or `permissions.paths.deny`).
+/// Expands hard-unconditional protected paths plus `config.judges` and project-only
+/// `permissions.paths_deny` inside `tree`, omitting only paths explicitly matched by
+/// `approved_judge_paths` (never exempting `.git`, `.yunta`, `AGENTS.md`, `CLAUDE.md`, or
+/// organization-mandated `org_paths_deny`).
 pub(crate) fn expand_protected_paths_with_judges(
     tree: &Path,
     config: &Config,
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
     let mut out: BTreeSet<PathBuf> = BTreeSet::new();
-    for p in expand_protected_paths(tree, &unconditional_protected_patterns(config)) {
+    for p in expand_protected_paths(tree, &hard_unconditional_protected_patterns(config)) {
         insert_protected_path(&mut out, p);
     }
-    if config.judges.is_empty() {
+    let exemptible = exemptible_protected_patterns(config);
+    if exemptible.is_empty() {
         return out.into_iter().collect();
     }
     if approved_judge_paths.is_empty() {
-        for p in expand_protected_paths(tree, &config.judges) {
+        for p in expand_protected_paths(tree, &exemptible) {
             insert_protected_path(&mut out, p);
         }
         return out.into_iter().collect();
@@ -126,7 +158,7 @@ pub(crate) fn expand_protected_paths_with_judges(
     let mut glob_builder = globset::GlobSetBuilder::new();
     let mut has_globs = false;
 
-    for raw in &config.judges {
+    for raw in &exemptible {
         let raw_trimmed = raw.trim();
         let explicit_dir = raw_trimmed.ends_with('/');
         let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
@@ -417,6 +449,83 @@ pub async fn bind_session_proxy_with_policy(
         policy,
     )
     .await
+}
+
+/// Resolved per-command secrets, optional live egress proxy, and secret redactor for a configured
+/// [`yunta_domain::config::CommandSpec`].
+pub(crate) struct CommandSpecRuntime {
+    pub(crate) secrets: BTreeMap<String, String>,
+    pub(crate) proxy: Option<EgressProxy>,
+    pub(crate) redactor: SecretRedactor,
+}
+
+/// Resolves declared `CommandSpec.{network, secrets}` under active organization policy so
+/// closing judgment, live `check`, environment seed commands, and merge-queue rejudgment
+/// honor command-level egress allowlists and secret bindings identically to `command` nodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_command_spec_runtime(
+    session_dir: &Path,
+    token: String,
+    cmd_spec: Option<&yunta_domain::config::CommandSpec>,
+    config: &Config,
+    live_upstream_proxy: Option<String>,
+    external_sandbox: bool,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+    mut existing_redaction_secrets: Vec<String>,
+) -> Result<CommandSpecRuntime, String> {
+    let redaction_patterns = policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
+    let Some(spec) = cmd_spec else {
+        let redactor =
+            SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
+        return Ok(CommandSpecRuntime {
+            secrets: BTreeMap::new(),
+            proxy: None,
+            redactor,
+        });
+    };
+
+    let (secrets, _) =
+        resolve_declared_secrets_with_patterns(config, &spec.secrets, redaction_patterns);
+    existing_redaction_secrets.extend(secrets.values().cloned());
+    let redactor = SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
+
+    let proxy = if spec.network.is_empty() {
+        None
+    } else {
+        tokio::fs::create_dir_all(session_dir)
+            .await
+            .map_err(|e| format!("cannot create command confinement dir: {e}"))?;
+        let mut proxy_config = config.clone();
+        if let Some(live_proxy) = live_upstream_proxy {
+            proxy_config.upstream_proxy = Some(live_proxy);
+        }
+        let net_spec = if spec
+            .network
+            .iter()
+            .any(|h| h.trim().eq_ignore_ascii_case("open"))
+        {
+            NetworkSpec::Open
+        } else {
+            NetworkSpec::Hosts(spec.network.clone())
+        };
+        bind_session_proxy_with_policy(
+            session_dir,
+            token,
+            None,
+            Some(&net_spec),
+            &proxy_config,
+            &[],
+            external_sandbox,
+            policy,
+        )
+        .await?
+    };
+
+    Ok(CommandSpecRuntime {
+        secrets,
+        proxy,
+        redactor,
+    })
 }
 
 /// Binds a per-session egress proxy with optional exact `(host, port)` private endpoints
@@ -2229,5 +2338,100 @@ mod tests {
                 "precreate_state_dirs must refuse symlink escape out of host_home"
             );
         }
+    }
+
+    #[test]
+    fn allows_protected_proposal_exempts_project_paths_deny_but_never_hard_or_org_paths() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path().join("tree");
+        std::fs::create_dir_all(tree.join(".yunta")).unwrap();
+        std::fs::create_dir_all(tree.join("org-locked")).unwrap();
+        std::fs::create_dir_all(tree.join("proj-guarded")).unwrap();
+        std::fs::write(tree.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(tree.join("org-locked/secret.yaml"), "locked: true\n").unwrap();
+        std::fs::write(tree.join("proj-guarded/app.yaml"), "v: 1\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.permissions.org_paths_deny = vec!["org-locked/**".to_string()];
+        cfg.permissions.paths_deny =
+            vec!["org-locked/**".to_string(), "proj-guarded/**".to_string()];
+
+        let approved: BTreeSet<String> = [
+            ".yunta/config.yaml".to_string(),
+            "org-locked/secret.yaml".to_string(),
+            "proj-guarded/app.yaml".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let tree = std::fs::canonicalize(&tree).unwrap();
+        let protected = expand_protected_paths_with_judges(&tree, &cfg, &approved);
+        assert!(
+            protected.iter().any(|p| p == &tree.join(".yunta")),
+            ".yunta must stay unconditionally protected despite approval: {protected:?}"
+        );
+        assert!(
+            protected
+                .iter()
+                .any(|p| p == &tree.join("org-locked/secret.yaml")),
+            "org_paths_deny must stay unconditionally protected despite approval: {protected:?}"
+        );
+        assert!(
+            !protected
+                .iter()
+                .any(|p| p == &tree.join("proj-guarded/app.yaml")),
+            "project-only paths_deny must be exemptible by approved protected proposal: {protected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_spec_open_network_maps_to_network_spec_open_and_obeys_org_ceiling() {
+        let td = tempfile::tempdir().unwrap();
+        let session_dir = td.path().join("sess");
+        let cfg = Config::default();
+        let spec = yunta_domain::config::CommandSpec {
+            cmd: "true".into(),
+            report: yunta_domain::config::CommandReportFormat::default(),
+            flake_sensitive: false,
+            repeatable: false,
+            environment: None,
+            network: vec!["open".into()],
+            secrets: Vec::new(),
+        };
+        let restricted_policy = yunta_domain::policy::OrgPolicy {
+            network_ceiling: yunta_domain::policy::NetworkCeiling::None,
+            ..Default::default()
+        };
+        let denied_msg = prepare_command_spec_runtime(
+            &session_dir,
+            "tok-open".into(),
+            Some(&spec),
+            &cfg,
+            None,
+            false,
+            Some(&restricted_policy),
+            Vec::new(),
+        )
+        .await
+        .err()
+        .expect("command spec network: [\"open\"] must be refused under network.ceiling: none");
+        assert!(
+            denied_msg.contains("`network: open`"),
+            "command spec network: [\"open\"] must map to NetworkSpec::Open, got: {denied_msg}"
+        );
+
+        let allowed = prepare_command_spec_runtime(
+            &session_dir,
+            "tok-open-ok".into(),
+            Some(&spec),
+            &cfg,
+            None,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("open command spec network should bind proxy without restrictive ceiling");
+        assert!(allowed.proxy.is_some());
     }
 }

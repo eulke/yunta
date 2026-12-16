@@ -463,6 +463,7 @@ nodes:
                     name: None,
                     source: Some((*yaml).to_string()),
                     profile: Some("untrusted-safe".into()),
+                    project: None,
                 },
             )
             .await
@@ -511,6 +512,7 @@ nodes:
                 name: None,
                 source: Some(safe_yaml.into()),
                 profile: Some("untrusted-safe".into()),
+                project: None,
             },
         )
         .await

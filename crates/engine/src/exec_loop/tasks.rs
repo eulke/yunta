@@ -3,33 +3,38 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::LoadsPolicy;
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskCriterion, TaskItem, TasksDocument};
-use yunta_domain::event::{Actor, Event, EventBody, Failure, StopReason as RunStopReason};
+use yunta_domain::event::{
+    Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
+    StopReason as RunStopReason,
+};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodeId, NodePath, OutputName, RunId, StepId, StepKind, TaskId};
 use yunta_domain::workflow::{Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource};
-use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
+use yunta_exec::judge::{CheckSpec, CheckStatus, JudgmentPhase};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
-use crate::exec_loop::closing::{eval_criterion_command, task_check_specs, task_gone_specs};
-use crate::exec_loop::confinement::{build_command_confinement, CommandConfinementInput};
+use crate::exec_loop::closing::{
+    eval_criterion_command, judge_specs_with_command_specs, task_check_specs, task_gone_specs,
+};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
     collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    latest_plan_and_spec_for_ref, load_and_render_prompt, load_node_skills, resolve_context_reads,
+    latest_plan_and_spec_for_refs, load_and_render_prompt, load_node_skills, resolve_context_reads,
     resolve_runner_chain, ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
 };
 use crate::exec_loop::{
-    collect_accepted_contested_criteria, collect_approved_judge_paths, effective_inline_limit,
+    collect_accepted_contested_criteria, collect_approved_judge_paths,
     is_non_contestable_criterion, next_temp_nonce, session_approved_judge_paths, short_run_id,
 };
 use crate::tools::session_handler::CommandEvalTarget;
@@ -104,19 +109,41 @@ pub async fn execute_run_tasks(
             node_secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
+    let node_timeout = wf_node
+        .common
+        .timeout
+        .map(|d| Duration::from_secs(d.0.max(1)));
 
     match &tasks_node.plan {
         TaskPlanSource::SelfPlan => {
             let (granted_scope, decision_resolutions) =
                 collect_resolved_parked_context(engine, events, &node, None);
-            let prompt_body = load_and_render_prompt(
+            let prompt_body = match load_and_render_prompt(
                 engine,
                 run_id,
                 state,
                 checked,
+                Some(&node),
                 tasks_node.prompt.as_ref(),
                 None,
-            );
+            ) {
+                Ok(body) => body,
+                Err(detail) => {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Session {
+                                cause: DomainSessionFailureCause::RefusedFinal { detail },
+                            },
+                            retry_at: None,
+                        },
+                    )?;
+                    return Ok(false);
+                }
+            };
             let carried_notes = collect_carried_notes(engine, events, &node, None);
             let context_sections = resolve_context_reads(
                 engine,
@@ -187,6 +214,17 @@ pub async fn execute_run_tasks(
                     parked_resume: find_parked_resume_candidate(events, &node, None),
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
                     run_starter_actor_kind: super::session::run_starter_actor_kind(events),
+                    node_timeout,
+                    node_ask: if checked.workflow.defaults.ask
+                        == Some(yunta_domain::config::AskPolicy::Always)
+                        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+                    {
+                        Some(yunta_domain::config::AskPolicy::Always)
+                    } else {
+                        checked.workflow.defaults.ask
+                    },
+                    node_attributes: BTreeMap::new(),
+                    allows_protected_proposal: Vec::new(),
                 },
             )
             .await?;
@@ -278,8 +316,12 @@ pub async fn execute_run_tasks(
             }
         }
         TaskPlanSource::Ref(plan_ref) => {
-            let (maybe_plan, accepted_spec) =
-                latest_plan_and_spec_for_ref(engine, events, Some(plan_ref));
+            let (maybe_plan, accepted_spec) = latest_plan_and_spec_for_refs(
+                engine,
+                events,
+                Some(plan_ref),
+                tasks_node.spec.as_ref().map(|(_, r)| r),
+            );
             let Some(plan) = maybe_plan else {
                 engine.append_next_event(
                     run_id,
@@ -1204,13 +1246,15 @@ async fn run_single_plan_task(
                 continue;
             }
             let cmd = match crit {
-                TaskCriterion::Cmd { cmd, guard, .. } if !*guard => Some(cmd.clone()),
-                TaskCriterion::Run { run, guard, .. } if !*guard => {
-                    state.config.commands.get(run).map(|d| d.cmd.clone())
-                }
+                TaskCriterion::Cmd { cmd, guard, .. } if !*guard => Some((cmd.clone(), None)),
+                TaskCriterion::Run { run, guard, .. } if !*guard => state
+                    .config
+                    .commands
+                    .get(run)
+                    .map(|d| (d.cmd.clone(), Some(run.clone()))),
                 _ => None,
             };
-            if let Some(command) = cmd {
+            if let Some((command, cmd_name)) = cmd {
                 let evaluation = eval_criterion_command(
                     &rt,
                     run_id,
@@ -1218,6 +1262,7 @@ async fn run_single_plan_task(
                     tree,
                     base_commit,
                     &command,
+                    cmd_name.as_ref(),
                     CommandEvalTarget::Base,
                 )
                 .await;
@@ -1277,14 +1322,27 @@ async fn run_single_plan_task(
     };
     let spec_protected_files = materialize_proofs(tree, task, accepted_spec, checkout)?;
 
-    let prompt_body = load_and_render_prompt(
+    let prompt_body = match load_and_render_prompt(
         engine,
         run_id,
         state,
         checked,
+        Some(node),
         tasks_node.prompt.as_ref(),
         Some(task),
-    );
+    ) {
+        Ok(body) => body,
+        Err(detail) => {
+            return Ok(TaskRunResult::Failed(Failure::Session {
+                cause: DomainSessionFailureCause::RefusedFinal { detail },
+            }));
+        }
+    };
+    let node_timeout = NodeId::parse(node.as_str())
+        .ok()
+        .and_then(|nid| checked.workflow.nodes.get(&nid))
+        .and_then(|n| n.common.timeout)
+        .map(|d| Duration::from_secs(d.0.max(1)));
     let carried_notes = collect_carried_notes(engine, &fresh_events, node, Some(&task.id));
     let context_sections = resolve_context_reads(
         engine,
@@ -1357,6 +1415,17 @@ async fn run_single_plan_task(
             parked_resume,
             knowledge_rag: tasks_node.knowledge_rag.clone(),
             run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
+            node_timeout,
+            node_ask: if checked.workflow.defaults.ask
+                == Some(yunta_domain::config::AskPolicy::Always)
+                || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+            {
+                Some(yunta_domain::config::AskPolicy::Always)
+            } else {
+                checked.workflow.defaults.ask
+            },
+            node_attributes: BTreeMap::new(),
+            allows_protected_proposal: Vec::new(),
         },
     )
     .await?;
@@ -1445,6 +1514,7 @@ async fn verify_integrated_tasks_hold(
                 flake_sensitive: def.flake_sensitive,
                 repeatable: def.repeatable,
                 environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                command_name: Some(g.as_str().to_string()),
             });
         }
     }
@@ -1460,39 +1530,21 @@ async fn verify_integrated_tasks_hold(
             .join("r")
             .join(short_run_id(run_id))
             .join(format!("integrate-judge-{nonce}"));
-        let mut conf = build_command_confinement(&CommandConfinementInput {
-            tree: run_tree,
-            project_root: engine.project_root(),
-            data_dir: engine.data_dir(),
-            session_dir: &sess_dir,
-            session_mark: &format!("int-{run_id}-{nonce}"),
-            step_id: Some("integrate"),
-            writable_tree: true,
-            config: &state.config,
-            secrets: &BTreeMap::new(),
-            proxy: None,
-            external_sandbox: engine.is_external_sandbox(),
-            helper_binary: super::confinement::resolve_helper_binary(),
-        })
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
-        let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
-        super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
-
-        let redactor = engine.active_redactor();
-        let report = judge_phase(
+        let env_bindings = engine.active_run_env_bindings(run_id);
+        let report = judge_specs_with_command_specs(
+            engine,
             JudgmentPhase::Work,
             &specs,
-            &conf,
-            &JudgeOptions {
-                session_mark: &format!("int-{run_id}-{nonce}"),
-                timeout: state.config.limits.judgment_timeout(),
-                inline_limit: effective_inline_limit(&state.config),
-                redactor: &redactor,
-                clone_ms: 0,
-            },
+            run_tree,
+            &sess_dir,
+            &format!("int-{run_id}-{nonce}"),
+            Some("integrate"),
+            &state.config,
+            Some(&env_bindings),
+            state.config.limits.judgment_timeout(),
+            0,
         )
-        .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()))?;
+        .await?;
 
         for v in report.verdicts {
             if let Some(failure) = super::closing::inconclusive_check(&v) {

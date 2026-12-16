@@ -19,6 +19,14 @@ use crate::id::{
     ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
+/// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkerInterruptionBinding {
+    pub lease_epoch: crate::id::LeaseEpoch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<Digest>,
+}
+
 /// Folded per-node visit state derived strictly from the event log.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NodeVisitState {
@@ -53,6 +61,9 @@ pub struct OpenDecision {
     pub parked_session: Option<SessionId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub notes: BTreeMap<NoteKey, Digest>,
+    /// Persisted gate approver restriction recorded when this decision opened.
+    #[serde(default)]
+    pub allowed_approvers: Option<Vec<String>>,
 }
 
 /// Complete deterministic run state derived purely by folding recorded events.
@@ -99,6 +110,24 @@ pub struct RunState {
     pub effective_level: Option<u8>,
     #[serde(default)]
     pub active_environments: BTreeMap<EnvName, BTreeMap<String, String>>,
+    /// Spend-accounting project key active when this run started (if recorded).
+    #[serde(default)]
+    pub spend_project: Option<String>,
+    /// Repository-relative paths observed in `tree_audited` events across this run.
+    #[serde(default)]
+    pub changed_paths: BTreeSet<String>,
+    /// Whether this run started with `ask_always: true`.
+    #[serde(default)]
+    pub ask_always: bool,
+    /// Per-node or wildcard runner overrides recorded at run start.
+    #[serde(default)]
+    pub runner_overrides: BTreeMap<String, crate::id::RunnerName>,
+    /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
+    #[serde(default)]
+    pub merge_repair_item_id: Option<String>,
+    /// Explicit Control-Plane worker interruption bindings keyed by opened decision ID.
+    #[serde(default)]
+    pub worker_interruptions: BTreeMap<DecisionId, WorkerInterruptionBinding>,
 }
 
 impl Default for RunState {
@@ -138,6 +167,12 @@ impl Default for RunState {
             work_item_fingerprint: None,
             effective_level: None,
             active_environments: BTreeMap::new(),
+            spend_project: None,
+            changed_paths: BTreeSet::new(),
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            worker_interruptions: BTreeMap::new(),
         }
     }
 }
@@ -193,7 +228,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             given_gates,
             work_item_fingerprint,
             effective_level,
-            spend_project: _,
+            spend_project,
+            ask_always,
+            runner_overrides,
+            merge_repair_item_id,
+            ..
         } => {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());
@@ -205,6 +244,10 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.given_gates = given_gates.clone();
             state.work_item_fingerprint = work_item_fingerprint.clone();
             state.effective_level = *effective_level;
+            state.spend_project = spend_project.clone();
+            state.ask_always = *ask_always;
+            state.runner_overrides = runner_overrides.clone();
+            state.merge_repair_item_id = merge_repair_item_id.clone();
             state.status = RunStatus::Running;
         }
         EventBody::RunStopped { reason } => {
@@ -377,7 +420,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::ContestResolved { .. } => {}
         EventBody::ScopeRequested { .. } => {}
         EventBody::ScopeDecided { .. } => {}
-        EventBody::TreeAudited { .. } => {}
+        EventBody::TreeAudited { changed_paths, .. } => {
+            for p in changed_paths {
+                state.changed_paths.insert(p.clone());
+            }
+        }
         EventBody::FindingPosted { id, severity, .. } => {
             state.open_findings.insert(id.clone(), *severity);
         }
@@ -397,6 +444,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             commit,
             expires_at,
             parked_session,
+            allowed_approvers,
             ..
         } => {
             if let Some(sess) = parked_session {
@@ -420,6 +468,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     expiry_spent: false,
                     parked_session: parked_session.clone(),
                     notes: BTreeMap::new(),
+                    allowed_approvers: allowed_approvers.clone(),
                 },
             );
             if state.status == RunStatus::Running {
@@ -578,6 +627,21 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::WorkerLeased { .. } => {}
         EventBody::WorkerReleased { .. } => {}
         EventBody::WorkerLost { .. } => {}
+        EventBody::WorkerInterruptionRecorded {
+            decision,
+            lease_epoch,
+            checkpoint_digest,
+            ..
+        } => {
+            state.worker_interruptions.insert(
+                decision.clone(),
+                WorkerInterruptionBinding {
+                    lease_epoch: *lease_epoch,
+                    checkpoint_digest: checkpoint_digest.clone(),
+                },
+            );
+        }
+        EventBody::WorkerRetryConsumed { .. } => {}
         EventBody::CheckpointSaved { .. } => {}
         EventBody::EnvironmentProvisioned {
             env_name,
@@ -699,6 +763,7 @@ mod tests {
                 expires_at: None,
                 expiry_spent: false,
                 parked_session: Some(sess),
+                allowed_approvers: None,
                 notes: BTreeMap::new(),
             },
         );

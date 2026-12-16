@@ -15,12 +15,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use yunta_domain::cluster::{LeaderLease, LeaderRole, WorkerControlSignal};
 use yunta_domain::id::{Digest, RunId};
+use yunta_domain::initiative::InitiativeState;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::cluster::{LeaderElector, POSTGRES_LEADER_ADVISORY_LOCK_KEY};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::BlobPresignResult;
 use yunta_protocol::views::VoiceMessage;
-use yunta_store::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
+use yunta_store::postgres::pubsub::{
+    MAX_PG_NOTIFY_BYTES, PG_CHANNEL_CONTROL_SYNC, PG_CHANNEL_RECONNECTED, PG_CHANNEL_RUN_EVENTS,
+};
 use yunta_store::postgres::{
     PgDumpBackupSpec, PgDumpExecutor, PgPubSub, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
 };
@@ -37,8 +40,7 @@ pub const DEFAULT_LEADER_ELECTION_INTERVAL_MS: u64 = 2_000;
 /// Default leader lease TTL in milliseconds advertised in `leader_leases` (15 seconds).
 pub const DEFAULT_LEADER_LEASE_TTL_MS: i64 = 15_000;
 
-/// Default worker heartbeat timeout in milliseconds before the Active Leader fences and reaps a lease (30 seconds).
-pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
+pub use yunta_engine::engine::DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS;
 
 /// Default presigned blob URL TTL in seconds (15 minutes) when callers omit `ttl_secs`.
 pub const DEFAULT_BLOB_PRESIGN_TTL_SECS: u64 = 900;
@@ -281,6 +283,8 @@ pub struct WorkerControlNotify {
     #[serde(default)]
     pub origin_id: String,
     pub run_id: RunId,
+    pub worker_id: String,
+    pub lease_epoch: u64,
     pub signal: WorkerControlSignal,
 }
 
@@ -290,6 +294,67 @@ pub struct VoiceNotifyEnvelope {
     #[serde(default)]
     pub origin_id: String,
     pub message: VoiceMessage,
+}
+
+/// Cross-pod control-plane invalidation and fan-out event carried over `PG_CHANNEL_CONTROL_SYNC`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlSyncKind {
+    PolicyUpdated,
+    AdoptionChanged {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    MergeQueueChanged {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    InitiativesChanged {
+        initiative_id: String,
+        state: InitiativeState,
+    },
+    RunDeleted {
+        run_id: RunId,
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    SessionRevoked {
+        session_hash: String,
+    },
+}
+
+/// Envelope transmitted across pods over PostgreSQL `NOTIFY yunta_control_sync`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlSyncNotify {
+    #[serde(default)]
+    pub origin_id: String,
+    #[serde(flatten)]
+    pub kind: ControlSyncKind,
+}
+
+/// Replaces unspecified bind addresses (`0.0.0.0`, `::`) in an advertised `internal_url`
+/// with loopback (`127.0.0.1`, `[::1]`) so workers and peer pods never receive an unreachable URL.
+#[must_use]
+pub fn normalize_advertised_internal_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let replacement = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) if v4.is_unspecified() => Some("127.0.0.1"),
+        Some(url::Host::Ipv6(v6)) if v6.is_unspecified() => Some("[::1]"),
+        _ => None,
+    };
+    if let Some(host) = replacement {
+        // best-effort: replace unspecified host with loopback preserving scheme and port.
+        let _ = parsed.set_host(Some(host));
+        parsed.to_string().trim_end_matches('/').to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
 }
 
 /// Serializes a [`VoiceNotifyEnvelope`] guaranteed to fit within PostgreSQL's
@@ -334,11 +399,15 @@ pub fn serialize_bounded_voice_notify(
 pub fn serialize_bounded_worker_control_notify(
     origin_id: &str,
     run_id: &RunId,
+    worker_id: &str,
+    lease_epoch: u64,
     mut signal: WorkerControlSignal,
 ) -> Option<String> {
     let mut env = WorkerControlNotify {
         origin_id: origin_id.to_string(),
         run_id: run_id.clone(),
+        worker_id: worker_id.to_string(),
+        lease_epoch,
         signal: signal.clone(),
     };
     if let Ok(json) = serde_json::to_string(&env) {
@@ -403,6 +472,7 @@ pub struct ClusterRuntimeHandle {
     elector: Option<LeaderElector>,
     leader_id: String,
     pubsub: Option<PgPubSub>,
+    election: Option<tokio::task::JoinHandle<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -428,6 +498,11 @@ impl ClusterRuntimeHandle {
             "local"
         };
 
+        dispatcher
+            .engine()
+            .set_worker_lease_ttl_ms(cfg.worker_heartbeat_timeout_ms);
+        let mut cfg = cfg;
+        cfg.internal_url = normalize_advertised_internal_url(&cfg.internal_url);
         if !cfg.internal_url.trim().is_empty() {
             dispatcher.set_public_base_url(cfg.internal_url.clone());
         }
@@ -454,6 +529,7 @@ impl ClusterRuntimeHandle {
 
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
+        let mut election = None;
         let mut elector_opt = None;
         let mut pubsub_opt = None;
 
@@ -487,6 +563,7 @@ impl ClusterRuntimeHandle {
                     PG_CHANNEL_RUN_EVENTS.to_string(),
                     PG_CHANNEL_VOICE.to_string(),
                     PG_CHANNEL_WORKER_CONTROL.to_string(),
+                    PG_CHANNEL_CONTROL_SYNC.to_string(),
                 ],
                 cancel.child_token(),
             )
@@ -495,21 +572,59 @@ impl ClusterRuntimeHandle {
                 ProtocolError::new(ErrorCode::Internal, Some("pubsub"), err.to_string())
             })?;
 
-            // Cross-pod LISTEN/NOTIFY fan-out task.
-            let mut rx = pubsub.subscribe();
-            let fanout_disp = Arc::clone(&dispatcher);
-            let fanout_cancel = cancel.clone();
+            for (mut rx, voice) in [
+                (pubsub.subscribe(), false),
+                (pubsub.subscribe_voice(), true),
+            ] {
+                let fanout_disp = Arc::clone(&dispatcher);
+                let fanout_cancel = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    let drain = async {
+                        loop {
+                            match rx.recv().await {
+                                Ok(note) => {
+                                    handle_pg_notification(
+                                        &fanout_disp,
+                                        &note.channel,
+                                        &note.payload,
+                                    )
+                                    .await
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                                    if voice =>
+                                {
+                                    fanout_disp.on_pg_voice_lagged();
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    fanout_disp.on_pg_pubsub_lagged().await;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        () = fanout_cancel.cancelled() => {}
+                        () = drain => {}
+                    }
+                }));
+            }
+
+            // Independent single-flight periodic policy reconciliation task so blocked policy
+            // queries or lock contention never delay leader election renewal or stale-worker reaping.
+            let policy_disp = Arc::clone(&dispatcher);
+            let policy_interval = cfg.election_interval;
+            let policy_cancel = cancel.clone();
             tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(policy_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
                 loop {
                     tokio::select! {
-                        () = fanout_cancel.cancelled() => break,
-                        res = rx.recv() => {
-                            match res {
-                                Ok(note) => {
-                                    handle_pg_notification(&fanout_disp, &note.channel, &note.payload).await;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        () = policy_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            tokio::select! {
+                                () = policy_cancel.cancelled() => break,
+                                _ = policy_disp.reload_policy_from_store_async() => {}
                             }
                         }
                     }
@@ -522,7 +637,7 @@ impl ClusterRuntimeHandle {
             let loop_disp = Arc::clone(&dispatcher);
             let loop_cfg = cfg.clone();
             let loop_cancel = cancel.clone();
-            tasks.push(tokio::spawn(async move {
+            election = Some(tokio::spawn(async move {
                 let mut was_active = initially_active;
                 let mut ticker = tokio::time::interval(loop_cfg.election_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -554,7 +669,7 @@ impl ClusterRuntimeHandle {
                                             });
                                         }
                                         was_active = true;
-                                        reap_stale_workers(&loop_disp, now_ms, loop_cfg.worker_heartbeat_timeout_ms).await;
+                                        reap_stale_workers(&loop_disp, now_ms).await;
                                     } else {
                                         was_active = false;
                                     }
@@ -594,7 +709,6 @@ impl ClusterRuntimeHandle {
                             reap_stale_workers(
                                 &loop_disp,
                                 current_epoch_ms(),
-                                loop_cfg.worker_heartbeat_timeout_ms,
                             )
                             .await;
                         }
@@ -609,6 +723,7 @@ impl ClusterRuntimeHandle {
             elector: elector_opt,
             leader_id: cfg.leader_id,
             pubsub: pubsub_opt,
+            election,
             tasks,
         })
     }
@@ -635,13 +750,17 @@ impl ClusterRuntimeHandle {
         if let Some(pubsub) = self.pubsub.take() {
             pubsub.shutdown();
         }
-        for handle in self.tasks.drain(..) {
-            // best-effort: wait for background cluster tasks to exit after cancellation.
-            let _ = handle.await;
+        if let Some(task) = self.election.take() {
+            // best-effort: finish any in-flight acquisition before releasing the lock.
+            let _ = task.await;
         }
         if let Some(elector) = self.elector.take() {
             // best-effort: release leader advisory lock explicitly for immediate standby handoff.
             let _ = elector.release_async(&self.leader_id).await;
+        }
+        for handle in self.tasks.drain(..) {
+            // best-effort: wait for background cluster tasks to exit after cancellation.
+            let _ = handle.await;
         }
     }
 }
@@ -651,6 +770,9 @@ impl Drop for ClusterRuntimeHandle {
         self.cancel.cancel();
         if let Some(pubsub) = self.pubsub.take() {
             pubsub.shutdown();
+        }
+        if let Some(task) = self.election.take() {
+            task.abort();
         }
         for handle in self.tasks.drain(..) {
             handle.abort();
@@ -673,12 +795,12 @@ fn apply_election_result(
     }
 }
 
-async fn reap_stale_workers(disp: &Arc<Dispatcher>, now_ms: i64, timeout_ms: i64) {
+async fn reap_stale_workers(disp: &Arc<Dispatcher>, now_ms: i64) {
     let disp_blocking = Arc::clone(disp);
     let res = tokio::task::spawn_blocking(move || {
         let reaped = disp_blocking
             .engine()
-            .worker_reap_stale_leases(now_ms, timeout_ms)?;
+            .worker_reap_stale_leases(now_ms, disp_blocking.engine().worker_lease_ttl_ms())?;
         let mut views = Vec::with_capacity(reaped.len());
         for (run_id, _worker_id, _epoch) in reaped {
             if let Ok(run) = disp_blocking.engine().get_run(&run_id) {
@@ -716,7 +838,9 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                     tokio::task::spawn_blocking(move || disp_blocking.engine().get_run(&run_id))
                         .await
                 {
-                    disp.publish_run_change(&run);
+                    // Force `DecisionsChanged` fan-out so peer pods without prior `last_published_rev`
+                    // state never drop a decision resolution clearing open decisions.
+                    disp.publish_decisions_change(&run);
                 }
             }
         }
@@ -735,9 +859,50 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                 if !note.origin_id.is_empty() && note.origin_id == disp.instance_id() {
                     return;
                 }
-                disp.engine()
-                    .worker_queue_control_signal(&note.run_id, note.signal);
+                disp.engine().worker_queue_control_signal(
+                    &note.run_id,
+                    &note.worker_id,
+                    note.lease_epoch,
+                    note.signal,
+                );
             }
+        }
+        PG_CHANNEL_CONTROL_SYNC => {
+            if let Ok(note) = serde_json::from_str::<ControlSyncNotify>(payload) {
+                if !note.origin_id.is_empty() && note.origin_id == disp.instance_id() {
+                    return;
+                }
+                match note.kind {
+                    ControlSyncKind::PolicyUpdated => {
+                        if !disp.reload_policy_from_store_async().await {
+                            // Retry once immediately on transient reload failure; periodic
+                            // election-loop reconciliation guarantees eventual convergence.
+                            disp.reload_policy_from_store_async().await;
+                        }
+                    }
+                    ControlSyncKind::AdoptionChanged { .. } => {
+                        disp.invalidate_all_adoption_caches();
+                    }
+                    ControlSyncKind::MergeQueueChanged { project_id } => {
+                        disp.publish_merge_queue_change_local(project_id.as_deref());
+                    }
+                    ControlSyncKind::InitiativesChanged {
+                        initiative_id,
+                        state,
+                    } => {
+                        disp.publish_initiative_change_local(&initiative_id, state);
+                    }
+                    ControlSyncKind::RunDeleted { run_id, project_id } => {
+                        disp.publish_run_deleted_local(&run_id, project_id);
+                    }
+                    ControlSyncKind::SessionRevoked { session_hash } => {
+                        disp.web_sessions().evict_session_hash_local(&session_hash);
+                    }
+                }
+            }
+        }
+        PG_CHANNEL_RECONNECTED => {
+            disp.on_pg_pubsub_reconnected().await;
         }
         _ => {}
     }

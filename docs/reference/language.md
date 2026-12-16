@@ -15,17 +15,28 @@ A workflow declares `version: 1` and a map of named nodes. A project file lives 
 | Require proof at delivery | `invariant: true` on a command | Keep the invariant independent of ordinary step dependencies. |
 | Publish a change | `kind: pull_request` | Check the base, credentials and prior approval gate. |
 
-## Expressions
+## Expressions, typed inputs, and templates
 
-Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed expressions. For example, `gates.depth == "quick"` selects the short route in [Fragua](../gallery.md). A reviewer can require `open("major") == 0` before leaving a review step.
+Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed expressions over validated workflow inputs (`text`, `bool`, `int`, `enum`, `document`, with `required`, `default`, and `values` enforced at preflight and run start) and built-in expression roots (`run.changed`, `run.base`, `run.short_id`, `project.slug`, `workflow.name`, `work_item.*`, `vars.*`, and `attributes.*`). For example, `gates.depth == "quick"` selects the short route in [Fragua](../gallery.md). A reviewer can require `open("major") == 0` before leaving a review step.
 
 For an `enum` input, the supplied value or its default must match one of the declared `values` exactly. Preflight and run start reject an unknown value.
+
+`${...}` template spans in inline prompts, prompt files, and pull request titles are validated statically by `yunta check` and fail closed on parse or unresolved-reference errors at runtime while permitting optional `?` expressions (such as `${work_item.title?}`) to render empty when absent. If neither the workflow nor the forge configuration supplies a title, Yunta uses the request text literally.
 
 A false `when` skips its branch. If Yunta cannot evaluate the condition after its dependencies finish, it offers to stop the run before downstream work starts.
 
 An option with `requires` is available only when the expression evaluates to true. If a route skips the approval it depends on, a choice from an earlier visit cannot satisfy that requirement. If requirements and route limits leave no available option, Yunta offers to stop the run. Check the gate conditions and inputs before starting again.
 
-An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling.
+An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling. Gates can restrict who can resolve them with `approvers` (`gate_approver_denied`) and set a deadline with `expires`. At the deadline, Yunta selects `on_expiry` only when the option is still offered and the gate has no outstanding notes. An outstanding note cancels the automatic answer for that deadline, even if the author later retracts the note. If all running slots are occupied, the gate stays open until a later check can apply the answer.
+
+## Unsupported configuration and workflow features (fail-closed)
+
+To prevent silent no-ops, Yunta rejects unwired configuration and workflow declarations fail-closed at parse or static-check time:
+
+- `kind: call` nodes fail static checking and run start until sub-workflow execution is enabled.
+- `hooks:`, `mcp:`, YAML `knowledge.sources` objects, and unimplemented top-level keys (`packs`, `client`, `daemon`, `retention`, `learning`, `flaky`, `project.attributes`, and non-routing `server.*`) fail configuration parsing with explicit diagnostics.
+- Configuration layers merge across `machine`, `organization` (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`), `person`, and `project` scopes, auto-discovering skills on disk into `available_skills`, honoring `pricing:` from trusted non-project layers, and enforcing `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, and `disk`) alongside `permissions.commands` on `yunta doctor --box`.
+- Starts, resumes, new incidents, and answers that return a waiting run to execution share `limits.parallel_runs` across pods. Waiting runs use no slot. Duplicate incidents still update the occurrence count when every slot is in use.
 
 ## Time limits for checks
 

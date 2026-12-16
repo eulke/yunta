@@ -1614,6 +1614,7 @@ mod tests {
             id: visible_id.clone(),
             revision: 1,
             workflow: "ship".into(),
+            project: None,
             status: RunStatus::Running,
             stop_reason: None,
             outcome: None,

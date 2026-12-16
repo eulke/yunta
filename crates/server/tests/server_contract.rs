@@ -29,9 +29,9 @@ use yunta_protocol::methods::{
     AckResult, BackupParams, DiagnoseBundle, DiagnoseParams, EmptyParams, EventsAckParams,
     EventsSincePage, EventsSinceParams, Method, Role, RunRequest, ScheduleFireParams,
     ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
-    WebhookSetParams, WorkflowSaveParams, WorkflowSaveResult,
+    WebhookSetParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
-use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace};
+use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WorkflowSourceView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::{sign_webhook_payload, MAX_WEBHOOK_ATTEMPTS};
@@ -296,6 +296,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: Some("transport-1".into()),
+                project: None,
             },
         )
         .await
@@ -362,6 +363,7 @@ async fn schedules_are_idempotent_across_daemon_restarts() {
                     cron: "0 2 * * *".into(),
                     overlap: ScheduleOverlap::Skip,
                     catchup: yunta_protocol::methods::ScheduleCatchup::Skip,
+                    project: None,
                 }),
             ),
             Surface::Cli,
@@ -381,6 +383,7 @@ async fn schedules_are_idempotent_across_daemon_restarts() {
                 json!(ScheduleFireParams {
                     name: "nightly".into(),
                     fire_at_ms: Some(slot_ts),
+                    project: None,
                 }),
             ),
             Surface::Cli,
@@ -531,6 +534,7 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: Some("wh-1".into()),
+                project: None,
             },
         )
         .await
@@ -698,9 +702,9 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
         Some("remote_person_workflow_forbidden")
     );
 
-    // Project layer opens a draft PR and updates the same PR on a second save.
-    let first: WorkflowSaveResult = http
-        .call(
+    // Project layer enforces CAS on existing workflow before opening and updating a draft PR.
+    let stale_err = http
+        .call::<_, WorkflowSaveResult>(
             "workflow.save",
             &WorkflowSaveParams {
                 name: "quick".into(),
@@ -710,8 +714,40 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
             },
         )
         .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+    assert_eq!(stale_err.rule.as_deref(), Some("already_exists"));
+
+    let existing: WorkflowSourceView = http
+        .call(
+            "workflow.get",
+            &WorkflowGetParams {
+                name: "quick".into(),
+                place: Some(WorkflowPlace::Project),
+            },
+        )
+        .await
         .unwrap();
-    assert_eq!(first.revision, "draft-pr#1");
+
+    let first: WorkflowSaveResult = http
+        .call(
+            "workflow.save",
+            &WorkflowSaveParams {
+                name: "quick".into(),
+                place: WorkflowPlace::Project,
+                source: SIMPLE_WORKFLOW.into(),
+                expected: ExpectedRevision::Revision {
+                    sha256: existing.revision,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        first.revision.starts_with("draft-pr#1:"),
+        "expected content-addressed draft PR revision, got {}",
+        first.revision
+    );
     assert!(forge.get_pull_request(1).unwrap().draft);
 
     let second: WorkflowSaveResult = http
@@ -721,12 +757,38 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
                 name: "quick".into(),
                 place: WorkflowPlace::Project,
                 source: SIMPLE_WORKFLOW.replace("Simple workflow", "Updated workflow"),
-                expected: ExpectedRevision::Absent,
+                expected: ExpectedRevision::Revision {
+                    sha256: first.revision.clone(),
+                },
             },
         )
         .await
         .unwrap();
-    assert_eq!(second.revision, "draft-pr#1");
+    assert!(
+        second.revision.starts_with("draft-pr#1:"),
+        "expected updated draft PR revision, got {}",
+        second.revision
+    );
+    assert_ne!(
+        second.revision, first.revision,
+        "draft PR revision must change when workflow content changes so concurrent saves enforce CAS"
+    );
+    let stale_err = http
+        .call::<_, WorkflowSaveResult>(
+            "workflow.save",
+            &WorkflowSaveParams {
+                name: "quick".into(),
+                place: WorkflowPlace::Project,
+                source: SIMPLE_WORKFLOW.replace("Simple workflow", "Stale overwrite"),
+                expected: ExpectedRevision::Revision {
+                    sha256: first.revision.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+    assert_eq!(stale_err.rule.as_deref(), Some("stale_revision"));
     assert!(forge
         .get_pull_request(1)
         .unwrap()
@@ -839,7 +901,7 @@ async fn unix_socket_lines_codec_rejects_oversized_frame_with_null_id_and_stays_
 
 #[tokio::test]
 async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_routes_exist() {
-    let (_tmp, _forge, disp) = setup_server_fixture();
+    let (_tmp, forge, disp) = setup_server_fixture();
     let viewer_tok = disp
         .tokens()
         .create(&TokenCreateParams {
@@ -981,7 +1043,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     std::fs::create_dir_all(person_pack_dir.join("workflows")).unwrap();
     std::fs::write(
         person_pack_dir.join("pack.yaml"),
-        "name: personal-pack\nversion: 0.1.0\npublisher: personal-pack\nworkflows: [secret-pack-wf]\n",
+        "name: personal-pack\npublisher: personal-pack\nversion: 0.1.0\ndescription: Host person pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/secret-pack-wf.yaml\n",
     )
     .unwrap();
     std::fs::write(
@@ -991,6 +1053,15 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "version: 1\ndescription: Host person pack workflow\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
     )
     .unwrap();
+    assert!(
+        disp.engine()
+            .workflows()
+            .list()
+            .unwrap()
+            .iter()
+            .any(|w| w.name == "personal-pack/secret-pack-wf"),
+        "positive control: host person pack must be discoverable locally"
+    );
 
     let wf_page: yunta_protocol::views::Page<yunta_protocol::views::WorkflowSummaryView> =
         client.call("workflow.list", &json!({})).await.unwrap();
@@ -1165,6 +1236,17 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "version: 1\ndescription: Host personal merge-repair\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
     )
     .unwrap();
+    let proj_wf_dir = disp.engine().project_root().join(".yunta/workflows");
+    std::fs::create_dir_all(&proj_wf_dir).unwrap();
+    std::fs::write(
+        proj_wf_dir.join("mq-parent.yaml"),
+        "version: 1\ndescription: Parent run for merge queue enqueue\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    let mq_parent: yunta_protocol::views::RunView = runner_client
+        .call("run.start", &json!({ "workflow": "mq-parent" }))
+        .await
+        .unwrap();
     let runs_before_repair = disp.engine().list_runs().unwrap().len();
     assert!(disp.engine().is_remote_mode());
     assert!(
@@ -1174,12 +1256,27 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             .is_err(),
         "remote-mode merge-repair lookup must exclude host personal merge-repair.yaml"
     );
+    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+        number: 77,
+        url: "https://example.invalid/org/repo/pull/77".into(),
+        head_branch: "nonexistent-repair-branch".into(),
+        base_branch: "main".into(),
+        head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        title: "Remote merge repair PR".into(),
+        body: "seed".into(),
+        state: yunta_forge::port::PullRequestState::Open,
+        draft: false,
+        approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
+        merge_commit_sha: None,
+    });
     let mq_item: yunta_domain::merge_queue::MergeQueueItem = runner_client
         .call(
             "merge_queue.enqueue",
             &json!({
                 "project_id": "default",
-                "run_id": yunta_domain::id::RunId::from_parts(1_700_000_000_000, 777),
+                "run_id": mq_parent.id,
                 "pr_number": 77,
                 "branch_name": "nonexistent-repair-branch",
                 "target_branch": "main",
@@ -1328,6 +1425,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: None,
+                ask_always: false,
+                runner_overrides: std::collections::BTreeMap::new(),
+                merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();
@@ -1408,6 +1510,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 expires_at: None,
                 parked_session: None,
                 discarded_auto: None,
+                allowed_approvers: None,
             },
         })
         .unwrap();

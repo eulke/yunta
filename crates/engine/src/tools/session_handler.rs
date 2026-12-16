@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 use yunta_contract::tools::RunTool;
-use yunta_domain::config::{Config, ScopeRequestMode};
+use yunta_domain::config::{AskPolicy, Config, ScopeRequestMode};
 use yunta_domain::document::{
     DocumentKind, FindingItem, FindingLocation, FindingsDocument, QuestionsDocument,
     RecommendationDocument, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
 };
 use yunta_domain::event::{DecisionKind, DecisionOption, EventBody, NoteKey};
 use yunta_domain::id::{
-    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
+    CommandName, DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
 };
 use yunta_domain::workflow::OutputType;
 use yunta_store::traits::BlobStore;
@@ -29,8 +29,11 @@ use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
 
 /// Callback supplied by the engine to run a confined base/proof/head/check command synchronously
 /// from inside a tool handler (such as `red-at-base`, `spec-red`, `finding-fails-now`, and `check`).
-pub type CommandCheckFn =
-    Arc<dyn Fn(&str, CommandEvalTarget) -> Result<CommandEvalOutcome, String> + Send + Sync>;
+pub type CommandCheckFn = Arc<
+    dyn Fn(&str, Option<&CommandName>, CommandEvalTarget) -> Result<CommandEvalOutcome, String>
+        + Send
+        + Sync,
+>;
 
 /// Target tree on which a criterion or check command should run.
 #[derive(Debug, Clone)]
@@ -105,6 +108,8 @@ pub struct SessionToolState {
     pub granted_extra_scope: Vec<String>,
     /// Number of `search_knowledge` / `read_knowledge` calls executed during this session.
     pub knowledge_calls: u32,
+    /// Number of `contest` rounds opened during this session.
+    pub contest_rounds: u32,
 }
 
 /// Canonical label prefix on `DecisionKind::JudgeChange` approve options carrying
@@ -131,6 +136,10 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub effective_level: Option<yunta_domain::ingestion::AdoptionLevel>,
     pub has_tasks_exec_node: bool,
     pub is_merge_repair: bool,
+    pub gate_approvers: BTreeMap<String, Vec<String>>,
+    pub node_ask: Option<AskPolicy>,
+    pub allows_protected_proposal: Vec<String>,
+    pub contest_rounds_used: u32,
     pub blobs: Arc<B>,
     pub knowledge: Option<KnowledgeRunToolHandler>,
     pub rag_search: Option<RagSearchFn>,
@@ -341,6 +350,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     &value,
                     &self.rt.config,
                     self.rt.accepted_spec.as_ref(),
+                    &self.rt.allows_protected_proposal,
                 )?;
                 if let Some(level) = self.rt.effective_level {
                     if self.rt.plan_self || self.rt.has_tasks_exec_node {
@@ -397,6 +407,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         expires_at: None,
                         parked_session: Some(self.rt.session_id.clone()),
                         discarded_auto: None,
+                        allowed_approvers: None,
                     })?;
                     if let Ok(mut st) = self.rt.state.lock() {
                         st.parked_decision = Some(dec_id.clone());
@@ -655,9 +666,9 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     fn resolve_criterion_cmd(
         &self,
         crit: &TaskCriterion,
-    ) -> Result<Option<(String, bool)>, ToolRefusal> {
+    ) -> Result<Option<(String, Option<CommandName>, bool)>, ToolRefusal> {
         match crit {
-            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), *guard))),
+            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), None, *guard))),
             TaskCriterion::Run { run, guard, .. } => {
                 let Some(def) = self.rt.config.commands.get(run) else {
                     return Err(refusal(
@@ -665,7 +676,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         Some(&format!("unknown configured command `{run}`")),
                     ));
                 };
-                Ok(Some((def.cmd.clone(), *guard)))
+                Ok(Some((def.cmd.clone(), Some(run.clone()), *guard)))
             }
             TaskCriterion::Gone { .. } => Ok(None),
         }
@@ -674,17 +685,18 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     fn validate_tasks_at_base(&self, doc: &TasksDocument) -> Result<(), ToolRefusal> {
         for task in &doc.tasks {
             for crit in &task.criteria {
-                let Some((cmd, is_guard)) = self.resolve_criterion_cmd(crit)? else {
+                let Some((cmd, cmd_name, is_guard)) = self.resolve_criterion_cmd(crit)? else {
                     continue;
                 };
                 let outcome =
-                    (self.rt.eval_command)(&cmd, CommandEvalTarget::Base).map_err(|e| {
-                        if is_guard {
-                            refusal(RuleId::GuardGreenAtBase, Some(&e))
-                        } else {
-                            refusal(RuleId::RedAtBase, Some(&e))
-                        }
-                    })?;
+                    (self.rt.eval_command)(&cmd, cmd_name.as_ref(), CommandEvalTarget::Base)
+                        .map_err(|e| {
+                            if is_guard {
+                                refusal(RuleId::GuardGreenAtBase, Some(&e))
+                            } else {
+                                refusal(RuleId::RedAtBase, Some(&e))
+                            }
+                        })?;
                 if is_guard && !outcome.passed {
                     let exit_label = outcome
                         .exit_code
@@ -731,6 +743,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             for test in &tspec.tests {
                 let outcome = (self.rt.eval_command)(
                     &test.cmd,
+                    None,
                     CommandEvalTarget::ProofOverBase {
                         files: files.clone(),
                     },
@@ -763,11 +776,12 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         &self,
         crit: &TaskCriterion,
     ) -> Result<(), ToolRefusal> {
-        let Some((cmd, _)) = self.resolve_criterion_cmd(crit)? else {
+        let Some((cmd, cmd_name, _)) = self.resolve_criterion_cmd(crit)? else {
             return Ok(());
         };
-        let outcome = (self.rt.eval_command)(&cmd, CommandEvalTarget::CurrentTree)
-            .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
+        let outcome =
+            (self.rt.eval_command)(&cmd, cmd_name.as_ref(), CommandEvalTarget::CurrentTree)
+                .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
         if outcome.exit_code.is_none() {
             return Err(refusal(
                 RuleId::FindingFailsNow,
@@ -818,6 +832,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers: None,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -859,6 +874,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 || broad_wildcard
                 || is_hard_protected_path(norm)
                 || path_matches_pattern_list(norm, &self.rt.config.permissions.paths_deny)
+                || path_matches_pattern_list(norm, &self.rt.config.permissions.org_paths_deny)
                 || path_matches_pattern_list(norm, &self.rt.config.judges)
                 || path_matches_pattern_list(norm, &self.rt.spec_protected_files);
             if hit_protected {
@@ -898,43 +914,47 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 ));
             }
             ScopeRequestMode::Rules => {
-                let max_files =
-                    usize::try_from(self.rt.config.permissions.scope_requests_max_files)
+                if self.rt.node_ask != Some(AskPolicy::Always)
+                    && self.rt.config.default_ask != AskPolicy::Always
+                {
+                    let max_files =
+                        usize::try_from(self.rt.config.permissions.scope_requests_max_files)
+                            .unwrap_or(0);
+                    let already_granted = self
+                        .rt
+                        .state
+                        .lock()
+                        .map(|st| st.granted_extra_scope.len())
                         .unwrap_or(0);
-                let already_granted = self
-                    .rt
-                    .state
-                    .lock()
-                    .map(|st| st.granted_extra_scope.len())
-                    .unwrap_or(0);
-                let all_allowed = !self.rt.config.permissions.scope_requests_allow.is_empty()
-                    && already_granted.saturating_add(paths.len()) <= max_files
-                    && paths.iter().all(|p| {
-                        let norm = p.trim().trim_start_matches("./");
-                        !norm.contains('*')
-                            && !norm.contains('?')
-                            && !norm.contains('[')
-                            && !norm.contains('{')
-                            && !norm.contains('}')
-                            && path_matches_pattern_list(
-                                norm,
-                                &self.rt.config.permissions.scope_requests_allow,
-                            )
-                    });
-                if all_allowed {
-                    (self.rt.expand_scope)(&paths)
-                        .map_err(|e| refusal(RuleId::ScopeAllowed, Some(&e)))?;
-                    record(None)?;
-                    self.emit(EventBody::ScopeDecided {
-                        decision: None,
-                        session: self.rt.session_id.clone(),
-                        granted: true,
-                        by: "rule".to_string(),
-                    })?;
-                    if let Ok(mut st) = self.rt.state.lock() {
-                        st.granted_extra_scope.extend(paths.clone());
+                    let all_allowed = !self.rt.config.permissions.scope_requests_allow.is_empty()
+                        && already_granted.saturating_add(paths.len()) <= max_files
+                        && paths.iter().all(|p| {
+                            let norm = p.trim().trim_start_matches("./");
+                            !norm.contains('*')
+                                && !norm.contains('?')
+                                && !norm.contains('[')
+                                && !norm.contains('{')
+                                && !norm.contains('}')
+                                && path_matches_pattern_list(
+                                    norm,
+                                    &self.rt.config.permissions.scope_requests_allow,
+                                )
+                        });
+                    if all_allowed {
+                        (self.rt.expand_scope)(&paths)
+                            .map_err(|e| refusal(RuleId::ScopeAllowed, Some(&e)))?;
+                        record(None)?;
+                        self.emit(EventBody::ScopeDecided {
+                            decision: None,
+                            session: self.rt.session_id.clone(),
+                            granted: true,
+                            by: "rule".to_string(),
+                        })?;
+                        if let Ok(mut st) = self.rt.state.lock() {
+                            st.granted_extra_scope.extend(paths.clone());
+                        }
+                        return Ok(json!({ "granted": true, "paths": paths }));
                     }
-                    return Ok(json!({ "granted": true, "paths": paths }));
                 }
             }
             ScopeRequestMode::Ask => {}
@@ -950,6 +970,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers: None,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -1020,6 +1041,22 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 Some("cannot contest a criterion belonging to another task"),
             ));
         }
+        let contest_cap = self.rt.config.limits.contest_rounds;
+        if let Ok(mut st) = self.rt.state.lock() {
+            let used = self
+                .rt
+                .contest_rounds_used
+                .saturating_add(st.contest_rounds);
+            if used >= contest_cap {
+                return Err(refusal(
+                    RuleId::Shape,
+                    Some(&format!(
+                        "contest rounds cap reached (`limits.contest_rounds` = {contest_cap})"
+                    )),
+                ));
+            }
+            st.contest_rounds = st.contest_rounds.saturating_add(1);
+        }
         let dec_id = (self.rt.next_decision_id)();
         self.emit(EventBody::CriterionContested {
             decision: Some(dec_id.clone()),
@@ -1037,6 +1074,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers: None,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -1076,6 +1114,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `to` option id: {e}"))))?;
         let dec_id = (self.rt.next_decision_id)();
         let gate_node = NodePath::parse(&gate).unwrap_or_else(|_| self.rt.node.clone());
+        let allowed_approvers = self.rt.gate_approvers.get(&gate).cloned();
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
             decision_kind: DecisionKind::Reopen,
@@ -1100,6 +1139,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
             discarded_auto: None,
+            allowed_approvers,
         })?;
         if let Ok(mut st) = self.rt.state.lock() {
             st.parked_decision = Some(dec_id.clone());
@@ -1498,13 +1538,17 @@ mod tests {
             effective_level: None,
             has_tasks_exec_node: false,
             is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
             blobs,
             knowledge: None,
             rag_search: None,
             append_event: Arc::new(|_| Ok(())),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
-            eval_command: Arc::new(|_, _| {
+            eval_command: Arc::new(|_, _, _| {
                 Ok(CommandEvalOutcome {
                     passed: true,
                     exit_code: Some(0),
@@ -1563,5 +1607,96 @@ mod tests {
             )
             .expect_err("invalid choice assumes must fail");
         assert_eq!(bad_assumes_err.rule, RuleId::Shape);
+    }
+
+    #[test]
+    fn request_scope_under_rules_mode_opens_decision_when_config_default_ask_is_always() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blobs = Arc::new(LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
+        let mut cfg = Config {
+            default_ask: AskPolicy::Always,
+            ..Config::default()
+        };
+        cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+        cfg.permissions.scope_requests_allow = vec!["src/**".to_string()];
+        cfg.permissions.scope_requests_max_files = 5;
+
+        let emitted = Arc::new(Mutex::new(Vec::<EventBody>::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let rt = SessionToolRuntime {
+            session_id: SessionId::example(),
+            node: NodePath::parse("work").unwrap(),
+            visit: 1,
+            tree: tmp.path().to_path_buf(),
+            config: cfg,
+            max_object_bytes: 1024 * 1024,
+            declared_outputs: BTreeMap::new(),
+            plan_self: false,
+            current_task: None,
+            accepted_plan: None,
+            accepted_spec: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: None,
+            has_tasks_exec_node: false,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(move |body| {
+                emitted_cb.lock().unwrap().push(body);
+                Ok(())
+            }),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|_, _, _| {
+                Ok(CommandEvalOutcome {
+                    passed: true,
+                    exit_code: Some(0),
+                    distilled: String::new(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| {
+                panic!("expand_scope must not auto-grant under ask: always")
+            }),
+            state: Arc::new(Mutex::new(SessionToolState::default())),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+        let res = handler
+            .handle(
+                RunTool::RequestScope,
+                json!({ "paths": ["src/main.rs"], "reason": "need extra file" }),
+            )
+            .expect("request_scope should open human decision cleanly");
+        assert!(
+            res.get("waiting").and_then(|v| v.as_str()).is_some(),
+            "request_scope under ask: always must park waiting on a human decision: {res:?}"
+        );
+        let events = emitted.lock().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EventBody::DecisionOpened {
+                    decision_kind: DecisionKind::Scope,
+                    ..
+                }
+            )),
+            "defaults.ask=always must force a human Scope decision even under scope_requests.mode=rules"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EventBody::ScopeDecided { granted: true, .. })),
+            "must never auto-grant ScopeDecided under defaults.ask=always"
+        );
     }
 }

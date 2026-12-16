@@ -10,7 +10,9 @@ use yunta_domain::cluster::{CheckpointArtifact, WorkerWorkSpec};
 use yunta_domain::config::{parse_config, ConfigScope};
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId, SessionId};
-use yunta_exec::command::{run_confined_command, DEFAULT_COMMAND_TIMEOUT_SECS};
+use yunta_exec::command::{
+    run_confined_command, CommandOutcome, ExecError, DEFAULT_COMMAND_TIMEOUT_SECS,
+};
 use yunta_exec::distill::DEFAULT_TOOL_OUTPUT_INLINE_BYTES;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::WorkerClaimResult;
@@ -22,7 +24,7 @@ use yunta_sandbox::env::{
 };
 use yunta_workspace::git::HermeticGit;
 
-use crate::checkpoint::{build_checkpoint, restore_checkpoint};
+use crate::checkpoint::{build_checkpoint_with_limit, restore_checkpoint};
 use crate::WorkerRunner;
 
 /// Default inline bytes streamed over `worker.voice_stream` per finished step (`8 KiB`).
@@ -57,6 +59,27 @@ pub async fn execute_claimed_run(
     work_root: Option<&Path>,
     external_sandbox: bool,
     lease_cancel: CancellationToken,
+) -> Result<WorkerExecutionOutcome, ProtocolError> {
+    execute_claimed_run_with_steering(
+        runner,
+        claim,
+        work_root,
+        external_sandbox,
+        lease_cancel,
+        None,
+    )
+    .await
+}
+
+/// Executes a claimed run while forwarding any incoming `WorkerControlSignal::Steer`
+/// messages received on `steer_rx` into the confined session's `$YUNTA_STEER_FILE`.
+pub async fn execute_claimed_run_with_steering(
+    runner: &mut WorkerRunner,
+    claim: &WorkerClaimResult,
+    work_root: Option<&Path>,
+    external_sandbox: bool,
+    lease_cancel: CancellationToken,
+    steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) -> Result<WorkerExecutionOutcome, ProtocolError> {
     let run_id = RunId::parse(&claim.lease.run_id)
         .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
@@ -112,15 +135,18 @@ pub async fn execute_claimed_run(
         .or_else(|| git.rev_parse(&workspace_dir, "HEAD").ok())
         .unwrap_or_default();
 
+    let max_checkpoint_bytes = claim
+        .work_spec
+        .as_ref()
+        .and_then(|s| s.max_checkpoint_bytes)
+        .filter(|&b| b > 0)
+        .unwrap_or(yunta_domain::cluster::MAX_CHECKPOINT_BYTES);
+
     // 2. Restore prior portable checkpoint if this run was previously parked or rescheduled.
+    let mut checkpoint_interrupted_non_repeatable = false;
     if let Some(ref cp_digest) = claim.checkpoint_digest {
         let cp_raw = runner
-            .download_blob_presigned(
-                &run_id,
-                lease_epoch,
-                cp_digest,
-                yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
-            )
+            .download_blob_presigned(&run_id, lease_epoch, cp_digest, max_checkpoint_bytes)
             .await?;
         let artifact: CheckpointArtifact = serde_json::from_slice(&cp_raw).map_err(|e| {
             ProtocolError::invalid(
@@ -128,30 +154,34 @@ pub async fn execute_claimed_run(
                 format!("cannot parse prior checkpoint `{cp_digest}`: {e}"),
             )
         })?;
-        if artifact.interrupted_non_repeatable {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("interrupted_non_repeatable"),
-                "prior checkpoint recorded an interrupted non-repeatable step; refusing silent re-execution without human resolution",
-            ));
+        checkpoint_interrupted_non_repeatable =
+            artifact.interrupted_non_repeatable && !claim.checkpoint_settled;
+        if checkpoint_interrupted_non_repeatable {
+            let valid_auth = claim.retry_authorization.as_ref().is_some_and(|auth| {
+                auth.checkpoint_digest.as_ref() == Some(cp_digest)
+                    && auth.lease_epoch == lease_epoch
+                    && !auth.decision_id.trim().is_empty()
+            });
+            if !valid_auth {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("interrupted_non_repeatable"),
+                    "prior checkpoint recorded an interrupted non-repeatable step; refusing silent re-execution without human resolution",
+                ));
+            }
         }
         let bundle_bytes = runner
             .download_blob_presigned(
                 &run_id,
                 lease_epoch,
                 &artifact.bundle_digest,
-                yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+                max_checkpoint_bytes,
             )
             .await?;
         let patch_bytes = match &artifact.patch_digest {
             Some(pd) => Some(
                 runner
-                    .download_blob_presigned(
-                        &run_id,
-                        lease_epoch,
-                        pd,
-                        yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
-                    )
+                    .download_blob_presigned(&run_id, lease_epoch, pd, max_checkpoint_bytes)
                     .await?,
             ),
             None => None,
@@ -159,12 +189,7 @@ pub async fn execute_claimed_run(
         let untracked_bytes = match &artifact.untracked_digest {
             Some(ud) => Some(
                 runner
-                    .download_blob_presigned(
-                        &run_id,
-                        lease_epoch,
-                        ud,
-                        yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
-                    )
+                    .download_blob_presigned(&run_id, lease_epoch, ud, max_checkpoint_bytes)
                     .await?,
             ),
             None => None,
@@ -177,6 +202,42 @@ pub async fn execute_claimed_run(
             patch_bytes.as_deref(),
             untracked_bytes.as_deref(),
         )?;
+    }
+
+    // 2b. Enforce strictly one-use atomic consumption for EVERY human-authorized retry —
+    //     whether backed by an interrupted checkpoint, an older checkpoint, or no checkpoint at all
+    //     — BEFORE executing any non-repeatable command.
+    let requires_retry_auth = checkpoint_interrupted_non_repeatable
+        || claim.retry_required
+        || claim.retry_authorization.is_some();
+    if requires_retry_auth {
+        let Some(auth) = claim.retry_authorization.as_ref().filter(|auth| {
+            auth.checkpoint_digest == claim.checkpoint_digest
+                && auth.lease_epoch == lease_epoch
+                && !auth.decision_id.trim().is_empty()
+        }) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("interrupted_non_repeatable"),
+                "reclaimed non-repeatable step requires valid human retry authorization bound to this lease epoch and checkpoint",
+            ));
+        };
+        let decision_id = yunta_domain::id::DecisionId::parse(&auth.decision_id)
+            .map_err(|e| ProtocolError::invalid("decision_id", e.to_string()))?;
+        let worker_id = yunta_domain::id::WorkerId::parse(runner.worker_id())
+            .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+        runner
+            .append_fenced_events(
+                &run_id,
+                lease_epoch,
+                vec![EventBody::WorkerRetryConsumed {
+                    worker_id,
+                    lease_epoch: yunta_domain::id::LeaseEpoch(lease_epoch),
+                    decision: decision_id,
+                    checkpoint_digest: claim.checkpoint_digest.clone(),
+                }],
+            )
+            .await?;
     }
 
     let Some(ref work_spec) = claim.work_spec else {
@@ -206,7 +267,7 @@ pub async fn execute_claimed_run(
         .timeout_secs
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
         .max(1);
-    let confinement = build_worker_confinement(
+    let mut confinement = build_worker_confinement(
         &workspace_dir,
         &session_home,
         &session_tmp,
@@ -216,16 +277,49 @@ pub async fn execute_claimed_run(
         timeout_secs,
         external_sandbox,
     );
+    let steer_dir = temp_root.path().join("steer");
+    tokio::fs::create_dir_all(&steer_dir)
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    let steer_file = steer_dir.join("steer.log");
+    let steer_open_file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        // `create_new(true)` uses O_CREAT|O_EXCL so symlinks are never followed.
+        opts.create_new(true).write(true);
+        opts.open(&steer_file)
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?
+    };
+    // Expose the host-owned steering inbox strictly read-only to the confined child so
+    // it cannot replace the file with a symlink or trick the privileged writer task.
+    confinement.readable.push(steer_dir);
+    confinement.env.insert(
+        "YUNTA_STEER_FILE".to_string(),
+        steer_file.to_string_lossy().into_owned(),
+    );
+    let steer_writer_task = steer_rx.map(|mut rx| {
+        let mut file = steer_open_file;
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(text) = rx.recv().await {
+                if file.write_all(text.as_bytes()).await.is_err() {
+                    break;
+                }
+                if file.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                // best-effort: flush written steering line to the pre-opened inbox fd.
+                let _ = file.flush().await;
+            }
+        })
+    });
     let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
     let timeout = Duration::from_secs(timeout_secs);
     let redactor = build_worker_redactor(runner.worker_token(), &[]);
 
-    let (exit_code, passed, distilled, parked, interrupted_non_repeatable) = tokio::select! {
+    let result = tokio::select! {
         biased;
-        () = lease_cancel.cancelled() => {
-            let non_rep = !work_spec.repeatable && work_spec.has_network_or_secrets;
-            (None, false, String::new(), true, non_rep)
-        }
+        () = lease_cancel.cancelled() => None,
         exec_res = run_confined_command(
             &confinement,
             &work_spec.command,
@@ -233,19 +327,22 @@ pub async fn execute_claimed_run(
             timeout,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
             &redactor,
-        ) => {
-            match exec_res {
-                Ok(out) => (out.exit_code, out.passed, redactor.redact(&out.distilled), false, false),
-                Err(err) => (
-                    None,
-                    false,
-                    redactor.redact(&format!("confined execution error: {err}")),
-                    false,
-                    false,
-                ),
-            }
-        }
+        ) => Some(exec_res),
     };
+    let interrupted_non_repeatable = interrupted_effect(work_spec, result.as_ref());
+    let parked = result.is_none() || interrupted_non_repeatable;
+    let (exit_code, passed, distilled) = match result {
+        None => (None, false, String::new()),
+        Some(Ok(out)) => (out.exit_code, out.passed, redactor.redact(&out.distilled)),
+        Some(Err(err)) => (
+            None,
+            false,
+            redactor.redact(&format!("confined execution error: {err}")),
+        ),
+    };
+    if let Some(handle) = steer_writer_task {
+        handle.abort();
+    }
 
     if !distilled.is_empty() {
         let preview = redactor.redact(&WorkerRunner::distill_step_output(
@@ -280,6 +377,7 @@ pub async fn execute_claimed_run(
         &base_sha,
         work_spec,
         interrupted_non_repeatable,
+        max_checkpoint_bytes,
     )
     .await?;
 
@@ -293,6 +391,16 @@ pub async fn execute_claimed_run(
     })
 }
 
+// Cancellation, timeout and signal termination all lack a confirmed exit.
+fn interrupted_effect(
+    spec: &WorkerWorkSpec,
+    result: Option<&Result<CommandOutcome, ExecError>>,
+) -> bool {
+    !spec.repeatable
+        && spec.has_network_or_secrets
+        && !matches!(result, Some(Ok(out)) if out.exit_code.is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_and_record_checkpoint(
     runner: &mut WorkerRunner,
@@ -303,14 +411,16 @@ async fn upload_and_record_checkpoint(
     base_sha: &str,
     work_spec: &WorkerWorkSpec,
     interrupted_non_repeatable: bool,
+    max_checkpoint_bytes: u64,
 ) -> Result<Digest, ProtocolError> {
-    let built = build_checkpoint(
+    let built = build_checkpoint_with_limit(
         git,
         workspace_dir,
         run_id,
         base_sha,
         &work_spec.warm_paths,
         interrupted_non_repeatable,
+        max_checkpoint_bytes,
     )?;
 
     runner
@@ -581,6 +691,23 @@ fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_out_effect_requires_review_before_retry() {
+        let mut spec = WorkerWorkSpec {
+            command: "deploy".into(),
+            repeatable: false,
+            has_network_or_secrets: true,
+            warm_paths: Vec::new(),
+            timeout_secs: None,
+            max_checkpoint_bytes: None,
+        };
+        let timeout = Err(ExecError::TimedOut { secs: 1 });
+        assert!(interrupted_effect(&spec, Some(&timeout)));
+        assert!(interrupted_effect(&spec, None));
+        spec.repeatable = true;
+        assert!(!interrupted_effect(&spec, Some(&timeout)));
+    }
 
     #[test]
     fn worker_confinement_sets_resource_limits_and_protects_repo_metadata_and_judges() {

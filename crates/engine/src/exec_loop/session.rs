@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId};
 use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::{AskPolicy, LoadsPolicy};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{
     Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
@@ -40,8 +41,9 @@ use crate::exec_loop::closing::{
 };
 use crate::exec_loop::confinement::{
     bind_session_proxy_with_policy_and_extra_private, build_session_confinement,
-    expand_protected_paths_with_judges, resolve_declared_secrets_with_patterns,
-    unconditional_protected_patterns, SessionConfinementInput,
+    exemptible_protected_patterns, expand_protected_paths_with_judges,
+    hard_unconditional_protected_patterns, resolve_declared_secrets_with_patterns,
+    SessionConfinementInput,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -150,14 +152,50 @@ pub async fn execute_run_agent(
     ensure_run_tree_leased(engine, run_id, state, &node, writes_tree)?;
     let tree = engine.resolve_tree_for_run(run_id);
 
-    let prompt_body = load_and_render_prompt(
+    let prompt_body = match load_and_render_prompt(
         engine,
         run_id,
         state,
         checked,
+        Some(&node),
         agent_node.prompt.as_ref(),
         None,
-    );
+    ) {
+        Ok(body) => body,
+        Err(detail) => {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure: Failure::Session {
+                        cause: DomainSessionFailureCause::RefusedFinal { detail },
+                    },
+                    retry_at: None,
+                },
+            )?;
+            return Ok(false);
+        }
+    };
+    let node_timeout = wf_node
+        .common
+        .timeout
+        .map(|d| Duration::from_secs(d.0.max(1)));
+    let node_ask = if agent_node.ask == Some(yunta_domain::config::AskPolicy::Always)
+        || checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
+        || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+    {
+        Some(yunta_domain::config::AskPolicy::Always)
+    } else {
+        agent_node.ask.or(checked.workflow.defaults.ask)
+    };
+    let node_attributes: BTreeMap<String, Vec<String>> = agent_node
+        .attributes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let allows_protected_proposal = agent_node.allows_protected_proposal.clone();
     let run_changed = compute_run_changed_paths(engine, &tree, &state.base_sha);
     let scope_patterns = if writes_tree && state.effective_level == Some(0) {
         if state.config.workspace.test_paths.is_empty() {
@@ -268,6 +306,10 @@ pub async fn execute_run_agent(
                         parked_resume: None,
                         knowledge_rag: agent_node.knowledge_rag.clone(),
                         run_starter_actor_kind: starter_actor_kind,
+                        node_timeout,
+                        node_ask,
+                        node_attributes: node_attributes.clone(),
+                        allows_protected_proposal: allows_protected_proposal.clone(),
                     },
                 )
             })
@@ -363,6 +405,10 @@ pub async fn execute_run_agent(
             parked_resume,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
+            node_timeout,
+            node_ask,
+            node_attributes,
+            allows_protected_proposal,
         },
     )
     .await?;
@@ -464,6 +510,10 @@ pub(crate) struct SessionInvocation {
     pub(crate) parked_resume: Option<ParkedResumeCandidate>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
+    pub(crate) node_timeout: Option<Duration>,
+    pub(crate) node_ask: Option<AskPolicy>,
+    pub(crate) node_attributes: BTreeMap<String, Vec<String>>,
+    pub(crate) allows_protected_proposal: Vec<String>,
 }
 
 /// Extracts the `ActorKind` from the initial `RunCreated` event (fail-closed `ActorKind::Engine`).
@@ -600,6 +650,10 @@ impl OpenTaskSession {
     ) -> Result<(Option<SessionFailureCause>, Option<VisitOutcome>), ProtocolError> {
         let mut next_turn_prompt = initial_prompt;
         let mut local_attempts = 0u32;
+        let deadline = self
+            .inv
+            .node_timeout
+            .map(|dur| tokio::time::Instant::now() + dur);
 
         loop {
             // Stop immediately during graceful daemon shutdown without writing failure or stop events.
@@ -696,7 +750,24 @@ impl OpenTaskSession {
             let mut turn_stop: Option<ProviderStopReason> = None;
             let mut terminal_fail: Option<SessionFailureCause> = None;
 
-            while let Some(ev) = self.session.events.recv().await {
+            while let Some(ev) = if let Some(dl) = deadline {
+                match tokio::time::timeout_at(dl, self.session.events.recv()).await {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        // best-effort: signal interrupt to provider when node timeout expires.
+                        let _ = self.session.control.interrupt().await;
+                        let limit_secs = self.inv.node_timeout.map_or(0, |d| d.as_secs());
+                        terminal_fail = Some(SessionFailureCause::CapExceeded {
+                            cap: "wall_time".to_string(),
+                            used: limit_secs,
+                            limit: limit_secs,
+                        });
+                        None
+                    }
+                }
+            } else {
+                self.session.events.recv().await
+            } {
                 match ev {
                     SessionEvent::Voice { delta } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
@@ -865,6 +936,7 @@ impl OpenTaskSession {
                             .as_ref()
                             .map_or("default", yunta_domain::id::ProjectId::as_str),
                         turn_usage.weighted_tokens,
+                        (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
                     );
                     return Ok((None, Some(VisitOutcome::Parked)));
                 }
@@ -894,6 +966,7 @@ impl OpenTaskSession {
                     .as_ref()
                     .map_or("default", yunta_domain::id::ProjectId::as_str),
                 turn_usage.weighted_tokens,
+                (!self.recorded_model.is_empty()).then_some(self.recorded_model.as_str()),
             );
 
             if terminal_fail.is_none() {
@@ -1251,12 +1324,17 @@ pub(crate) async fn run_confined_session(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| "default".to_string());
+    let rag_attributes: BTreeMap<String, Value> = inv
+        .node_attributes
+        .iter()
+        .map(|(k, vals)| (k.clone(), serde_json::json!(vals)))
+        .collect();
     let kb_res = engine.knowledge().materialize_for_run_with_auth(
         &knowledge_ro_dir,
         &KnowledgeResolveParams {
             project_id: Some(project_id.clone()),
             actor_groups: Vec::new(),
-            attributes: BTreeMap::new(),
+            attributes: inv.node_attributes.clone(),
             budget_bytes: None,
         },
         Some(engine.workspace().git()),
@@ -1394,9 +1472,11 @@ pub(crate) async fn run_confined_session(
             let offered_specs = tools_for_session(&tool_ctx);
             let allowed_tools: Vec<RunTool> = offered_specs.iter().map(|s| s.tool).collect();
 
-            // Build live policy broker: unconditional protected roots + `paths_deny` + `spec` files
-            // are never exempt; `config.judges` exempts ONLY the exact task-scoped `approved_judge_paths`.
-            let mut uncond_patterns = unconditional_protected_patterns(&inv.state.config);
+            // Build live policy broker: hard unconditional roots + `org_paths_deny` + `spec` files
+            // are never exempt; `config.judges` and project-only `paths_deny` exempt ONLY the exact
+            // human-approved `approved_judge_paths`.
+            let mut uncond_patterns = hard_unconditional_protected_patterns(&inv.state.config);
+            let exemptible_patterns = exemptible_protected_patterns(&inv.state.config);
             let mut spec_rel_paths = Vec::new();
             for sp in &inv.spec_protected_files {
                 if let Ok(rel) = sp.strip_prefix(&inv.tree) {
@@ -1431,9 +1511,7 @@ pub(crate) async fn run_confined_session(
             let policy = Arc::new(
                 DefaultPolicyBroker::new(inv.tree.clone(), &broker_patterns, protected_paths, true)
                     .and_then(|b| b.with_protected_patterns(&uncond_patterns))
-                    .and_then(|b| {
-                        b.with_judge_patterns(&inv.state.config.judges, &approved_judge_list)
-                    })
+                    .and_then(|b| b.with_judge_patterns(&exemptible_patterns, &approved_judge_list))
                     .map(|b| {
                         b.with_command_policy(
                             &inv.state.config.permissions.commands_allow,
@@ -1524,25 +1602,38 @@ pub(crate) async fn run_confined_session(
             let tree_cmd = inv.tree.clone();
             let base_sha_cmd = inv.state.base_sha.clone();
             let cfg_cmd = inv.state.config.clone();
-            let eval_command = Arc::new(move |cmd: &str, target: CommandEvalTarget| {
-                let cmd_owned = cmd.to_string();
-                let engine_c = engine_cmd.clone();
-                let run_id_c = run_id_cmd.clone();
-                let tree_c = tree_cmd.clone();
-                let base_c = base_sha_cmd.clone();
-                let cfg_c = cfg_cmd.clone();
-                rt_cmd.block_on(async move {
-                    eval_criterion_command(
-                        &engine_c, &run_id_c, &cfg_c, &tree_c, &base_c, &cmd_owned, target,
-                    )
-                    .await
-                })
-            });
+            let eval_command = Arc::new(
+                move |cmd: &str,
+                      cmd_name: Option<&yunta_domain::id::CommandName>,
+                      target: CommandEvalTarget| {
+                    let cmd_owned = cmd.to_string();
+                    let cmd_name_owned = cmd_name.cloned();
+                    let engine_c = engine_cmd.clone();
+                    let run_id_c = run_id_cmd.clone();
+                    let tree_c = tree_cmd.clone();
+                    let base_c = base_sha_cmd.clone();
+                    let cfg_c = cfg_cmd.clone();
+                    rt_cmd.block_on(async move {
+                        eval_criterion_command(
+                            &engine_c,
+                            &run_id_c,
+                            &cfg_c,
+                            &tree_c,
+                            &base_c,
+                            &cmd_owned,
+                            cmd_name_owned.as_ref(),
+                            target,
+                        )
+                        .await
+                    })
+                },
+            );
 
             // Synchronous `check` callback running live closing judgment.
             let engine_chk = engine.runtime_handle();
             let rt_chk = rt_handle.clone();
             let run_id_chk = inv.run_id.clone();
+            let checked_chk = inv.checked.clone();
             let node_chk = inv.node.clone();
             let tree_chk = inv.tree.clone();
             let base_commit_chk = inv.base_commit.clone();
@@ -1562,6 +1653,7 @@ pub(crate) async fn run_confined_session(
                 let filter_owned = filter.map(String::from);
                 let engine_c = engine_chk.clone();
                 let run_id_c = run_id_chk.clone();
+                let checked_c = checked_chk.clone();
                 let node_c = node_chk.clone();
                 let tree_c = tree_chk.clone();
                 let base_c = base_commit_chk.clone();
@@ -1591,6 +1683,7 @@ pub(crate) async fn run_confined_session(
                     let res = run_live_check(
                         &engine_c,
                         &run_id_c,
+                        &checked_c,
                         &node_c,
                         &cfg_c,
                         &tree_c,
@@ -1647,6 +1740,7 @@ pub(crate) async fn run_confined_session(
                         .is_some_and(|p| p.rag_allow_untrusted_with_edit);
                     let redactor_for_rag = redactor.clone();
                     let append_for_rag = Arc::clone(&append_event);
+                    let rag_attrs_for_query = rag_attributes.clone();
                     let handle_for_rag = tokio::runtime::Handle::current();
                     Arc::new(move |source_id: &str, query: &str| {
                         if !rt_for_rag.rag.has_source(source_id) {
@@ -1678,7 +1772,7 @@ pub(crate) async fn run_confined_session(
                             actor_groups: Vec::new(),
                             actor_subject: None,
                             actor_oidc_token: None,
-                            project_attributes: BTreeMap::new(),
+                            project_attributes: rag_attrs_for_query.clone(),
                             network_is_none,
                             node_is_edit,
                             policy_allow_untrusted_with_edit: allow_untrusted,
@@ -1776,6 +1870,22 @@ pub(crate) async fn run_confined_session(
                 inv.state.config.limits.object_size.0
             };
 
+            let contest_rounds_used = u32::try_from(
+                engine
+                    .events_for_run(&inv.run_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|ev| match &ev.body {
+                        EventBody::CriterionContested { node, task, .. } => {
+                            node == &inv.node
+                                && task.as_ref() == inv.current_task.as_ref().map(|t| &t.id)
+                        }
+                        _ => false,
+                    })
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+
             let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
                 session_id: session_id.clone(),
                 node: inv.node.clone(),
@@ -1802,12 +1912,20 @@ pub(crate) async fn run_confined_session(
                     .nodes
                     .values()
                     .any(|n| matches!(n.kind, NodeKind::Tasks(_))),
-                is_merge_repair: inv.state.inputs.contains_key("merge_repair_item_id")
-                    || inv
-                        .state
-                        .workflow
-                        .as_ref()
-                        .is_some_and(|w| w.as_str().ends_with("merge-repair")),
+                is_merge_repair: inv.state.merge_repair_item_id.is_some(),
+                gate_approvers: inv
+                    .checked
+                    .workflow
+                    .nodes
+                    .iter()
+                    .filter_map(|(id, node)| match &node.kind {
+                        NodeKind::Gate(g) => Some((id.as_str().to_string(), g.approvers.clone())),
+                        _ => None,
+                    })
+                    .collect(),
+                node_ask: inv.node_ask,
+                allows_protected_proposal: inv.allows_protected_proposal.clone(),
+                contest_rounds_used,
                 blobs: Arc::clone(engine.blobs()),
                 knowledge: knowledge_handler,
                 rag_search,
