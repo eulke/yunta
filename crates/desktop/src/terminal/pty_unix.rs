@@ -143,11 +143,47 @@ pub fn enriched_pty_path(current: Option<&str>, home: Option<&Path>) -> String {
     entries.join(":")
 }
 
-fn needs_utf8_locale(val: Option<&str>) -> bool {
-    match val.map(str::trim) {
-        None | Some("") | Some("C") | Some("POSIX") => true,
-        Some(_) => false,
-    }
+fn is_utf8_locale(val: &str) -> bool {
+    let upper = val.trim().to_ascii_uppercase();
+    upper.contains("UTF-8") || upper.contains("UTF8")
+}
+
+/// Computes `(lang_override, lc_ctype_override, lc_all_override)` so the PTY always runs
+/// under a UTF-8 character locale even when launched with `LC_ALL=C` or unset `LANG`.
+#[must_use]
+pub fn normalize_utf8_locale_env(
+    lang: Option<&str>,
+    lc_ctype: Option<&str>,
+    lc_all: Option<&str>,
+) -> (
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
+    let lc_all_non_utf8 = lc_all
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !is_utf8_locale(s));
+    let lc_all_utf8 = lc_all.is_some_and(is_utf8_locale);
+    let lang_utf8 = lang.is_some_and(is_utf8_locale);
+    let lc_ctype_utf8 = lc_ctype.is_some_and(is_utf8_locale);
+
+    let set_lc_all = if lc_all_non_utf8 {
+        Some("en_US.UTF-8")
+    } else {
+        None
+    };
+    let set_lang = if !lang_utf8 {
+        Some("en_US.UTF-8")
+    } else {
+        None
+    };
+    let set_lc_ctype = if !lc_all_utf8 && !lc_ctype_utf8 {
+        Some("en_US.UTF-8")
+    } else {
+        None
+    };
+    (set_lang, set_lc_ctype, set_lc_all)
 }
 
 impl UnixPtySession {
@@ -196,13 +232,21 @@ impl UnixPtySession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         let cur_lang = std::env::var("LANG").ok();
-        if needs_utf8_locale(cur_lang.as_deref()) {
-            cmd.env("LANG", "en_US.UTF-8");
-        }
-        let cur_lc_all = std::env::var("LC_ALL").ok();
         let cur_lc_ctype = std::env::var("LC_CTYPE").ok();
-        if needs_utf8_locale(cur_lc_all.as_deref()) && needs_utf8_locale(cur_lc_ctype.as_deref()) {
-            cmd.env("LC_CTYPE", "en_US.UTF-8");
+        let cur_lc_all = std::env::var("LC_ALL").ok();
+        let (set_lang, set_lc_ctype, set_lc_all) = normalize_utf8_locale_env(
+            cur_lang.as_deref(),
+            cur_lc_ctype.as_deref(),
+            cur_lc_all.as_deref(),
+        );
+        if let Some(v) = set_lang {
+            cmd.env("LANG", v);
+        }
+        if let Some(v) = set_lc_ctype {
+            cmd.env("LC_CTYPE", v);
+        }
+        if let Some(v) = set_lc_all {
+            cmd.env("LC_ALL", v);
         }
         let cur_path = std::env::var("PATH").ok();
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
@@ -661,6 +705,18 @@ mod tests {
         assert_eq!(login_shell_args("/bin/zsh"), &["-l"]);
         assert_eq!(login_shell_args("/bin/sh"), &["-l"]);
         assert_eq!(login_shell_args("/usr/local/bin/nu"), &[] as &[&str]);
+        assert_eq!(
+            normalize_utf8_locale_env(Some("en_US.UTF-8"), None, Some("C")),
+            (None, Some("en_US.UTF-8"), Some("en_US.UTF-8"))
+        );
+        assert_eq!(
+            normalize_utf8_locale_env(Some("en_US.UTF-8"), Some("en_US.UTF-8"), None),
+            (None, None, None)
+        );
+        assert_eq!(
+            normalize_utf8_locale_env(Some("en_US.ISO8859-1"), None, None),
+            (Some("en_US.UTF-8"), Some("en_US.UTF-8"), None)
+        );
 
         let enriched = enriched_pty_path(Some("/custom/bin"), Some(Path::new("/Users/tester")));
         assert!(enriched.starts_with("/custom/bin"));
@@ -688,7 +744,12 @@ mod tests {
                 if session.contents().contains("A漢字B") {
                     return true;
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(50), updates.changed()).await;
+                if tokio::time::timeout(Duration::from_millis(50), updates.changed())
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
             }
             false
         });

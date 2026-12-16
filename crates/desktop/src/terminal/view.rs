@@ -62,6 +62,10 @@ pub struct TerminalPane {
     #[cfg(unix)]
     session_cwd: Option<PathBuf>,
     #[cfg(unix)]
+    saved_shell: Option<(UnixPtySession, PathBuf)>,
+    #[cfg(unix)]
+    pending_editor_confirm: Option<crate::workspace::TerminalLaunchRequest>,
+    #[cfg(unix)]
     spawn_error: Option<String>,
     #[cfg(unix)]
     scrollback_offset: usize,
@@ -89,6 +93,10 @@ impl TerminalPane {
             session: None,
             #[cfg(unix)]
             session_cwd: None,
+            #[cfg(unix)]
+            saved_shell: None,
+            #[cfg(unix)]
+            pending_editor_confirm: None,
             #[cfg(unix)]
             spawn_error: None,
             #[cfg(unix)]
@@ -121,6 +129,27 @@ impl TerminalPane {
                 .store
                 .update(cx, |s, _| s.pending_terminal_launch.take());
             if let Some(req) = pending_launch {
+                // If an interactive terminal editor is already running alongside a stashed shell,
+                // ask before replacing it so unsaved editor buffers are never silently killed.
+                let editor_busy = self.saved_shell.is_some()
+                    && self.session.as_ref().is_some_and(|s| !s.has_exited());
+                if editor_busy {
+                    self.pending_editor_confirm = Some(req);
+                    cx.notify();
+                    return;
+                }
+                self.pending_editor_confirm = None;
+                // Stash a live interactive shell rather than killing running jobs inside it.
+                if self.saved_shell.is_none()
+                    && self.session.as_ref().is_some_and(|s| !s.has_exited())
+                {
+                    if let (Some(prev_sess), Some(prev_cwd)) =
+                        (self.session.take(), self.session_cwd.take())
+                    {
+                        self._pump_task = None;
+                        self.saved_shell = Some((prev_sess, prev_cwd));
+                    }
+                }
                 let arg_refs: Vec<&str> = req.args.iter().map(String::as_str).collect();
                 self.start_program_in_dir(&req.program, &arg_refs, req.cwd, cx);
                 return;
@@ -138,6 +167,10 @@ impl TerminalPane {
                 if is_remote {
                     self.stop_session();
                 }
+                return;
+            }
+            // Do not disturb an active terminal editor session on unrelated worktree/store syncs.
+            if self.saved_shell.is_some() {
                 return;
             }
             let target_dir = if is_preview {
@@ -165,7 +198,7 @@ impl TerminalPane {
     }
 
     /// Starts an explicit program (such as a terminal `$EDITOR` like `nvim` or `hx`)
-    /// directly inside the embedded Unix PTY.
+    /// directly inside the embedded Unix PTY without discarding any stashed shell session.
     #[cfg(unix)]
     pub fn start_program_in_dir(
         &mut self,
@@ -174,9 +207,25 @@ impl TerminalPane {
         dir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.stop_session();
+        self._pump_task = None;
+        self.session = None;
+        self.session_cwd = None;
+        self.scrollback_offset = 0;
         let res = UnixPtySession::spawn_program(program, args, &dir, self.rows, self.cols);
         self.attach_spawn_result(dir, res, cx);
+    }
+
+    /// Restores a previously stashed interactive shell session after a terminal editor exits.
+    #[cfg(unix)]
+    fn restore_saved_shell(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((saved_sess, saved_cwd)) = self.saved_shell.take() else {
+            return false;
+        };
+        self.pending_editor_confirm = None;
+        self._pump_task = None;
+        self.session = None;
+        self.attach_spawn_result(saved_cwd, Ok(saved_sess), cx);
+        true
     }
 
     #[cfg(unix)]
@@ -218,12 +267,14 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// Stops and drops the active Unix PTY session cleanly.
+    /// Stops and drops the active Unix PTY session (and any stashed shell) cleanly.
     #[cfg(unix)]
     pub fn stop_session(&mut self) {
         self._pump_task = None;
         self.session = None;
         self.session_cwd = None;
+        self.saved_shell = None;
+        self.pending_editor_confirm = None;
         self.scrollback_offset = 0;
     }
 
@@ -312,12 +363,18 @@ impl TerminalPane {
             return;
         }
 
-        // Preserve global Cmd shortcuts and Ctrl+` toggle for the parent workstation.
-        if ks.modifiers.platform || (ks.modifiers.control && ks.key == "`") {
+        // Preserve global Cmd shortcuts, Ctrl+` toggle, and Shift+Escape maximize for the workstation.
+        if ks.modifiers.platform
+            || (ks.modifiers.control && ks.key == "`")
+            || (ks.modifiers.shift
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && ks.key == "escape")
+        {
             return;
         }
 
-        // Explicit respawn on Enter after the previous shell or terminal editor exited.
+        // Explicit respawn or shell restoration on Enter after the previous process exited.
         if self
             .session
             .as_ref()
@@ -328,6 +385,10 @@ impl TerminalPane {
                 && !ks.modifiers.alt
                 && !ks.modifiers.shift
             {
+                if self.restore_saved_shell(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let dir = self.session_cwd.clone().or_else(|| {
                     let s = self.store.read(cx);
                     if s.active_daemon.is_preview {
@@ -536,6 +597,7 @@ impl TerminalPane {
         }
 
         if snap.exited {
+            let has_saved = self.saved_shell.is_some();
             let cwd_for_respawn = snap.cwd.clone();
             rows_el = rows_el.child(
                 div()
@@ -554,7 +616,11 @@ impl TerminalPane {
                         div()
                             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
-                            .child("Process exited. Press Enter or click Restart to start a new shell."),
+                            .child(if has_saved {
+                                "Editor exited. Press Enter or click Return to Shell."
+                            } else {
+                                "Process exited. Press Enter or click Restart to start a new shell."
+                            }),
                     )
                     .child(
                         div()
@@ -569,9 +635,15 @@ impl TerminalPane {
                             .hover(|st| st.bg(theme.control_highlight()))
                             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.tone_accent_fg())
-                            .child("Restart shell")
+                            .child(if has_saved {
+                                "Return to Shell"
+                            } else {
+                                "Restart shell"
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_in_dir(cwd_for_respawn.clone(), cx);
+                                if !this.restore_saved_shell(cx) {
+                                    this.start_in_dir(cwd_for_respawn.clone(), cx);
+                                }
                                 window.focus(&this.focus, cx);
                             })),
                     ),
@@ -752,6 +824,84 @@ impl Render for TerminalPane {
                     ),
             );
 
+        #[cfg(unix)]
+        let editor_busy_banner = self.pending_editor_confirm.as_ref().map(|req| {
+            let prog = req.program.clone();
+            div()
+                .id("terminal-editor-busy-banner")
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Xs))
+                .bg(theme.tone_warning_bg())
+                .border_b_1()
+                .border_color(theme.tone_warning_fg())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(theme.space(surco_tokens::Space::Sm))
+                .child(
+                    div()
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                        .text_color(theme.tone_warning_fg())
+                        .child(SharedString::from(format!(
+                            "An editor is already active. Replace with `{prog}`?"
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(theme.space(surco_tokens::Space::Xs))
+                        .child(
+                            div()
+                                .id("terminal-editor-replace-confirm")
+                                .cursor_pointer()
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xxs))
+                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                .bg(theme.surface_base())
+                                .border_1()
+                                .border_color(theme.tone_warning_fg())
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .text_color(theme.tone_warning_fg())
+                                .child("Replace")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(req) = this.pending_editor_confirm.take() {
+                                        let arg_refs: Vec<&str> =
+                                            req.args.iter().map(String::as_str).collect();
+                                        this.start_program_in_dir(
+                                            &req.program,
+                                            &arg_refs,
+                                            req.cwd,
+                                            cx,
+                                        );
+                                        window.focus(&this.focus, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("terminal-editor-replace-cancel")
+                                .cursor_pointer()
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xxs))
+                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                .bg(theme.surface_base())
+                                .border_1()
+                                .border_color(theme.border_default())
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .text_color(theme.ink_primary())
+                                .child("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_editor_confirm = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+        #[cfg(not(unix))]
+        let editor_busy_banner: Option<gpui::Div> = None;
+
         let body: gpui::AnyElement = if is_remote {
             self.render_remote_or_unsupported_fallback(
                 &theme,
@@ -792,6 +942,7 @@ impl Render for TerminalPane {
             .border_t_1()
             .border_color(theme.border_subtle())
             .child(header)
+            .children(editor_busy_banner)
             .child(body)
     }
 }

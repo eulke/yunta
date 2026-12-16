@@ -231,7 +231,12 @@ pub trait DesktopTransport: Send + Sync {
 }
 
 #[cfg(unix)]
-type UnixSlot = Option<(u64, PathBuf, yunta_client::socket::UnixSocketClient)>;
+type UnixSlot = Option<(
+    u64,
+    PathBuf,
+    Option<PathBuf>,
+    yunta_client::socket::UnixSocketClient,
+)>;
 
 type WssSlot = Option<(u64, String, WssClient)>;
 
@@ -393,14 +398,19 @@ impl TargetDesktopTransport {
         path: &Path,
         auto_start: bool,
     ) -> Result<yunta_client::socket::UnixSocketClient, Box<ProtocolError>> {
+        let desired_root = self.effective_project_root();
         // 1. Fast-path check under short-lived `unix_client` lock.
         {
             let mut slot = self.unix_client.lock().await;
             if self.generation.load(Ordering::Acquire) != expected_gen {
                 return Err(Box::new(daemon_switched_err("before connecting")));
             }
-            if let Some((slot_gen, existing_path, existing)) = slot.as_ref() {
-                if *slot_gen == expected_gen && existing_path == path && !existing.is_closed() {
+            if let Some((slot_gen, existing_path, slot_root, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen
+                    && existing_path == path
+                    && *slot_root == desired_root
+                    && !existing.is_closed()
+                {
                     return Ok(existing.clone());
                 }
                 *slot = None;
@@ -411,14 +421,19 @@ impl TargetDesktopTransport {
         //    blocking `switch_target` (which never acquires `unix_connect_lock`).
         let _connect_guard = self.unix_connect_lock.lock().await;
 
+        let desired_root = self.effective_project_root();
         // 3. Re-check generation and cached slot after acquiring `unix_connect_lock`.
         {
             let mut slot = self.unix_client.lock().await;
             if self.generation.load(Ordering::Acquire) != expected_gen {
                 return Err(Box::new(daemon_switched_err("before connecting")));
             }
-            if let Some((slot_gen, existing_path, existing)) = slot.as_ref() {
-                if *slot_gen == expected_gen && existing_path == path && !existing.is_closed() {
+            if let Some((slot_gen, existing_path, slot_root, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen
+                    && existing_path == path
+                    && *slot_root == desired_root
+                    && !existing.is_closed()
+                {
                     return Ok(existing.clone());
                 }
                 *slot = None;
@@ -439,7 +454,7 @@ impl TargetDesktopTransport {
             expected_exe_fingerprint: None,
             skip_upgrade_check: self.upgrade_checked_gen.load(Ordering::Acquire) == expected_gen,
             allow_any_exe: false,
-            project_root: self.effective_project_root(),
+            project_root: desired_root.clone(),
         };
         let (client, outcome) =
             match yunta_client::socket::connect_local_daemon_with_handoff(&opts, || {
@@ -511,7 +526,12 @@ impl TargetDesktopTransport {
             if self.generation.load(Ordering::Acquire) != expected_gen {
                 return Err(Box::new(daemon_switched_err("before activation")));
             }
-            *slot = Some((expected_gen, path.to_path_buf(), client.clone()));
+            *slot = Some((
+                expected_gen,
+                path.to_path_buf(),
+                desired_root,
+                client.clone(),
+            ));
         }
         Ok(client)
     }
@@ -754,7 +774,7 @@ impl DesktopTransport for TargetDesktopTransport {
                         {
                             {
                                 let mut slot = self.unix_client.lock().await;
-                                if slot.as_ref().is_some_and(|(g, _, _)| *g == expected_gen) {
+                                if slot.as_ref().is_some_and(|(g, _, _, _)| *g == expected_gen) {
                                     *slot = None;
                                 }
                             }
@@ -770,6 +790,15 @@ impl DesktopTransport for TargetDesktopTransport {
                 DaemonTarget::RemoteHttp {
                     endpoint, token, ..
                 } => {
+                    if method == Method::PackList
+                        && params.get("global").and_then(Value::as_bool) == Some(true)
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_person_pack_forbidden"),
+                            "global personal workflow packs are not available on remote servers",
+                        ));
+                    }
                     if self.generation.load(Ordering::Acquire) != expected_gen {
                         return Err(daemon_switched_err("before remote request"));
                     }
@@ -862,12 +891,12 @@ impl DesktopTransport for TargetDesktopTransport {
                 }
             }
             #[cfg(unix)]
-            if let Some((_, _, client)) = self
+            if let Some((_, _, _, client)) = self
                 .unix_client
                 .lock()
                 .await
                 .as_ref()
-                .filter(|(g, _, _)| *g == expected_gen)
+                .filter(|(g, _, _, _)| *g == expected_gen)
                 .cloned()
             {
                 // best-effort: release local subscription.
@@ -992,6 +1021,8 @@ pub struct DaemonConnection {
     watched_run: Arc<Mutex<Option<String>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
     loading_workflows: Arc<Mutex<BTreeSet<String>>>,
+    scanning_worktrees: Arc<Mutex<BTreeSet<String>>>,
+    worktree_scan_seq: Arc<AtomicU64>,
     _maintenance_poll_task: Option<gpui::Task<()>>,
 }
 
@@ -1017,6 +1048,8 @@ impl DaemonConnection {
             watched_run: Arc::new(Mutex::new(None)),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
             loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
+            scanning_worktrees: Arc::new(Mutex::new(BTreeSet::new())),
+            worktree_scan_seq: Arc::new(AtomicU64::new(0)),
             _maintenance_poll_task: None,
         };
         conn.start_subscription_pump(cx);
@@ -1145,6 +1178,7 @@ impl DaemonConnection {
                     let mut applied = false;
                     let mut refresh_mq = false;
                     let mut refresh_init = false;
+                    let mut refresh_worktree = false;
                     let mut resync_all = false;
                     let mut closed_tearoffs: Vec<gpui::AnyWindowHandle> = Vec::new();
                     store.update(cx, |s, cx| {
@@ -1166,25 +1200,35 @@ impl DaemonConnection {
                                     SubscriptionEvent::RunDeleted { run_id, .. } => {
                                         closed_tearoffs = s.apply_run_deleted(&run_id);
                                     }
+                                    SubscriptionEvent::RunChanged { .. } => {
+                                        refresh_worktree = true;
+                                        s.apply_subscription_event(*event);
+                                    }
                                     other => {
                                         s.apply_subscription_event(other);
                                     }
                                 }
                             }
                             PumpUpdate::RunRefreshed { epoch, run } if epoch == active_epoch => {
+                                refresh_worktree = true;
                                 s.apply_run_update(*run);
                             }
                             PumpUpdate::RunsSnapshot { epoch, runs } if epoch == active_epoch => {
-                                s.apply_runs_snapshot(runs);
+                                refresh_worktree = true;
+                                closed_tearoffs = s.apply_runs_snapshot(runs);
                             }
                             _ => return,
                         }
                         applied = true;
                         cx.notify();
                     });
-                    for handle in closed_tearoffs {
-                        // best-effort: torn-off window may already have closed.
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    if !closed_tearoffs.is_empty() {
+                        cx.defer(move |cx| {
+                            for handle in closed_tearoffs {
+                                // best-effort: torn-off window may already have closed.
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
+                        });
                     }
                     if applied {
                         // best-effort: sync active run watches and review docs without clobbering open control-plane tabs.
@@ -1193,6 +1237,9 @@ impl DaemonConnection {
                                 conn.refresh_all(cx);
                             } else {
                                 conn.sync_active_session_for_push(cx);
+                                if refresh_worktree {
+                                    conn.refresh_worktree_files(cx);
+                                }
                                 if refresh_mq {
                                     conn.load_merge_queue(cx);
                                 }
@@ -1398,7 +1445,7 @@ impl DaemonConnection {
                 let mut synced_ready = false;
                 let mut in_maintenance = false;
                 let plan_is_latest = plan_seq_ref.load(Ordering::Acquire) == req_plan_seq;
-                store.update(cx, |s, cx| match result {
+                let closed_handles = store.update(cx, |s, cx| match result {
                     Ok(Ok(RefreshOutcome::Maintenance {
                         daemon_status,
                         reason,
@@ -1430,6 +1477,7 @@ impl DaemonConnection {
                             .or_else(|| preserved_notice.clone());
                         in_maintenance = true;
                         cx.notify();
+                        Vec::new()
                     }
                     Ok(Ok(RefreshOutcome::Ready {
                         runs,
@@ -1461,7 +1509,7 @@ impl DaemonConnection {
                         }
                         s.apply_projects_list(projects);
                         apply_role_operational_state(s, role);
-                        s.apply_runs_snapshot(runs);
+                        let closed = s.apply_runs_snapshot(runs);
                         s.status_notice = handoff_notice
                             .filter(|(g, _)| *g == req_epoch)
                             .map(|(_, message)| StatusNotice {
@@ -1471,6 +1519,7 @@ impl DaemonConnection {
                             .or_else(|| preserved_notice.clone());
                         synced_ready = true;
                         cx.notify();
+                        closed
                     }
                     Ok(Err(err)) => {
                         let msg = err.to_string();
@@ -1481,6 +1530,7 @@ impl DaemonConnection {
                             is_error: true,
                         });
                         cx.notify();
+                        Vec::new()
                     }
                     Err(join_err) => {
                         let msg = format!("daemon task failed: {join_err}");
@@ -1491,8 +1541,17 @@ impl DaemonConnection {
                             is_error: true,
                         });
                         cx.notify();
+                        Vec::new()
                     }
                 });
+                if !closed_handles.is_empty() {
+                    cx.defer(move |cx| {
+                        for handle in closed_handles {
+                            // best-effort: torn-off window may already have closed.
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                    });
+                }
                 if in_maintenance {
                     // best-effort: poll daemon status periodically so external recovery auto-clears.
                     let _ = entity.update(cx, |conn, cx| {
@@ -1779,11 +1838,14 @@ impl DaemonConnection {
         if let Some(section) = factory_section {
             self.hydrate_factory_section(section, cx);
         }
-        self.refresh_worktree_files(cx);
+        if hydrate_factory {
+            self.refresh_worktree_files(cx);
+        }
     }
 
-    /// Scans the active local worktree files asynchronously on tokio's blocking pool so
-    /// switching sessions or receiving snapshots never blocks the GPUI UI thread on `read_dir`.
+    /// Scans the active local worktree files asynchronously on tokio's blocking pool with
+    /// per-session coalescing and sequence fencing so live voice bursts never saturate the
+    /// blocking pool or publish stale out-of-order scans.
     pub fn refresh_worktree_files(&self, cx: &mut Context<Self>) {
         let (session_id, root) = {
             let s = self.store.read(cx);
@@ -1798,21 +1860,36 @@ impl DaemonConnection {
             };
             (s.active_session_id.clone(), root)
         };
+        if let Ok(mut in_flight) = self.scanning_worktrees.lock() {
+            if !in_flight.insert(session_id.clone()) {
+                return;
+            }
+        }
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let scan_seq_ref = Arc::clone(&self.worktree_scan_seq);
+        let req_seq = scan_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
+        let scanning_ref = Arc::clone(&self.scanning_worktrees);
         let store = self.store.clone();
+        let scan_root = root.clone();
+        let sid_key = session_id.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
-                .spawn_blocking(move || crate::workspace::scan_worktree_files(&root))
+                .spawn_blocking(move || crate::workspace::scan_worktree_files(&scan_root))
                 .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+            if let Ok(mut in_flight) = scanning_ref.lock() {
+                in_flight.remove(&sid_key);
+            }
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || scan_seq_ref.load(Ordering::Acquire) != req_seq
+            {
                 return;
             }
             if let Ok(files) = res {
                 cx.update(|cx: &mut App| {
                     store.update(cx, |s, cx| {
-                        s.apply_scanned_worktree_files(session_id, files);
+                        s.apply_scanned_worktree_files(session_id, &root, files);
                         cx.notify();
                     });
                 });
@@ -1943,7 +2020,11 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
                     match res {
-                        Ok(Ok(dec)) => s.apply_decision_loaded(dec),
+                        Ok(Ok(dec)) => {
+                            if s.runs.iter().any(|r| r.id == dec.run) {
+                                s.apply_decision_loaded(dec);
+                            }
+                        }
                         Ok(Err(err)) => {
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
@@ -2178,9 +2259,13 @@ impl DaemonConnection {
                 cx.notify();
                 handles
             });
-            for handle in closed_handles {
-                // best-effort: torn-off window may already have closed.
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            if !closed_handles.is_empty() {
+                cx.defer(move |cx| {
+                    for handle in closed_handles {
+                        // best-effort: torn-off window may already have closed.
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
             }
             return;
         }
@@ -2424,12 +2509,20 @@ impl DaemonConnection {
                     });
                 }
                 if let Some(ref key) = draft_key {
-                    s.remove_note_draft_for_run(&params.run_id, key);
+                    let matches_current = s
+                        .sessions
+                        .get(params.run_id.as_str())
+                        .and_then(|se| se.note_drafts.get(key))
+                        .is_some_and(|cur| cur.trim() == params.text.trim());
+                    if matches_current {
+                        s.remove_note_draft_for_run(&params.run_id, key);
+                    }
                     s.committed_note_seq = s.committed_note_seq.saturating_add(1);
                     s.last_committed_note = Some((
                         params.run_id.clone(),
                         params.decision_id.clone(),
                         key.clone(),
+                        params.text.clone(),
                         s.committed_note_seq,
                     ));
                 }
@@ -2445,9 +2538,17 @@ impl DaemonConnection {
         let store = self.store.clone();
         let run_id_for_draft = params.run_id.clone();
         let dec_id_for_draft = params.decision_id.clone();
+        let submitted_text = params.text.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
-                .spawn(async move { transport.invoke(Method::DecisionNote, json!(params)).await })
+                .spawn(async move {
+                    let val = transport
+                        .invoke(Method::DecisionNote, json!(params))
+                        .await?;
+                    serde_json::from_value::<DecisionView>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
+                })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
@@ -2455,21 +2556,37 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
                     match res {
-                        Ok(Ok(val)) => {
-                            if let Ok(updated_dec) = serde_json::from_value::<DecisionView>(val) {
-                                s.apply_decision_loaded(updated_dec);
+                        Ok(Ok(updated_dec)) => {
+                            if updated_dec.run != run_id_for_draft
+                                || updated_dec.id != dec_id_for_draft
+                            {
+                                s.status_notice = Some(StatusNotice {
+                                    message: "decision.note returned mismatched decision payload"
+                                        .to_string(),
+                                    is_error: true,
+                                });
                             } else {
-                                s.invalidate_review_arm();
-                            }
-                            if let Some(ref key) = draft_key {
-                                s.remove_note_draft_for_run(&run_id_for_draft, key);
-                                s.committed_note_seq = s.committed_note_seq.saturating_add(1);
-                                s.last_committed_note = Some((
-                                    run_id_for_draft.clone(),
-                                    dec_id_for_draft.clone(),
-                                    key.clone(),
-                                    s.committed_note_seq,
-                                ));
+                                if s.runs.iter().any(|r| r.id == updated_dec.run) {
+                                    s.apply_decision_loaded(updated_dec);
+                                }
+                                if let Some(ref key) = draft_key {
+                                    let matches_current = s
+                                        .sessions
+                                        .get(run_id_for_draft.as_str())
+                                        .and_then(|se| se.note_drafts.get(key))
+                                        .is_some_and(|cur| cur.trim() == submitted_text.trim());
+                                    if matches_current {
+                                        s.remove_note_draft_for_run(&run_id_for_draft, key);
+                                    }
+                                    s.committed_note_seq = s.committed_note_seq.saturating_add(1);
+                                    s.last_committed_note = Some((
+                                        run_id_for_draft.clone(),
+                                        dec_id_for_draft.clone(),
+                                        key.clone(),
+                                        submitted_text.clone(),
+                                        s.committed_note_seq,
+                                    ));
+                                }
                             }
                         }
                         Ok(Err(err)) => {
@@ -3446,6 +3563,10 @@ impl DaemonConnection {
     pub fn switch_daemon(&mut self, target_id: String, cx: &mut Context<Self>) {
         // Immediately disarm any pending confirmation synchronously so a confirmation armed
         // against the previous daemon can never submit while switch_target is in flight.
+        if let Ok(mut g) = self.scanning_worktrees.lock() {
+            g.clear();
+        }
+        self.worktree_scan_seq.fetch_add(1, Ordering::AcqRel);
         self._maintenance_poll_task = None;
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
@@ -3595,7 +3716,16 @@ impl DaemonConnection {
         self.register_and_switch_daemon(DaemonTarget::OfflinePreview, cx);
     }
 
+    /// Returns to the remote-server connect prompt (for editing URL/token after a failed connect).
+    pub fn switch_to_unconfigured(&mut self, cx: &mut Context<Self>) {
+        self.register_and_switch_daemon(DaemonTarget::Unconfigured, cx);
+    }
+
     fn register_and_switch_daemon(&mut self, target: DaemonTarget, cx: &mut Context<Self>) {
+        if let Ok(mut g) = self.scanning_worktrees.lock() {
+            g.clear();
+        }
+        self.worktree_scan_seq.fetch_add(1, Ordering::AcqRel);
         self._maintenance_poll_task = None;
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
@@ -3642,8 +3772,10 @@ impl DaemonConnection {
                     }
                     cx.update(|cx: &mut App| {
                         let handles = store.update(cx, |s, cx| {
-                            s.available_daemons
-                                .retain(|d| d.id != DaemonOption::UNCONFIGURED_ID);
+                            if !opt.is_unconfigured() {
+                                s.available_daemons
+                                    .retain(|d| d.id != DaemonOption::UNCONFIGURED_ID);
+                            }
                             if !s.available_daemons.iter().any(|d| d.id == opt.id) {
                                 s.available_daemons.push(opt.clone());
                             }
@@ -3712,7 +3844,26 @@ impl DaemonConnection {
             Terminal(TerminalLaunchRequest, String),
         }
         #[cfg(unix)]
-        let worktree_cwd = self.store.read(cx).active_local_worktree();
+        let candidate_worktrees: Vec<PathBuf> = {
+            let s = self.store.read(cx);
+            let mut list: Vec<PathBuf> = Vec::new();
+            for run in &s.runs {
+                for tree in &run.trees {
+                    let p = PathBuf::from(&tree.path);
+                    if !list.contains(&p) {
+                        list.push(p);
+                    }
+                }
+            }
+            for sess in s.sessions.values() {
+                if let Some(ref p) = sess.worktree_path {
+                    if !list.contains(p) {
+                        list.push(p.clone());
+                    }
+                }
+            }
+            list
+        };
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -3734,7 +3885,15 @@ impl DaemonConnection {
                         if let Some((program, args)) =
                             crate::terminal::detect_env_terminal_editor(&canonical, line)
                         {
-                            let cwd = worktree_cwd.filter(|d| d.is_dir()).unwrap_or_else(|| {
+                            let matching_worktree =
+                                candidate_worktrees.into_iter().find_map(|wt| {
+                                    if !wt.is_dir() {
+                                        return None;
+                                    }
+                                    let can_wt = std::fs::canonicalize(&wt).unwrap_or(wt);
+                                    canonical.starts_with(&can_wt).then_some(can_wt)
+                                });
+                            let cwd = matching_worktree.unwrap_or_else(|| {
                                 if canonical.is_dir() {
                                     canonical.clone()
                                 } else {
@@ -4919,7 +5078,7 @@ impl DaemonConnection {
                                 )
                             })
                         });
-                    let global_res = if is_remote {
+                    let global_res = if is_remote || transport.current_generation() != req_epoch {
                         None
                     } else {
                         Some(

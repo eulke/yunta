@@ -343,12 +343,63 @@ impl TextInput {
     }
 
     /// Indents (`Tab`) or outdents (`Shift+Tab`) by two spaces in multiline editors.
+    ///
+    /// When a multiline selection spans more than one line, indents or outdents each
+    /// selected line individually rather than replacing the selection with spaces.
     pub fn handle_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
         if self.disabled {
             return;
         }
+        let sel = self.selected_range();
+        let spans_lines = !sel.is_empty()
+            && self
+                .text
+                .get(sel.clone())
+                .is_some_and(|slice| slice.contains('\n'));
+        if spans_lines {
+            let block_start = self
+                .text
+                .get(..sel.start)
+                .and_then(|s| s.rfind('\n'))
+                .map_or(0, |idx| idx + 1);
+            let block_end = self
+                .text
+                .get(sel.end..)
+                .and_then(|s| s.find('\n'))
+                .map_or(self.text.len(), |rel| sel.end + rel);
+            let block = self.text.get(block_start..block_end).unwrap_or("");
+            let transformed: String = block
+                .split('\n')
+                .map(|line| {
+                    if !shift {
+                        format!("  {line}")
+                    } else if let Some(rest) = line.strip_prefix("  ") {
+                        rest.to_string()
+                    } else if let Some(rest) =
+                        line.strip_prefix(' ').or_else(|| line.strip_prefix('\t'))
+                    {
+                        rest.to_string()
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if transformed != block {
+                let next_end = block_start + transformed.len();
+                self.push_undo();
+                self.text
+                    .replace_range(block_start..block_end, &transformed);
+                self.anchor = block_start;
+                self.cursor = next_end;
+                self.marked_range = None;
+                self.preferred_col = None;
+                cx.emit(TextInputEvent::Changed(self.text.clone()));
+                cx.notify();
+            }
+            return;
+        }
         if !shift {
-            let sel = self.selected_range();
             self.apply_edit(sel, "  ", cx);
             return;
         }
@@ -845,8 +896,8 @@ impl Render for TextInput {
                 let mut row = div()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
+                    .overflow_hidden()
                     .min_h(theme.scaled(16.0));
                 for pair in cuts.windows(2) {
                     let Some(&seg_start) = pair.first() else {

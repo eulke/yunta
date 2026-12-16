@@ -76,6 +76,7 @@ impl ConfirmationSheet {
                 initial_theme,
                 cx,
             )
+            .with_submit_on_enter(false)
         });
         cx.subscribe(&adjustment_input, |this, _, event, cx| {
             if let TextInputEvent::Changed(text) = event {

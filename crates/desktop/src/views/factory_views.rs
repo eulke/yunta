@@ -83,6 +83,7 @@ pub struct FactoryWorkspaceView {
     settings_input: Entity<TextInput>,
     last_settings_scope: ConfigScope,
     last_settings_yaml: String,
+    last_daemon_id: String,
     pending_destructive: Option<(PendingDestructiveAction, Instant)>,
     _destructive_unlock_task: Option<gpui::Task<()>>,
 }
@@ -199,7 +200,21 @@ impl FactoryWorkspaceView {
         .detach();
 
         cx.observe(&store, |this, store, cx| {
-            let theme = store.read(cx).theme;
+            let (theme, daemon_id) = {
+                let s = store.read(cx);
+                (s.theme, s.active_daemon.id.clone())
+            };
+            let daemon_changed = this.last_daemon_id != daemon_id;
+            if daemon_changed {
+                this.last_daemon_id = daemon_id;
+                this.last_start_workflow.clear();
+                this.last_start_request.clear();
+                this.last_settings_yaml.clear();
+                this.knowledge_search_input.update(cx, |i, cx| i.clear(cx));
+                this.start_workflow_input.update(cx, |i, cx| i.clear(cx));
+                this.start_request_input.update(cx, |i, cx| i.clear(cx));
+                this.settings_input.update(cx, |i, cx| i.clear(cx));
+            }
             this.start_workflow_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.start_request_input
@@ -214,6 +229,7 @@ impl FactoryWorkspaceView {
         })
         .detach();
 
+        let initial_daemon_id = store.read(cx).active_daemon.id.clone();
         Self {
             store,
             connection,
@@ -229,6 +245,7 @@ impl FactoryWorkspaceView {
             settings_input,
             last_settings_scope: ConfigScope::Project,
             last_settings_yaml: String::new(),
+            last_daemon_id: initial_daemon_id,
             pending_destructive: None,
             _destructive_unlock_task: None,
         }

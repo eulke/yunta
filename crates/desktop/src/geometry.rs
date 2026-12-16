@@ -193,8 +193,18 @@ impl WindowGeometry {
             {
                 return false;
             }
-            let overlap_x = (wx + geom.width).min(dx + dw) - wx.max(dx);
-            let overlap_y = (wy + geom.height).min(dy + dh) - wy.max(dy);
+            let clamped_w = if dw >= min_w {
+                geom.width.min(dw)
+            } else {
+                geom.width
+            };
+            let clamped_h = if dh >= min_h {
+                geom.height.min(dh)
+            } else {
+                geom.height
+            };
+            let overlap_x = (wx + clamped_w).min(dx + dw) - wx.max(dx);
+            let overlap_y = (wy + clamped_h).min(dy + dh) - wy.max(dy);
             let titlebar_reachable = wy >= dy && wy <= (dy + dh - MIN_VISIBLE_WINDOW_OVERLAP_Y_PX);
             overlap_x >= MIN_VISIBLE_WINDOW_OVERLAP_X_PX
                 && overlap_y >= MIN_VISIBLE_WINDOW_OVERLAP_Y_PX
@@ -496,5 +506,22 @@ mod tests {
         );
         assert_eq!(clamped.width, 1920.0);
         assert_eq!(clamped.height, 1080.0);
+
+        // Wide negative-origin window that would vanish off-screen AFTER clamping width must recenter.
+        let wide_negative = WindowGeometry {
+            x: Some(-2000.0),
+            y: Some(20.0),
+            width: 3000.0,
+            height: 900.0,
+        };
+        let recentered = wide_negative.validated_for_displays(
+            MIN_MAIN_WINDOW_WIDTH,
+            MIN_MAIN_WINDOW_HEIGHT,
+            WindowGeometry::default(),
+            &[(0.0, 0.0, 1440.0, 900.0)],
+        );
+        assert_eq!(recentered.x, None);
+        assert_eq!(recentered.y, None);
+        assert_eq!(recentered.width, 1440.0);
     }
 }

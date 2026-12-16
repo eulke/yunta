@@ -353,6 +353,7 @@ impl Render for TearOffWindow {
 
         div()
             .id("tearoff-window-root")
+            .key_context("Workspace")
             .track_focus(&self.focus)
             .relative()
             .flex()

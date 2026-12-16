@@ -196,14 +196,15 @@ impl PlanReviewView {
                 let s = store.read(cx);
                 (s.theme, s.is_read_only(), s.last_committed_note.clone())
             };
-            if let Some((rid, did, committed_key, seq)) = committed {
+            if let Some((rid, did, committed_key, submitted_text, seq)) = committed {
                 if seq > this.last_seen_committed_note_seq {
                     this.last_seen_committed_note_seq = seq;
                     let matches_target = this.run_id.as_ref() == Some(&rid)
                         && this.decision_id.as_ref() == Some(&did);
                     let matches_key = committed_key.is_empty()
                         || this.current_passage_key().as_deref() == Some(committed_key.as_str());
-                    if matches_target && matches_key {
+                    let matches_text = this.note_composer_text.trim() == submitted_text.trim();
+                    if matches_target && matches_key && matches_text {
                         this.note_composer_text.clear();
                         this.note_composer_open = false;
                         this.note_input.update(cx, |inp, cx| inp.clear(cx));
@@ -237,7 +238,7 @@ impl PlanReviewView {
                 s.plan_review_ui.diff_mode,
                 s.last_committed_note
                     .as_ref()
-                    .map_or(0, |(_, _, _, seq)| *seq),
+                    .map_or(0, |(_, _, _, _, seq)| *seq),
             )
         };
 
@@ -328,7 +329,8 @@ impl PlanReviewView {
         });
         let text = saved.unwrap_or_default();
         self.note_composer_text = text.clone();
-        self.note_input.update(cx, |inp, cx| inp.set_text(text, cx));
+        self.note_input
+            .update(cx, |inp, cx| inp.reset_text(text, cx));
         let handle = self.note_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -423,6 +425,20 @@ impl PlanReviewView {
         // Draft and inline composer stay intact until `decision.note` succeeds.
         self.connection
             .update(cx, |conn, cx| conn.add_decision_note(params, draft_key, cx));
+        cx.notify();
+    }
+
+    fn open_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.active_diff_file = Some(path.clone());
+        self.active_place = PlanPlace::Diff;
+        self.selected_line_anchor = None;
+        self.selected_line_end = None;
+        self.note_composer_open = false;
+        self.note_composer_text.clear();
+        self.note_input.update(cx, |inp, cx| inp.clear(cx));
+        self.diff_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.mark_and_emit_place_opened(path, cx);
         cx.notify();
     }
 
@@ -1162,14 +1178,7 @@ impl PlanReviewView {
                     })
                     .child(SharedString::from(f.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_diff_file = Some(f_click.clone());
-                        this.selected_line_anchor = None;
-                        this.selected_line_end = None;
-                        this.note_composer_open = false;
-                        this.diff_scroll
-                            .scroll_to_item(0, gpui::ScrollStrategy::Top);
-                        this.mark_and_emit_place_opened(f_click.clone(), cx);
-                        cx.notify();
+                        this.open_diff_file(f_click.clone(), cx);
                     })),
             );
         }
@@ -1517,10 +1526,7 @@ impl PlanReviewView {
                             .border_b_1()
                             .border_color(theme.border_subtle())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_diff_file = Some(path_open.clone());
-                                this.active_place = PlanPlace::Diff;
-                                this.mark_and_emit_place_opened(path_open.clone(), cx);
-                                cx.notify();
+                                this.open_diff_file(path_open.clone(), cx);
                             }))
                             .child(
                                 div()
@@ -1914,10 +1920,7 @@ impl PlanReviewView {
                                         .text_color(theme.tone_accent_fg())
                                         .child(SharedString::from(ch.at.clone()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.active_diff_file = Some(file_path.clone());
-                                            this.active_place = PlanPlace::Diff;
-                                            this.mark_and_emit_place_opened(file_path.clone(), cx);
-                                            cx.notify();
+                                            this.open_diff_file(file_path.clone(), cx);
                                         })),
                                 )
                                 .child(
@@ -2520,13 +2523,11 @@ impl FileInspectorView {
     pub fn bind(&mut self, session_id: String, path: String, focus_line: Option<u32>) {
         if self.session_id != session_id || self.path != path || self.bound_focus_line != focus_line
         {
-            if self.path != path || self.bound_focus_line != focus_line {
-                self.selected_line = None;
-                self.last_scrolled_target = None;
-            }
             self.session_id = session_id;
             self.path = path;
             self.bound_focus_line = focus_line;
+            self.selected_line = None;
+            self.last_scrolled_target = None;
         }
     }
 
@@ -2550,9 +2551,8 @@ impl Render for FileInspectorView {
         let (theme, content, persisted_cursor) = {
             let s = self.store.read(cx);
             let content = s
-                .cached_file_contents
-                .get(&self.path)
-                .cloned()
+                .file_content_for_session(&self.session_id, &self.path)
+                .map(str::to_string)
                 .unwrap_or_else(|| format!("// File preview unavailable for {}\n", self.path));
             let cursor = s
                 .sessions
@@ -2566,8 +2566,8 @@ impl Render for FileInspectorView {
         self.ensure_highlight_cache(&path, &content);
         let active_line = self
             .selected_line
-            .or_else(|| self.bound_focus_line.map(|n| n.max(1) as usize))
             .or(persisted_cursor)
+            .or_else(|| self.bound_focus_line.map(|n| n.max(1) as usize))
             .unwrap_or(1);
 
         let count = self.cached_lines.len();

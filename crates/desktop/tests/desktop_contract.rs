@@ -3245,7 +3245,7 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
         );
     });
 
-    // Phase 2: re-enter Maintenance Mode, then fail the next poll with Unauthenticated -> must stop polling.
+    // Re-enter Maintenance Mode, then fail the next poll with Unauthenticated -> must stop polling.
     mode.store(0, Ordering::Release);
     connection.update(cx, |c, cx| c.refresh_all(cx));
     let deadline_re = Instant::now() + Duration::from_secs(5);
@@ -5980,10 +5980,10 @@ fn desktop_dedupes_in_flight_workflow_get_and_guards_config_scope_edits_with_seq
     });
     cfg_release.notify_one();
     let n = Arc::clone(&done_notify);
-    let _ =
-        rt.block_on(
-            async move { tokio::time::timeout(Duration::from_millis(50), n.notified()).await },
-        );
+    // best-effort: timeout only bounds how long we wait before pumping GPUI tasks
+    drop(rt.block_on(async move {
+        tokio::time::timeout(Duration::from_millis(50), n.notified()).await
+    }));
     cx.run_until_parked();
 
     let preserved = store.read_with(cx, |s, _| {
@@ -6045,6 +6045,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         runs: Mutex<Vec<RunView>>,
         steer_should_fail: AtomicBool,
         note_should_fail: AtomicBool,
+        note_malformed: AtomicBool,
         knowledge_should_fail: AtomicBool,
         resync_run_list_calls: AtomicUsize,
         notify_tx: tokio::sync::broadcast::Sender<EpochNotification>,
@@ -6098,10 +6099,43 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                                 Some("note_rejected"),
                                 "note rejected",
                             ))
-                        } else {
+                        } else if self.note_malformed.load(Ordering::SeqCst) {
                             Ok(json!(yunta_protocol::methods::AckResult {
                                 ok: true,
                                 detail: None,
+                            }))
+                        } else {
+                            let p: DecisionNoteParams = serde_json::from_value(params).unwrap();
+                            Ok(json!(yunta_protocol::views::DecisionView {
+                                id: p.decision_id,
+                                run: p.run_id,
+                                node: yunta_domain::id::NodePath::parse("review").unwrap(),
+                                kind: yunta_domain::event::DecisionKind::Questions,
+                                open: true,
+                                resolved_option: None,
+                                resolved_text: None,
+                                question: "Review plan".to_string(),
+                                menu: Vec::new(),
+                                recommendation: None,
+                                plan: None,
+                                document_deliverers: std::collections::BTreeMap::new(),
+                                base_criteria: Vec::new(),
+                                previous_round: None,
+                                findings: Vec::new(),
+                                diff_files: std::collections::BTreeMap::new(),
+                                proof_files: std::collections::BTreeMap::new(),
+                                notes: vec![yunta_protocol::views::NoteView {
+                                    index: 1,
+                                    author: "operator".to_string(),
+                                    part: p.part,
+                                    passage: p.passage,
+                                    quoted_lines: Vec::new(),
+                                    text: p.text,
+                                    state: yunta_protocol::views::NoteState::Pending,
+                                    answers: Vec::new(),
+                                    passage_status: None,
+                                }],
+                                questions: None,
                             }))
                         }
                     }
@@ -6212,6 +6246,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         runs: Mutex::new(vec![stopped_seed.clone(), live_seed.clone()]),
         steer_should_fail: AtomicBool::new(true),
         note_should_fail: AtomicBool::new(true),
+        note_malformed: AtomicBool::new(false),
         knowledge_should_fail: AtomicBool::new(true),
         resync_run_list_calls: AtomicUsize::new(0),
         notify_tx: notify_tx.clone(),
@@ -6257,9 +6292,9 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
             }
             assert!(Instant::now() < deadline, "timed out waiting for condition");
             let n = Arc::clone(&done);
-            let _ = rt.block_on(async move {
+            drop(rt.block_on(async move {
                 tokio::time::timeout(Duration::from_millis(20), n.notified()).await
-            });
+            }));
         }
     };
 
@@ -6318,9 +6353,9 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
             }
             assert!(Instant::now() < deadline, "decision.mark_opened timed out");
             let n = Arc::clone(&done);
-            let _ = rt.block_on(async move {
+            drop(rt.block_on(async move {
                 tokio::time::timeout(Duration::from_millis(20), n.notified()).await
-            });
+            }));
         }
     }
 
@@ -6357,18 +6392,70 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         assert!(s.last_committed_note.is_none());
     });
 
+    // 4b. Malformed decision.note payload (AckResult instead of DecisionView) must NOT clear draft.
     tx.note_should_fail.store(false, Ordering::SeqCst);
+    tx.note_malformed.store(true, Ordering::SeqCst);
     conn.update(cx, |c, cx| {
-        c.add_decision_note(note_params, Some(draft_key.clone()), cx);
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| {
+        s.status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && !n.message.contains("note rejected"))
+    });
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race"),
+            "malformed decision.note response must never clear the draft"
+        );
+        assert!(s.last_committed_note.is_none());
+    });
+
+    // 4c. Newer edits typed while decision.note is in flight must not be clobbered on RPC success.
+    tx.note_malformed.store(false, Ordering::SeqCst);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    store.update(cx, |s, _| {
+        s.set_note_draft_for_run(
+            &run_live_id,
+            draft_key.clone(),
+            "Fix race and check timeout".to_string(),
+        );
     });
     wait_until(cx, &|s| s.last_committed_note.is_some());
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race and check timeout"),
+            "newer edits must survive completion of an earlier submitted note"
+        );
+    });
+
+    // 4d. Unchanged draft clears strictly on decoded matching DecisionView success.
+    let updated_note_params = DecisionNoteParams {
+        text: "Fix race and check timeout".to_string(),
+        ..note_params
+    };
+    let prev_seq = store.read_with(cx, |s, _| s.committed_note_seq);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(updated_note_params, Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| s.committed_note_seq > prev_seq);
     store.read_with(cx, |s, _| {
         assert!(
             s.sessions
                 .get(run_live_id.as_str())
                 .and_then(|se| se.note_drafts.get(&draft_key))
                 .is_none(),
-            "draft must clear after decision.note succeeds"
+            "matching draft must clear after decision.note succeeds"
         );
     });
 
@@ -6388,26 +6475,36 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
     });
 
     // 7. SubscriptionEvent::RunDeleted removes the run; ResyncRequired triggers full refresh.
-    let _ = notify_tx.send(EpochNotification {
-        generation: 0,
-        notification: SubscriptionEvent::RunDeleted {
-            topic: "runs".to_string(),
-            run_id: run_live_id.clone(),
-            project_id: None,
-        }
-        .into_notification(),
-    });
+    assert!(
+        notify_tx
+            .send(EpochNotification {
+                generation: 0,
+                notification: SubscriptionEvent::RunDeleted {
+                    topic: "runs".to_string(),
+                    run_id: run_live_id.clone(),
+                    project_id: None,
+                }
+                .into_notification(),
+            })
+            .is_ok(),
+        "subscription receiver must accept RunDeleted push"
+    );
     wait_until(cx, &|s| !s.runs.iter().any(|r| r.id == run_live_id));
 
     let before_resync = tx.resync_run_list_calls.load(Ordering::SeqCst);
-    let _ = notify_tx.send(EpochNotification {
-        generation: 0,
-        notification: SubscriptionEvent::ResyncRequired {
-            topic: "runs".to_string(),
-            reason: "lagged".to_string(),
-        }
-        .into_notification(),
-    });
+    assert!(
+        notify_tx
+            .send(EpochNotification {
+                generation: 0,
+                notification: SubscriptionEvent::ResyncRequired {
+                    topic: "runs".to_string(),
+                    reason: "lagged".to_string(),
+                }
+                .into_notification(),
+            })
+            .is_ok(),
+        "subscription receiver must accept ResyncRequired push"
+    );
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         cx.run_until_parked();
@@ -6419,9 +6516,9 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
             "ResyncRequired refresh timed out"
         );
         let n = Arc::clone(&done);
-        let _ = rt.block_on(async move {
+        drop(rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(20), n.notified()).await
-        });
+        }));
     }
 }
 
@@ -6470,6 +6567,13 @@ fn gpui_text_input_undo_reset_multiline_nav_and_tab_hold(cx: &mut TestAppContext
         inp.move_line_start(false, cx);
         inp.handle_tab(false, cx);
         assert_eq!(inp.text(), "abcdef\nxy\n  123456");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "abcdef\nxy\n123456");
+
+        // Multiline selection Tab / Shift+Tab indents and outdents each selected line individually.
+        inp.select_all(cx);
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "  abcdef\n  xy\n  123456");
         inp.handle_tab(true, cx);
         assert_eq!(inp.text(), "abcdef\nxy\n123456");
     });
@@ -6638,7 +6742,7 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
         is_remote: true,
         is_preview: false,
     };
-    let _ = store.apply_daemon_switched(next_daemon);
+    assert!(store.apply_daemon_switched(next_daemon).is_empty());
     assert!(store.status_notice.is_none());
     assert!(store.latency_ms.is_none());
     assert!(store.palette_query.is_empty());
@@ -6648,4 +6752,182 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
     assert!(store.work_status_filter.is_none());
     assert!(store.pending_terminal_launch.is_none());
     assert!(store.last_committed_note.is_none());
+    assert!(!store.needs_project_picker);
+    assert!(!store.bottom_dock_maximized);
+    assert_eq!(
+        store.focused_pane,
+        yunta_desktop::workspace::FocusedPane::Center
+    );
+}
+
+#[test]
+fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::RunId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let alpha_dir = tmp.path().join("alpha");
+    let beta_dir = tmp.path().join("beta");
+    std::fs::create_dir_all(alpha_dir.join("src")).unwrap();
+    std::fs::create_dir_all(beta_dir.join("src")).unwrap();
+    std::fs::write(alpha_dir.join("src/lib.rs"), "alpha\n").unwrap();
+    std::fs::write(beta_dir.join("src/lib.rs"), "beta\n").unwrap();
+
+    let live = DaemonOption {
+        id: "local:test".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut store = DesktopStore::new(
+        live.clone(),
+        vec![live],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    let run_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let run_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
+    let mut r_a = make_test_run(run_a.clone(), RunStatus::Running, "ship");
+    r_a.trees.push(yunta_protocol::views::TreeView {
+        holder: "main".to_string(),
+        mode: "worktree".to_string(),
+        path: alpha_dir.display().to_string(),
+    });
+    let mut r_b = make_test_run(run_b.clone(), RunStatus::Running, "ship");
+    r_b.trees.push(yunta_protocol::views::TreeView {
+        holder: "main".to_string(),
+        mode: "worktree".to_string(),
+        path: beta_dir.display().to_string(),
+    });
+    store.apply_runs_snapshot(vec![r_a, r_b.clone()]);
+
+    // Two repositories with the same relative path stay isolated in cached_file_contents.
+    store.switch_session(run_a.as_str());
+    store.open_file_tab("src/lib.rs".to_string(), Some(10));
+    store.switch_session(run_b.as_str());
+    store.open_file_tab("src/lib.rs".to_string(), Some(20));
+    assert_eq!(
+        store.file_content_for_session(run_a.as_str(), "src/lib.rs"),
+        Some("alpha\n")
+    );
+    assert_eq!(
+        store.file_content_for_session(run_b.as_str(), "src/lib.rs"),
+        Some("beta\n")
+    );
+
+    // Reopening the same file tab at a new line updates the tab metadata.
+    store.open_file_tab("src/lib.rs".to_string(), Some(42));
+    let tab_line = store
+        .sessions
+        .get(run_b.as_str())
+        .and_then(|se| se.active_tab())
+        .and_then(|t| match t.kind {
+            yunta_desktop::workspace::TabKind::File { line, .. } => line,
+            _ => None,
+        });
+    assert_eq!(tab_line, Some(42));
+
+    // Authoritative resync snapshot missing run_a cleans up its session and voice stream.
+    store.voice_streams.insert(
+        run_a.clone(),
+        vec![yunta_desktop::workspace::VoiceEntry::steer(
+            1,
+            "queued steer",
+        )],
+    );
+    let _closed = store.apply_runs_snapshot(vec![r_b]);
+    assert!(!store.sessions.contains_key(run_a.as_str()));
+    assert!(!store.voice_streams.contains_key(&run_a));
+
+    // Late failed steer rollback for deleted run_a must NOT resurrect its session.
+    store.rollback_optimistic_steer(&run_a, 1, "queued steer");
+    assert!(
+        !store.sessions.contains_key(run_a.as_str()),
+        "late steer rollback must not recreate a deleted session"
+    );
+}
+
+#[gpui::test]
+fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Focusable;
+
+    cx.update(|cx| {
+        cx.bind_keys(yunta_desktop::actions::build_keybindings());
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote = DaemonOption {
+        id: "remote:https://test.example".to_string(),
+        label: "remote".to_string(),
+        is_remote: true,
+        is_preview: false,
+    };
+    let (store, conn) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                remote.clone(),
+                vec![remote],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport) as Arc<dyn DesktopTransport>,
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, conn)
+    });
+    let (main_view, main_cx) = cx.add_window_view(|window, cx| {
+        yunta_desktop::windows::main_window::MainWindow::new(
+            store.clone(),
+            conn.clone(),
+            window,
+            cx,
+        )
+    });
+    main_cx.run_until_parked();
+
+    // Open an overlay popover and focus the Workspace root -> !Terminal Escape must dismiss it.
+    store.update(main_cx, |s, cx| {
+        s.daemon_popover_open = true;
+        s.bottom_dock_open = true;
+        cx.notify();
+    });
+    main_cx.update(|window, cx| {
+        let focus = main_view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    main_cx.run_until_parked();
+    main_cx.simulate_keystrokes("escape");
+    main_cx.run_until_parked();
+    assert!(
+        !store.read_with(main_cx, |s, _| s.daemon_popover_open),
+        "!Terminal Escape must dispatch when MainWindow carries Workspace key context"
+    );
+
+    // Reopen the popover and focus TerminalPane (Terminal key context) -> !Terminal Escape must yield.
+    store.update(main_cx, |s, cx| {
+        s.daemon_popover_open = true;
+        cx.notify();
+    });
+    main_cx.update(|window, cx| {
+        let term = main_view.read(cx).terminal_pane.clone();
+        let term_focus = term.read(cx).focus_handle(cx);
+        window.focus(&term_focus, cx);
+    });
+    main_cx.run_until_parked();
+    main_cx.simulate_keystrokes("escape");
+    main_cx.run_until_parked();
+    assert!(
+        store.read_with(main_cx, |s, _| s.daemon_popover_open),
+        "!Terminal Escape must not fire while TerminalPane has focus"
+    );
 }

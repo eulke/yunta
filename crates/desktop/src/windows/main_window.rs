@@ -53,7 +53,7 @@ use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::windows::tearoff::{execute_canonical_tear_off, render_tab_body, TabViewHosts};
 use crate::workspace::{
     run_status_glyph, DesktopStore, FactorySection, FocusedPane, ProjectEntry, TabKind,
-    WindowOrigin, WorktreeFileStatus,
+    WindowOrigin, WorktreeFileStatus, CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Unified custom titlebar height in logical pixels (`38px`).
@@ -187,6 +187,8 @@ pub struct MainWindow {
     was_compact: bool,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
+    armed_delete_run: Option<(yunta_domain::id::RunId, Instant)>,
+    _delete_unlock_task: Option<gpui::Task<()>>,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
 
@@ -332,7 +334,17 @@ impl MainWindow {
         });
 
         cx.observe(&store, |this, store, cx| {
-            let theme = store.read(cx).theme;
+            let (theme, ctx_run) = {
+                let s = store.read(cx);
+                (s.theme, s.context_menu_run.clone())
+            };
+            if this
+                .armed_delete_run
+                .as_ref()
+                .is_some_and(|(id, _)| ctx_run.as_ref() != Some(id))
+            {
+                this.disarm_delete_run();
+            }
             this.connect_url_input.update(cx, |i, _| i.set_theme(theme));
             this.connect_token_input
                 .update(cx, |i, _| i.set_theme(theme));
@@ -416,8 +428,68 @@ impl MainWindow {
             was_compact: initial_compact,
             active_drag: None,
             tab_overflow_open: false,
+            armed_delete_run: None,
+            _delete_unlock_task: None,
             _bounds_persist_task: None,
         }
+    }
+
+    fn arm_delete_run(&mut self, run_id: yunta_domain::id::RunId, cx: &mut Context<Self>) {
+        self.armed_delete_run = Some((run_id, Instant::now()));
+        self._delete_unlock_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10))
+                .await;
+            // best-effort: main window may have closed before the arm-lock delay elapsed.
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    fn disarm_delete_run(&mut self) {
+        self.armed_delete_run = None;
+        self._delete_unlock_task = None;
+    }
+
+    fn try_confirm_delete_run(
+        &mut self,
+        expected: &yunta_domain::id::RunId,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((ref armed_id, armed_at)) = self.armed_delete_run else {
+            return;
+        };
+        if armed_id != expected {
+            return;
+        }
+        if now.saturating_duration_since(armed_at) < Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+        {
+            return;
+        }
+        let target_still_deletable = {
+            let s = self.store.read(cx);
+            !s.is_read_only()
+                && s.runs.iter().any(|r| {
+                    &r.id == expected
+                        && matches!(
+                            r.status,
+                            RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
+                        )
+                })
+        };
+        let target_id = expected.clone();
+        self.disarm_delete_run();
+        self.store.update(cx, |st, cx| {
+            st.context_menu_run = None;
+            cx.notify();
+        });
+        if target_still_deletable {
+            self.connection.update(cx, |c, cx| {
+                c.run_lifecycle_action(Method::RunDelete, target_id, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn handle_dock_drag_move(
@@ -1049,36 +1121,110 @@ impl MainWindow {
                                 }),
                         )
                         .when(is_deletable, |menu| {
-                            menu.child(
-                                div()
-                                    .id(SharedString::from(format!("ctx-delete-{rid_str}")))
-                                    .when(!is_readonly, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|st| st.bg(theme.control_highlight()))
-                                    })
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xs))
-                                    .text_size(theme.scaled(12.0))
-                                    .text_color(if is_readonly {
-                                        theme.ink_disabled()
-                                    } else {
-                                        theme.tone_danger_fg()
-                                    })
-                                    .child("Delete Run")
-                                    .when(!is_readonly, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store
-                                                .update(cx, |st, _| st.context_menu_run = None);
-                                            this.connection.update(cx, |c, cx| {
-                                                c.run_lifecycle_action(
-                                                    Method::RunDelete,
-                                                    rid_delete.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                        }))
-                                    }),
-                            )
+                            let armed_for_run = self
+                                .armed_delete_run
+                                .as_ref()
+                                .filter(|(id, _)| id == &rid_delete)
+                                .map(|(_, at)| {
+                                    at.elapsed() >= Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+                                });
+                            if let Some(unlocked) = armed_for_run {
+                                let rid_confirm = rid_delete.clone();
+                                menu.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(theme.space(surco_tokens::Space::Xs))
+                                        .px(theme.space(surco_tokens::Space::Sm))
+                                        .py(theme.space(surco_tokens::Space::Xs))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ctx-delete-cancel-{rid_str}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(theme.space(surco_tokens::Space::Xs))
+                                                .py(theme.space(surco_tokens::Space::Xxs))
+                                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                                .border_1()
+                                                .border_color(theme.border_default())
+                                                .hover(|st| st.bg(theme.control_highlight()))
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
+                                                .text_color(theme.ink_primary())
+                                                .child("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.disarm_delete_run();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ctx-delete-confirm-{rid_str}"
+                                                )))
+                                                .when(!is_readonly && unlocked, |el| {
+                                                    el.cursor_pointer().hover(|st| {
+                                                        st.bg(theme.control_highlight())
+                                                    })
+                                                })
+                                                .px(theme.space(surco_tokens::Space::Xs))
+                                                .py(theme.space(surco_tokens::Space::Xxs))
+                                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                                .border_1()
+                                                .border_color(theme.tone_danger_fg())
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
+                                                .text_color(if !is_readonly && unlocked {
+                                                    theme.tone_danger_fg()
+                                                } else {
+                                                    theme.ink_disabled()
+                                                })
+                                                .child(if unlocked {
+                                                    "Confirm Delete"
+                                                } else {
+                                                    "Wait 0.4s..."
+                                                })
+                                                .when(!is_readonly && unlocked, |el| {
+                                                    el.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.try_confirm_delete_run(
+                                                                &rid_confirm,
+                                                                Instant::now(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                }),
+                                        ),
+                                )
+                            } else {
+                                menu.child(
+                                    div()
+                                        .id(SharedString::from(format!("ctx-delete-{rid_str}")))
+                                        .when(!is_readonly, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|st| st.bg(theme.control_highlight()))
+                                        })
+                                        .px(theme.space(surco_tokens::Space::Sm))
+                                        .py(theme.space(surco_tokens::Space::Xs))
+                                        .text_size(theme.scaled(12.0))
+                                        .text_color(if is_readonly {
+                                            theme.ink_disabled()
+                                        } else {
+                                            theme.tone_danger_fg()
+                                        })
+                                        .child("Delete Run...")
+                                        .when(!is_readonly, |el| {
+                                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.arm_delete_run(rid_delete.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                            }
                         }),
                 );
             }
@@ -1689,12 +1835,13 @@ impl MainWindow {
             .as_ref()
             .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
             .unwrap_or_else(|| {
-                let (is_unconfigured, needs_picker, has_projects, maintenance_msg) = {
+                let (is_unconfigured, is_remote_daemon, is_preview_daemon, needs_picker, maintenance_msg) = {
                     let s = self.store.read(cx);
                     (
                         s.active_daemon.is_unconfigured(),
+                        s.active_daemon.is_remote,
+                        s.active_daemon.is_preview,
                         s.needs_project_picker,
-                        !s.projects.is_empty(),
                         s.maintenance_reason.clone(),
                     )
                 };
@@ -1794,7 +1941,11 @@ impl MainWindow {
                         )
                         .into_any_element();
                 }
-                if needs_picker && !has_projects && maintenance_msg.is_none() {
+                if needs_picker
+                    && !is_remote_daemon
+                    && !is_preview_daemon
+                    && maintenance_msg.is_none()
+                {
                     return div()
                         .id("empty-workspace-project-picker")
                         .flex_1()
@@ -2442,6 +2593,26 @@ impl MainWindow {
                         ),
                 );
             }
+            pop = pop.child(
+                div()
+                    .id("daemon-opt-connect-remote")
+                    .cursor_pointer()
+                    .mt(theme.space(surco_tokens::Space::Xxs))
+                    .pt(theme.space(surco_tokens::Space::Xs))
+                    .border_t_1()
+                    .border_color(theme.border_subtle())
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Sm))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.tone_accent_fg())
+                    .child("Connect Remote Server...")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.connection
+                            .update(cx, |c, cx| c.switch_to_unconfigured(cx));
+                    })),
+            );
             let store_dismiss = self.store.clone();
             return Some(
                 div()
@@ -2538,6 +2709,26 @@ impl MainWindow {
                         ),
                 );
             }
+            pop = pop.child(
+                div()
+                    .id("daemon-opt-connect-remote")
+                    .cursor_pointer()
+                    .mt(theme.space(surco_tokens::Space::Xxs))
+                    .pt(theme.space(surco_tokens::Space::Xs))
+                    .border_t_1()
+                    .border_color(theme.border_subtle())
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Sm))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.tone_accent_fg())
+                    .child("Connect Remote Server...")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.connection
+                            .update(cx, |c, cx| c.switch_to_unconfigured(cx));
+                    })),
+            );
             let store_dismiss = self.store.clone();
             return Some(
                 div()
@@ -2723,6 +2914,7 @@ impl Render for MainWindow {
 
         let root = div()
             .id("yunta-main-window-root")
+            .key_context("Workspace")
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -2734,6 +2926,7 @@ impl Render for MainWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.disarm_delete_run();
                     if this.store.read(cx).context_menu_run.is_some() {
                         this.store.update(cx, |s, cx| {
                             s.context_menu_run = None;
@@ -2772,14 +2965,19 @@ impl Render for MainWindow {
                     }
                 });
             }))
-            .on_action(cx.listener(|this, _: &ToggleTearOff, _, cx| {
-                execute_canonical_tear_off(
-                    None,
-                    WindowOrigin::Main,
-                    &this.store,
-                    &this.connection,
-                    cx,
-                );
+            .on_action(cx.listener(|this, _: &ToggleTearOff, window, cx| {
+                if this.store.read(cx).is_palette_open_in(WindowOrigin::Main) {
+                    this.palette
+                        .update(cx, |p, cx| p.tear_off_selected(Some(window), cx));
+                } else {
+                    execute_canonical_tear_off(
+                        None,
+                        WindowOrigin::Main,
+                        &this.store,
+                        &this.connection,
+                        cx,
+                    );
+                }
             }))
             .on_action(cx.listener(|this, _: &SplitRight, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -2945,6 +3143,9 @@ impl Render for MainWindow {
                 if this.tab_overflow_open {
                     this.tab_overflow_open = false;
                     handled = true;
+                }
+                if this.armed_delete_run.is_some() {
+                    this.disarm_delete_run();
                 }
                 this.store.update(cx, |s, cx| {
                     if handled {
