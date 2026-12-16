@@ -3706,6 +3706,39 @@ nodes:
         .expect_err("mismatched (task, path) proof file must be rejected");
         assert_eq!(err.code, yunta_protocol::error::ErrorCode::NotFound);
 
+        // 1b. Qualified plan-section anchors (`shown:2#plan`, `#risks`, `#choices`, `#out-of-scope`)
+        //     must be rejected against a spec-only slot (`plan == None`).
+        for inner in [
+            yunta_domain::document::Part::Plan,
+            yunta_domain::document::Part::Risks,
+            yunta_domain::document::Part::Choices,
+            yunta_domain::document::Part::OutOfScope,
+        ] {
+            let qualified_plan_on_spec = yunta_domain::document::Part::QualifiedShown {
+                index: 2,
+                inner: Box::new(inner),
+            };
+            let (slot_plan, slot_proofs, slot_task_proofs) = resolve_part_docs(
+                &qualified_plan_on_spec,
+                view.plan.as_ref(),
+                &view.proof_files,
+                &slot_ctx.default_task_proof_files,
+                &slot_ctx.shown_slots,
+            );
+            assert!(slot_plan.is_none());
+            let err = crate::notes::validate_part_exists_with_task_proofs(
+                &qualified_plan_on_spec,
+                slot_plan,
+                slot_proofs,
+                Some(slot_task_proofs),
+                &BTreeMap::new(),
+                None,
+                Some(2),
+            )
+            .expect_err("qualified plan anchor on spec-only slot must fail");
+            assert_eq!(err.code, yunta_protocol::error::ErrorCode::NotFound);
+        }
+
         // 2. Duplicate path `tests/shared.rs` across `alpha` and `gamma` must quote each task's
         //    own lines without overwriting.
         let alpha_note = view

@@ -2912,14 +2912,7 @@ pub(crate) fn collect_carried_notes(
                 }
                 let is_spec_proof_part =
                     matches!(unwrapped, yunta_domain::document::Part::ProofFile { .. });
-                let is_plan_part = matches!(
-                    unwrapped,
-                    yunta_domain::document::Part::Plan
-                        | yunta_domain::document::Part::Task { .. }
-                        | yunta_domain::document::Part::Change { .. }
-                        | yunta_domain::document::Part::Shape { .. }
-                        | yunta_domain::document::Part::Proof { .. }
-                );
+                let is_plan_part = crate::notes::is_plan_part(&key.part);
                 // Resolve per-note plan/spec bindings so `shown:N#...` notes on multi-document
                 // gates bind strictly to slot N's producer and DocIdentity.
                 let note_plan_binding = if let Some(qidx) = qualified_idx {
@@ -3231,66 +3224,122 @@ pub(crate) fn collect_carried_notes(
 }
 
 /// Traces an exported call output (`call_path.output_name`) recursively through recorded
-/// `CallEntered` workflow `outputs` mappings (`nodes.<child>.<out>`) down to the exact child
-/// producer `NodePath`.
+/// `CallEntered` workflow `outputs` (`nodes.<child>.<out>` and forwarded `inputs.<name>`)
+/// and enclosing `CallNode.inputs` bindings down to the exact leaf producer `NodePath` inside
+/// `call_path`. Returns `None` if the export originates outside `call_path` or cannot be traced
+/// to a concrete leaf producer (never returning a pass-through `Call` node).
 fn trace_exported_output_producer(
     engine: &Engine,
     full_events: &[yunta_domain::event::Event],
     call_path: &NodePath,
     output_name: &yunta_domain::id::OutputName,
 ) -> Option<NodePath> {
-    let mut cur_call = call_path.clone();
-    let mut cur_out = output_name.clone();
-    let mut visited: BTreeSet<(NodePath, yunta_domain::id::OutputName)> = BTreeSet::new();
-    let mut deepest: Option<NodePath> = None;
-
-    while visited.insert((cur_call.clone(), cur_out.clone())) {
-        let Some(wf_digest) = full_events.iter().rev().find_map(|ev| match &ev.body {
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum TraceTarget {
+        Output(NodePath, yunta_domain::id::OutputName),
+        Input(NodePath, yunta_domain::id::InputName),
+    }
+    enum RefTarget {
+        NodeOut(yunta_domain::id::NodeId, yunta_domain::id::OutputName),
+        Input(yunta_domain::id::InputName),
+    }
+    let parse_ref = |raw: &str| -> Option<RefTarget> {
+        let mut s = raw.trim();
+        if let Some(inner) = s.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
+            s = inner.trim();
+        }
+        let s = s.trim_end_matches('?').trim();
+        if let Some(rest) = s.strip_prefix("nodes.") {
+            let (nid_s, out_s) = rest.split_once('.')?;
+            let nid = yunta_domain::id::NodeId::parse(nid_s).ok()?;
+            let out = yunta_domain::id::OutputName::parse(out_s).ok()?;
+            return Some(RefTarget::NodeOut(nid, out));
+        }
+        if let Some(in_s) = s.strip_prefix("inputs.") {
+            let in_name = yunta_domain::id::InputName::parse(in_s).ok()?;
+            return Some(RefTarget::Input(in_name));
+        }
+        None
+    };
+    let load_call_wf = |cp: &NodePath| -> Option<yunta_domain::workflow::Workflow> {
+        let wf_digest = full_events.iter().rev().find_map(|ev| match &ev.body {
             EventBody::CallEntered {
                 node,
                 workflow_digest,
                 ..
-            } if node == &cur_call => Some(workflow_digest),
+            } if node == cp => Some(workflow_digest),
             _ => None,
-        }) else {
-            break;
-        };
-        let Ok(bytes) = engine.blobs().get(wf_digest) else {
-            break;
-        };
-        let Ok(src) = String::from_utf8(bytes) else {
-            break;
-        };
-        let Ok(wf) = yunta_domain::workflow::parse_workflow(&src) else {
-            break;
-        };
-        let Some((_, target_ref)) = wf.outputs.get(&cur_out) else {
-            break;
-        };
-        let trimmed = target_ref.trim().trim_end_matches('?');
-        let Some(rest) = trimmed.strip_prefix("nodes.") else {
-            break;
-        };
-        let Some((nid_s, child_out_s)) = rest.split_once('.') else {
-            break;
-        };
-        let (Ok(nid), Ok(child_out)) = (
-            yunta_domain::id::NodeId::parse(nid_s),
-            yunta_domain::id::OutputName::parse(child_out_s),
-        ) else {
-            break;
-        };
-        let child_path = cur_call.join(&nid);
-        deepest = Some(child_path.clone());
-        match wf.nodes.get(&nid).map(|n| &n.kind) {
-            Some(yunta_domain::workflow::NodeKind::Call(_)) => {
-                cur_call = child_path;
-                cur_out = child_out;
+        })?;
+        let bytes = engine.blobs().get(wf_digest).ok()?;
+        let src = String::from_utf8(bytes).ok()?;
+        yunta_domain::workflow::parse_workflow(&src).ok()
+    };
+
+    let mut target = TraceTarget::Output(call_path.clone(), output_name.clone());
+    let mut visited: BTreeSet<TraceTarget> = BTreeSet::new();
+
+    while visited.insert(target.clone()) {
+        match target {
+            TraceTarget::Output(cp, out) => {
+                let wf = load_call_wf(&cp)?;
+                let (_, raw_ref) = wf.outputs.get(&out)?;
+                match parse_ref(raw_ref)? {
+                    RefTarget::NodeOut(nid, child_out) => {
+                        let child_path = cp.join(&nid);
+                        match wf.nodes.get(&nid).map(|n| &n.kind) {
+                            Some(yunta_domain::workflow::NodeKind::Call(_)) => {
+                                target = TraceTarget::Output(child_path, child_out);
+                            }
+                            Some(_) => {
+                                return child_path
+                                    .strip_prefix(call_path)
+                                    .is_some()
+                                    .then_some(child_path);
+                            }
+                            None => return None,
+                        }
+                    }
+                    RefTarget::Input(in_name) => {
+                        target = TraceTarget::Input(cp, in_name);
+                    }
+                }
             }
-            _ => return deepest,
+            TraceTarget::Input(cp, in_name) => {
+                let parent_cp = cp.parent()?;
+                if &parent_cp != call_path && parent_cp.strip_prefix(call_path).is_none() {
+                    return None;
+                }
+                let parent_wf = load_call_wf(&parent_cp)?;
+                let yunta_domain::workflow::NodeKind::Call(cnode) =
+                    &parent_wf.nodes.get(&cp.leaf())?.kind
+                else {
+                    return None;
+                };
+                let raw_ref = cnode.inputs.get(&in_name)?;
+                match parse_ref(raw_ref)? {
+                    RefTarget::NodeOut(sib_nid, sib_out) => {
+                        let sib_path = parent_cp.join(&sib_nid);
+                        match parent_wf.nodes.get(&sib_nid).map(|n| &n.kind) {
+                            Some(yunta_domain::workflow::NodeKind::Call(_)) => {
+                                target = TraceTarget::Output(sib_path, sib_out);
+                            }
+                            Some(_) => {
+                                return sib_path
+                                    .strip_prefix(call_path)
+                                    .is_some()
+                                    .then_some(sib_path);
+                            }
+                            None => return None,
+                        }
+                    }
+                    RefTarget::Input(parent_in) => {
+                        target = TraceTarget::Input(parent_cp, parent_in);
+                    }
+                }
+            }
         }
     }
-    deepest
+    None
 }
 
 pub(crate) fn collect_note_answers_from_log(

@@ -2950,6 +2950,10 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
     let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, super::DocLineageId> = BTreeMap::new();
     let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, (super::DocLineageId, SpecDocument)> =
         BTreeMap::new();
+    let mut call_input_plans_by_scope: BTreeMap<NodePath, Vec<super::DocLineageId>> =
+        BTreeMap::new();
+    let mut call_input_specs_by_scope: BTreeMap<NodePath, Vec<super::DocLineageId>> =
+        BTreeMap::new();
     let mut closed_bindings_by_plan: BTreeMap<
         super::DocLineageId,
         BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
@@ -2979,6 +2983,13 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         .as_ref()
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
+                call_input_plans_by_scope
+                    .retain(|s, _| s != call_node && s.strip_prefix(call_node).is_none());
+                call_input_specs_by_scope
+                    .retain(|s, _| s != call_node && s.strip_prefix(call_node).is_none());
+                let mut call_plan_inputs: Vec<super::DocLineageId> = Vec::new();
+                let mut call_spec_inputs: Vec<super::DocLineageId> = Vec::new();
+                let mut last_loaded_spec: Option<(Digest, SpecDocument)> = None;
                 for doc_ref in input_documents.values() {
                     let resolved_lineage = match doc_ref.origin_seq {
                         Some(orig) => super::DocLineage::Exact(orig),
@@ -3003,25 +3014,64 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                     let id: super::DocLineageId = (doc_ref.digest.clone(), resolved_lineage);
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
-                            if plan_docs.contains_key(&doc_ref.digest) {
-                                latest_plan_by_scope.insert(Some(call_node.clone()), id);
+                            let loaded = if plan_docs.contains_key(&doc_ref.digest) {
+                                true
                             } else if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
                                     plan_docs.insert(doc_ref.digest.clone(), doc);
-                                    latest_plan_by_scope.insert(Some(call_node.clone()), id);
+                                    true
+                                } else {
+                                    false
                                 }
+                            } else {
+                                false
+                            };
+                            if loaded {
+                                call_plan_inputs.push(id);
                             }
                         }
                         DocumentKind::Spec => {
                             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
                                     spec_docs.insert(doc_ref.digest.clone(), doc.clone());
-                                    latest_spec_by_scope.insert(Some(call_node.clone()), (id, doc));
+                                    last_loaded_spec = Some((doc_ref.digest.clone(), doc));
+                                    call_spec_inputs.push(id);
                                 }
                             }
                         }
                         _ => {}
                     }
+                }
+                if let Some((last_d, _)) = call_plan_inputs.last() {
+                    let lin = super::infer_scoped_historical_doc_lineage(
+                        last_d,
+                        Some(call_node),
+                        None,
+                        plans_by_producer
+                            .iter()
+                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                        call_plan_inputs.iter(),
+                    );
+                    latest_plan_by_scope.insert(Some(call_node.clone()), (last_d.clone(), lin));
+                }
+                if let Some((last_sd, last_doc)) = last_loaded_spec {
+                    let lin = super::infer_scoped_historical_doc_lineage(
+                        &last_sd,
+                        Some(call_node),
+                        None,
+                        specs_by_producer
+                            .iter()
+                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                        call_spec_inputs.iter(),
+                    );
+                    latest_spec_by_scope
+                        .insert(Some(call_node.clone()), ((last_sd, lin), last_doc));
+                }
+                if !call_plan_inputs.is_empty() {
+                    call_input_plans_by_scope.insert(call_node.clone(), call_plan_inputs);
+                }
+                if !call_spec_inputs.is_empty() {
+                    call_input_specs_by_scope.insert(call_node.clone(), call_spec_inputs);
                 }
                 // Producer maps are the single canonical source of truth for document lineage
                 // liveness across `CallEntered`, replacement, and final active selection.
@@ -3031,9 +3081,17 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 let spec_alive = |id: &super::DocLineageId| -> bool {
                     super::doc_lineage_alive(id, specs_by_producer.values().map(|(ad, _)| ad))
                 };
-                // Drop dangling parent-scope latest entries whose exported producer was evicted.
+                // Drop dangling parent-scope latest entries and forwarded inputs whose producer was evicted.
                 latest_plan_by_scope.retain(|_, id| plan_alive(id));
                 latest_spec_by_scope.retain(|_, (id, _)| spec_alive(id));
+                for inputs in call_input_plans_by_scope.values_mut() {
+                    inputs.retain(plan_alive);
+                }
+                call_input_plans_by_scope.retain(|_, v| !v.is_empty());
+                for inputs in call_input_specs_by_scope.values_mut() {
+                    inputs.retain(spec_alive);
+                }
+                call_input_specs_by_scope.retain(|_, v| !v.is_empty());
                 closed_bindings_by_plan.retain(|id, _| plan_alive(id));
                 // Prune any closed-task spec bindings whose spec lineage is no longer alive.
                 for task_map in closed_bindings_by_plan.values_mut() {
@@ -3057,6 +3115,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 ..
             } => {
                 let scope = node.parent();
+                let scope_plan_inputs = scope
+                    .as_ref()
+                    .and_then(|cp| call_input_plans_by_scope.get(cp))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let scope_spec_inputs = scope
+                    .as_ref()
+                    .and_then(|cp| call_input_specs_by_scope.get(cp))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let (target_id, binding) = if let Some(pd) = plan_digest {
                     if let Some(sd) = spec_digest {
                         if !spec_docs.contains_key(sd) {
@@ -3080,42 +3148,30 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                     let resolved_plan_id = if let Some(orig) = plan_origin {
                         (pd.clone(), super::DocLineage::Exact(*orig))
                     } else {
-                        let inferred = latest_plan_by_scope
-                            .get(&scope)
-                            .filter(|(d, lin)| {
-                                d == pd && matches!(lin, super::DocLineage::Exact(_))
-                            })
-                            .map(|(_, lin)| *lin)
-                            .unwrap_or_else(|| {
-                                super::infer_historical_doc_lineage(
-                                    pd,
-                                    None,
-                                    plans_by_producer
-                                        .values()
-                                        .map(|(id, sess)| (id, sess.as_ref())),
-                                )
-                            });
+                        let inferred = super::infer_scoped_historical_doc_lineage(
+                            pd,
+                            scope.as_ref(),
+                            None,
+                            plans_by_producer
+                                .iter()
+                                .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                            scope_plan_inputs.iter(),
+                        );
                         (pd.clone(), inferred)
                     };
                     let resolved_spec_id = spec_digest.as_ref().map(|sd| {
                         if let Some(orig) = spec_origin {
                             (sd.clone(), super::DocLineage::Exact(*orig))
                         } else {
-                            let inferred = latest_spec_by_scope
-                                .get(&scope)
-                                .filter(|((d, lin), _)| {
-                                    d == sd && matches!(lin, super::DocLineage::Exact(_))
-                                })
-                                .map(|((_, lin), _)| *lin)
-                                .unwrap_or_else(|| {
-                                    super::infer_historical_doc_lineage(
-                                        sd,
-                                        None,
-                                        specs_by_producer
-                                            .values()
-                                            .map(|(id, sess)| (id, sess.as_ref())),
-                                    )
-                                });
+                            let inferred = super::infer_scoped_historical_doc_lineage(
+                                sd,
+                                scope.as_ref(),
+                                None,
+                                specs_by_producer
+                                    .iter()
+                                    .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                                scope_spec_inputs.iter(),
+                            );
                             (sd.clone(), inferred)
                         }
                     });
@@ -3131,17 +3187,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 .get(d)
                                 .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
                         })
-                        .map(|(d, lin)| {
-                            let resolved = match lin {
-                                super::DocLineage::Exact(o) => super::DocLineage::Exact(*o),
-                                _ => super::infer_historical_doc_lineage(
-                                    d,
-                                    None,
-                                    plans_by_producer
-                                        .values()
-                                        .map(|(id, sess)| (id, sess.as_ref())),
-                                ),
-                            };
+                        .map(|(d, _)| {
+                            let resolved = super::infer_scoped_historical_doc_lineage(
+                                d,
+                                scope.as_ref(),
+                                None,
+                                plans_by_producer
+                                    .iter()
+                                    .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                                scope_plan_inputs.iter(),
+                            );
                             (d.clone(), resolved)
                         });
                     (found, ClosedTaskSpecBinding::LegacyFallback)
@@ -3186,6 +3241,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                         digest_still_alive,
                                     )
                                 });
+                                for inputs in call_input_plans_by_scope.values_mut() {
+                                    inputs.retain(|id| {
+                                        !super::doc_lineage_evicted_by_replacement(
+                                            &prev,
+                                            id,
+                                            digest_still_alive,
+                                        )
+                                    });
+                                }
+                                call_input_plans_by_scope.retain(|_, v| !v.is_empty());
                                 closed_bindings_by_plan.retain(|id, _| {
                                     !super::doc_lineage_evicted_by_replacement(
                                         &prev,
@@ -3243,6 +3308,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                         digest_still_alive,
                                     )
                                 });
+                                for inputs in call_input_specs_by_scope.values_mut() {
+                                    inputs.retain(|id| {
+                                        !super::doc_lineage_evicted_by_replacement(
+                                            &prev,
+                                            id,
+                                            digest_still_alive,
+                                        )
+                                    });
+                                }
+                                call_input_specs_by_scope.retain(|_, v| !v.is_empty());
                                 // Evict obsolete closures bound to the replaced spec lineage so
                                 // revised spec criteria are re-executed and enforced cleanly.
                                 for task_map in closed_bindings_by_plan.values_mut() {
@@ -3312,7 +3387,23 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         }
         let (default_spec_digest, default_spec_lineage, default_spec) =
             match latest_spec_by_scope.get(&scope) {
-                Some(((sd, lin), sp)) => (Some(sd.clone()), Some(*lin), Some(sp.clone())),
+                Some(((sd, _), sp)) => {
+                    let scope_spec_inputs = scope
+                        .as_ref()
+                        .and_then(|cp| call_input_specs_by_scope.get(cp))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let lin = super::infer_scoped_historical_doc_lineage(
+                        sd,
+                        scope.as_ref(),
+                        None,
+                        specs_by_producer
+                            .iter()
+                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                        scope_spec_inputs.iter(),
+                    );
+                    (Some(sd.clone()), Some(lin), Some(sp.clone()))
+                }
                 None => (None, None, None),
             };
         plans.push(ActivePlanEntry {
@@ -4692,5 +4783,317 @@ mod tests {
                 "sibling B waiver status after producer C appears must match exact resolution"
             );
         }
+    }
+
+    #[test]
+    fn same_scope_and_multi_input_byte_identical_siblings_preserve_ambiguity() {
+        use crate::exec_loop::DocLineage;
+        use yunta_domain::document::{DocumentKind, TaskCriterion, TaskItem, TasksDocument};
+        use yunta_domain::event::{CallInputDocument, Event, EventBody};
+        use yunta_domain::id::{
+            DecisionId, Digest, NodePath, OutputName, RunId, Seq, TaskId, Timestamp,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-home")).unwrap();
+        git.run(&project, &["init", "-b", "main"]).unwrap();
+        std::fs::write(project.join("README.md"), "base\n").unwrap();
+        git.run(&project, &["add", "."]).unwrap();
+        git.run(&project, &["commit", "-m", "init"]).unwrap();
+        let engine = Engine::open(
+            project,
+            person,
+            data,
+            Arc::new(UnconfiguredForge::new("test")),
+            test_clock(),
+            true,
+        )
+        .unwrap();
+
+        let task_id = TaskId::parse("edit").unwrap();
+        let plan = TasksDocument {
+            summary: "shared plan".into(),
+            description: None,
+            design: None,
+            tasks: vec![TaskItem {
+                id: task_id.clone(),
+                title: "Edit".into(),
+                scope: vec!["**".into()],
+                criteria: vec![TaskCriterion::Cmd {
+                    cmd: "true".into(),
+                    proves: "ok".into(),
+                    proof: vec![],
+                    guard: false,
+                    environment: None,
+                }],
+                changes: vec![],
+                uses: vec![],
+                depends_on: vec![],
+                invariants: vec![],
+                notes: None,
+                unproven: Some("test".into()),
+            }],
+            shapes: vec![],
+            choices: vec![],
+            risks: vec![],
+            out_of_scope: vec![],
+        };
+        let plan_digest = engine
+            .blobs()
+            .put(&serde_json::to_vec(&plan).unwrap(), 65_536)
+            .unwrap();
+
+        let run_id = RunId::from_parts(200, 1);
+        let mk_ev = |seq: u64, body: EventBody| Event {
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::example(),
+            run: run_id.clone(),
+            actor: yunta_domain::event::Actor::engine(),
+            body,
+        };
+
+        // Case 1: Two byte-identical producers in the SAME root scope (`scope = None`) followed
+        // by origin-less `TaskClosed` and `CriterionContested` at root node `work`.
+        let dec_root = DecisionId::from_parts(200, 2);
+        let root_events = vec![
+            mk_ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: Some(yunta_domain::id::SessionId::from_parts(1, 1)),
+                    origin_seq: None,
+                },
+            ),
+            mk_ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: Some(yunta_domain::id::SessionId::from_parts(2, 2)),
+                    origin_seq: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("abc".into()),
+                    plan_digest: Some(plan_digest.clone()),
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::CriterionContested {
+                    decision: Some(dec_root.clone()),
+                    node: NodePath::parse("work").unwrap(),
+                    task: Some(task_id.clone()),
+                    criterion: "task:edit:c1".into(),
+                    reason: "waive".into(),
+                    plan_digest: Some(plan_digest.clone()),
+                    plan_origin: None,
+                    plan_session: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                    spec_session: None,
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::DecisionOpened {
+                    decision: dec_root.clone(),
+                    decision_kind: yunta_domain::event::DecisionKind::Contest,
+                    node: NodePath::parse("work").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            mk_ev(
+                6,
+                EventBody::ContestResolved {
+                    decision: dec_root,
+                    accepted_criterion: Some("task:edit:c1".into()),
+                },
+            ),
+        ];
+
+        let root_plans = collect_active_plans_and_closed_tasks(&engine, &root_events);
+        let root_contests = super::collect_accepted_contested_criteria(&root_events);
+        for orig in [1u64, 2u64] {
+            let entry = root_plans
+                .plans
+                .iter()
+                .find(|p| p.plan_lineage == DocLineage::Exact(orig))
+                .expect("exact sibling alive");
+            assert!(
+                !entry.closed_task_bindings.contains_key(task_id.as_str()),
+                "same-scope ambiguous closure must not attach to exact origin {orig}"
+            );
+            assert!(
+                !root_contests.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(orig),
+                    None,
+                    None,
+                    None,
+                    "task:edit:c1",
+                ),
+                "same-scope ambiguous contest must not promote to exact origin {orig}"
+            );
+        }
+        assert!(
+            root_plans
+                .plans
+                .iter()
+                .any(|p| p.plan_lineage == DocLineage::Ambiguous
+                    && p.closed_task_bindings.contains_key(task_id.as_str())),
+            "same-scope ambiguous closure must remain isolated in an Ambiguous entry"
+        );
+
+        // Case 2: Call receiving TWO byte-identical `CallInputDocument`s with distinct origins
+        // `{1, 2}` must preserve ambiguity rather than inheriting the last input's exact origin.
+        let mut multi_inputs = BTreeMap::new();
+        multi_inputs.insert(
+            "plan-a".to_string(),
+            CallInputDocument {
+                doc_kind: DocumentKind::Tasks,
+                digest: plan_digest.clone(),
+                source_session: Some(yunta_domain::id::SessionId::from_parts(1, 1)),
+                origin_seq: Some(1),
+            },
+        );
+        multi_inputs.insert(
+            "plan-b".to_string(),
+            CallInputDocument {
+                doc_kind: DocumentKind::Tasks,
+                digest: plan_digest.clone(),
+                source_session: Some(yunta_domain::id::SessionId::from_parts(2, 2)),
+                origin_seq: Some(2),
+            },
+        );
+        let dec_call = DecisionId::from_parts(200, 3);
+        let mut call_events = root_events[..2].to_vec();
+        call_events.extend([
+            mk_ev(
+                3,
+                EventBody::CallEntered {
+                    node: NodePath::parse("exec-both").unwrap(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: multi_inputs,
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("exec-both/work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("def".into()),
+                    plan_digest: Some(plan_digest.clone()),
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::CriterionContested {
+                    decision: Some(dec_call.clone()),
+                    node: NodePath::parse("exec-both/work").unwrap(),
+                    task: Some(task_id.clone()),
+                    criterion: "task:edit:c1".into(),
+                    reason: "waive".into(),
+                    plan_digest: Some(plan_digest.clone()),
+                    plan_origin: None,
+                    plan_session: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                    spec_session: None,
+                },
+            ),
+            mk_ev(
+                6,
+                EventBody::DecisionOpened {
+                    decision: dec_call.clone(),
+                    decision_kind: yunta_domain::event::DecisionKind::Contest,
+                    node: NodePath::parse("exec-both/work").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            mk_ev(
+                7,
+                EventBody::ContestResolved {
+                    decision: dec_call,
+                    accepted_criterion: Some("task:edit:c1".into()),
+                },
+            ),
+        ]);
+
+        let call_plans = collect_active_plans_and_closed_tasks(&engine, &call_events);
+        let call_contests = super::collect_accepted_contested_criteria(&call_events);
+        for orig in [1u64, 2u64] {
+            let entry = call_plans
+                .plans
+                .iter()
+                .find(|p| p.plan_lineage == DocLineage::Exact(orig))
+                .expect("exact sibling alive");
+            assert!(
+                !entry.closed_task_bindings.contains_key(task_id.as_str()),
+                "multi-input call ambiguous closure must not attach to exact origin {orig}"
+            );
+            assert!(
+                !call_contests.is_accepted_for_plan(
+                    Some(&plan_digest),
+                    Some(orig),
+                    None,
+                    None,
+                    Some(&NodePath::parse("exec-both").unwrap()),
+                    "task:edit:c1",
+                ),
+                "multi-input call ambiguous contest must not promote to exact origin {orig}"
+            );
+        }
+        assert!(
+            call_plans
+                .plans
+                .iter()
+                .any(|p| p.plan_lineage == DocLineage::Ambiguous
+                    && p.closed_task_bindings.contains_key(task_id.as_str())),
+            "multi-input call ambiguous closure must remain isolated in an Ambiguous entry"
+        );
     }
 }

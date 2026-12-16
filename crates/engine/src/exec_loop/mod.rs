@@ -302,6 +302,79 @@ pub(crate) fn infer_historical_doc_lineage<'a>(
     }
 }
 
+/// Infers explicit [`DocLineage`] for a historical pre-origin document reference in `scope`.
+/// Inspects every live lineage for `digest` visible in `scope`:
+/// - all live producers whose owning frame (`node.parent()`) equals `scope`
+/// - all live forwarded `CallInputDocument` bindings in `scope`
+/// Returns `DocLineage::Ambiguous` whenever `scope` holds `> 1` distinct live origin or any
+/// `Ambiguous` forwarded input for `digest` so sibling producers or multi-input calls never
+/// promote ambiguous references by iteration order. Falls back to global
+/// [`infer_historical_doc_lineage`] only when `scope` has zero visible entries for `digest`.
+pub(crate) fn infer_scoped_historical_doc_lineage<'a>(
+    digest: &yunta_domain::id::Digest,
+    scope: Option<&yunta_domain::id::NodePath>,
+    source_session: Option<&yunta_domain::id::SessionId>,
+    producers: impl Iterator<
+            Item = (
+                &'a yunta_domain::id::NodePath,
+                &'a DocIdentity,
+                Option<&'a yunta_domain::id::SessionId>,
+            ),
+        > + Clone,
+    call_inputs_in_scope: impl Iterator<Item = &'a DocLineageId>,
+) -> DocLineage {
+    if let Some(sid) = source_session {
+        let mut session_origins: BTreeSet<u64> = BTreeSet::new();
+        for (_, (d, orig), psid) in producers.clone() {
+            if d == digest && psid == Some(sid) {
+                if let Some(o) = orig {
+                    session_origins.insert(*o);
+                }
+            }
+        }
+        if session_origins.len() == 1 {
+            return DocLineage::Exact(session_origins.into_iter().next().unwrap_or(0));
+        }
+    }
+
+    let mut scoped_origins: BTreeSet<u64> = BTreeSet::new();
+    let mut saw_scoped_any = false;
+    let mut saw_scoped_ambiguous = false;
+    for (pnode, (d, orig), _) in producers.clone() {
+        if d == digest && pnode.parent().as_ref() == scope {
+            saw_scoped_any = true;
+            if let Some(o) = orig {
+                scoped_origins.insert(*o);
+            }
+        }
+    }
+    for (d, lin) in call_inputs_in_scope {
+        if d == digest {
+            saw_scoped_any = true;
+            match lin {
+                DocLineage::Exact(o) => {
+                    scoped_origins.insert(*o);
+                }
+                DocLineage::Ambiguous => {
+                    saw_scoped_ambiguous = true;
+                }
+                DocLineage::UniqueHistorical => {}
+            }
+        }
+    }
+    if saw_scoped_ambiguous || scoped_origins.len() > 1 {
+        return DocLineage::Ambiguous;
+    }
+    if scoped_origins.len() == 1 {
+        return DocLineage::Exact(scoped_origins.into_iter().next().unwrap_or(0));
+    }
+    if saw_scoped_any {
+        return DocLineage::UniqueHistorical;
+    }
+
+    infer_historical_doc_lineage(digest, None, producers.map(|(_, id, sess)| (id, sess)))
+}
+
 /// Returns `true` when `target` belongs to the outgoing `old` lineage and should be evicted:
 /// exact origin matches always evict, while non-exact historical/ambiguous entries evict only
 /// when no surviving producer still holds `old.0`.
@@ -372,6 +445,10 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
         BTreeMap::new();
     let mut latest_spec_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocLineageId> =
         BTreeMap::new();
+    let mut call_input_plans_by_scope: BTreeMap<yunta_domain::id::NodePath, Vec<DocLineageId>> =
+        BTreeMap::new();
+    let mut call_input_specs_by_scope: BTreeMap<yunta_domain::id::NodePath, Vec<DocLineageId>> =
+        BTreeMap::new();
 
     for ev in events {
         match &ev.body {
@@ -394,6 +471,12 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         .as_ref()
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
+                call_input_plans_by_scope
+                    .retain(|s, _| s != call_node && s.strip_prefix(call_node).is_none());
+                call_input_specs_by_scope
+                    .retain(|s, _| s != call_node && s.strip_prefix(call_node).is_none());
+                let mut call_plan_inputs: Vec<DocLineageId> = Vec::new();
+                let mut call_spec_inputs: Vec<DocLineageId> = Vec::new();
                 for doc_ref in input_documents.values() {
                     let resolved_lineage = match doc_ref.origin_seq {
                         Some(orig) => DocLineage::Exact(orig),
@@ -422,13 +505,45 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                     let id = (doc_ref.digest.clone(), resolved_lineage);
                     match doc_ref.doc_kind {
                         yunta_domain::document::DocumentKind::Tasks => {
-                            latest_plan_by_scope.insert(Some(call_node.clone()), id);
+                            call_plan_inputs.push(id);
                         }
                         yunta_domain::document::DocumentKind::Spec => {
-                            latest_spec_by_scope.insert(Some(call_node.clone()), id);
+                            call_spec_inputs.push(id);
                         }
                         _ => {}
                     }
+                }
+                // Record all forwarded inputs for this call scope so multiple byte-identical
+                // inputs preserve ambiguity rather than overwriting by map iteration order.
+                if let Some((last_d, _)) = call_plan_inputs.last() {
+                    let lin = infer_scoped_historical_doc_lineage(
+                        last_d,
+                        Some(call_node),
+                        None,
+                        tasks_by_producer
+                            .iter()
+                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                        call_plan_inputs.iter(),
+                    );
+                    latest_plan_by_scope.insert(Some(call_node.clone()), (last_d.clone(), lin));
+                }
+                if let Some((last_d, _)) = call_spec_inputs.last() {
+                    let lin = infer_scoped_historical_doc_lineage(
+                        last_d,
+                        Some(call_node),
+                        None,
+                        specs_by_producer
+                            .iter()
+                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                        call_spec_inputs.iter(),
+                    );
+                    latest_spec_by_scope.insert(Some(call_node.clone()), (last_d.clone(), lin));
+                }
+                if !call_plan_inputs.is_empty() {
+                    call_input_plans_by_scope.insert(call_node.clone(), call_plan_inputs);
+                }
+                if !call_spec_inputs.is_empty() {
+                    call_input_specs_by_scope.insert(call_node.clone(), call_spec_inputs);
                 }
                 // Every verified `CallInputDocument` originates from an ancestor `DocumentAccepted`,
                 // so producer maps are the single canonical source of truth for document liveness.
@@ -438,9 +553,17 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 let spec_alive = |id: &DocLineageId| -> bool {
                     doc_lineage_alive(id, specs_by_producer.values().map(|(ad, _)| ad))
                 };
-                // Drop dangling parent-scope latest entries whose exported producer was evicted.
+                // Drop dangling parent-scope latest entries and forwarded inputs whose producer was evicted.
                 latest_plan_by_scope.retain(|_, id| plan_alive(id));
                 latest_spec_by_scope.retain(|_, id| spec_alive(id));
+                for inputs in call_input_plans_by_scope.values_mut() {
+                    inputs.retain(plan_alive);
+                }
+                call_input_plans_by_scope.retain(|_, v| !v.is_empty());
+                for inputs in call_input_specs_by_scope.values_mut() {
+                    inputs.retain(spec_alive);
+                }
+                call_input_specs_by_scope.retain(|_, v| !v.is_empty());
                 open.retain(|_, (scope, pd, sd, crit)| {
                     let in_reentered = scope
                         .as_ref()
@@ -493,6 +616,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
             }
             EventBody::CriterionContested {
                 decision: Some(dec_id),
+                node,
                 criterion,
                 plan_digest,
                 plan_origin,
@@ -502,15 +626,28 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 spec_session,
                 ..
             } => {
+                let scope = node.parent();
+                let scope_plan_inputs = scope
+                    .as_ref()
+                    .and_then(|cp| call_input_plans_by_scope.get(cp))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let scope_spec_inputs = scope
+                    .as_ref()
+                    .and_then(|cp| call_input_specs_by_scope.get(cp))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let resolved_plan = plan_digest.as_ref().map(|d| {
                     let lin = match plan_origin {
                         Some(orig) => DocLineage::Exact(*orig),
-                        None => infer_historical_doc_lineage(
+                        None => infer_scoped_historical_doc_lineage(
                             d,
+                            scope.as_ref(),
                             plan_session.as_ref(),
                             tasks_by_producer
-                                .values()
-                                .map(|(id, sess)| (id, sess.as_ref())),
+                                .iter()
+                                .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                            scope_plan_inputs.iter(),
                         ),
                     };
                     (d.clone(), lin)
@@ -518,12 +655,14 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 let resolved_spec = spec_digest.as_ref().map(|d| {
                     let lin = match spec_origin {
                         Some(orig) => DocLineage::Exact(*orig),
-                        None => infer_historical_doc_lineage(
+                        None => infer_scoped_historical_doc_lineage(
                             d,
+                            scope.as_ref(),
                             spec_session.as_ref(),
                             specs_by_producer
-                                .values()
-                                .map(|(id, sess)| (id, sess.as_ref())),
+                                .iter()
+                                .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                            scope_spec_inputs.iter(),
                         ),
                     };
                     (d.clone(), lin)
@@ -561,6 +700,12 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         latest_plan_by_scope.retain(|_, id| {
                             !doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
                         });
+                        for inputs in call_input_plans_by_scope.values_mut() {
+                            inputs.retain(|id| {
+                                !doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
+                            });
+                        }
+                        call_input_plans_by_scope.retain(|_, v| !v.is_empty());
                         entries.retain(|(_, pd, _, crit)| {
                             !((crit.starts_with("task:") || crit.starts_with("spec:"))
                                 && pd.as_ref().is_some_and(|id| {
@@ -622,6 +767,12 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         latest_spec_by_scope.retain(|_, id| {
                             !doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
                         });
+                        for inputs in call_input_specs_by_scope.values_mut() {
+                            inputs.retain(|id| {
+                                !doc_lineage_evicted_by_replacement(&old, id, digest_still_alive)
+                            });
+                        }
+                        call_input_specs_by_scope.retain(|_, v| !v.is_empty());
                         entries.retain(|(_, _, sd, crit)| {
                             !(crit.starts_with("spec:")
                                 && sd.as_ref().is_some_and(|id| {
@@ -654,53 +805,66 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 ..
             } => {
                 let scope = node.parent();
+                let scope_plan_inputs = scope
+                    .as_ref()
+                    .and_then(|cp| call_input_plans_by_scope.get(cp))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let scope_spec_inputs = scope
+                    .as_ref()
+                    .and_then(|cp| call_input_specs_by_scope.get(cp))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let fallback_scoped_plan = || -> Option<DocLineageId> {
+                    latest_plan_by_scope.get(&scope).map(|(d, _)| {
+                        let lin = infer_scoped_historical_doc_lineage(
+                            d,
+                            scope.as_ref(),
+                            None,
+                            tasks_by_producer
+                                .iter()
+                                .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                            scope_plan_inputs.iter(),
+                        );
+                        (d.clone(), lin)
+                    })
+                };
+                let fallback_scoped_spec = || -> Option<DocLineageId> {
+                    latest_spec_by_scope.get(&scope).map(|(d, _)| {
+                        let lin = infer_scoped_historical_doc_lineage(
+                            d,
+                            scope.as_ref(),
+                            None,
+                            specs_by_producer
+                                .iter()
+                                .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                            scope_spec_inputs.iter(),
+                        );
+                        (d.clone(), lin)
+                    })
+                };
                 if let Some((recorded_plan, recorded_spec, crit)) =
                     contest_bindings.remove(decision)
                 {
                     let is_task = crit.starts_with("task:");
                     let is_spec = crit.starts_with("spec:");
+                    // `CriterionContested` already resolved `recorded_plan` / `recorded_spec`
+                    // against all live same-scope producers and forwarded inputs; preserve
+                    // `DocLineage::Ambiguous` as-is rather than promoting it via `latest_*_by_scope`.
                     let plan_id = if is_task || is_spec {
-                        match recorded_plan {
-                            Some((d, DocLineage::Exact(orig))) => {
-                                Some((d, DocLineage::Exact(orig)))
-                            }
-                            Some((d, lin)) => Some(
-                                latest_plan_by_scope
-                                    .get(&scope)
-                                    .filter(|(ld, ll)| {
-                                        ld == &d && matches!(ll, DocLineage::Exact(_))
-                                    })
-                                    .cloned()
-                                    .unwrap_or((d, lin)),
-                            ),
-                            None => latest_plan_by_scope.get(&scope).cloned(),
-                        }
+                        recorded_plan.or_else(fallback_scoped_plan)
                     } else {
                         None
                     };
                     let spec_id = if is_spec {
-                        match recorded_spec {
-                            Some((d, DocLineage::Exact(orig))) => {
-                                Some((d, DocLineage::Exact(orig)))
-                            }
-                            Some((d, lin)) => Some(
-                                latest_spec_by_scope
-                                    .get(&scope)
-                                    .filter(|(ld, ll)| {
-                                        ld == &d && matches!(ll, DocLineage::Exact(_))
-                                    })
-                                    .cloned()
-                                    .unwrap_or((d, lin)),
-                            ),
-                            None => latest_spec_by_scope.get(&scope).cloned(),
-                        }
+                        recorded_spec.or_else(fallback_scoped_spec)
                     } else {
                         None
                     };
                     open.insert(decision.clone(), (scope, plan_id, spec_id, Some(crit)));
                 } else {
-                    let plan_id = latest_plan_by_scope.get(&scope).cloned();
-                    let spec_id = latest_spec_by_scope.get(&scope).cloned();
+                    let plan_id = fallback_scoped_plan();
+                    let spec_id = fallback_scoped_spec();
                     open.insert(decision.clone(), (scope, plan_id, spec_id, None));
                 }
             }

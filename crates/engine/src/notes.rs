@@ -229,6 +229,9 @@ pub(crate) fn validate_part_exists_with_task_proofs(
                     return Err(ProtocolError::not_found("shown", &index.to_string()));
                 }
             }
+            if is_plan_part(inner) && plan.is_none() {
+                return Err(ProtocolError::not_found("plan", "plan"));
+            }
             validate_part_exists_with_task_proofs(
                 inner,
                 plan,
@@ -240,6 +243,24 @@ pub(crate) fn validate_part_exists_with_task_proofs(
             )
         }
     }
+}
+
+/// Returns `true` when `part` (after unwrapping any `QualifiedShown`) targets a `TasksDocument`
+/// plan or any of its sections/items (`Plan`, `Task`, `Change`, `Shape`, `Proof`, `Choices`,
+/// `Choice`, `OutOfScope`, `Risks`).
+pub(crate) fn is_plan_part(part: &Part) -> bool {
+    matches!(
+        unwrap_qualified_shown(part),
+        Part::Plan
+            | Part::Task { .. }
+            | Part::Change { .. }
+            | Part::Shape { .. }
+            | Part::Proof { .. }
+            | Part::Choices
+            | Part::Choice { .. }
+            | Part::OutOfScope
+            | Part::Risks
+    )
 }
 
 fn unwrap_qualified_shown(mut part: &Part) -> &Part {

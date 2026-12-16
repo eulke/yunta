@@ -5533,3 +5533,241 @@ nodes:
         "unqualified proof-file revision note must quote the exact line from decision-time spec:\n{last_prompt}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_revision_traces_forwarded_input_exports_and_plan_section_notes_to_exact_writer() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+commands:
+  ok: { cmd: "true" }
+"#;
+    // Nested pass-through workflow that simply re-exports its forwarded plan input.
+    let fwd_wf = r#"version: 1
+description: Nested pass-through call re-exporting forwarded tasks input
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan-in:
+    type: tasks
+outputs:
+  tasks: inputs.plan-in
+nodes:
+  noop:
+    kind: command
+    run: ok
+"#;
+    // Outer call with TWO planners: `planner-a` passes through `fwd` before export, while
+    // `planner-b` exports directly.
+    let outer_wf = r#"version: 1
+description: Outer call exporting one forwarded plan and one direct plan
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  plan-a: nodes.fwd.tasks
+  plan-b: nodes.planner-b.tasks
+nodes:
+  planner-a:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "TAG_PLANNER_A"
+    outputs:
+      tasks: tasks
+  fwd:
+    kind: call
+    after: [planner-a]
+    workflow: fwd-wf
+    inputs:
+      plan-in: "${nodes.planner-a.tasks}"
+  planner-b:
+    kind: agent
+    runner: coder
+    after: [fwd]
+    permissions: read
+    prompt: "TAG_PLANNER_B"
+    outputs:
+      tasks: tasks
+"#;
+    let root_wf = r#"version: 1
+description: Root gate revising dual-planner call with Risks and OutOfScope qualified notes
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  outer:
+    kind: call
+    workflow: outer-wf
+  review-plans:
+    kind: gate
+    ask: always
+    after: [outer]
+    shows: [nodes.outer.plan-a, nodes.outer.plan-b]
+    options:
+      - { id: revise, label: Revise, to: outer }
+      - { id: done, label: Done }
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("fwd-wf", fwd_wf),
+            ("outer-wf", outer_wf),
+            ("root-wf", root_wf),
+        ],
+    );
+
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let on_turn: scripted_note_provider::TurnSubmitFn = Arc::new(|_tree, prompt| {
+        if prompt.contains("TAG_PLANNER_A") {
+            vec![(
+                "tasks".into(),
+                json!({
+                    "summary": "Plan A",
+                    "tasks": [{
+                        "id": "alpha",
+                        "title": "Alpha",
+                        "scope": ["src/alpha.rs"],
+                        "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
+                        "unproven": "test"
+                    }],
+                    "risks": ["ALPHA_RISK_LINE_1"]
+                }),
+            )]
+        } else if prompt.contains("TAG_PLANNER_B") {
+            vec![(
+                "tasks".into(),
+                json!({
+                    "summary": "Plan B",
+                    "tasks": [{
+                        "id": "beta",
+                        "title": "Beta",
+                        "scope": ["src/beta.rs"],
+                        "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
+                        "unproven": "test"
+                    }],
+                    "out_of_scope": ["BETA_OOS_LINE_1"]
+                }),
+            )]
+        } else {
+            vec![]
+        }
+    });
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine()
+        .set_provider_factory(scripted_note_provider::ScriptedProvider::factory(
+            Arc::clone(&prompts),
+            on_turn,
+        ));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-plans")
+        .expect("open review-plans gate")
+        .id
+        .clone();
+
+    let note_a = "REVISE_PLANNER_A_RISKS_NOTE";
+    let note_b = "REVISE_PLANNER_B_OOS_NOTE";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 1,
+                "inner": { "kind": "risks" }
+            },
+            "passage": { "start": 1, "end": 1 },
+            "text": note_a,
+        }),
+    )
+    .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 2,
+                "inner": { "kind": "out_of_scope" }
+            },
+            "passage": { "start": 1, "end": 1 },
+            "text": note_b,
+        }),
+    )
+    .await;
+
+    let paused_round_2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("revise").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_round_2.status, RunStatus::Waiting);
+
+    // Prompts: 0=planner-a(visit 1), 1=planner-b(visit 1), 2=planner-a(visit 2), 3=planner-b(visit 2).
+    let recorded = prompts.lock().unwrap();
+    assert!(
+        recorded.len() >= 4,
+        "expected 4 prompts, got {}",
+        recorded.len()
+    );
+    assert!(
+        recorded[2].contains("TAG_PLANNER_A")
+            && recorded[2].contains(note_a)
+            && recorded[2].contains("ALPHA_RISK_LINE_1")
+            && !recorded[2].contains(note_b),
+        "planner-a (behind forwarded nested call export) must receive ONLY slot 1 risks note:\n{}",
+        recorded[2]
+    );
+    assert!(
+        recorded[3].contains("TAG_PLANNER_B")
+            && recorded[3].contains(note_b)
+            && recorded[3].contains("BETA_OOS_LINE_1")
+            && !recorded[3].contains(note_a),
+        "planner-b must receive ONLY slot 2 out_of_scope note:\n{}",
+        recorded[3]
+    );
+}
