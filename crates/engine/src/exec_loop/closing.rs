@@ -1497,6 +1497,7 @@ pub(crate) async fn run_live_check(
     let contest_scope = node.parent();
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
+    let mut guard_gone_checks = Vec::new();
     let mut expect_checks = Vec::new();
     if let Some(t) = current_task {
         specs.extend(task_check_specs(t, config, accepted_spec));
@@ -1571,7 +1572,7 @@ pub(crate) async fn run_live_check(
                     guard.scope.as_ref(),
                     &g.0,
                 ) {
-                    gone_checks.push(g);
+                    guard_gone_checks.push(g);
                 }
             }
         }
@@ -1606,6 +1607,9 @@ pub(crate) async fn run_live_check(
     gone_checks.retain(|(id, _, _, _)| {
         !accepted_contested.is_accepted_for_plan(plan_digest, None, contest_scope.as_ref(), id)
     });
+    // Inherited closed-task `gone` guards were already filtered against their own plan bindings;
+    // append them after current-task filtering so another plan's waiver can never suppress them.
+    gone_checks.extend(guard_gone_checks);
     expect_checks.retain(|(id, _, _, _)| {
         !accepted_contested.is_accepted_for_plan(
             plan_digest,

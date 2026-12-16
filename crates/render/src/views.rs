@@ -849,18 +849,23 @@ pub fn render_receipt_pr_document(
         ),
     ]));
 
-    // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`).
-    let mut task_phases: BTreeMap<String, [Option<&'static str>; 4]> = BTreeMap::new();
-    let mut task_digests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`), keyed by owning
+    // node path + task ID so sibling sub-workflow tasks with matching IDs stay distinct.
+    let mut task_phases: BTreeMap<(yunta_domain::id::NodePath, String), [Option<&'static str>; 4]> =
+        BTreeMap::new();
+    let mut task_digests: BTreeMap<(yunta_domain::id::NodePath, String), BTreeSet<String>> =
+        BTreeMap::new();
     for ev in events {
         if let EventBody::CriteriaJudged {
+            node,
             task: Some(task_id),
             results,
             ..
         } = &ev.body
         {
+            let key = (node.clone(), task_id.as_str().to_string());
             let entry = task_phases
-                .entry(task_id.as_str().to_string())
+                .entry(key.clone())
                 .or_insert([None, None, None, None]);
             for r in results {
                 let idx = match r.phase {
@@ -880,7 +885,7 @@ pub fn render_receipt_pr_document(
                 }
                 if let Some(d) = &r.output {
                     task_digests
-                        .entry(task_id.as_str().to_string())
+                        .entry(key.clone())
                         .or_default()
                         .insert(d.as_str().to_string());
                 }
@@ -890,13 +895,19 @@ pub fn render_receipt_pr_document(
     if !task_phases.is_empty() {
         let rows: Vec<TableRow> = task_phases
             .iter()
-            .map(|(task_id, phases)| {
+            .map(|((owner, task_id), phases)| {
+                let duplicate = task_phases.keys().filter(|(_, tid)| tid == task_id).count() > 1;
+                let label = if duplicate || owner.parent().is_some() {
+                    format!("{owner}:{task_id}")
+                } else {
+                    task_id.clone()
+                };
                 let digests = task_digests
-                    .get(task_id)
+                    .get(&(owner.clone(), task_id.clone()))
                     .map(|set| set.iter().cloned().collect::<Vec<_>>().join(", "))
                     .unwrap_or_else(|| "-".to_string());
                 TableRow::new(vec![
-                    cell_strong(task_id),
+                    cell_strong(&label),
                     cell_plain(phases[0].unwrap_or("-")),
                     cell_plain(phases[1].unwrap_or("-")),
                     cell_plain(phases[2].unwrap_or("-")),

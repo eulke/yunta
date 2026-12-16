@@ -196,8 +196,10 @@ pub async fn execute_run_tasks(
                     current_task: None,
                     accepted_plan: None,
                     accepted_plan_digest: None,
+                    accepted_plan_session: None,
                     accepted_spec: None,
                     accepted_spec_digest: None,
+                    accepted_spec_session: None,
                     recommended_gate_menus: BTreeMap::new(),
                     node_criteria: Vec::new(),
                     carried_notes,
@@ -332,7 +334,7 @@ pub async fn execute_run_tasks(
                 Some(plan_ref),
                 tasks_node.spec.as_ref().map(|(_, r)| r),
             );
-            let Some((plan_digest, plan)) = maybe_plan else {
+            let Some((plan_digest, plan_session, plan)) = maybe_plan else {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -377,9 +379,9 @@ pub async fn execute_run_tasks(
                 )?;
                 return Ok(false);
             }
-            let (spec_digest, accepted_spec) = match maybe_spec {
-                Some((sd, s)) => (Some(sd), Some(s)),
-                None => (None, None),
+            let (spec_digest, spec_session, accepted_spec) = match maybe_spec {
+                Some((sd, ss, s)) => (Some(sd), ss, Some(s)),
+                None => (None, None, None),
             };
 
             // Seed already-closed tasks from the current plan so retries continue from the
@@ -435,6 +437,25 @@ pub async fn execute_run_tasks(
                     })
                     .unwrap_or(0)
             };
+            let spec_invalidation_seq = match tasks_node.spec.as_ref().map(|(_, r)| r) {
+                Some(yunta_domain::workflow::ReadKind::NodeOutput { node: sn, .. }) => {
+                    let expected_node = match node.parent() {
+                        Some(prefix) => format!("{}/{sn}", prefix.as_str()),
+                        None => sn.to_string(),
+                    };
+                    scoped_events
+                        .iter()
+                        .rev()
+                        .find_map(|e| match &e.body {
+                            EventBody::CallEntered {
+                                node: call_node, ..
+                            } if call_node.as_str() == expected_node => Some(e.seq.get()),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                }
+                _ => 0,
+            };
             let latest_spec_seq = if let Some(ref sd) = spec_digest {
                 match tasks_node.spec.as_ref().map(|(_, r)| r) {
                     Some(yunta_domain::workflow::ReadKind::Input { .. }) => {
@@ -484,7 +505,8 @@ pub async fn execute_run_tasks(
                 }
             } else {
                 0
-            };
+            }
+            .max(spec_invalidation_seq);
             let binding_seq = latest_plan_seq.max(latest_spec_seq);
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
@@ -547,16 +569,15 @@ pub async fn execute_run_tasks(
                 // Validate it against the recorded base just like a parked task.
                 let mut saved = BTreeMap::new();
                 for event in plan_events {
-                    if let EventBody::TaskStarted {
-                        node: n,
-                        task,
-                        base_commit,
-                        isolated,
-                        repair,
-                        ..
-                    } = &event.body
-                    {
-                        if *n == node {
+                    match &event.body {
+                        EventBody::TaskStarted {
+                            node: n,
+                            task,
+                            base_commit,
+                            isolated,
+                            repair,
+                            ..
+                        } if *n == node => {
                             let label = task_tree_label(binding_seq, &node, task);
                             if *isolated
                                 || engine
@@ -568,6 +589,16 @@ pub async fn execute_run_tasks(
                                 saved.insert(task, (base_commit.as_str(), repair.as_ref()));
                             }
                         }
+                        EventBody::TaskClosed {
+                            node: n,
+                            task,
+                            passed: true,
+                            ..
+                        } if *n == node => {
+                            // A closed task's isolated worktree was already integrated and removed.
+                            saved.remove(task);
+                        }
+                        _ => {}
                     }
                 }
                 let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _)| *base);
@@ -584,8 +615,10 @@ pub async fn execute_run_tasks(
                                 task,
                                 &plan,
                                 &plan_digest,
+                                plan_session.as_ref(),
                                 accepted_spec.as_ref(),
                                 spec_digest.as_ref(),
+                                spec_session.as_ref(),
                                 &run_tree,
                                 &current_head,
                                 &current_head,
@@ -691,8 +724,10 @@ pub async fn execute_run_tasks(
                                     task,
                                     &plan,
                                     &plan_digest,
+                                    plan_session.as_ref(),
                                     accepted_spec.as_ref(),
                                     spec_digest.as_ref(),
+                                    spec_session.as_ref(),
                                     task_tree,
                                     saved_base(task).unwrap_or(&current_head),
                                     &current_head,
@@ -1346,8 +1381,10 @@ async fn run_single_plan_task(
     task: &TaskItem,
     plan: &TasksDocument,
     plan_digest: &yunta_domain::id::Digest,
+    plan_session: Option<&yunta_domain::id::SessionId>,
     accepted_spec: Option<&SpecDocument>,
     spec_digest: Option<&yunta_domain::id::Digest>,
+    spec_session: Option<&yunta_domain::id::SessionId>,
     tree: &Path,
     base_commit: &str,
     integration_head: &str,
@@ -1458,7 +1495,9 @@ async fn run_single_plan_task(
                                 criterion: crit_id.clone(),
                                 reason: reason.clone(),
                                 plan_digest: Some(plan_digest.clone()),
+                                plan_session: plan_session.cloned(),
                                 spec_digest: spec_digest.cloned(),
+                                spec_session: spec_session.cloned(),
                             },
                         )?;
                         return Ok(TaskRunResult::Failed(Failure::Contested {
@@ -1560,8 +1599,10 @@ async fn run_single_plan_task(
             current_task: Some(task.clone()),
             accepted_plan: Some(plan.clone()),
             accepted_plan_digest: Some(plan_digest.clone()),
+            accepted_plan_session: plan_session.cloned(),
             accepted_spec: accepted_spec.cloned(),
             accepted_spec_digest: spec_digest.cloned(),
+            accepted_spec_session: spec_session.cloned(),
             recommended_gate_menus: BTreeMap::new(),
             node_criteria: Vec::new(),
             carried_notes,

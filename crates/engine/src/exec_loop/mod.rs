@@ -220,7 +220,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         _ => {}
                     }
                 }
-                entries.retain(|(scope, pd, _, crit)| {
+                entries.retain(|(scope, pd, sd, crit)| {
                     let in_reentered = scope
                         .as_ref()
                         .is_some_and(|s| s == call_node || s.strip_prefix(call_node).is_some());
@@ -232,10 +232,20 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                     if !(crit.starts_with("task:") || crit.starts_with("spec:")) {
                         return false;
                     }
-                    pd.as_ref().is_some_and(|d| {
+                    let plan_alive = pd.as_ref().is_some_and(|d| {
                         tasks_by_producer.values().any(|ad| ad == d)
                             || latest_plan_by_scope.values().any(|ad| ad == d)
-                    })
+                    });
+                    if !plan_alive {
+                        return false;
+                    }
+                    if crit.starts_with("spec:") {
+                        return sd.as_ref().is_some_and(|d| {
+                            specs_by_producer.values().any(|ad| ad == d)
+                                || latest_spec_by_scope.values().any(|ad| ad == d)
+                        });
+                    }
+                    true
                 });
             }
             EventBody::CriterionContested {
@@ -883,7 +893,9 @@ mod tests {
                     criterion: "task:edit:c1".into(),
                     reason: "explicit plan-a waiver".into(),
                     plan_digest: Some(d1.clone()),
+                    plan_session: None,
                     spec_digest: Some(s1.clone()),
+                    spec_session: None,
                 },
             ),
             event(
@@ -917,7 +929,9 @@ mod tests {
                     criterion: "spec:edit:t1".into(),
                     reason: "spec-alpha waiver".into(),
                     plan_digest: Some(d1.clone()),
+                    plan_session: None,
                     spec_digest: Some(s1.clone()),
+                    spec_session: None,
                 },
             ),
             event(
@@ -1002,7 +1016,9 @@ mod tests {
                     criterion: "task:edit:c1".into(),
                     reason: "task contest".into(),
                     plan_digest: Some(plan_d.clone()),
+                    plan_session: None,
                     spec_digest: None,
+                    spec_session: None,
                 },
             ),
             event(
@@ -1070,7 +1086,9 @@ mod tests {
                     criterion: "sub/worker:c1".into(),
                     reason: "node waiver".into(),
                     plan_digest: Some(plan_d.clone()),
+                    plan_session: None,
                     spec_digest: None,
+                    spec_session: None,
                 },
             ),
             event(

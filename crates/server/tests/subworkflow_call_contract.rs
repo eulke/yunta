@@ -2323,3 +2323,85 @@ nodes:
         "Adoption Level 1 must strip pre-given answer for gate showing call-exported tasks, got: {created_gates:?}"
     );
 }
+
+#[tokio::test]
+async fn parent_edit_breaking_completed_child_invariant_fails_root_delivery() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child establishes file and declares an invariant
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  create-flag:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: |
+      printf "ok\n" > child.flag
+  check-flag:
+    kind: command
+    invariant: true
+    script: "test -f child.flag"
+"#;
+    let parent_wf = r#"version: 1
+description: Parent runs child then deletes the child invariant file before delivery
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child-inv
+  break-child:
+    kind: command
+    permissions: edit
+    scope: tree
+    after: [sub]
+    script: |
+      rm -f child.flag
+      printf "parent-edit\n" > parent.txt
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[("child-inv", child_wf), ("parent-break", parent_wf)],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent-break".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        run.status,
+        RunStatus::Waiting,
+        "root delivery must fail and open a decision when parent breaks completed child invariant, got: {:?}",
+        run.status
+    );
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": run.id })).await;
+    let child_inv_red = events_page.items.iter().any(|e| match &e.body {
+        EventBody::DeliveryJudged { results, .. } => results.iter().any(|r| {
+            r.name == "invariant:sub/check-flag"
+                && matches!(r.verdict, yunta_domain::event::CriterionVerdict::Red { .. })
+        }),
+        _ => false,
+    });
+    assert!(
+        child_inv_red,
+        "expected DeliveryJudged RED for `invariant:sub/check-flag`, events: {:#?}",
+        events_page.items
+    );
+}

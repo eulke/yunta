@@ -957,12 +957,13 @@ pub(crate) fn latest_plan_and_spec_for_refs(
         plan_ref,
         spec_ref,
     );
-    (plan.map(|(_, p)| p), spec.map(|(_, s)| s))
+    (plan.map(|(_, _, p)| p), spec.map(|(_, _, s)| s))
 }
 
-/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests) strictly
-/// within the requesting workflow frame (`call_prefix`), current walk (`active_nodes`), and
-/// verified accepted-document provenance.
+/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests and
+/// originating sessions) strictly within the requesting workflow frame (`call_prefix`), current
+/// walk (`active_nodes`), and verified accepted-document provenance.
+#[allow(clippy::type_complexity)]
 pub(crate) fn latest_plan_and_spec_with_digests(
     engine: &Engine,
     events: &[Event],
@@ -971,8 +972,16 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> (
-    Option<(yunta_domain::id::Digest, TasksDocument)>,
-    Option<(yunta_domain::id::Digest, SpecDocument)>,
+    Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        TasksDocument,
+    )>,
+    Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        SpecDocument,
+    )>,
 ) {
     let qualify = |ref_node: &str| -> String {
         match call_prefix {
@@ -1025,8 +1034,16 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     };
     let explicit_spec = spec_ref.is_some();
 
-    let mut matched_plan: Option<(yunta_domain::id::Digest, TasksDocument)> = None;
-    let mut matched_spec: Option<(yunta_domain::id::Digest, SpecDocument)> = None;
+    let mut matched_plan: Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        TasksDocument,
+    )> = None;
+    let mut matched_spec: Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        SpecDocument,
+    )> = None;
 
     // Only previously accepted documents (`CallEntered.input_documents`) can satisfy
     // `inputs.*` plan/spec references; raw unaccepted run inputs never bypass document acceptance.
@@ -1037,7 +1054,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                    matched_plan = Some((doc_ref.digest.clone(), p));
+                    matched_plan =
+                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), p));
                 }
             }
         }
@@ -1050,7 +1068,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                    matched_spec = Some((doc_ref.digest.clone(), s));
+                    matched_spec =
+                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), s));
                 }
             }
         }
@@ -1060,11 +1079,19 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     // `CallEntered` so a re-entered call that omits an optional export cannot return visit 1's plan/spec.
     let mut plans_by_producer: Vec<(
         (NodePath, yunta_domain::id::OutputName),
-        (yunta_domain::id::Digest, TasksDocument),
+        (
+            yunta_domain::id::Digest,
+            Option<yunta_domain::id::SessionId>,
+            TasksDocument,
+        ),
     )> = Vec::new();
     let mut specs_by_producer: Vec<(
         (NodePath, yunta_domain::id::OutputName),
-        (yunta_domain::id::Digest, SpecDocument),
+        (
+            yunta_domain::id::Digest,
+            Option<yunta_domain::id::SessionId>,
+            SpecDocument,
+        ),
     )> = Vec::new();
     for ev in scoped_events {
         match &ev.body {
@@ -1081,6 +1108,7 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                 output,
                 doc_kind,
                 digest,
+                session,
                 ..
             } => {
                 // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
@@ -1097,7 +1125,7 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                             if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
                                 let key = (node.clone(), output.clone());
                                 plans_by_producer.retain(|(k, _)| k != &key);
-                                plans_by_producer.push((key, (digest.clone(), p)));
+                                plans_by_producer.push((key, (digest.clone(), session.clone(), p)));
                             }
                         }
                     }
@@ -1106,7 +1134,7 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                             if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
                                 let key = (node.clone(), output.clone());
                                 specs_by_producer.retain(|(k, _)| k != &key);
-                                specs_by_producer.push((key, (digest.clone(), s)));
+                                specs_by_producer.push((key, (digest.clone(), session.clone(), s)));
                             }
                         }
                     }
@@ -1145,7 +1173,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                    fallback_plan = Some((doc_ref.digest.clone(), p));
+                    fallback_plan =
+                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), p));
                 }
             }
         }
@@ -1158,7 +1187,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                    fallback_spec = Some((doc_ref.digest.clone(), s));
+                    fallback_spec =
+                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), s));
                 }
             }
         }
@@ -2157,6 +2187,14 @@ pub(crate) fn collect_carried_notes(
         })
     });
 
+    let wf_has_non_ref_session = checked.workflow.nodes.values().any(|n| match &n.kind {
+        yunta_domain::workflow::NodeKind::Agent(_) => true,
+        yunta_domain::workflow::NodeKind::Tasks(t) => {
+            matches!(t.plan, yunta_domain::workflow::TaskPlanSource::SelfPlan)
+        }
+        _ => false,
+    });
+
     let mut out = Vec::new();
     let mut idx = 0usize;
     for (dec_id, via_ancestor_call) in routed_decisions {
@@ -2168,7 +2206,12 @@ pub(crate) fn collect_carried_notes(
                 }
                 if let Some(tid) = task_id {
                     let part_task = crate::notes::task_of_part(&key.part, plan.as_ref());
-                    if part_task.as_ref() != Some(tid) {
+                    // In task-only sub-workflows (no agent or `plan: self` session), deliver
+                    // call-wide ancestor-routed notes (without a specific task ID) to the active
+                    // task session so parent review notes never disappear.
+                    let call_wide_fallback =
+                        via_ancestor_call && part_task.is_none() && !wf_has_non_ref_session;
+                    if !call_wide_fallback && part_task.as_ref() != Some(tid) {
                         continue;
                     }
                 } else if via_ancestor_call {

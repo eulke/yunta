@@ -6691,7 +6691,7 @@ impl Engine {
                         // (normal or standby), failing closed if an enclosing frame cannot rehydrate.
                         // Child `shows: [changes]` gates and `sub/end` judge only the child's own
                         // invariants and never satisfy `delivered_pr_judged_commits` or root judgment.
-                        let mut extra_invariant_plans: Vec<(String, CheckedWorkflow)> = Vec::new();
+                        let mut extra_invariant_plans: Vec<(String, Workflow)> = Vec::new();
                         let mut includes_enclosing_invariants = active_call_frame.is_none();
                         if let Some((ref call_path, _)) = active_call_frame {
                             let is_child_pr = delivery_point
@@ -6701,7 +6701,8 @@ impl Engine {
                                 .is_some_and(|n| matches!(n.kind, NodeKind::PullRequest(_)));
                             if is_child_pr {
                                 includes_enclosing_invariants = true;
-                                extra_invariant_plans.push((String::new(), checked.clone()));
+                                extra_invariant_plans
+                                    .push((String::new(), checked.workflow.clone()));
                                 let mut outer: Vec<(&NodePath, &ActiveCallFrame)> = state
                                     .active_calls
                                     .iter()
@@ -6728,7 +6729,68 @@ impl Engine {
                                             ),
                                         ));
                                     };
-                                    extra_invariant_plans.push((op.as_str().to_string(), oc));
+                                    extra_invariant_plans
+                                        .push((op.as_str().to_string(), oc.workflow));
+                                }
+                            }
+                        }
+                        // On root delivery/publication or child PR publication, also enforce
+                        // invariants from every non-evicted completed call on the active walk
+                        // so a later parent edit can never break a completed child's invariant.
+                        if includes_enclosing_invariants {
+                            let root_active_nodes =
+                                yunta_domain::scheduler::active_walk_nodes(&state, &checked);
+                            let mut latest_call_blobs: BTreeMap<NodePath, (WorkflowName, Digest)> =
+                                BTreeMap::new();
+                            for ev in &events {
+                                if let EventBody::CallEntered {
+                                    node: cp,
+                                    workflow: sub_name,
+                                    workflow_digest: sub_digest,
+                                    ..
+                                } = &ev.body
+                                {
+                                    latest_call_blobs.retain(|p, _| p.strip_prefix(cp).is_none());
+                                    latest_call_blobs
+                                        .insert(cp.clone(), (sub_name.clone(), sub_digest.clone()));
+                                }
+                            }
+                            let active_cp = active_call_frame.as_ref().map(|(p, _)| p);
+                            for (cp, (sub_name, sub_digest)) in latest_call_blobs {
+                                if active_cp == Some(&cp) {
+                                    continue;
+                                }
+                                let top_seg = cp.as_str().split('/').next().unwrap_or_default();
+                                if let Ok(top_id) = NodeId::parse(top_seg) {
+                                    if !root_active_nodes.contains(&top_id) {
+                                        continue;
+                                    }
+                                }
+                                let sub_wf = self
+                                    .blobs
+                                    .get(&sub_digest)
+                                    .ok()
+                                    .filter(|b| Digest::of_bytes(b) == sub_digest)
+                                    .and_then(|b| String::from_utf8(b).ok())
+                                    .and_then(|src| parse_workflow(&src).ok());
+                                let Some(sub_wf) = sub_wf else {
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault {
+                                            fault_id: "call_rehydration".into(),
+                                        },
+                                    )?;
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Internal,
+                                        Some("call_rehydration"),
+                                        format!(
+                                            "cannot rehydrate completed workflow `{sub_name}` at `{cp}` for delivery judgment"
+                                        ),
+                                    ));
+                                };
+                                if sub_wf.nodes.values().any(|n| n.is_invariant()) {
+                                    extra_invariant_plans.push((cp.as_str().to_string(), sub_wf));
                                 }
                             }
                         }
@@ -8052,7 +8114,12 @@ impl Engine {
                 let seq = event.seq.get();
                 match event.body {
                     EventBody::CallEntered { node, .. } => {
+                        let parent_scope = node.parent();
                         call_seqs_by_scope.entry(node).or_default().insert(seq);
+                        doc_plan_seqs_by_scope
+                            .entry(parent_scope)
+                            .or_default()
+                            .insert(seq);
                     }
                     EventBody::DocumentAccepted {
                         node,

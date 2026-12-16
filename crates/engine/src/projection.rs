@@ -431,7 +431,13 @@ pub fn project_decision_view<B: BlobStore>(
     let mut session_tasks = BTreeMap::new();
     let mut scope_requests = BTreeMap::new();
     let mut contests = BTreeMap::new();
-    let mut target_contest_digests: Option<(Option<Digest>, Option<Digest>)> = None;
+    #[allow(clippy::type_complexity)]
+    let mut target_contest_bindings: Option<(
+        Option<Digest>,
+        Option<SessionId>,
+        Option<Digest>,
+        Option<SessionId>,
+    )> = None;
     let mut target_kind: Option<DecisionKind> = None;
     let mut target_node: Option<NodePath> = None;
     let mut target_opened_seq: u64 = u64::MAX;
@@ -467,7 +473,15 @@ pub fn project_decision_view<B: BlobStore>(
         BTreeMap::new();
     let mut sessions_by_id: BTreeMap<SessionId, (NodePath, u32, String, String)> = BTreeMap::new();
     let mut started_tasks_history: Vec<(u64, NodePath, TaskId)> = Vec::new();
-    let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
+    let mut opened_decision_meta: BTreeMap<DecisionId, (NodePath, DecisionKind)> = BTreeMap::new();
+    let mut resolved_decisions_history: Vec<(
+        u64,
+        DecisionId,
+        NodePath,
+        DecisionKind,
+        OptionId,
+        Option<String>,
+    )> = Vec::new();
     let mut findings: Vec<FindingView> = Vec::new();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
     let mut run_finished = false;
@@ -639,11 +653,18 @@ pub fn project_decision_view<B: BlobStore>(
                 reason,
                 node,
                 plan_digest,
+                plan_session,
                 spec_digest,
+                spec_session,
             } => {
                 contests.insert((node, decision.as_ref()), (task, criterion, reason));
                 if decision.as_ref() == Some(decision_id) {
-                    target_contest_digests = Some((plan_digest.clone(), spec_digest.clone()));
+                    target_contest_bindings = Some((
+                        plan_digest.clone(),
+                        plan_session.clone(),
+                        spec_digest.clone(),
+                        spec_session.clone(),
+                    ));
                 }
             }
             EventBody::DecisionOpened {
@@ -654,6 +675,7 @@ pub fn project_decision_view<B: BlobStore>(
                 parked_session,
                 ..
             } => {
+                opened_decision_meta.insert(decision.clone(), (node.clone(), *decision_kind));
                 if decision == decision_id {
                     let task = parked_session
                         .as_ref()
@@ -754,8 +776,15 @@ pub fn project_decision_view<B: BlobStore>(
                     open = false;
                     resolved_option = Some(option.clone());
                     resolved_text = txt;
-                } else if target_node.is_none() {
-                    prev_same_node_decision = Some((decision.clone(), option.clone(), txt));
+                } else if let Some((dec_node, dec_kind)) = opened_decision_meta.get(decision) {
+                    resolved_decisions_history.push((
+                        ev.seq.get(),
+                        decision.clone(),
+                        dec_node.clone(),
+                        *dec_kind,
+                        option.clone(),
+                        txt,
+                    ));
                 }
             }
             _ => {}
@@ -775,6 +804,17 @@ pub fn project_decision_view<B: BlobStore>(
             .find(|(seq, cn, _, _)| *seq <= target_opened_seq && cn == cp)
     });
     let invocation_start_seq = active_call_entry.map_or(0, |(seq, _, _, _)| *seq);
+    let prev_same_node_decision = resolved_decisions_history
+        .iter()
+        .rev()
+        .find(|(seq, dec_id, dec_node, dec_kind, _, _)| {
+            *seq >= invocation_start_seq
+                && *seq < target_opened_seq
+                && dec_id != decision_id
+                && dec_node == &node
+                && *dec_kind == kind
+        })
+        .map(|(_, dec_id, _, _, opt, txt)| (dec_id.clone(), opt.clone(), txt.clone()));
 
     let owned_call_workflow: Option<Workflow> = active_call_entry
         .and_then(|(_, _, d, _)| blobs.get(d).ok())
@@ -1013,11 +1053,27 @@ pub fn project_decision_view<B: BlobStore>(
         spec_writer_node = explicit_spec_writer;
         latest_spec_deliverer = explicit_spec_deliverer;
     }
-    // Contest decisions bind explicitly to the contested task's recorded plan and spec digests
-    // so reviewing a contest never shows unrelated evidence from another sibling plan/spec.
+    // Contest decisions bind explicitly to the contested task's recorded plan/spec digests and
+    // originating sessions so reviewing a contest never attributes unrelated sibling evidence.
     if kind == DecisionKind::Contest {
-        if let Some((contest_plan, contest_spec)) = target_contest_digests {
-            let resolve_digest_deliverer = |target_d: &Digest| -> Option<DocumentDelivererView> {
+        if let Some((contest_plan, contest_plan_session, contest_spec, contest_spec_session)) =
+            target_contest_bindings
+        {
+            let resolve_digest_deliverer = |target_d: &Digest,
+                                            target_session: Option<&SessionId>|
+             -> Option<DocumentDelivererView> {
+                if let Some(sid) = target_session {
+                    if let Some(view) = deliverer_for_session(sid) {
+                        return Some(view);
+                    }
+                }
+                if let Some((_, _, _, input_docs)) = active_call_entry {
+                    if let Some(doc_ref) = input_docs.values().find(|d| &d.digest == target_d) {
+                        if let Some(view) = resolve_input_deliverer(doc_ref) {
+                            return Some(view);
+                        }
+                    }
+                }
                 if let Some((seq, p, v, _, _, _, ds)) =
                     accepted_docs_history
                         .iter()
@@ -1038,11 +1094,6 @@ pub fn project_decision_view<B: BlobStore>(
                         target_d,
                     ));
                 }
-                if let Some((_, _, _, input_docs)) = active_call_entry {
-                    if let Some(doc_ref) = input_docs.values().find(|d| &d.digest == target_d) {
-                        return resolve_input_deliverer(doc_ref);
-                    }
-                }
                 accepted_docs_history
                     .iter()
                     .rev()
@@ -1058,11 +1109,11 @@ pub fn project_decision_view<B: BlobStore>(
                 prev_round_plan_digest = None;
                 latest_plan_deliverer = latest_plan_digest
                     .as_ref()
-                    .and_then(&resolve_digest_deliverer);
+                    .and_then(|d| resolve_digest_deliverer(d, contest_plan_session.as_ref()));
                 latest_spec_digest = contest_spec;
                 latest_spec_deliverer = latest_spec_digest
                     .as_ref()
-                    .and_then(&resolve_digest_deliverer);
+                    .and_then(|d| resolve_digest_deliverer(d, contest_spec_session.as_ref()));
             }
         }
     }

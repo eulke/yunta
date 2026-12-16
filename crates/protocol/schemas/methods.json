@@ -13574,6 +13574,17 @@
                     ],
                     "description": "Content digest of the bound `TasksDocument` when contesting a task/spec criterion."
                   },
+                  "plan_session": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Originating session that produced `plan_digest` (for unambiguous deliverer attribution)."
+                  },
                   "reason": {
                     "type": "string"
                   },
@@ -13587,6 +13598,17 @@
                       }
                     ],
                     "description": "Content digest of the bound `SpecDocument` when contesting a spec criterion."
+                  },
+                  "spec_session": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Originating session that produced `spec_digest` (for unambiguous deliverer attribution)."
                   },
                   "task": {
                     "anyOf": [
@@ -35086,6 +35108,17 @@
                     ],
                     "description": "Content digest of the bound `TasksDocument` when contesting a task/spec criterion."
                   },
+                  "plan_session": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Originating session that produced `plan_digest` (for unambiguous deliverer attribution)."
+                  },
                   "reason": {
                     "type": "string"
                   },
@@ -35099,6 +35132,17 @@
                       }
                     ],
                     "description": "Content digest of the bound `SpecDocument` when contesting a spec criterion."
+                  },
+                  "spec_session": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Originating session that produced `spec_digest` (for unambiguous deliverer attribution)."
                   },
                   "task": {
                     "anyOf": [

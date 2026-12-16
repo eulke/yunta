@@ -860,9 +860,9 @@ pub struct DeliveryJudgeRequest<'a> {
     pub checked: &'a CheckedWorkflow,
     /// Enclosing call path when judging inside an active `kind: call` invocation (`None` at root).
     pub call_path: Option<&'a NodePath>,
-    /// Additional enclosing workflows (`(scope_label, checked)`) whose invariants must also hold
-    /// when a sub-workflow judges before external publication (root uses `""`, outer calls use their path).
-    pub extra_invariant_plans: &'a [(String, CheckedWorkflow)],
+    /// Additional enclosing or completed call workflows (`(scope_label, workflow)`) whose
+    /// invariants must also hold on delivery/publication (root uses `""`, calls use their path).
+    pub extra_invariant_plans: &'a [(String, yunta_domain::workflow::Workflow)],
     /// True when this judgment covers all enclosing workflows' invariants (always true at root
     /// and on child `pull_request` delivery points).
     pub includes_enclosing_invariants: bool,
@@ -946,18 +946,53 @@ pub async fn execute_delivery_judge(
         });
     }
 
-    let prior_red_on_base: BTreeSet<String> = events
-        .iter()
-        .filter_map(|ev| match &ev.body {
-            EventBody::CriteriaJudged { results, .. } => Some(results),
-            _ => None,
-        })
-        .flatten()
-        .filter(|r| r.red_on_base)
-        .map(|r| r.name.clone())
-        .collect();
+    // Track recorded red-on-base criteria per `(plan_digest, raw_id)` as well as globally so
+    // scoped multi-plan delivery IDs (`sub#plan-1/task:edit:c1`) preserve red-on-base evidence.
+    let mut prior_red_on_base_by_plan: BTreeSet<(Option<Digest>, String)> = BTreeSet::new();
+    let mut prior_red_on_base_global: BTreeSet<String> = BTreeSet::new();
+    let mut last_judged_red_by_owner: BTreeMap<
+        (NodePath, Option<yunta_domain::id::TaskId>),
+        BTreeSet<String>,
+    > = BTreeMap::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::CriteriaJudged {
+                node,
+                task,
+                results,
+                ..
+            } => {
+                let entry = last_judged_red_by_owner
+                    .entry((node.clone(), task.clone()))
+                    .or_default();
+                for r in results {
+                    if r.red_on_base {
+                        entry.insert(r.name.clone());
+                        prior_red_on_base_global.insert(r.name.clone());
+                    }
+                }
+            }
+            EventBody::TaskClosed {
+                node,
+                task,
+                passed: true,
+                plan_digest,
+                ..
+            } => {
+                if let Some(names) =
+                    last_judged_red_by_owner.get(&(node.clone(), Some(task.clone())))
+                {
+                    for name in names {
+                        prior_red_on_base_by_plan.insert((plan_digest.clone(), name.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     let mut runnable_specs = Vec::new();
+    let mut scoped_to_meta: BTreeMap<String, (Option<Digest>, String)> = BTreeMap::new();
     for (plan_digest, spec_digest, scope, raw_id, spec) in specs {
         let contested_ok = !is_non_contestable_criterion(&raw_id, spec.is_guard)
             && accepted_contested.is_accepted_for_plan(
@@ -979,6 +1014,7 @@ pub async fn execute_delivery_judge(
                 red_on_base: false,
             });
         } else {
+            scoped_to_meta.insert(spec.id.clone(), (plan_digest, raw_id));
             runnable_specs.push(spec);
         }
     }
@@ -1270,9 +1306,21 @@ pub async fn execute_delivery_judge(
                     reason: v.distilled_output.clone(),
                 },
             };
+            let prior_matches = match scoped_to_meta.get(&v.id) {
+                Some((Some(pd), raw_id)) => {
+                    prior_red_on_base_by_plan.contains(&(Some(pd.clone()), raw_id.clone()))
+                        || prior_red_on_base_by_plan.contains(&(None, raw_id.clone()))
+                        || (prior_red_on_base_by_plan.is_empty()
+                            && prior_red_on_base_global.contains(raw_id))
+                }
+                Some((None, raw_id)) => {
+                    prior_red_on_base_global.contains(&v.id)
+                        || prior_red_on_base_global.contains(raw_id)
+                }
+                None => prior_red_on_base_global.contains(&v.id),
+            };
             let red_on_base = guard_red_on_base
-                || (!v.is_guard
-                    && (prior_red_on_base.is_empty() || prior_red_on_base.contains(&v.id)));
+                || (!v.is_guard && (prior_red_on_base_global.is_empty() || prior_matches));
             results.push(CriterionJudgment {
                 name: v.id,
                 verdict,
@@ -2077,18 +2125,21 @@ fn render_receipt_markdown(
         receipt.log_digest,
     ));
 
-    // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`).
-    let mut task_phases: BTreeMap<String, [Option<&'static str>; 4]> = BTreeMap::new();
-    let mut task_digests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`), keyed by owning
+    // node path + task ID so sibling sub-workflow tasks with matching IDs stay distinct.
+    let mut task_phases: BTreeMap<(NodePath, String), [Option<&'static str>; 4]> = BTreeMap::new();
+    let mut task_digests: BTreeMap<(NodePath, String), BTreeSet<String>> = BTreeMap::new();
     for ev in events {
         if let EventBody::CriteriaJudged {
+            node,
             task: Some(task_id),
             results,
             ..
         } = &ev.body
         {
+            let key = (node.clone(), task_id.as_str().to_string());
             let entry = task_phases
-                .entry(task_id.as_str().to_string())
+                .entry(key.clone())
                 .or_insert([None, None, None, None]);
             for r in results {
                 let idx = match r.phase {
@@ -2108,7 +2159,7 @@ fn render_receipt_markdown(
                 }
                 if let Some(d) = &r.output {
                     task_digests
-                        .entry(task_id.as_str().to_string())
+                        .entry(key.clone())
                         .or_default()
                         .insert(d.as_str().to_string());
                 }
@@ -2117,9 +2168,15 @@ fn render_receipt_markdown(
     }
     if !task_phases.is_empty() {
         out.push_str("\n### Task Verification (base -> proof -> head -> delivered)\n");
-        for (task_id, phases) in &task_phases {
+        for ((owner, task_id), phases) in &task_phases {
+            let duplicate = task_phases.keys().filter(|(_, tid)| tid == task_id).count() > 1;
+            let label = if duplicate || owner.parent().is_some() {
+                format!("{owner}:{task_id}")
+            } else {
+                task_id.clone()
+            };
             let digests = task_digests
-                .get(task_id)
+                .get(&(owner.clone(), task_id.clone()))
                 .map(|s| s.iter().cloned().collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
             let digest_suffix = if digests.is_empty() {
@@ -2128,7 +2185,7 @@ fn render_receipt_markdown(
                 format!(" (outputs: `{digests}`)")
             };
             out.push_str(&format!(
-                "- `{task_id}`: base=`{}` -> proof=`{}` -> head=`{}` -> delivered=`{}`{digest_suffix}\n",
+                "- `{label}`: base=`{}` -> proof=`{}` -> head=`{}` -> delivered=`{}`{digest_suffix}\n",
                 phases[0].unwrap_or("-"),
                 phases[1].unwrap_or("-"),
                 phases[2].unwrap_or("-"),
@@ -2331,8 +2388,10 @@ fn build_and_store_receipt(
                 digest,
                 ..
             } => {
-                cited_set.insert(digest.clone());
-                if *doc_kind == DocumentKind::Tasks {
+                let first_seen = cited_set.insert(digest.clone());
+                // Deduplicate re-exported `TasksDocument` acceptances across call boundaries so
+                // unproven-task deviations keep the originating producer/actor and appear once.
+                if *doc_kind == DocumentKind::Tasks && first_seen {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(plan) = serde_json::from_slice::<TasksDocument>(&bytes) {
                             for task in plan.tasks {
@@ -2618,23 +2677,26 @@ fn collect_delivery_checks(
     events: &[Event],
     checked: &CheckedWorkflow,
     active_scope: Option<&str>,
-    extra_invariant_plans: &[(String, CheckedWorkflow)],
+    extra_invariant_plans: &[(String, yunta_domain::workflow::Workflow)],
 ) -> (Vec<ScopedDeliverySpec>, Vec<ScopedGoneSpec>, Vec<String>) {
     let mut specs: Vec<ScopedDeliverySpec> = Vec::new();
     let mut gone: Vec<ScopedGoneSpec> = Vec::new();
     let mut seen_invariants: BTreeSet<String> = BTreeSet::new();
 
     // 1. Workflow invariants (`command` nodes with `invariant: true`) across the active workflow
-    //    and any enclosing workflows. Each plan's invariants are qualified by their owning
-    //    call path so a child invariant can never shadow an identically named enclosing invariant.
+    //    and any enclosing or completed sub-workflows. Each workflow's invariants are qualified
+    //    by their owning call path so a child invariant can never shadow an enclosing invariant.
     let active_label = active_scope.unwrap_or("");
-    let plan_entries = std::iter::once((active_label, checked)).chain(
+    let plan_entries = std::iter::once((active_label, &checked.workflow)).chain(
         extra_invariant_plans
             .iter()
-            .map(|(scope, plan)| (scope.as_str(), plan)),
+            .map(|(scope, wf)| (scope.as_str(), wf)),
     );
-    for (scope, plan) in plan_entries {
-        for inv_id in &plan.invariants {
+    for (scope, wf) in plan_entries {
+        for (inv_id, node) in &wf.nodes {
+            if !node.is_invariant() {
+                continue;
+            }
             let check_id = if scope.is_empty() {
                 format!("invariant:{inv_id}")
             } else {
@@ -2643,52 +2705,50 @@ fn collect_delivery_checks(
             if !seen_invariants.insert(check_id.clone()) {
                 continue;
             }
-            if let Some(node) = plan.workflow.nodes.get(inv_id) {
-                if let NodeKind::Command(c) = &node.kind {
-                    let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
-                        (Some(s.clone()), None, None)
-                    } else if let Some((_, name)) = &c.run {
-                        let def = state.config.commands.get(name);
-                        (
-                            def.map(|d| d.cmd.clone()),
-                            def,
-                            Some(name.as_str().to_string()),
-                        )
-                    } else {
-                        (None, None, None)
-                    };
-                    if let Some(command) = cmd {
-                        let env_opt = c
-                            .environment
-                            .as_ref()
-                            .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
-                            .map(|e| e.as_str().to_string());
-                        specs.push((
-                            None,
-                            None,
-                            None,
-                            check_id.clone(),
-                            CheckSpec {
-                                id: check_id,
-                                proves: node
-                                    .common
-                                    .description
-                                    .clone()
-                                    .unwrap_or_else(|| format!("Invariant `{inv_id}` holds")),
-                                command,
-                                is_guard: true,
-                                is_compile_fast_fail: false,
-                                has_proof_files: false,
-                                report_junit: cmd_spec.is_some_and(|d| {
-                                    d.report == yunta_domain::config::CommandReportFormat::JunitXml
-                                }),
-                                flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
-                                repeatable: cmd_spec.is_some_and(|d| d.repeatable),
-                                environment: env_opt,
-                                command_name: cmd_name,
-                            },
-                        ));
-                    }
+            if let NodeKind::Command(c) = &node.kind {
+                let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
+                    (Some(s.clone()), None, None)
+                } else if let Some((_, name)) = &c.run {
+                    let def = state.config.commands.get(name);
+                    (
+                        def.map(|d| d.cmd.clone()),
+                        def,
+                        Some(name.as_str().to_string()),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                if let Some(command) = cmd {
+                    let env_opt = c
+                        .environment
+                        .as_ref()
+                        .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
+                        .map(|e| e.as_str().to_string());
+                    specs.push((
+                        None,
+                        None,
+                        None,
+                        check_id.clone(),
+                        CheckSpec {
+                            id: check_id,
+                            proves: node
+                                .common
+                                .description
+                                .clone()
+                                .unwrap_or_else(|| format!("Invariant `{inv_id}` holds")),
+                            command,
+                            is_guard: true,
+                            is_compile_fast_fail: false,
+                            has_proof_files: false,
+                            report_junit: cmd_spec.is_some_and(|d| {
+                                d.report == yunta_domain::config::CommandReportFormat::JunitXml
+                            }),
+                            flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
+                            repeatable: cmd_spec.is_some_and(|d| d.repeatable),
+                            environment: env_opt,
+                            command_name: cmd_name,
+                        },
+                    ));
                 }
             }
         }
@@ -2887,6 +2947,20 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         }
                         _ => {}
                     }
+                }
+                // Prune any closed-task spec bindings whose spec producer was just evicted
+                // and is no longer referenced by any active producer or input document.
+                for task_map in closed_bindings_by_plan.values_mut() {
+                    for bindings in task_map.values_mut() {
+                        bindings.retain(|b| match b {
+                            ClosedTaskSpecBinding::Exact(Some(sd)) => {
+                                specs_by_producer.values().any(|ad| ad == sd)
+                                    || latest_spec_by_scope.values().any(|(ad, _)| ad == sd)
+                            }
+                            _ => true,
+                        });
+                    }
+                    task_map.retain(|_, b| !b.is_empty());
                 }
             }
             EventBody::TaskClosed {

@@ -819,9 +819,15 @@ pub enum EventBody {
         /// Content digest of the bound `TasksDocument` when contesting a task/spec criterion.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
+        /// Originating session that produced `plan_digest` (for unambiguous deliverer attribution).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_session: Option<SessionId>,
         /// Content digest of the bound `SpecDocument` when contesting a spec criterion.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spec_digest: Option<Digest>,
+        /// Originating session that produced `spec_digest` (for unambiguous deliverer attribution).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_session: Option<SessionId>,
     },
     ContestResolved {
         decision: DecisionId,

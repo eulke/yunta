@@ -229,13 +229,13 @@ pub async fn execute_run_agent(
             None,
             None,
         );
-    let (accepted_plan_digest, accepted_plan) = match accepted_plan_entry {
-        Some((d, p)) => (Some(d), Some(p)),
-        None => (None, None),
+    let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match accepted_plan_entry {
+        Some((d, sess, p)) => (Some(d), sess, Some(p)),
+        None => (None, None, None),
     };
-    let (accepted_spec_digest, accepted_spec) = match accepted_spec_entry {
-        Some((d, s)) => (Some(d), Some(s)),
-        None => (None, None),
+    let (accepted_spec_digest, accepted_spec_session, accepted_spec) = match accepted_spec_entry {
+        Some((d, sess, s)) => (Some(d), sess, Some(s)),
+        None => (None, None, None),
     };
     let context_sections = resolve_context_reads(
         engine,
@@ -306,8 +306,10 @@ pub async fn execute_run_agent(
                         current_task: None,
                         accepted_plan: accepted_plan.clone(),
                         accepted_plan_digest: accepted_plan_digest.clone(),
+                        accepted_plan_session: accepted_plan_session.clone(),
                         accepted_spec: accepted_spec.clone(),
                         accepted_spec_digest: accepted_spec_digest.clone(),
+                        accepted_spec_session: accepted_spec_session.clone(),
                         recommended_gate_menus: recommended_gate_menus.clone(),
                         node_criteria: agent_node.criteria.clone(),
                         carried_notes: carried_notes.clone(),
@@ -407,8 +409,10 @@ pub async fn execute_run_agent(
             current_task: None,
             accepted_plan,
             accepted_plan_digest,
+            accepted_plan_session,
             accepted_spec,
             accepted_spec_digest,
+            accepted_spec_session,
             recommended_gate_menus,
             node_criteria: agent_node.criteria.clone(),
             carried_notes,
@@ -523,8 +527,10 @@ pub(crate) struct SessionInvocation {
     pub(crate) current_task: Option<TaskItem>,
     pub(crate) accepted_plan: Option<TasksDocument>,
     pub(crate) accepted_plan_digest: Option<Digest>,
+    pub(crate) accepted_plan_session: Option<SessionId>,
     pub(crate) accepted_spec: Option<SpecDocument>,
     pub(crate) accepted_spec_digest: Option<Digest>,
+    pub(crate) accepted_spec_session: Option<SessionId>,
     pub(crate) recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub(crate) node_criteria: Vec<NodeCriterion>,
     pub(crate) carried_notes: Vec<CarriedNoteInfo>,
@@ -1977,8 +1983,10 @@ pub(crate) async fn run_confined_session(
                 current_task: inv.current_task.clone(),
                 accepted_plan: inv.accepted_plan.clone(),
                 accepted_plan_digest: inv.accepted_plan_digest.clone(),
+                accepted_plan_session: inv.accepted_plan_session.clone(),
                 accepted_spec: inv.accepted_spec.clone(),
                 accepted_spec_digest: inv.accepted_spec_digest.clone(),
+                accepted_spec_session: inv.accepted_spec_session.clone(),
                 recommended_gate_menus: inv.recommended_gate_menus.clone(),
                 carried_notes: inv.carried_notes.clone(),
                 spec_protected_files: spec_rel_paths,
