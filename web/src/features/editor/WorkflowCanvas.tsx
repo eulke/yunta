@@ -174,6 +174,19 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
         )}
       </div>
 
+      {/* Always keep an unnamed default source handle so `after: [node]` edges attach even on gate nodes with options */}
+      <Handle
+        type="source"
+        position={Position.Right}
+        style={{
+          width: 10,
+          height: 10,
+          ...(node.options.length > 0 ? { top: 20 } : {}),
+          backgroundColor: tokens.surfaces.base,
+          border: `1.5px solid ${tokens.borders.strong}`,
+        }}
+      />
+
       {/* Named gate option ports */}
       {node.options.length > 0 ? (
         <div className="border-t border-border-subtle py-1">
@@ -199,18 +212,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({
             </div>
           ))}
         </div>
-      ) : (
-        <Handle
-          type="source"
-          position={Position.Right}
-          style={{
-            width: 10,
-            height: 10,
-            backgroundColor: tokens.surfaces.base,
-            border: `1.5px solid ${tokens.borders.strong}`,
-          }}
-        />
-      )}
+      ) : null}
 
       {/* Optional live run overlay footer */}
       {runStatus ? (
@@ -375,10 +377,12 @@ function CanvasViewportSync({
   containerRef,
   layoutSignature,
   focusRequest,
+  reducedMotion,
 }: {
   containerRef: React.RefObject<HTMLDivElement | null>;
   layoutSignature: string;
   focusRequest: CanvasFocusRequest | null;
+  reducedMotion: boolean;
 }) {
   const { fitView } = useReactFlow<StudioFlowNode, StudioFlowEdge>();
   const nodesInitialized = useNodesInitialized();
@@ -423,11 +427,11 @@ function CanvasViewportSync({
     lastFocusNonceRef.current = focusRequest.nonce;
     void fitView({
       nodes: [{ id: focusRequest.id }],
-      duration: 220,
+      duration: reducedMotion ? 0 : 220,
       padding: 0.45,
       maxZoom: 1.15,
     });
-  }, [focusRequest, nodesInitialized, fitView]);
+  }, [focusRequest, nodesInitialized, fitView, reducedMotion]);
 
   return null;
 }
@@ -440,7 +444,7 @@ export function WorkflowCanvas({
   onSelectNode,
   onConnectNodes,
 }: WorkflowCanvasProps) {
-  const { tokens, resolvedTheme } = useTheme();
+  const { tokens, resolvedTheme, reducedMotion } = useTheme();
   const containerRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<ReactFlowInstance<StudioFlowNode, StudioFlowEdge> | null>(null);
 
@@ -454,6 +458,7 @@ export function WorkflowCanvas({
     () =>
       edges.map((e) => ({
         ...e,
+        animated: reducedMotion ? false : Boolean(e.animated),
         markerEnd: {
           type: e.data?.edge.style === "open" ? MarkerType.Arrow : MarkerType.ArrowClosed,
           color:
@@ -468,7 +473,7 @@ export function WorkflowCanvas({
           height: 16,
         },
       })),
-    [edges, tokens],
+    [edges, tokens, reducedMotion],
   );
 
   const handleConnect = (conn: Connection) => {
@@ -508,6 +513,7 @@ export function WorkflowCanvas({
           containerRef={containerRef}
           layoutSignature={layoutSignature}
           focusRequest={focusRequest}
+          reducedMotion={reducedMotion}
         />
         <Background
           variant={BackgroundVariant.Dots}

@@ -180,10 +180,12 @@ export function DaemonPage() {
         <ErrorBanner error={statusQuery.error} onRetry={() => void statusQuery.refetch()} />
       ) : null}
       {mutations.diagnose.isError ? <ErrorBanner error={mutations.diagnose.error} /> : null}
-      {mutations.restartDaemon.isError ? (
+      {confirmAction === null && mutations.restartDaemon.isError ? (
         <ErrorBanner error={mutations.restartDaemon.error} />
       ) : null}
-      {mutations.stopDaemon.isError ? <ErrorBanner error={mutations.stopDaemon.error} /> : null}
+      {confirmAction === null && mutations.stopDaemon.isError ? (
+        <ErrorBanner error={mutations.stopDaemon.error} />
+      ) : null}
 
       {statusQuery.isLoading ? (
         <LoadingSkeleton rows={3} label="Loading daemon status" />
@@ -478,7 +480,11 @@ export function DaemonPage() {
       <ConfirmModal
         open={confirmAction !== null}
         onOpenChange={(open) => {
-          if (!open) setConfirmAction(null);
+          if (!open) {
+            setConfirmAction(null);
+            mutations.restartDaemon.reset();
+            mutations.stopDaemon.reset();
+          }
         }}
         title={confirmAction === "restart" ? "Restart daemon" : "Stop daemon"}
         description={
@@ -497,6 +503,12 @@ export function DaemonPage() {
           }
         }}
       >
+        {confirmAction === "restart" && mutations.restartDaemon.isError ? (
+          <ErrorBanner error={mutations.restartDaemon.error} />
+        ) : null}
+        {confirmAction === "stop" && mutations.stopDaemon.isError ? (
+          <ErrorBanner error={mutations.stopDaemon.error} />
+        ) : null}
         <p>Confirm this administrative operation.</p>
       </ConfirmModal>
     </main>

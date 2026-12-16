@@ -8,6 +8,7 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
+import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
 import type { WorkflowPlace } from "../../protocol/generated";
 import { useMaintenanceState, useWorkflows } from "../../protocol/queries";
@@ -17,10 +18,16 @@ function formatPlace(place: WorkflowPlace): string {
   return place.kind;
 }
 
+function encodePlaceParam(place: WorkflowPlace): string {
+  if (place.kind === "other_project") return `other:${place.project}`;
+  return place.kind;
+}
+
 export function WorkflowsListPage() {
   const navigate = useNavigate();
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const workflowsQuery = useWorkflows(workspaceReady);
+  const workflowsQuery = useWorkflows(workspaceReady, activeProject);
   const workflows = workflowsQuery.data?.items ?? [];
   const canCreate = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
 
@@ -58,30 +65,62 @@ export function WorkflowsListPage() {
         />
       ) : (
         <ul className="divide-y divide-border-subtle border-y border-border-subtle">
-          {workflows.map((wf) => (
-            <li key={`${wf.name}:${JSON.stringify(wf.place)}`}>
-              <Link
-                to="/editor/$workflow"
-                params={{ workflow: wf.name }}
-                className="flex items-center justify-between gap-4 py-3.5 hover:bg-ctrl-highlight px-2 -mx-2 rounded-sm transition-colors"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <FileCode2 className="h-4 w-4 text-ink-muted shrink-0" />
-                    <span className="font-mono text-code font-medium text-ink-primary">
-                      {wf.name}
-                    </span>
-                    <TonePill tone="neutral">{wf.node_count} nodes</TonePill>
-                    <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
+          {workflows.map((wf) => {
+            const isPackWorkflow = wf.name.includes("/");
+            const secondaryPackUnsupported = isPackWorkflow && Boolean(activeProject);
+            const linkPlace = isPackWorkflow
+              ? undefined
+              : wf.place.kind === "project" && activeProject
+                ? `other:${activeProject}`
+                : encodePlaceParam(wf.place);
+            return (
+              <li key={`${wf.name}:${JSON.stringify(wf.place)}`}>
+                {secondaryPackUnsupported ? (
+                  <div
+                    aria-disabled="true"
+                    className="flex items-center justify-between gap-4 py-3.5 px-2 -mx-2 rounded-sm opacity-70"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <FileCode2 className="h-4 w-4 text-ink-muted shrink-0" />
+                        <span className="font-mono text-code font-medium text-ink-primary">
+                          {wf.name}
+                        </span>
+                        <TonePill tone="neutral">{wf.node_count} nodes</TonePill>
+                        <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
+                      </div>
+                      <p className="text-caption text-ink-muted">
+                        Switch Active project to Default workspace to inspect pack-provided
+                        workflows in Studio.
+                      </p>
+                    </div>
                   </div>
-                  {wf.description ? (
-                    <p className="text-body text-ink-muted truncate">{wf.description}</p>
-                  ) : null}
-                </div>
-                <ArrowRight className="h-4 w-4 text-ink-muted shrink-0" />
-              </Link>
-            </li>
-          ))}
+                ) : (
+                  <Link
+                    to="/editor/$workflow"
+                    params={{ workflow: wf.name }}
+                    search={linkPlace ? { place: linkPlace } : {}}
+                    className="flex items-center justify-between gap-4 py-3.5 hover:bg-ctrl-highlight px-2 -mx-2 rounded-sm transition-colors"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <FileCode2 className="h-4 w-4 text-ink-muted shrink-0" />
+                        <span className="font-mono text-code font-medium text-ink-primary">
+                          {wf.name}
+                        </span>
+                        <TonePill tone="neutral">{wf.node_count} nodes</TonePill>
+                        <TonePill tone="info">{formatPlace(wf.place)}</TonePill>
+                      </div>
+                      {wf.description ? (
+                        <p className="text-body text-ink-muted truncate">{wf.description}</p>
+                      ) : null}
+                    </div>
+                    <ArrowRight className="h-4 w-4 text-ink-muted shrink-0" />
+                  </Link>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
 
@@ -99,7 +138,11 @@ export function WorkflowsListPage() {
             if (!cleaned) return;
             setCreateOpen(false);
             setNewName("");
-            void navigate({ to: "/editor/$workflow", params: { workflow: cleaned } });
+            void navigate({
+              to: "/editor/$workflow",
+              params: { workflow: cleaned },
+              search: activeProject ? { place: `other:${activeProject}` } : { place: "project" },
+            });
           }}
         >
           <input

@@ -23,7 +23,6 @@ pub struct ResolvedWebAsset {
 /// (explicitly omitting `frame-ancestors`, which the Content Security Policy specification restricts to HTTP headers).
 #[must_use]
 pub fn build_web_csp_meta(host: Option<&str>, tls: bool) -> String {
-    let ws_scheme = if tls { "wss" } else { "ws" };
     let connect_src = match host.map(str::trim).filter(|h| !h.is_empty()) {
         Some(h) => {
             let safe_host: String = h
@@ -32,8 +31,11 @@ pub fn build_web_csp_meta(host: Option<&str>, tls: bool) -> String {
                 .collect();
             if safe_host.is_empty() {
                 "connect-src 'self'".to_string()
+            } else if tls {
+                format!("connect-src 'self' wss://{safe_host}")
             } else {
-                format!("connect-src 'self' {ws_scheme}://{safe_host}")
+                // Allow both ws:// (direct loopback/HTTP) and wss:// (TLS-terminating reverse proxy).
+                format!("connect-src 'self' ws://{safe_host} wss://{safe_host}")
             }
         }
         None => "connect-src 'self'".to_string(),
@@ -133,7 +135,6 @@ pub fn is_spa_route(clean_path: &str) -> bool {
             | "/today"
             | "/work"
             | "/runs"
-            | "/decisions"
             | "/health"
             | "/knowledge"
             | "/editor"
@@ -147,10 +148,8 @@ pub fn is_spa_route(clean_path: &str) -> bool {
         return true;
     }
     let matches_prefix = clean_path.starts_with("/runs/")
-        || clean_path.starts_with("/decisions/")
         || clean_path.starts_with("/editor/")
-        || clean_path.starts_with("/settings/")
-        || clean_path.starts_with("/initiatives/");
+        || clean_path.starts_with("/settings/");
     if !matches_prefix || clean_path.contains("..") {
         return false;
     }
@@ -360,7 +359,7 @@ mod tests {
         assert!(meta.contains("style-src 'self' 'unsafe-inline'"));
         assert!(meta.contains("img-src 'self' data:"));
         assert!(meta.contains("font-src 'self'"));
-        assert!(meta.contains("connect-src 'self' ws://127.0.0.1:51234"));
+        assert!(meta.contains("connect-src 'self' ws://127.0.0.1:51234 wss://127.0.0.1:51234"));
         assert!(meta.contains("base-uri 'none'"));
         assert!(meta.contains("object-src 'none'"));
         assert!(meta.contains("form-action 'self'"));
@@ -372,6 +371,7 @@ mod tests {
 
         let header = build_web_csp_header(Some("yunta.example:443"), true);
         assert!(header.contains("connect-src 'self' wss://yunta.example:443"));
+        assert!(!header.contains("ws://yunta.example:443"));
         assert!(header.ends_with("; frame-ancestors 'none'"));
     }
 
@@ -405,8 +405,6 @@ mod tests {
             "/runs",
             "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
-            "/decisions",
-            "/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
             "/health",
             "/knowledge",
             "/editor",
@@ -417,7 +415,6 @@ mod tests {
             "/providers",
             "/queue",
             "/initiatives",
-            "/initiatives/release-q1",
             "/daemon",
         ] {
             assert!(is_spa_route(route), "expected SPA route: {route}");
@@ -430,6 +427,9 @@ mod tests {
             "/metrics",
             "/.well-known/jwks.json",
             "/blobs/sha256:abc",
+            "/decisions",
+            "/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
+            "/initiatives/release-q1",
             "/runs/missing.js",
             "/editor/foo.wasm",
             "/runs/../etc/passwd",
@@ -458,7 +458,7 @@ mod tests {
         let raw = "<meta content=\"default-src 'none'\" http-equiv='content-security-policy'><link rel=\"stylesheet\" href=\"./assets/index-abc.css\"><script type=\"module\" src='./assets/index-abc.js'></script>";
         let csp = build_web_csp_meta(Some("127.0.0.1:9999"), false);
         let rewritten = rewrite_index_html(raw, &csp);
-        assert!(rewritten.contains("connect-src 'self' ws://127.0.0.1:9999"));
+        assert!(rewritten.contains("connect-src 'self' ws://127.0.0.1:9999 wss://127.0.0.1:9999"));
         assert!(!rewritten.contains("frame-ancestors"));
         assert!(rewritten.contains("href=\"/assets/index-abc.css\""));
         assert!(rewritten.contains("src=\"/assets/index-abc.js\""));

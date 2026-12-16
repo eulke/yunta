@@ -1,6 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, MessageSquare, Play } from "lucide-react";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -14,10 +14,15 @@ import {
   formatRelativeExpiry,
   shortRunId,
 } from "../../lib/format";
+import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
 import { useMaintenanceState, useRuns } from "../../protocol/queries";
-import { StartRunDialog } from "../work/StartRunDialog";
+
+const LazyStartRunDialog = lazy(async () => {
+  const mod = await import("../work/StartRunDialog");
+  return { default: mod.StartRunDialog };
+});
 
 interface WaitingDecisionCard {
   run: RunView;
@@ -28,7 +33,8 @@ const MAX_TODAY_DECISIONS = 3;
 
 export function TodayPage() {
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const runsQuery = useRuns(true, workspaceReady);
+  const { activeProject } = useActiveProject();
+  const runsQuery = useRuns(true, workspaceReady, activeProject);
   const [startOpen, setStartOpen] = useState(false);
 
   const canStart = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
@@ -303,7 +309,11 @@ export function TodayPage() {
         </section>
       ) : null}
 
-      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} />
+      {startOpen ? (
+        <Suspense fallback={null}>
+          <LazyStartRunDialog open={startOpen} onOpenChange={setStartOpen} />
+        </Suspense>
+      ) : null}
     </main>
   );
 }

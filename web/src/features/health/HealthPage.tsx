@@ -1,6 +1,6 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import { BarChart3, Table2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -10,6 +10,7 @@ import {
 } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
 import { formatTokens } from "../../lib/format";
+import { parseProjectEntry, useActiveProject } from "../../lib/project";
 import { useTheme } from "../../lib/theme";
 import { isFeatureDisabledError } from "../../protocol/client";
 import {
@@ -17,35 +18,68 @@ import {
   useMetricsFlaky,
   useMetricsSummary,
   usePolicyStatus,
+  useProjects,
   useRuns,
 } from "../../protocol/queries";
 import { EChartsBox, type EChartsOption } from "./EChartsBox";
 import {
   buildHealthData,
+  computeCleanDeliveryPct,
   formatDurationMs,
   formatUsdFromCents,
+  HEALTH_RANGE_DAYS,
   type HealthRange,
 } from "./healthData";
 
 export interface HealthSearchParams {
   range?: HealthRange;
+  project?: string;
   repo?: string;
 }
 
 const RANGES: readonly HealthRange[] = ["7d", "30d", "90d"];
+/** Minute bucket duration in milliseconds so rolling Health query keys stay stable across renders. */
+const MINUTE_MS = 60_000;
+const ALL_PROJECTS_SENTINEL = "*";
 
 export function HealthPage({ search }: { search: HealthSearchParams }) {
   const navigate = useNavigate();
   const { tokens } = useTheme();
+  const { activeProject, setActiveProject } = useActiveProject();
   const [tableView, setTableView] = useState(false);
 
   const range: HealthRange = search.range ?? "30d";
-  const selectedRepo = search.repo ?? null;
+  const rawProjectParam = search.project ?? search.repo;
+  const selectedProject =
+    rawProjectParam === ALL_PROJECTS_SENTINEL ? null : (rawProjectParam ?? activeProject ?? null);
+
+  // Anchor `since_ms` to the current minute bucket and refresh every minute so rolling windows stay current.
+  const [nowMinuteMs, setNowMinuteMs] = useState(
+    () => Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS,
+  );
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMinuteMs(Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS);
+    }, MINUTE_MS);
+    return () => clearInterval(timer);
+  }, []);
+  const sinceMs = useMemo(
+    () => nowMinuteMs - HEALTH_RANGE_DAYS[range] * 24 * 60 * 60 * 1000,
+    [nowMinuteMs, range],
+  );
 
   const { maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
-  const metricsQuery = useMetricsSummary(workspaceReady);
-  const runsQuery = useRuns(true, workspaceReady);
+  const projectsQuery = useProjects(workspaceReady);
+  const metricsParams = useMemo(
+    () => ({
+      since_ms: sinceMs,
+      ...(selectedProject ? { project: selectedProject } : {}),
+    }),
+    [sinceMs, selectedProject],
+  );
+  const metricsQuery = useMetricsSummary(workspaceReady, metricsParams);
+  const runsQuery = useRuns(true, workspaceReady, selectedProject);
 
   const metricsDisabled =
     policyQuery.data?.policy.metrics_allowed === false ||
@@ -53,38 +87,71 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
 
   const flakyQuery = useMetricsFlaky(workspaceReady && !metricsDisabled);
 
+  const knownProjects = useMemo(
+    () =>
+      (projectsQuery.data?.items ?? [])
+        .map((entry) => parseProjectEntry(entry).id)
+        .filter((id) => id.length > 0),
+    [projectsQuery.data?.items],
+  );
+
   const data = useMemo(
     () =>
       buildHealthData({
         summary: metricsQuery.data,
         runs: runsQuery.data?.items ?? [],
+        runsAvailable: runsQuery.isSuccess,
         flakyTests: flakyQuery.data?.tests ?? [],
+        knownProjects,
         range,
-        repo: selectedRepo,
+        repo: selectedProject,
+        nowMs: nowMinuteMs,
       }),
-    [metricsQuery.data, runsQuery.data?.items, flakyQuery.data?.tests, range, selectedRepo],
+    [
+      metricsQuery.data,
+      runsQuery.data?.items,
+      runsQuery.isSuccess,
+      flakyQuery.data?.tests,
+      knownProjects,
+      range,
+      selectedProject,
+      nowMinuteMs,
+    ],
   );
 
-  const setSearchParams = (next: { range?: HealthRange; repo?: string | null }) => {
+  const setSearchParams = (next: { range?: HealthRange; project?: string | null }) => {
     const resolvedRange = next.range ?? range;
-    const resolvedRepo = next.repo === undefined ? selectedRepo : next.repo;
+    let projectSearch: string | undefined;
+    if (next.project === undefined) {
+      projectSearch =
+        rawProjectParam === ALL_PROJECTS_SENTINEL
+          ? ALL_PROJECTS_SENTINEL
+          : (selectedProject ?? undefined);
+    } else if (next.project === null) {
+      projectSearch = activeProject ? ALL_PROJECTS_SENTINEL : undefined;
+    } else {
+      projectSearch = next.project;
+    }
     void navigate({
       to: "/health",
       search: {
         range: resolvedRange,
-        ...(resolvedRepo ? { repo: resolvedRepo } : {}),
+        ...(projectSearch ? { project: projectSearch } : {}),
       },
       replace: true,
     });
   };
 
-  const drillToWork = (status: "active" | "waiting" | "stopped" | "all", repo?: string) => {
+  const drillToWork = (
+    status: "active" | "waiting" | "stopped" | "all",
+    project?: string | null,
+  ) => {
+    setActiveProject(project ? project : null);
     void navigate({
       to: "/work",
       search: {
         tab: "runs",
         status,
-        ...(repo ? { q: repo } : {}),
       },
     });
   };
@@ -189,30 +256,43 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   }, [data, tokens]);
 
   const hasFinishedRuns = data.outcomes.finished > 0;
+  const cleanPctVal = useMemo(() => {
+    const pct = computeCleanDeliveryPct(data);
+    return pct === null ? null : Number(pct.toFixed(1));
+  }, [data]);
+  const cleanPct = cleanPctVal !== null ? cleanPctVal.toFixed(1) : null;
 
   const qualityOption = useMemo<EChartsOption>(() => {
-    const cleanPctVal = hasFinishedRuns
-      ? data.quality
-        ? Number((data.quality.clean_delivery_rate_bps / 100).toFixed(1))
-        : Number(((data.outcomes.delivered / data.outcomes.finished) * 100).toFixed(1))
-      : null;
-    const categories = hasFinishedRuns
-      ? ["Clean delivery %", "Reroutes", "Open findings", "Quarantined flaky"]
-      : ["Reroutes", "Open findings", "Quarantined flaky"];
-    const values = [
-      ...(cleanPctVal !== null ? [cleanPctVal] : []),
-      data.quality?.total_reroutes ?? data.byRepo.reduce((acc, r) => acc + r.reroutes, 0),
-      data.quality?.open_findings ?? 0,
-      data.quality?.quarantined_flaky_tests ?? data.flakyTests.filter((t) => t.quarantined).length,
-    ];
-    const barColors = hasFinishedRuns
-      ? [
-          tokens.dataviz.series[0],
-          tokens.dataviz.series[2],
-          tokens.dataviz.series[3],
-          tokens.dataviz.series[4],
-        ]
-      : [tokens.dataviz.series[2], tokens.dataviz.series[3], tokens.dataviz.series[4]];
+    const items: Array<{ label: string; value: number; color: string }> = [];
+    if (cleanPctVal !== null) {
+      items.push({
+        label: "Clean delivery %",
+        value: cleanPctVal,
+        color: tokens.dataviz.series[0] ?? "#2563eb",
+      });
+    }
+    items.push({
+      label: "Reroutes",
+      value: data.quality?.total_reroutes ?? data.byRepo.reduce((acc, r) => acc + r.reroutes, 0),
+      color: tokens.dataviz.series[2] ?? "#d97706",
+    });
+    if (data.quality) {
+      items.push({
+        label: "Open findings",
+        value: data.quality.open_findings,
+        color: tokens.dataviz.series[3] ?? "#dc2626",
+      });
+    }
+    items.push({
+      label: "Quarantined flaky",
+      value:
+        data.quality?.quarantined_flaky_tests ??
+        data.flakyTests.filter((t) => t.quarantined).length,
+      color: tokens.dataviz.series[4] ?? "#7c3aed",
+    });
+    const categories = items.map((item) => item.label);
+    const values = items.map((item) => item.value);
+    const barColors = items.map((item) => item.color);
     return {
       animation: false,
       grid: { left: 132, right: 36, top: 12, bottom: 20 },
@@ -252,7 +332,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
         },
       ],
     };
-  }, [data, tokens, hasFinishedRuns]);
+  }, [data, tokens, cleanPctVal]);
 
   const harnessOption = useMemo<EChartsOption>(() => {
     const categories = ["Confined runs", "Untrusted gated", "Policy refusals", "Engine faults"];
@@ -371,14 +451,9 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     };
   }, [data, tokens]);
 
-  const cleanPct = hasFinishedRuns
-    ? data.quality
-      ? (data.quality.clean_delivery_rate_bps / 100).toFixed(1)
-      : ((data.outcomes.delivered / data.outcomes.finished) * 100).toFixed(1)
-    : null;
-
   const hasRecordedQuality =
     hasFinishedRuns ||
+    cleanPct !== null ||
     (data.quality?.total_reroutes ?? 0) > 0 ||
     (data.quality?.open_findings ?? 0) > 0 ||
     (data.quality?.quarantined_flaky_tests ?? 0) > 0 ||
@@ -389,6 +464,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
     (data.economics?.total_weighted_tokens ?? 0) > 0 ||
     (data.economics?.estimated_cost_cents ?? 0) > 0 ||
     data.byRepo.some((r) => r.weightedTokens > 0);
+  const runWeightedTokensTotal = data.byRepo.reduce((sum, r) => sum + r.weightedTokens, 0);
 
   const outcomeSegments = [
     {
@@ -463,17 +539,17 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
 
             {data.availableRepos.length > 0 ? (
               <label className="inline-flex items-center gap-1.5 text-caption text-ink-muted">
-                <span className="sr-only">Repository filter</span>
+                <span className="sr-only">Project filter</span>
                 <select
-                  aria-label="Filter by repository"
-                  value={selectedRepo ?? ""}
-                  onChange={(e) => setSearchParams({ repo: e.target.value || null })}
+                  aria-label="Filter by project"
+                  value={selectedProject ?? ""}
+                  onChange={(e) => setSearchParams({ project: e.target.value || null })}
                   className="rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-label text-ink-primary"
                 >
-                  <option value="">All repositories</option>
-                  {data.availableRepos.map((repo) => (
-                    <option key={repo} value={repo}>
-                      {repo}
+                  <option value="">All projects</option>
+                  {data.availableRepos.map((proj) => (
+                    <option key={proj} value={proj}>
+                      {proj}
                     </option>
                   ))}
                 </select>
@@ -510,77 +586,99 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             }
           />
         </div>
-      ) : metricsQuery.isLoading && runsQuery.isLoading ? (
+      ) : metricsQuery.isLoading || (runsQuery.isLoading && !metricsQuery.data) ? (
         <LoadingSkeleton rows={4} label="Loading health telemetry" />
       ) : metricsQuery.isError ? (
         <ErrorBanner error={metricsQuery.error} onRetry={() => void metricsQuery.refetch()} />
-      ) : data.outcomes.total === 0 && !data.flow ? (
-        <EmptyState
-          title="No telemetry recorded yet"
-          description="Completed runs populate flow, rework, harness health, and token economics here."
-          action={
-            <Link
-              to="/work"
-              search={{ status: "all" }}
-              className="text-label text-tone-accent-fg hover:underline"
-            >
-              Open Work →
-            </Link>
-          }
-        />
+      ) : data.outcomes.total === 0 &&
+        !data.flow &&
+        !data.quality &&
+        !data.harness &&
+        !data.economics ? (
+        runsQuery.isError ? (
+          <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
+        ) : (
+          <EmptyState
+            title="No telemetry recorded yet"
+            description="Completed runs populate flow, rework, harness health, and token economics here."
+            action={
+              <button
+                type="button"
+                onClick={() => drillToWork("all", selectedProject)}
+                className="text-label text-tone-accent-fg hover:underline cursor-pointer"
+              >
+                Open Work →
+              </button>
+            }
+          />
+        )
       ) : (
         <div className="space-y-7">
+          {runsQuery.isError ? (
+            <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
+          ) : null}
           {/* Clickable Outcome SummaryStrip with explicit denominator */}
-          <section aria-label="Outcome summary" className="space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <p className="text-title3 text-ink-primary">
-                <span className="tabular-nums">{data.outcomes.total}</span>{" "}
-                {data.outcomes.total === 1 ? "run" : "runs"} in the last {data.days} days.{" "}
-                <span className="tabular-nums">{data.outcomes.delivered}</span> delivered.
+          {data.outcomesAvailable ? (
+            <section aria-label="Outcome summary" className="space-y-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <p className="text-title3 text-ink-primary">
+                  <span className="tabular-nums">{data.outcomes.total}</span>{" "}
+                  {data.outcomes.total === 1 ? "run" : "runs"} in the last {data.days} days.{" "}
+                  <span className="tabular-nums">{data.outcomes.delivered}</span> delivered.
+                </p>
+                <span className="font-mono text-caption text-ink-muted tabular-nums">
+                  n = {data.outcomes.total} {data.outcomes.total === 1 ? "run" : "runs"}
+                  {selectedProject ? ` · ${selectedProject}` : ""}
+                </span>
+              </div>
+
+              <div
+                className="flex h-2.5 w-full overflow-hidden rounded-full bg-surface-subtle"
+                role="presentation"
+              >
+                {data.outcomes.total > 0
+                  ? outcomeSegments.map((seg) =>
+                      seg.count > 0 ? (
+                        <button
+                          key={seg.key}
+                          type="button"
+                          aria-label={`${seg.count} ${seg.label} runs`}
+                          style={{ width: `${(seg.count / data.outcomes.total) * 100}%` }}
+                          onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
+                          className={`${seg.colorClass} h-full transition-opacity hover:opacity-85 cursor-pointer`}
+                        />
+                      ) : null,
+                    )
+                  : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-label">
+                {outcomeSegments.map((seg) => (
+                  <button
+                    key={seg.key}
+                    type="button"
+                    onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
+                    className="inline-flex items-center gap-1.5 text-ink-body hover:text-tone-accent-fg cursor-pointer"
+                  >
+                    <span className={`h-2 w-2 rounded-full ${seg.colorClass}`} aria-hidden="true" />
+                    <span className="font-mono tabular-nums font-medium text-ink-primary">
+                      {seg.count}
+                    </span>
+                    <span className="text-ink-muted">{seg.label}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <section aria-label="Outcome summary" className="space-y-1">
+              <p className="text-title3 text-ink-primary">Run counts unavailable</p>
+              <p className="text-caption text-ink-muted">
+                Flow counts are unavailable or suppressed by policy for the last {data.days} days
+                {selectedProject ? ` (${selectedProject})` : ""}. Available summary quadrants remain
+                visible below.
               </p>
-              <span className="font-mono text-caption text-ink-muted tabular-nums">
-                n = {data.outcomes.total} {data.outcomes.total === 1 ? "run" : "runs"}
-                {selectedRepo ? ` · ${selectedRepo}` : ""}
-              </span>
-            </div>
-
-            <div
-              className="flex h-2.5 w-full overflow-hidden rounded-full bg-surface-subtle"
-              role="presentation"
-            >
-              {data.outcomes.total > 0
-                ? outcomeSegments.map((seg) =>
-                    seg.count > 0 ? (
-                      <button
-                        key={seg.key}
-                        type="button"
-                        aria-label={`${seg.count} ${seg.label} runs`}
-                        style={{ width: `${(seg.count / data.outcomes.total) * 100}%` }}
-                        onClick={() => drillToWork(seg.status, selectedRepo ?? undefined)}
-                        className={`${seg.colorClass} h-full transition-opacity hover:opacity-85 cursor-pointer`}
-                      />
-                    ) : null,
-                  )
-                : null}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-label">
-              {outcomeSegments.map((seg) => (
-                <button
-                  key={seg.key}
-                  type="button"
-                  onClick={() => drillToWork(seg.status, selectedRepo ?? undefined)}
-                  className="inline-flex items-center gap-1.5 text-ink-body hover:text-tone-accent-fg cursor-pointer"
-                >
-                  <span className={`h-2 w-2 rounded-full ${seg.colorClass}`} aria-hidden="true" />
-                  <span className="font-mono tabular-nums font-medium text-ink-primary">
-                    {seg.count}
-                  </span>
-                  <span className="text-ink-muted">{seg.label}</span>
-                </button>
-              ))}
-            </div>
-          </section>
+            </section>
+          )}
 
           {/* 4 Editorial Quadrants separated by 1px hairlines */}
           <div className="grid grid-cols-1 gap-x-10 gap-y-8 border-t border-border-subtle pt-6 lg:grid-cols-2">
@@ -590,21 +688,39 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 Flow
               </p>
               <h2 className="text-title3 text-ink-primary">
-                {hasFinishedRuns ? (
-                  <>
-                    Median run duration{" "}
-                    <span className="tabular-nums">
-                      {formatDurationMs(data.flow?.median_duration_ms ?? 0)}
-                    </span>
-                  </>
+                {!data.outcomesAvailable ? (
+                  <span>Flow telemetry unavailable</span>
                 ) : (
-                  <span>No finished runs yet</span>
-                )}{" "}
-                · <span className="tabular-nums">{data.outcomes.delivered}</span> of{" "}
-                <span className="tabular-nums">{data.outcomes.total}</span> delivered
+                  <>
+                    {hasFinishedRuns ? (
+                      <>
+                        Median run duration{" "}
+                        <span className="tabular-nums">
+                          {data.flow ? formatDurationMs(data.flow.median_duration_ms) : "—"}
+                        </span>
+                      </>
+                    ) : (
+                      <span>No finished runs yet</span>
+                    )}{" "}
+                    · <span className="tabular-nums">{data.outcomes.delivered}</span> of{" "}
+                    <span className="tabular-nums">{data.outcomes.total}</span> delivered
+                  </>
+                )}
               </h2>
 
-              {tableView ? (
+              {!data.outcomesAvailable ? (
+                tableView ? (
+                  <DataTable
+                    caption="Run flow breakdown"
+                    headers={["Period / Status", "Runs", "Delivered"]}
+                    rows={[["Unavailable", "—", "—"]]}
+                  />
+                ) : (
+                  <p className="py-10 text-body text-ink-muted">
+                    Flow metrics are unavailable or suppressed by policy.
+                  </p>
+                )
+              ) : tableView ? (
                 <DataTable
                   caption="Run flow breakdown"
                   headers={["Period / Status", "Runs", "Delivered"]}
@@ -622,13 +738,19 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 <EChartsBox
                   option={flowOption}
                   ariaLabel="Flow chart of runs and deliveries over time"
-                  onPointClick={() => drillToWork("all", selectedRepo ?? undefined)}
+                  onPointClick={() => drillToWork("all", selectedProject ?? undefined)}
                 />
               )}
               <p className="text-caption text-ink-muted">
-                Finished runs:{" "}
-                <span className="font-mono tabular-nums">{data.outcomes.finished}</span> · n ={" "}
-                <span className="font-mono tabular-nums">{data.outcomes.total}</span> runs
+                {data.outcomesAvailable ? (
+                  <>
+                    Finished runs:{" "}
+                    <span className="font-mono tabular-nums">{data.outcomes.finished}</span> · n ={" "}
+                    <span className="font-mono tabular-nums">{data.outcomes.total}</span> runs
+                  </>
+                ) : (
+                  <span>Run counts unavailable for this window</span>
+                )}
               </p>
             </section>
 
@@ -642,11 +764,16 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   <>
                     <span className="tabular-nums">{cleanPct}%</span> clean delivery
                   </>
-                ) : (
+                ) : data.outcomesAvailable ? (
                   <span>No finished runs yet</span>
+                ) : (
+                  <span>Quality telemetry unavailable</span>
                 )}{" "}
-                · <span className="tabular-nums">{data.quality?.open_findings ?? 0}</span> open
-                findings
+                ·{" "}
+                <span className="tabular-nums">
+                  {data.quality ? data.quality.open_findings : "—"}
+                </span>{" "}
+                open findings
               </h2>
 
               {tableView ? (
@@ -655,25 +782,45 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   headers={["Metric", "Value"]}
                   rows={[
                     ["Clean delivery rate", cleanPct !== null ? `${cleanPct}%` : "—"],
-                    ["Total reroutes", String(data.quality?.total_reroutes ?? 0)],
-                    ["Open findings", String(data.quality?.open_findings ?? 0)],
-                    ["Quarantined flaky tests", String(data.quality?.quarantined_flaky_tests ?? 0)],
+                    [
+                      "Total reroutes",
+                      data.quality
+                        ? String(data.quality.total_reroutes)
+                        : data.usingRunFilter
+                          ? String(data.byRepo.reduce((acc, r) => acc + r.reroutes, 0))
+                          : "—",
+                    ],
+                    ["Open findings", data.quality ? String(data.quality.open_findings) : "—"],
+                    [
+                      "Quarantined flaky tests",
+                      data.quality
+                        ? String(data.quality.quarantined_flaky_tests)
+                        : String(data.flakyTests.filter((t) => t.quarantined).length),
+                    ],
                   ]}
                 />
               ) : !hasRecordedQuality ? (
                 <p className="py-10 text-body text-ink-muted">
-                  No quality or rework events recorded in this range.
+                  {data.quality
+                    ? "No quality or rework events recorded in this range."
+                    : "Quality summary metrics are unavailable for this view."}
                 </p>
               ) : (
                 <EChartsBox
                   option={qualityOption}
                   ariaLabel="Quality and rework bar chart"
-                  onPointClick={() => drillToWork("all", selectedRepo ?? undefined)}
+                  onPointClick={() => drillToWork("all", selectedProject ?? undefined)}
                 />
               )}
               <p className="text-caption text-ink-muted">
-                Clean rate over finished runs (n ={" "}
-                <span className="font-mono tabular-nums">{data.outcomes.finished}</span>)
+                {data.outcomesAvailable ? (
+                  <>
+                    Clean rate over finished runs (n ={" "}
+                    <span className="font-mono tabular-nums">{data.outcomes.finished}</span>)
+                  </>
+                ) : (
+                  <span>Summary rate reported without run-count breakdown</span>
+                )}
               </p>
             </section>
 
@@ -683,9 +830,14 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 Harness health
               </p>
               <h2 className="text-title3 text-ink-primary">
-                <span className="tabular-nums">{data.harness?.confined_runs ?? 0}</span> confined ·{" "}
-                <span className="tabular-nums">{data.harness?.engine_faults ?? 0}</span> engine
-                faults
+                {data.harness ? (
+                  <>
+                    <span className="tabular-nums">{data.harness.confined_runs}</span> confined ·{" "}
+                    <span className="tabular-nums">{data.harness.engine_faults}</span> engine faults
+                  </>
+                ) : (
+                  <span>Harness telemetry unavailable</span>
+                )}
               </h2>
 
               {tableView ? (
@@ -693,17 +845,24 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   caption="Harness health counters"
                   headers={["Signal", "Count"]}
                   rows={[
-                    ["Confined runs", String(data.harness?.confined_runs ?? 0)],
-                    ["Untrusted gated runs", String(data.harness?.untrusted_gated_runs ?? 0)],
-                    ["Policy refusals", String(data.harness?.policy_refusals ?? 0)],
-                    ["Engine faults", String(data.harness?.engine_faults ?? 0)],
+                    ["Confined runs", data.harness ? String(data.harness.confined_runs) : "—"],
+                    [
+                      "Untrusted gated runs",
+                      data.harness ? String(data.harness.untrusted_gated_runs) : "—",
+                    ],
+                    ["Policy refusals", data.harness ? String(data.harness.policy_refusals) : "—"],
+                    ["Engine faults", data.harness ? String(data.harness.engine_faults) : "—"],
                   ]}
                 />
+              ) : !data.harness ? (
+                <p className="py-10 text-body text-ink-muted">
+                  Harness health metrics are unavailable or suppressed by policy.
+                </p>
               ) : (
                 <EChartsBox
                   option={harnessOption}
                   ariaLabel="Harness health bar chart"
-                  onPointClick={() => drillToWork("all", selectedRepo ?? undefined)}
+                  onPointClick={() => drillToWork("all", selectedProject ?? undefined)}
                 />
               )}
               <p className="text-caption text-ink-muted">
@@ -722,20 +881,31 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 Cost & economics
               </p>
               <h2 className="text-title3 text-ink-primary">
-                <span className="tabular-nums">
-                  {formatUsdFromCents(data.economics?.estimated_cost_cents ?? 0)}
-                </span>{" "}
-                estimated ·{" "}
-                <span className="tabular-nums">
-                  {formatTokens(data.economics?.total_weighted_tokens ?? 0)}
-                </span>{" "}
-                weighted tokens
+                {data.economics ? (
+                  <>
+                    <span className="tabular-nums">
+                      {formatUsdFromCents(data.economics.estimated_cost_cents)}
+                    </span>{" "}
+                    estimated ·{" "}
+                    <span className="tabular-nums">
+                      {formatTokens(data.economics.total_weighted_tokens)}
+                    </span>{" "}
+                    weighted tokens
+                  </>
+                ) : runWeightedTokensTotal > 0 ? (
+                  <>
+                    <span className="tabular-nums">{formatTokens(runWeightedTokensTotal)}</span>{" "}
+                    weighted tokens · cost unavailable
+                  </>
+                ) : (
+                  <span>Cost telemetry unavailable</span>
+                )}
               </h2>
 
               {tableView ? (
                 <DataTable
                   caption="Token and cost breakdown"
-                  headers={["Repository / Bucket", "Runs", "Delivered", "Weighted tokens"]}
+                  headers={["Project / Bucket", "Runs", "Delivered", "Weighted tokens"]}
                   rows={
                     data.byRepo.length > 0
                       ? data.byRepo.map((r) => [
@@ -747,16 +917,20 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                       : [
                           [
                             "Workspace total",
-                            String(data.outcomes.total),
-                            String(data.outcomes.delivered),
-                            formatTokens(data.economics?.total_weighted_tokens ?? 0),
+                            data.outcomesAvailable ? String(data.outcomes.total) : "—",
+                            data.outcomesAvailable ? String(data.outcomes.delivered) : "—",
+                            data.economics
+                              ? formatTokens(data.economics.total_weighted_tokens)
+                              : "—",
                           ],
                         ]
                   }
                 />
               ) : !hasRecordedCost ? (
                 <p className="py-10 text-body text-ink-muted">
-                  No token usage or cost recorded in this range.
+                  {data.economics
+                    ? "No token usage or cost recorded in this range."
+                    : "Cost and token telemetry are unavailable or suppressed by policy."}
                 </p>
               ) : (
                 <EChartsBox
@@ -765,7 +939,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   onPointClick={({ name }) =>
                     drillToWork(
                       "all",
-                      data.availableRepos.includes(name) ? name : (selectedRepo ?? undefined),
+                      data.availableRepos.includes(name) ? name : (selectedProject ?? undefined),
                     )
                   }
                 />
@@ -773,35 +947,35 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
               <p className="text-caption text-ink-muted">
                 Avg per run:{" "}
                 <span className="font-mono tabular-nums">
-                  {formatTokens(data.economics?.avg_weighted_tokens_per_run ?? 0)}
+                  {data.economics ? formatTokens(data.economics.avg_weighted_tokens_per_run) : "—"}
                 </span>{" "}
                 · cache reads:{" "}
                 <span className="font-mono tabular-nums">
-                  {formatTokens(data.economics?.total_cache_read_tokens ?? 0)}
+                  {data.economics ? formatTokens(data.economics.total_cache_read_tokens) : "—"}
                 </span>
               </p>
             </section>
           </div>
 
-          {/* Per-repository breakdown table ensuring sum(repo.delivered) == summary.delivered is inspectable */}
+          {/* Per-project breakdown table ensuring sum(project.delivered) == summary.delivered is inspectable */}
           {data.byRepo.length > 0 ? (
             <section className="space-y-2 border-t border-border-subtle pt-6">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-title3 text-ink-primary">By repository</h2>
-                <Link
-                  to="/work"
-                  search={{ status: "all" }}
-                  className="text-label text-tone-accent-fg hover:underline"
+                <h2 className="text-title3 text-ink-primary">By project</h2>
+                <button
+                  type="button"
+                  onClick={() => drillToWork("all", null)}
+                  className="text-label text-tone-accent-fg hover:underline cursor-pointer"
                 >
                   Open all runs in Work →
-                </Link>
+                </button>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-body">
                   <thead>
                     <tr className="border-b border-border-subtle text-caption text-ink-muted">
                       <th scope="col" className="py-2 pr-4 font-medium">
-                        Repository
+                        Project
                       </th>
                       <th scope="col" className="py-2 px-3 text-right font-medium">
                         Runs

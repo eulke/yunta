@@ -14,7 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import { ContextMenu, DropdownMenu } from "radix-ui";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import {
   EmptyState,
@@ -32,6 +32,7 @@ import {
   RUN_GROUP_ORDER,
   shortRunId,
 } from "../../lib/format";
+import { useActiveProject } from "../../lib/project";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
 import type { RunPruneResult, RunView } from "../../protocol/generated";
@@ -44,7 +45,11 @@ import {
 } from "../../protocol/queries";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
-import { StartRunDialog } from "./StartRunDialog";
+
+const LazyStartRunDialog = lazy(async () => {
+  const mod = await import("./StartRunDialog");
+  return { default: mod.StartRunDialog };
+});
 
 export type WorkTab = "runs" | "queue" | "initiatives";
 export type RunStatusFilter = "active" | "waiting" | "stopped" | "all";
@@ -63,10 +68,11 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const queryText = search.q ?? "";
   const workflowFilter = search.workflow ?? "";
 
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
   const providersQuery = useProviders(workspaceReady);
-  const runsQuery = useRuns(statusFilter === "all", workspaceReady);
+  const runsQuery = useRuns(statusFilter === "all", workspaceReady, activeProject);
   const mutations = useRunMutations();
 
   const canRun = hasMinimumRole(initQuery.data?.role, "runner");
@@ -109,7 +115,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       if (workflowFilter && run.workflow !== workflowFilter) return false;
       if (q) {
         const hay =
-          `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.request ?? ""} ${run.branch ?? ""}`.toLowerCase();
+          `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.project ?? ""} ${run.request ?? ""} ${run.branch ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -159,11 +165,13 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             <Button
               variant="secondary"
               size="sm"
-              disabled={immutableRetention}
+              disabled={immutableRetention || Boolean(activeProject)}
               title={
                 immutableRetention
                   ? "Disabled by organization immutable run retention policy"
-                  : "Preview and clean up closed or finished runs"
+                  : activeProject
+                    ? "Cleanup operates workspace-wide; switch Active project to Default workspace to clean up runs"
+                    : "Preview and clean up closed or finished runs across the workspace"
               }
               onClick={() => openPruneDialog(false)}
             >
@@ -290,10 +298,16 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
             ) : null}
             {mutations.stopRun.isError ? <ErrorBanner error={mutations.stopRun.error} /> : null}
-            {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
+            {!runnerTarget && mutations.resumeRun.isError ? (
+              <ErrorBanner error={mutations.resumeRun.error} />
+            ) : null}
             {mutations.syncRun.isError ? <ErrorBanner error={mutations.syncRun.error} /> : null}
-            {mutations.closeRun.isError ? <ErrorBanner error={mutations.closeRun.error} /> : null}
-            {mutations.deleteRun.isError ? <ErrorBanner error={mutations.deleteRun.error} /> : null}
+            {!closeTarget && mutations.closeRun.isError ? (
+              <ErrorBanner error={mutations.closeRun.error} />
+            ) : null}
+            {!deleteTarget && mutations.deleteRun.isError ? (
+              <ErrorBanner error={mutations.deleteRun.error} />
+            ) : null}
 
             {runsQuery.isLoading ? (
               <LoadingSkeleton rows={4} label="Loading runs" />
@@ -332,17 +346,25 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             onStop={() => mutations.stopRun.mutate({ run_id: run.id })}
                             onResume={() => mutations.resumeRun.mutate({ run_id: run.id })}
                             onSwitchRunner={() => {
+                              mutations.resumeRun.reset();
                               setRunnerTarget(run);
                               setSelectedRunner(providersQuery.data?.[0]?.id ?? "");
                             }}
                             onGrant={() => {
+                              mutations.grantRun.reset();
                               setGrantTarget(run);
                               setGrantCap("tokens");
                               setGrantAmount("250000");
                             }}
                             onSync={() => mutations.syncRun.mutate(run.id)}
-                            onClose={() => setCloseTarget(run)}
-                            onDelete={() => setDeleteTarget(run)}
+                            onClose={() => {
+                              mutations.closeRun.reset();
+                              setCloseTarget(run);
+                            }}
+                            onDelete={() => {
+                              mutations.deleteRun.reset();
+                              setDeleteTarget(run);
+                            }}
                           />
                         ))}
                       </ul>
@@ -355,12 +377,19 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         )}
       </div>
 
-      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} />
+      {startOpen ? (
+        <Suspense fallback={null}>
+          <LazyStartRunDialog open={startOpen} onOpenChange={setStartOpen} />
+        </Suspense>
+      ) : null}
 
       <ConfirmModal
         open={Boolean(closeTarget)}
         onOpenChange={(open) => {
-          if (!open) setCloseTarget(null);
+          if (!open) {
+            setCloseTarget(null);
+            mutations.closeRun.reset();
+          }
         }}
         title={closeTarget ? `Close run ${shortRunId(closeTarget.id)}` : "Close run"}
         description="Terminates any live session, removes the run worktree and exclusively owned local branch, and preserves the event log."
@@ -376,6 +405,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           );
         }}
       >
+        {mutations.closeRun.isError ? <ErrorBanner error={mutations.closeRun.error} /> : null}
         {closeTarget ? (
           <p className="font-mono text-code text-ink-muted">
             {closeTarget.id} · {closeTarget.workflow}
@@ -386,7 +416,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <ConfirmModal
         open={Boolean(deleteTarget)}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
+          if (!open) {
+            setDeleteTarget(null);
+            mutations.deleteRun.reset();
+          }
         }}
         title={deleteTarget ? `Delete run ${shortRunId(deleteTarget.id)}` : "Delete run"}
         description="Permanently deletes the event log, snapshots, worktrees, and unreferenced blobs for this run."
@@ -404,6 +437,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           );
         }}
       >
+        {mutations.deleteRun.isError ? <ErrorBanner error={mutations.deleteRun.error} /> : null}
         {deleteTarget?.status === "stopped" ? (
           <div className="rounded-sm border border-tone-warning-border bg-tone-warning-bg px-3 py-2 text-label text-tone-warning-fg">
             This run is still stopped and resumable. Deleting it discards its worktree and branch
@@ -414,13 +448,24 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
       <ModalDialog
         open={Boolean(runnerTarget)}
+        dismissDisabled={mutations.resumeRun.isPending}
         onOpenChange={(open) => {
-          if (!open) setRunnerTarget(null);
+          if (!open && !mutations.resumeRun.isPending) {
+            setRunnerTarget(null);
+            mutations.resumeRun.reset();
+          }
         }}
         title={runnerTarget ? `Switch runner for ${shortRunId(runnerTarget.id)}` : "Switch runner"}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setRunnerTarget(null)}>
+            <Button
+              variant="secondary"
+              disabled={mutations.resumeRun.isPending}
+              onClick={() => {
+                setRunnerTarget(null);
+                mutations.resumeRun.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -439,41 +484,55 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           </>
         }
       >
-        <label className="block">
-          <span className="text-label text-ink-primary">Runner / provider</span>
-          <input
-            type="text"
-            value={selectedRunner}
-            onChange={(e) => setSelectedRunner(e.target.value)}
-            placeholder="claude / codex / acp"
-            className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
-          />
-        </label>
-        {providersQuery.data && providersQuery.data.length > 0 ? (
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {providersQuery.data.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setSelectedRunner(p.id)}
-                className="rounded-full border border-border-subtle bg-surface-subtle px-2.5 py-0.5 text-caption text-ink-body hover:bg-ctrl-highlight cursor-pointer"
-              >
-                {p.id}
-              </button>
-            ))}
-          </div>
-        ) : null}
+        <div className="space-y-3">
+          {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
+          <label className="block">
+            <span className="text-label text-ink-primary">Runner / provider</span>
+            <input
+              type="text"
+              value={selectedRunner}
+              onChange={(e) => setSelectedRunner(e.target.value)}
+              placeholder="claude / codex / acp"
+              className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
+            />
+          </label>
+          {providersQuery.data && providersQuery.data.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {providersQuery.data.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setSelectedRunner(p.id)}
+                  className="rounded-full border border-border-subtle bg-surface-subtle px-2.5 py-0.5 text-caption text-ink-body hover:bg-ctrl-highlight cursor-pointer"
+                >
+                  {p.id}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
       </ModalDialog>
 
       <ModalDialog
         open={Boolean(grantTarget)}
+        dismissDisabled={mutations.grantRun.isPending}
         onOpenChange={(open) => {
-          if (!open) setGrantTarget(null);
+          if (!open && !mutations.grantRun.isPending) {
+            setGrantTarget(null);
+            mutations.grantRun.reset();
+          }
         }}
         title={grantTarget ? `Grant cap for ${shortRunId(grantTarget.id)}` : "Grant cap"}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setGrantTarget(null)}>
+            <Button
+              variant="secondary"
+              disabled={mutations.grantRun.isPending}
+              onClick={() => {
+                setGrantTarget(null);
+                mutations.grantRun.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -525,9 +584,14 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
       <ConfirmModal
         open={pruneOpen}
-        onOpenChange={setPruneOpen}
-        title="Clean up runs"
-        description="Previewed directly from the daemon before deleting any run records, worktrees, or blobs."
+        onOpenChange={(open) => {
+          setPruneOpen(open);
+          if (!open) {
+            mutations.pruneRuns.reset();
+          }
+        }}
+        title="Clean up runs (workspace-wide)"
+        description="Workspace-wide operation: previewed directly from the daemon before deleting eligible run records, worktrees, or blobs across your accessible workspace scope."
         confirmLabel={
           prunePreview
             ? `Delete ${prunePreview.deleted_runs.length} ${prunePreview.deleted_runs.length === 1 ? "run" : "runs"}`

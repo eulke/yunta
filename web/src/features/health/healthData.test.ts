@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunView } from "../../protocol/generated";
-import { buildHealthData, decodeUlidTimestampMs } from "./healthData";
+import { buildHealthData, computeCleanDeliveryPct, decodeUlidTimestampMs } from "./healthData";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -54,28 +54,33 @@ describe("buildHealthData arithmetic invariants", () => {
       status: "finished",
       outcome: "delivered",
       workflow: "fragua",
+      project: "payments-api",
     }),
     makeRun({
       id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA2"),
       status: "waiting",
       workflow: "fragua",
+      project: "payments-api",
     }),
     makeRun({
       id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA3"),
       status: "closed",
       outcome: "delivered",
       workflow: "bugfix",
+      project: "billing-ui",
     }),
     makeRun({
       id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA4"),
       status: "stopped",
       workflow: "bugfix",
+      project: "billing-ui",
     }),
     makeRun({
       id: ulidFromMs(olderMs, "AAAAAAAAAAAAAAA5"),
       status: "finished",
       outcome: "no_changes",
       workflow: "release",
+      project: "ops-infra",
     }),
   ];
 
@@ -109,7 +114,7 @@ describe("buildHealthData arithmetic invariants", () => {
     }
   });
 
-  it("filters accurately by 7d window and workflow/repository bucket", () => {
+  it("filters accurately by 7d window and RunView.project bucket (never unioning workflow names)", () => {
     const sevenDay = buildHealthData({
       summary: undefined,
       runs,
@@ -120,21 +125,22 @@ describe("buildHealthData arithmetic invariants", () => {
     });
     expect(sevenDay.outcomes.total).toBe(4);
     expect(sevenDay.outcomes.delivered).toBe(2);
+    expect(sevenDay.availableRepos).toEqual(["billing-ui", "ops-infra", "payments-api"]);
 
-    const bugfixOnly = buildHealthData({
+    const billingOnly = buildHealthData({
       summary: undefined,
       runs,
       flakyTests: [],
       range: "30d",
-      repo: "bugfix",
+      repo: "billing-ui",
       nowMs,
     });
-    expect(bugfixOnly.outcomes.total).toBe(2);
-    expect(bugfixOnly.outcomes.delivered).toBe(1);
-    expect(bugfixOnly.outcomes.stopped).toBe(1);
+    expect(billingOnly.outcomes.total).toBe(2);
+    expect(billingOnly.outcomes.delivered).toBe(1);
+    expect(billingOnly.outcomes.stopped).toBe(1);
   });
 
-  it("clamps summary.delivered <= summary.total even when daemon returns fallback summary only", () => {
+  it("uses summary outcomes without fabricating a default project row when run details are unavailable", () => {
     const data = buildHealthData({
       summary: {
         flow: {
@@ -147,14 +153,36 @@ describe("buildHealthData arithmetic invariants", () => {
         },
       },
       runs: [],
+      runsAvailable: false,
+      flakyTests: [],
+      range: "30d",
+      repo: "payments",
+      nowMs,
+    });
+    expect(data.outcomes.total).toBe(5);
+    expect(data.outcomes.delivered).toBe(3);
+    expect(data.outcomesAvailable).toBe(true);
+    expect(data.byRepo).toEqual([]);
+
+    const qualityOnly = buildHealthData({
+      summary: {
+        quality_rework: {
+          clean_delivery_rate_bps: 9250,
+          total_reroutes: 2,
+          open_findings: 1,
+          quarantined_flaky_tests: 0,
+        },
+      },
+      runs: [],
+      runsAvailable: false,
       flakyTests: [],
       range: "30d",
       repo: null,
       nowMs,
     });
-    expect(data.outcomes.total).toBe(5);
-    expect(data.outcomes.delivered).toBe(3);
-    expect(data.byRepo.reduce((acc, r) => acc + r.delivered, 0)).toBe(3);
+    expect(qualityOnly.outcomesAvailable).toBe(false);
+    expect(qualityOnly.quality?.open_findings).toBe(1);
+    expect(computeCleanDeliveryPct(qualityOnly)).toBe(92.5);
   });
 
   it("reports zero runs (never all-time summary) when all runs fall outside the selected range and excludes stopped from finished", () => {
@@ -189,16 +217,63 @@ describe("buildHealthData arithmetic invariants", () => {
     expect(sevenDayOldOnly.outcomes.total).toBe(0);
     expect(sevenDayOldOnly.outcomes.delivered).toBe(0);
     expect(sevenDayOldOnly.outcomes.finished).toBe(0);
+    expect(sevenDayOldOnly.flow).toBeNull();
+    expect(sevenDayOldOnly.quality).toBeNull();
+    expect(sevenDayOldOnly.harness).toBeNull();
+    expect(sevenDayOldOnly.economics).toBeNull();
+
+    const stoppedThenClosed = makeRun({
+      id: ulidFromMs(nowMs - 1 * dayMs, "STC000"),
+      status: "closed",
+      stop_reason: { kind: "person" },
+      project: "payments-api",
+    });
 
     const withStopped = buildHealthData({
       summary: undefined,
-      runs: [stoppedRun],
+      runs: [stoppedRun, stoppedThenClosed],
       flakyTests: [],
       range: "7d",
       repo: null,
       nowMs,
     });
-    expect(withStopped.outcomes.stopped).toBe(1);
+    expect(withStopped.outcomes.stopped).toBe(2);
+    expect(withStopped.outcomes.failed).toBe(0);
     expect(withStopped.outcomes.finished).toBe(0);
+    expect(computeCleanDeliveryPct(withStopped)).toBeNull();
+  });
+
+  it("derives clean delivery rate from the same filtered population and never exceeds 100%", () => {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const finishedDelivered = makeRun({
+      id: ulidFromMs(nowMs - 1 * dayMs, "FIN001"),
+      status: "finished",
+      outcome: "delivered",
+      project: "payments",
+    });
+    const closedDelivered = makeRun({
+      id: ulidFromMs(nowMs - 2 * dayMs, "CLS002"),
+      status: "closed",
+      outcome: "delivered",
+      project: "payments",
+    });
+    const data = buildHealthData({
+      summary: {
+        quality_rework: {
+          clean_delivery_rate_bps: 20_000,
+          total_reroutes: 0,
+          open_findings: 0,
+          quarantined_flaky_tests: 0,
+        },
+      },
+      runs: [finishedDelivered, closedDelivered],
+      flakyTests: [],
+      range: "7d",
+      repo: "payments",
+      nowMs,
+    });
+    expect(data.outcomes.finished).toBe(2);
+    expect(data.outcomes.delivered).toBe(2);
+    expect(computeCleanDeliveryPct(data)).toBe(100);
   });
 });

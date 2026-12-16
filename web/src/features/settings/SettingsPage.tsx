@@ -12,13 +12,14 @@ import {
   Wrench,
 } from "lucide-react";
 import { Switch } from "radix-ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import { loadDomainWasm } from "../../lib/domainWasm";
 import { formatTokens } from "../../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
+import { useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
 import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../protocol/client";
 import type {
@@ -201,6 +202,7 @@ function MigrationPreviewBlock({ preview }: { preview: string }) {
 
 function ConfigYamlEditorCard({
   scope,
+  project,
   title,
   description,
   canEdit,
@@ -208,14 +210,20 @@ function ConfigYamlEditorCard({
   onDirtyChange,
 }: {
   scope: "person" | "project";
+  project: string | null;
   title: string;
   description: string;
   canEdit: boolean;
   workspaceReady: boolean;
   onDirtyChange: (dirty: boolean) => void;
 }) {
-  const configQuery = useConfig(scope, workspaceReady);
-  const migrationPlanQuery = useMigrationPlan("config_yaml", workspaceReady);
+  const effectiveProject = scope === "project" ? project : null;
+  const configQuery = useConfig(scope, workspaceReady, effectiveProject);
+  const migrationsApplyToTarget = scope === "person" || effectiveProject === null;
+  const migrationPlanQuery = useMigrationPlan(
+    "config_yaml",
+    workspaceReady && migrationsApplyToTarget,
+  );
   const mutations = useSettingsMutations();
   const initProjectMutation = useProjectInitMutation();
   const applyMigrationMutation = useMigrationApplyMutation();
@@ -225,26 +233,39 @@ function ConfigYamlEditorCard({
   const savedRevision = sourceView?.revision ?? null;
   const showEmptyProjectInit =
     scope === "project" && workspaceReady && sourceView !== null && savedRevision === null;
-  const initPreviewQuery = useProjectInitPreview(showEmptyProjectInit && canEdit);
+  const initPreviewQuery = useProjectInitPreview(showEmptyProjectInit && canEdit, effectiveProject);
 
   const scopePrefix = scope === "project" ? "config.project." : "config.person.";
-  const scopeMigrations: PendingMigrationView[] = (migrationPlanQuery.data?.items ?? []).filter(
-    (item) => item.domain === "config_yaml" && item.id.startsWith(scopePrefix),
-  );
+  const scopeMigrations: PendingMigrationView[] = migrationsApplyToTarget
+    ? (migrationPlanQuery.data?.items ?? []).filter(
+        (item) => item.domain === "config_yaml" && item.id.startsWith(scopePrefix),
+      )
+    : [];
 
   const [draft, setDraft] = useState<string>("");
   const [loadedSource, setLoadedSource] = useState<string>("");
+  const [loadedRevision, setLoadedRevision] = useState<string | null>(null);
   const [initializedFor, setInitializedFor] = useState<string | null>(null);
+  const [awaitingSavedRevision, setAwaitingSavedRevision] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [conflictSha, setConflictSha] = useState<string | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
+  const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
-  const loadKey = `${scope}:${savedRevision ?? "absent"}:${savedSource.length}`;
+  const loadKey = `${scope}:${effectiveProject ?? "default"}:${savedRevision ?? "absent"}:${savedSource.length}`;
   useEffect(() => {
     if (!sourceView || initializedFor === loadKey) return;
-    const sameScope = Boolean(initializedFor?.startsWith(`${scope}:`));
-    const hasLocalEdits = sameScope && draft !== loadedSource;
+    if (awaitingSavedRevision && savedSource === loadedSource) {
+      setLoadedRevision(savedRevision);
+      setInitializedFor(loadKey);
+      setAwaitingSavedRevision(false);
+      return;
+    }
+    const sameTarget = Boolean(
+      initializedFor?.startsWith(`${scope}:${effectiveProject ?? "default"}:`),
+    );
+    const hasLocalEdits = sameTarget && draft !== loadedSource;
     if (hasLocalEdits) {
       setConflictActive(true);
       setConflictSha(savedRevision);
@@ -253,12 +274,16 @@ function ConfigYamlEditorCard({
     if (!conflictActive) {
       setDraft(savedSource);
       setLoadedSource(savedSource);
+      setLoadedRevision(savedRevision);
       setInitializedFor(loadKey);
+      setAwaitingSavedRevision(false);
     }
   }, [
     sourceView,
     scope,
+    effectiveProject,
     initializedFor,
+    awaitingSavedRevision,
     loadKey,
     savedSource,
     savedRevision,
@@ -267,7 +292,9 @@ function ConfigYamlEditorCard({
     conflictActive,
   ]);
 
-  const isDirty = sourceView !== null && draft !== savedSource;
+  const isDirty = sourceView !== null && draft !== loadedSource;
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
   useEffect(() => {
     onDirtyChange(isDirty);
     return () => onDirtyChange(false);
@@ -277,12 +304,19 @@ function ConfigYamlEditorCard({
     setSavedNotice(null);
     const savingText = draft;
     mutations.saveConfig.mutate(
-      { scope, source: savingText, expected },
+      {
+        scope,
+        source: savingText,
+        expected,
+        ...(effectiveProject ? { project: effectiveProject } : {}),
+      },
       {
         onSuccess: () => {
           setLoadedSource(savingText);
+          setAwaitingSavedRevision(true);
           setConflictActive(false);
           setConflictSha(null);
+          setOverwriteConfirmOpen(false);
           setShowDiff(false);
           setSavedNotice("Configuration saved.");
         },
@@ -297,15 +331,19 @@ function ConfigYamlEditorCard({
   };
 
   const handleInitProject = () => {
+    if (isDirty) return;
     setSavedNotice(null);
+    const preInitDraft = draft;
     initProjectMutation.mutate(
-      { dry_run: false },
+      effectiveProject ? { dry_run: false, project: effectiveProject } : { dry_run: false },
       {
         onSuccess: (view) => {
-          setInitializedFor(null);
-          setConflictActive(false);
-          setConflictSha(null);
-          setShowDiff(false);
+          if (latestDraftRef.current === preInitDraft) {
+            setInitializedFor(null);
+            setConflictActive(false);
+            setConflictSha(null);
+            setShowDiff(false);
+          }
           setSavedNotice(
             view.wrote_config
               ? "Initialized .yunta/config.yaml."
@@ -317,7 +355,9 @@ function ConfigYamlEditorCard({
   };
 
   const handleApplyMigration = (item: PendingMigrationView) => {
+    if (isDirty) return;
     setSavedNotice(null);
+    const preMigrationDraft = draft;
     applyMigrationMutation.mutate(
       {
         ids: [item.id],
@@ -328,10 +368,12 @@ function ConfigYamlEditorCard({
       },
       {
         onSuccess: () => {
-          setInitializedFor(null);
-          setConflictActive(false);
-          setConflictSha(null);
-          setShowDiff(false);
+          if (latestDraftRef.current === preMigrationDraft) {
+            setInitializedFor(null);
+            setConflictActive(false);
+            setConflictSha(null);
+            setShowDiff(false);
+          }
           setSavedNotice("Configuration migration applied.");
         },
         onError: (err) => {
@@ -376,7 +418,13 @@ function ConfigYamlEditorCard({
             variant="secondary"
             size="sm"
             disabled={mutations.checkConfig.isPending}
-            onClick={() => mutations.checkConfig.mutate({ scope, source: draft })}
+            onClick={() =>
+              mutations.checkConfig.mutate({
+                scope,
+                source: draft,
+                ...(effectiveProject ? { project: effectiveProject } : {}),
+              })
+            }
           >
             <span>{mutations.checkConfig.isPending ? "Checking…" : "Validate"}</span>
           </Button>
@@ -384,10 +432,17 @@ function ConfigYamlEditorCard({
             <Button
               variant="primary"
               size="sm"
-              disabled={!isDirty || mutations.saveConfig.isPending}
+              disabled={
+                !isDirty ||
+                conflictActive ||
+                (awaitingSavedRevision && configQuery.isFetching) ||
+                mutations.saveConfig.isPending
+              }
               onClick={() =>
                 performSave(
-                  savedRevision ? { kind: "revision", sha256: savedRevision } : { kind: "absent" },
+                  loadedRevision
+                    ? { kind: "revision", sha256: loadedRevision }
+                    : { kind: "absent" },
                 )
               }
             >
@@ -475,7 +530,12 @@ function ConfigYamlEditorCard({
                     <Button
                       variant="primary"
                       size="sm"
-                      disabled={initProjectMutation.isPending}
+                      disabled={initProjectMutation.isPending || isDirty}
+                      title={
+                        isDirty
+                          ? "Save or discard unsaved YAML edits before initializing starter config"
+                          : "Initialize starter config"
+                      }
                       onClick={handleInitProject}
                     >
                       {initProjectMutation.isPending
@@ -492,6 +552,13 @@ function ConfigYamlEditorCard({
                 </p>
               )}
             </section>
+          ) : null}
+
+          {migrationPlanQuery.isError ? (
+            <ErrorBanner
+              error={migrationPlanQuery.error}
+              onRetry={() => void migrationPlanQuery.refetch()}
+            />
           ) : null}
 
           {scopeMigrations.length > 0 ? (
@@ -604,21 +671,22 @@ function ConfigYamlEditorCard({
                     variant="primary"
                     size="sm"
                     disabled={mutations.saveConfig.isPending}
-                    onClick={() =>
-                      performSave(
-                        conflictSha
-                          ? { kind: "revision", sha256: conflictSha }
-                          : { kind: "absent" },
-                      )
-                    }
+                    onClick={() => {
+                      mutations.saveConfig.reset();
+                      setOverwriteConfirmOpen(true);
+                    }}
                   >
-                    <span>Overwrite with my draft</span>
+                    <span>Overwrite with my draft…</span>
                   </Button>
                 ) : null}
               </div>
             </div>
           ) : mutations.saveConfig.isError ? (
             <ErrorBanner error={mutations.saveConfig.error} />
+          ) : null}
+
+          {mutations.checkConfig.isError ? (
+            <ErrorBanner error={mutations.checkConfig.error} />
           ) : null}
 
           {mutations.checkConfig.data ? (
@@ -667,6 +735,32 @@ function ConfigYamlEditorCard({
               <ShikiYamlDiffPreview before={savedSource} after={draft} />
             </div>
           ) : null}
+
+          <ConfirmModal
+            open={overwriteConfirmOpen}
+            onOpenChange={(open) => {
+              setOverwriteConfirmOpen(open);
+              if (!open) mutations.saveConfig.reset();
+            }}
+            title={`Overwrite ${scope} configuration?`}
+            description="Saving replaces the newer configuration on disk with your local draft."
+            confirmLabel="Overwrite configuration"
+            confirmTone="danger"
+            busy={mutations.saveConfig.isPending}
+            {...(conflictSha ? { revisionKey: conflictSha } : {})}
+            onConfirm={() =>
+              performSave(
+                conflictSha ? { kind: "revision", sha256: conflictSha } : { kind: "absent" },
+              )
+            }
+          >
+            {mutations.saveConfig.isError ? (
+              <ErrorBanner error={mutations.saveConfig.error} />
+            ) : null}
+            {conflictSha ? (
+              <p className="font-mono text-caption text-ink-muted">Disk revision: {conflictSha}</p>
+            ) : null}
+          </ConfirmModal>
         </div>
       )}
     </section>
@@ -676,7 +770,15 @@ function ConfigYamlEditorCard({
 const DEFAULT_BRANCH_TEMPLATE = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
 const DEFAULT_WORKTREE_TEMPLATE = `${"$"}{project.slug}/${"$"}{run.short_id}`;
 
-function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: Config | null }) {
+function WorkspaceNamingPreviewSection({
+  effectiveConfig,
+  workspaceReady,
+}: {
+  effectiveConfig: Config | null;
+  workspaceReady: boolean;
+}) {
+  const { previewWorkspace } = useSettingsMutations();
+  const previewMutate = previewWorkspace.mutate;
   const [branchTemplate, setBranchTemplate] = useState(
     effectiveConfig?.workspace.branch_template ?? DEFAULT_BRANCH_TEMPLATE,
   );
@@ -688,6 +790,7 @@ function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: C
   const [sampleTitle, setSampleTitle] = useState("Idempotent payment retries");
   const [resolved, setResolved] = useState<ResolvedWorkspaceNames | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [wasmRetryNonce, setWasmRetryNonce] = useState(0);
 
   useEffect(() => {
     if (effectiveConfig?.workspace) {
@@ -696,24 +799,25 @@ function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: C
     }
   }, [effectiveConfig?.workspace]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: wasmRetryNonce intentionally re-triggers preview evaluation
   useEffect(() => {
     let cancelled = false;
+    const namingConfig = {
+      branch: { template: branchTemplate },
+      worktree: { rel_path: worktreeTemplate },
+    };
+    const namingContext = {
+      project_slug: "acme/payments-api",
+      workflow_name: sampleWorkflow,
+      run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      work_item_key: sampleKey,
+      work_item_title: sampleTitle,
+    };
+
     void loadDomainWasm()
       .then((wasm) => {
         if (cancelled) return;
-        const res = wasm.previewWorkspaceNaming(
-          {
-            branch: { template: branchTemplate },
-            worktree: { rel_path: worktreeTemplate },
-          },
-          {
-            project_slug: "acme/payments-api",
-            workflow_name: sampleWorkflow,
-            run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            work_item_key: sampleKey,
-            work_item_title: sampleTitle,
-          },
-        );
+        const res = wasm.previewWorkspaceNaming(namingConfig, namingContext);
         if (res.ok && res.resolved) {
           setResolved(res.resolved);
           setPreviewError(null);
@@ -721,13 +825,48 @@ function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: C
           setPreviewError(res.error ?? "Invalid template");
         }
       })
-      .catch(() => {
-        // Fallback silently if WASM unavailable (e.g. unit test without WASM binary).
+      .catch((wasmErr: unknown) => {
+        if (cancelled) return;
+        if (!workspaceReady) {
+          setPreviewError(wasmErr instanceof Error ? wasmErr.message : "Preview unavailable.");
+          return;
+        }
+        // Fall back to daemon `workspace.preview` when WASM fails to load.
+        previewMutate(
+          {
+            config: namingConfig,
+            context: namingContext,
+          },
+          {
+            onSuccess: (serverRes) => {
+              if (!cancelled) {
+                setResolved(serverRes);
+                setPreviewError(null);
+              }
+            },
+            onError: (rpcErr) => {
+              if (!cancelled) {
+                setPreviewError(
+                  rpcErr instanceof Error ? rpcErr.message : "Unable to preview workspace names.",
+                );
+              }
+            },
+          },
+        );
       });
     return () => {
       cancelled = true;
     };
-  }, [branchTemplate, worktreeTemplate, sampleWorkflow, sampleKey, sampleTitle]);
+  }, [
+    branchTemplate,
+    worktreeTemplate,
+    sampleWorkflow,
+    sampleKey,
+    sampleTitle,
+    workspaceReady,
+    previewMutate,
+    wasmRetryNonce,
+  ]);
 
   return (
     <section className="space-y-3 pt-2">
@@ -786,7 +925,17 @@ function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: C
       </div>
 
       {previewError ? (
-        <p className="text-caption text-tone-danger-fg">{previewError}</p>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-tone-danger-fg">
+          <span>{previewError}</span>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setWasmRetryNonce((prev) => prev + 1)}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Retry</span>
+          </Button>
+        </div>
       ) : resolved ? (
         <dl className="grid grid-cols-1 gap-3 border-t border-border-subtle pt-3 text-body sm:grid-cols-2">
           <div>
@@ -1102,14 +1251,25 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
     setNotificationsEnabled,
   } = useTheme();
 
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const effectiveConfigQuery = useConfig(undefined, workspaceReady);
+  const effectiveConfigQuery = useConfig(undefined, workspaceReady, activeProject);
   const policyQuery = usePolicyStatus(workspaceReady);
-  const adoptionQuery = useAdoptionStatus(undefined, workspaceReady);
+  const adoptionQuery = useAdoptionStatus(undefined, workspaceReady, activeProject);
   const settingsMutations = useSettingsMutations();
 
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
+  useProjectSwitchGuard(
+    hasUnsavedDraft && scope === "project",
+    "Switching projects discards your unsaved project configuration edits.",
+  );
   const [pendingScopeSwitch, setPendingScopeSwitch] = useState<SettingsScope | null>(null);
+  const [promoteConfirm, setPromoteConfirm] = useState<{
+    pack_ref: string;
+    project_id: string;
+    currentNum: number;
+    targetNum: number;
+  } | null>(null);
 
   const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
   const canEditConfig = isAdmin;
@@ -1228,7 +1388,9 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
             <MaintenanceNotice reason={maintenanceReason} />
           ) : (
             <ConfigYamlEditorCard
+              key="person"
               scope="person"
+              project={null}
               title="Personal configuration"
               description="Overrides stored in ~/.yunta/config.yaml for your local machine."
               canEdit={canEditConfig}
@@ -1257,6 +1419,21 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
           <MaintenanceNotice reason={maintenanceReason} />
         ) : (
           <div className="space-y-6">
+            {effectiveConfigQuery.isError ? (
+              <ErrorBanner
+                error={effectiveConfigQuery.error}
+                onRetry={() => void effectiveConfigQuery.refetch()}
+              />
+            ) : null}
+            {policyQuery.isError ? (
+              <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
+            ) : null}
+            {adoptionQuery.isError ? (
+              <ErrorBanner
+                error={adoptionQuery.error}
+                onRetry={() => void adoptionQuery.refetch()}
+              />
+            ) : null}
             {/* Active organization ceilings shown directly beside capped project settings */}
             <section className="space-y-3">
               <h2 className="text-title3 text-ink-primary">Project settings & active ceilings</h2>
@@ -1313,14 +1490,16 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                               disabled={atCeiling || settingsMutations.promoteAdoption.isPending}
                               onClick={() => {
                                 if (!adoptionQuery.data) return;
-                                settingsMutations.promoteAdoption.mutate({
+                                settingsMutations.promoteAdoption.reset();
+                                setPromoteConfirm({
                                   pack_ref: adoptionQuery.data.pack_ref,
                                   project_id: adoptionQuery.data.project_id,
-                                  target_level: Math.min(maxNum, currentNum + 1),
+                                  currentNum,
+                                  targetNum: Math.min(maxNum, currentNum + 1),
                                 });
                               }}
                             >
-                              {atCeiling ? "At ceiling" : "Promote level"}
+                              {atCeiling ? "At ceiling" : "Promote level…"}
                             </Button>
                           );
                         })()
@@ -1328,7 +1507,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                   </div>
                 </div>
 
-                {settingsMutations.promoteAdoption.isError ? (
+                {!promoteConfirm && settingsMutations.promoteAdoption.isError ? (
                   <div className="py-2">
                     <ErrorBanner error={settingsMutations.promoteAdoption.error} />
                   </div>
@@ -1367,10 +1546,15 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
               </div>
             </section>
 
-            <WorkspaceNamingPreviewSection effectiveConfig={effectiveConfig} />
+            <WorkspaceNamingPreviewSection
+              effectiveConfig={effectiveConfig}
+              workspaceReady={workspaceReady}
+            />
 
             <ConfigYamlEditorCard
+              key={`project:${activeProject ?? "default"}`}
               scope="project"
+              project={activeProject}
               title="Project configuration (.yunta/config.yaml)"
               description="Edits are validated before saving and protected against conflicting writes."
               canEdit={canEditConfig}
@@ -1395,6 +1579,39 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
           onDirtyChange={setHasUnsavedDraft}
         />
       ) : null}
+
+      <ConfirmModal
+        open={Boolean(promoteConfirm)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPromoteConfirm(null);
+            settingsMutations.promoteAdoption.reset();
+          }
+        }}
+        title="Promote project adoption level?"
+        description={
+          promoteConfirm
+            ? `Advance ${promoteConfirm.pack_ref} (${promoteConfirm.project_id}) from ${formatAdoptionLevel(promoteConfirm.currentNum)} to ${formatAdoptionLevel(promoteConfirm.targetNum)}.`
+            : ""
+        }
+        confirmLabel="Promote level"
+        busy={settingsMutations.promoteAdoption.isPending}
+        onConfirm={() => {
+          if (!promoteConfirm) return;
+          settingsMutations.promoteAdoption.mutate(
+            {
+              pack_ref: promoteConfirm.pack_ref,
+              project_id: promoteConfirm.project_id,
+              target_level: promoteConfirm.targetNum,
+            },
+            { onSuccess: () => setPromoteConfirm(null) },
+          );
+        }}
+      >
+        {settingsMutations.promoteAdoption.isError ? (
+          <ErrorBanner error={settingsMutations.promoteAdoption.error} />
+        ) : null}
+      </ConfirmModal>
 
       <ConfirmModal
         open={Boolean(pendingScopeSwitch)}

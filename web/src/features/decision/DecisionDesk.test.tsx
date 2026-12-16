@@ -1,10 +1,26 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
-import type { DecisionView, TaskItem } from "../../protocol/generated";
+import { yuntaClient } from "../../protocol/client";
+import type {
+  DaemonStatusView,
+  DecisionView,
+  InitializeResult,
+  TaskItem,
+} from "../../protocol/generated";
+import { RealtimeProvider } from "../../protocol/queries";
 import { DecisionBar } from "./DecisionBar";
+import { DecisionDeskPage } from "./DecisionDeskPage";
 import {
   buildDecisionPlaces,
   findingRelatesToTask,
@@ -500,5 +516,191 @@ describe("DecisionBar 2-step confirmation", () => {
     expect(screen.queryByRole("button", { name: /sign approve/i })).toBeNull();
 
     vi.useRealTimers();
+  });
+
+  it("scrolls deep-linked ?lines= into view on read-only or resolved decisions", () => {
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    render(
+      <CodeDiffViewer
+        path="src/auth.rs"
+        lines={[
+          [1, "fn a() {}"],
+          [2, "fn b() {}"],
+          [3, "fn c() {}"],
+        ]}
+        part={{ kind: "changed_file", path: "src/auth.rs" }}
+        notes={[]}
+        selectedRange={{ start: 2, end: 3 }}
+        draftText=""
+        canComment={false}
+        onSelectRange={() => {}}
+        onDraftChange={() => {}}
+        onSubmitNote={() => {}}
+      />,
+    );
+
+    expect(scrollSpy).toHaveBeenCalledWith({ block: "center", behavior: "auto" });
+  });
+
+  it("keeps an earlier retry deadline when a second place fails with a longer backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      const initOk: InitializeResult = {
+        protocol_version: 1,
+        server_version: "0.1.0",
+        capabilities: ["web"],
+        role: "approver",
+        actor_id: "alice",
+      };
+      const statusOk: DaemonStatusView = {
+        version: "0.1.0",
+        uptime_secs: 10,
+        sandbox_backend: "seatbelt",
+        live_runs: 1,
+        waiting_runs: 1,
+        socket_path: "/tmp/yunta.sock",
+      };
+      vi.spyOn(yuntaClient, "initialize").mockResolvedValue(initOk);
+      vi.spyOn(yuntaClient, "getOpenedPlaces").mockResolvedValue([]);
+      const markAttempts: Record<string, number> = {};
+      vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+        if (method === "daemon.status") return statusOk as never;
+        if (method === "run.get") {
+          return {
+            id: "01JRUN00000000000000000001",
+            base_sha: "abc",
+            head_commit: "def",
+            workflow: "fragua",
+            revision: 3,
+            status: "waiting",
+            route: { nodes: [] },
+            decisions: [],
+            delivery: [],
+            findings: [],
+            sessions: [],
+            tasks: [],
+            trees: [],
+            usage: {
+              cache_hit_rate: 0,
+              cap: 100,
+              weighted_tokens: 1,
+              tokens: {
+                uncached_input: 1,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                weighted_tokens: 1,
+              },
+            },
+          } as never;
+        }
+        if (method === "decision.get") {
+          return {
+            ...SAMPLE_DECISION,
+            plan: {
+              ...SAMPLE_DECISION.plan,
+              tasks: [
+                ...(SAMPLE_DECISION.plan?.tasks ?? []),
+                {
+                  id: "api",
+                  title: "Add API route",
+                  criteria: [],
+                  scope: ["src/api.rs"],
+                  changes: [],
+                },
+              ],
+            },
+          } as never;
+        }
+        if (method === "decision.mark_opened") {
+          const p = params as { place: string };
+          markAttempts[p.place] = (markAttempts[p.place] ?? 0) + 1;
+          throw new Error("transient network error");
+        }
+        return {} as never;
+      });
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const rootRoute = createRootRoute({});
+      const decisionRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/runs/$runId/decisions/$decisionId",
+        validateSearch: (raw: Record<string, unknown>) => ({
+          ...(typeof raw.place === "string" ? { place: raw.place } : {}),
+        }),
+        component: function DecisionRouteComp() {
+          const { runId, decisionId } = decisionRoute.useParams();
+          const search = decisionRoute.useSearch();
+          return <DecisionDeskPage runId={runId} decisionId={decisionId} search={search} />;
+        },
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([decisionRoute]),
+        history: createMemoryHistory({
+          initialEntries: ["/runs/01JRUN00000000000000000001/decisions/D-001?place=task:auth"],
+        }),
+      });
+
+      const fakeWsFactory = () =>
+        ({
+          readyState: 1,
+          send: () => {},
+          close: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }) as unknown as WebSocket;
+
+      render(
+        <QueryClientProvider client={qc}>
+          <RealtimeProvider wsFactory={fakeWsFactory}>
+            <RouterProvider router={router} />
+          </RealtimeProvider>
+        </QueryClientProvider>,
+      );
+
+      // Initial failure on task:auth schedules a 2s retry, then fails again -> 4s retry, then fails -> 8s retry.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(markAttempts["task:auth"]).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(markAttempts["task:auth"]).toBe(2);
+
+      // Navigate to task:api; its initial failure schedules a 2s retry while task:auth is waiting on its 4s retry.
+      await act(async () => {
+        await router.navigate({
+          to: "/runs/$runId/decisions/$decisionId",
+          params: { runId: "01JRUN00000000000000000001", decisionId: "D-001" },
+          search: { place: "task:api" },
+        });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(markAttempts["task:api"]).toBe(1);
+
+      // After 2.1s, task:api MUST retry at its 2s deadline (not pushed back by task:auth's 4s deadline).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(markAttempts["task:api"]).toBe(2);
+
+      // At +2.1s (t=6.5s), task:auth completes its 4s retry (3rd attempt).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(markAttempts["task:auth"]).toBe(3);
+
+      // At +8.5s (t=15.0s), task:auth completes its 8s retry (4th total attempt: initial + 2s + 4s + 8s).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8_500);
+      });
+      expect(markAttempts["task:auth"]).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

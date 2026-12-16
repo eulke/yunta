@@ -128,13 +128,29 @@ export function isFeatureDisabledError(error: unknown): boolean {
 }
 
 export function extractConflictFoundSha(error: unknown): string | null {
+  const rev = extractConflictRevision(error);
+  return rev?.kind === "revision" ? rev.sha256 : null;
+}
+
+/**
+ * Extracts the compare-and-swap revision state from a conflict error:
+ * - `{ kind: "revision", sha256 }` when the server reports an existing revision (`found: "<sha>"`),
+ * - `{ kind: "absent" }` when the server explicitly reports deletion (`found: null`),
+ * - `null` when the conflict carries no `found` field (e.g., `workflow_draft_busy` contention).
+ */
+export function extractConflictRevision(
+  error: unknown,
+): { kind: "revision"; sha256: string } | { kind: "absent" } | null {
   if (!(error instanceof YuntaRpcError) || error.code !== "conflict") {
     return null;
   }
-  if (typeof error.data === "object" && error.data !== null) {
+  if (typeof error.data === "object" && error.data !== null && "found" in error.data) {
     const found = (error.data as Record<string, unknown>).found;
     if (typeof found === "string" && found.length > 0) {
-      return found;
+      return { kind: "revision", sha256: found };
+    }
+    if (found === null) {
+      return { kind: "absent" };
     }
   }
   return null;
@@ -148,6 +164,11 @@ export function hasMinimumRole(
     return false;
   }
   return (ROLE_ORDER[role] ?? 0) >= ROLE_ORDER[minRole];
+}
+
+/** Returns true for roles that cannot trigger mutating workspace actions in Web UI. */
+export function isReadOnlyRole(role: Role | undefined): boolean {
+  return Boolean(role) && !hasMinimumRole(role, "runner");
 }
 
 export type AuthListener = (error: YuntaRpcError) => void;
@@ -336,37 +357,6 @@ export class YuntaWebClient {
       return parsed.places.filter((p): p is string => typeof p === "string");
     } catch {
       return [];
-    }
-  }
-
-  async recordOpenedPlace(decisionId: string, place: string): Promise<string[] | null> {
-    if (!decisionId || !place) {
-      return null;
-    }
-    try {
-      const response = await this.fetchImpl("/internal/opened-places", {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
-          decision_id: decisionId,
-          place,
-        }),
-      });
-      if (!response.ok) {
-        return null;
-      }
-      const parsed = (await response.json()) as { places?: unknown };
-      if (!Array.isArray(parsed.places)) {
-        return null;
-      }
-      return parsed.places.filter((p): p is string => typeof p === "string");
-    } catch {
-      return null;
     }
   }
 }

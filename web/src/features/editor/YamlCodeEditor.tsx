@@ -1,4 +1,4 @@
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap } from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
@@ -88,19 +88,32 @@ const surcoEditorTheme = EditorView.theme({
   },
 });
 
+export interface YamlScrollRequest {
+  fromLine: number;
+  nonce: number;
+}
+
 export interface YamlCodeEditorProps {
   value: string;
   readOnly?: boolean;
+  visible?: boolean;
   selectedRange?: { fromLine: number; toLine: number } | null;
+  scrollRequest?: YamlScrollRequest | null;
   onChange: (nextValue: string) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onCursorLineChange?: (lineNo: number) => void;
 }
 
 export function YamlCodeEditor({
   value,
   readOnly = false,
+  visible = true,
   selectedRange = null,
+  scrollRequest = null,
   onChange,
+  onUndo,
+  onRedo,
   onCursorLineChange,
 }: YamlCodeEditorProps) {
   const hostRef = useRef<HTMLElement>(null);
@@ -109,6 +122,10 @@ export function YamlCodeEditor({
   const syncingExternalRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onUndoRef = useRef(onUndo);
+  onUndoRef.current = onUndo;
+  const onRedoRef = useRef(onRedo);
+  onRedoRef.current = onRedo;
   const onCursorRef = useRef(onCursorLineChange);
   onCursorRef.current = onCursorLineChange;
   const initialValueRef = useRef(value);
@@ -118,12 +135,44 @@ export function YamlCodeEditor({
     const host = hostRef.current;
     if (!host) return;
 
+    const unifiedHistoryKeymap = [
+      {
+        key: "Mod-z",
+        run: () => {
+          if (onUndoRef.current) {
+            onUndoRef.current();
+            return true;
+          }
+          return false;
+        },
+      },
+      {
+        key: "Mod-Shift-z",
+        run: () => {
+          if (onRedoRef.current) {
+            onRedoRef.current();
+            return true;
+          }
+          return false;
+        },
+      },
+      {
+        key: "Ctrl-y",
+        run: () => {
+          if (onRedoRef.current) {
+            onRedoRef.current();
+            return true;
+          }
+          return false;
+        },
+      },
+    ];
+
     const state = EditorState.create({
       doc: initialValueRef.current,
       extensions: [
         lineNumbers(),
-        history(),
-        keymap.of([...defaultKeymap, ...historyKeymap]),
+        keymap.of([...unifiedHistoryKeymap, ...defaultKeymap]),
         yaml(),
         syntaxHighlighting(surcoYamlHighlight),
         surcoEditorTheme,
@@ -160,16 +209,19 @@ export function YamlCodeEditor({
     });
   }, [readOnly]);
 
-  // Synchronize external structural YAML edits into CodeMirror without resetting editor state.
+  // Synchronize external structural YAML edits or unified undo/redo into CodeMirror.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const current = view.state.doc.toString();
     if (current !== value) {
+      const prevHead = view.state.selection.main.head;
+      const clampedHead = Math.min(prevHead, value.length);
       syncingExternalRef.current = true;
       try {
         view.dispatch({
           changes: { from: 0, to: current.length, insert: value },
+          selection: { anchor: clampedHead },
         });
       } finally {
         syncingExternalRef.current = false;
@@ -177,21 +229,32 @@ export function YamlCodeEditor({
     }
   }, [value]);
 
-  // Highlight and scroll to the selected node's line range when selection comes from the canvas.
+  // Re-measure when switching back to the YAML tab without unmounting editor state.
+  useEffect(() => {
+    if (visible) {
+      viewRef.current?.requestMeasure();
+    }
+  }, [visible]);
+
+  // Highlight the selected node's line range without moving the viewport.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: setHighlightRange.of(selectedRange),
     });
-    if (selectedRange) {
-      const clamped = Math.max(1, Math.min(selectedRange.fromLine, view.state.doc.lines));
-      const linePos = view.state.doc.line(clamped).from;
-      view.dispatch({
-        effects: EditorView.scrollIntoView(linePos, { y: "center" }),
-      });
-    }
   }, [selectedRange]);
+
+  // Scroll once per explicit external selection request (canvas, diagnostic, or run tab).
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !scrollRequest) return;
+    const clamped = Math.max(1, Math.min(scrollRequest.fromLine, view.state.doc.lines));
+    const linePos = view.state.doc.line(clamped).from;
+    view.dispatch({
+      effects: EditorView.scrollIntoView(linePos, { y: "center" }),
+    });
+  }, [scrollRequest]);
 
   return (
     <section

@@ -1,4 +1,5 @@
 import type {
+  Config,
   NamingContext,
   ResolvedWorkspaceNames,
   WorkspaceNamingConfig,
@@ -106,7 +107,7 @@ export type WorkflowEditOp =
   | { op: "remove_route"; node: string; option_or_failure: string };
 
 export interface DomainWasmEngine {
-  parseAndCheckWorkflow(yaml: string): WasmWorkflowCheckResult;
+  parseAndCheckWorkflow(yaml: string, config?: Config | null): WasmWorkflowCheckResult;
   applyWorkflowEdit(
     yaml: string,
     edit: WorkflowEditOp | readonly WorkflowEditOp[],
@@ -140,8 +141,15 @@ export async function loadDomainWasm(): Promise<DomainWasmEngine> {
       ]);
       await wasmMod.default({ module_or_path: wasmUrlMod.default });
       return {
-        parseAndCheckWorkflow(yaml: string): WasmWorkflowCheckResult {
-          return JSON.parse(wasmMod.parse_and_check_workflow(yaml)) as WasmWorkflowCheckResult;
+        parseAndCheckWorkflow(yaml: string, config?: Config | null): WasmWorkflowCheckResult {
+          const raw =
+            typeof wasmMod.parse_and_check_workflow_with_config === "function"
+              ? wasmMod.parse_and_check_workflow_with_config(
+                  yaml,
+                  config ? JSON.stringify(config) : "",
+                )
+              : wasmMod.parse_and_check_workflow(yaml);
+          return JSON.parse(raw) as WasmWorkflowCheckResult;
         },
         applyWorkflowEdit(
           yaml: string,
@@ -160,7 +168,11 @@ export async function loadDomainWasm(): Promise<DomainWasmEngine> {
           ) as WasmNamingPreviewResult;
         },
       };
-    })();
+    })().catch((err: unknown) => {
+      // Clear cached rejection so transient network or fetch errors can recover on retry.
+      enginePromise = null;
+      throw err;
+    });
   }
   return enginePromise;
 }

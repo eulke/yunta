@@ -15,6 +15,7 @@ import {
   TonePill,
 } from "../../components/ui";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
+import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
 import type { MergeQueueItemState } from "../../protocol/generated";
 import {
@@ -44,8 +45,9 @@ function queueTone(state: MergeQueueItemState): SemanticTone {
 }
 
 export function MergeQueueTab() {
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const mqQuery = useMergeQueue(undefined, workspaceReady);
+  const mqQuery = useMergeQueue(activeProject ?? undefined, workspaceReady);
   const mutations = useMergeQueueMutations();
 
   const canMutate = hasMinimumRole(initQuery.data?.role, "runner");
@@ -97,7 +99,9 @@ export function MergeQueueTab() {
 
       {mutations.pauseItem.isError ? <ErrorBanner error={mutations.pauseItem.error} /> : null}
       {mutations.resumeItem.isError ? <ErrorBanner error={mutations.resumeItem.error} /> : null}
-      {mutations.evictItem.isError ? <ErrorBanner error={mutations.evictItem.error} /> : null}
+      {!evictTarget && mutations.evictItem.isError ? (
+        <ErrorBanner error={mutations.evictItem.error} />
+      ) : null}
 
       {items.length === 0 ? (
         <EmptyState
@@ -171,6 +175,7 @@ export function MergeQueueTab() {
                     variant="ghost"
                     size="sm"
                     onClick={() => {
+                      mutations.evictItem.reset();
                       setEvictTarget(item.item_id);
                       setEvictReason("");
                     }}
@@ -243,11 +248,27 @@ export function MergeQueueTab() {
 
       <ModalDialog
         open={enqueueOpen}
-        onOpenChange={setEnqueueOpen}
+        dismissDisabled={mutations.enqueue.isPending}
+        onOpenChange={(open) => {
+          if (!open && mutations.enqueue.isPending) {
+            return;
+          }
+          setEnqueueOpen(open);
+          if (!open) {
+            mutations.enqueue.reset();
+          }
+        }}
         title="Enqueue pull request"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setEnqueueOpen(false)}>
+            <Button
+              variant="secondary"
+              disabled={mutations.enqueue.isPending}
+              onClick={() => {
+                setEnqueueOpen(false);
+                mutations.enqueue.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -267,6 +288,7 @@ export function MergeQueueTab() {
                     run_id: enqRun.trim(),
                     branch_name: enqBranch.trim(),
                     pr_head_sha: enqSha.trim(),
+                    ...(activeProject ? { project_id: activeProject } : {}),
                   },
                   {
                     onSuccess: () => {
@@ -306,14 +328,25 @@ export function MergeQueueTab() {
 
       <ModalDialog
         open={Boolean(evictTarget)}
+        dismissDisabled={mutations.evictItem.isPending}
         onOpenChange={(open) => {
-          if (!open) setEvictTarget(null);
+          if (!open && !mutations.evictItem.isPending) {
+            setEvictTarget(null);
+            mutations.evictItem.reset();
+          }
         }}
         title="Evict from merge queue"
         description="Provide a concise reason recorded in the queue audit log."
         footer={
           <>
-            <Button variant="secondary" onClick={() => setEvictTarget(null)}>
+            <Button
+              variant="secondary"
+              disabled={mutations.evictItem.isPending}
+              onClick={() => {
+                setEvictTarget(null);
+                mutations.evictItem.reset();
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -332,12 +365,15 @@ export function MergeQueueTab() {
           </>
         }
       >
-        <Field
-          label="Eviction reason"
-          value={evictReason}
-          onChange={setEvictReason}
-          placeholder="Superseded by newer PR"
-        />
+        <div className="space-y-3">
+          {mutations.evictItem.isError ? <ErrorBanner error={mutations.evictItem.error} /> : null}
+          <Field
+            label="Eviction reason"
+            value={evictReason}
+            onChange={setEvictReason}
+            placeholder="Superseded by newer PR"
+          />
+        </div>
       </ModalDialog>
     </div>
   );

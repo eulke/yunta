@@ -9,7 +9,7 @@ yunta open <run-id>
 
 ## Find the next decision
 
-**Today** shows waiting decisions. Choose **Start run** to check whether a workflow is ready. **Work → Runs** lists active and past work. Open a run to see its map, follow a live session, send a steering message, verify a receipt or inspect the events behind a decision.
+**Today** shows waiting decisions. Choose **Start run** to check whether a workflow is ready. When multiple repositories are registered, use the project selector in the header to scope runs, workflows, project settings, adoption status, packs, merge queue entries, knowledge queries and health metrics to one project (workspace-wide operations such as run cleanup and default-workspace config migrations remain available under the default workspace). **Work → Runs** lists active and past work. Open a run to see its map, follow a live session, send a steering message, verify a receipt or inspect the events behind a decision.
 
 ## Leave a note and choose a route
 
@@ -32,7 +32,7 @@ Choose **Studio**, then open a workflow. In the example, the gray connection spe
 
 Select a node to inspect **Properties**. Switch to **YAML** to see the same definition as text. Try changing the review message and inspect the result before you save. Use **Overlay run** to compare a particular execution with its definition.
 
-Studio checks the workflow in the browser using the domain checker compiled to WebAssembly. Structural edits preserve comments. A save uses the file revision you open. If the file changes elsewhere, reload the latest text before applying your edit again.
+Studio parses and checks the workflow in the browser against the effective project configuration using the domain checker compiled to WebAssembly, and confirms the result with the daemon checker before reporting **Valid**. Canvas edits and YAML text edits share one undo and redo stack, and switching inspector tabs keeps editor state intact. Structural edits preserve comments. Pack-provided workflows open read-only. A save uses the file revision and workflow place you open. If the file changes elsewhere, reload the latest text or confirm an explicit overwrite.
 
 [Build a workflow from scratch](writing-workflows.md) · [Share it as a pack](writing-packs.md)
 
