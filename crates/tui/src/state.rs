@@ -2874,18 +2874,17 @@ impl TuiApp {
                     );
                     return UpdateOutcome::handled(Vec::new());
                 }
+                if let Some(owner) = self.active_editor_or_save_owner() {
+                    self.notice = Some(format!(
+                        "Finish or discard active {owner} before starting another save."
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let cfg = self.config_state(scope);
                 if !cfg.loaded {
                     return UpdateOutcome::handled(vec![
                         self.fetch_effect_for_settings_scope(scope)
                     ]);
-                }
-                if cfg.saving {
-                    self.notice = Some(format!(
-                        "Save already in progress for {} config.",
-                        scope.as_str()
-                    ));
-                    return UpdateOutcome::handled(Vec::new());
                 }
                 if !self.is_admin() {
                     self.notice = Some(
@@ -4049,22 +4048,32 @@ impl TuiApp {
                     self.config_state_mut(scope).saving = false;
                     let diags =
                         enrich_config_daemon_diagnostics(&source, scope, &report.diagnostics);
-                    self.editor_recovery = Some(EditorRecoveryState {
-                        target: EditorTarget::Config { scope },
-                        label: format!("{}.config.yaml", scope.as_str()),
-                        source,
-                        expected_revision,
-                        diagnostics: diags,
-                        editor_error: None,
-                        conflict_notice: None,
-                        ready_to_save: false,
-                        confirm_discard: false,
-                        scroll: 0,
-                    });
-                    if self.screen != ScreenId::EditorDiagnostics {
-                        self.previous_screen_before_editor = self.screen;
+                    let can_replace = self.editor_recovery.as_ref().is_none_or(
+                        |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
+                    );
+                    if can_replace {
+                        self.editor_recovery = Some(EditorRecoveryState {
+                            target: EditorTarget::Config { scope },
+                            label: format!("{}.config.yaml", scope.as_str()),
+                            source,
+                            expected_revision,
+                            diagnostics: diags,
+                            editor_error: None,
+                            conflict_notice: None,
+                            ready_to_save: false,
+                            confirm_discard: false,
+                            scroll: 0,
+                        });
+                        if self.screen != ScreenId::EditorDiagnostics {
+                            self.previous_screen_before_editor = self.screen;
+                        }
+                        self.screen = ScreenId::EditorDiagnostics;
+                    } else {
+                        self.notice = Some(format!(
+                            "Check failed for {} config; resolve active recovery buffer first.",
+                            scope.as_str()
+                        ));
                     }
-                    self.screen = ScreenId::EditorDiagnostics;
                 }
             }
             News::ConfigSaveConflict { scope, message } => {
@@ -4074,35 +4083,47 @@ impl TuiApp {
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                let (source, expected_revision) = self
-                    .editor_recovery
-                    .as_ref()
-                    .filter(|r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope))
-                    .map(|r| (r.source.clone(), r.expected_revision.clone()))
-                    .unwrap_or_else(|| {
-                        let cfg = self.config_state(scope);
-                        (cfg.source.clone(), cfg.revision.clone())
-                    });
-                self.awaiting_conflict_reload = None;
-                self.editor_recovery = Some(EditorRecoveryState {
-                    target: EditorTarget::Config { scope },
-                    label: format!("{}.config.yaml", scope.as_str()),
-                    source,
-                    expected_revision,
-                    diagnostics: Vec::new(),
-                    editor_error: None,
-                    conflict_notice: Some(format!(
-                        "Save conflict (409) on {} config: {message}",
+                let can_replace = self.editor_recovery.as_ref().is_none_or(
+                    |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
+                );
+                if !can_replace {
+                    self.notice = Some(format!(
+                        "Save conflict (409) on {} config; active recovery buffer preserved.",
                         scope.as_str()
-                    )),
-                    ready_to_save: false,
-                    confirm_discard: false,
-                    scroll: 0,
-                });
-                if self.screen != ScreenId::EditorDiagnostics {
-                    self.previous_screen_before_editor = self.screen;
+                    ));
+                } else {
+                    let (source, expected_revision) = self
+                        .editor_recovery
+                        .as_ref()
+                        .filter(
+                            |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
+                        )
+                        .map(|r| (r.source.clone(), r.expected_revision.clone()))
+                        .unwrap_or_else(|| {
+                            let cfg = self.config_state(scope);
+                            (cfg.source.clone(), cfg.revision.clone())
+                        });
+                    self.awaiting_conflict_reload = None;
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target: EditorTarget::Config { scope },
+                        label: format!("{}.config.yaml", scope.as_str()),
+                        source,
+                        expected_revision,
+                        diagnostics: Vec::new(),
+                        editor_error: None,
+                        conflict_notice: Some(format!(
+                            "Save conflict (409) on {} config: {message}",
+                            scope.as_str()
+                        )),
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
+                    });
+                    if self.screen != ScreenId::EditorDiagnostics {
+                        self.previous_screen_before_editor = self.screen;
+                    }
+                    self.screen = ScreenId::EditorDiagnostics;
                 }
-                self.screen = ScreenId::EditorDiagnostics;
             }
             News::WorkflowChecked {
                 name,
@@ -4120,29 +4141,43 @@ impl TuiApp {
                     });
                 } else {
                     let diags = enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
-                    self.editor_recovery = Some(EditorRecoveryState {
-                        target: EditorTarget::Workflow {
-                            name: name.clone(),
-                            place,
-                        },
-                        label: format!("{name}.yaml"),
-                        source,
-                        expected_revision,
-                        diagnostics: diags,
-                        editor_error: None,
-                        conflict_notice: None,
-                        ready_to_save: false,
-                        confirm_discard: false,
-                        scroll: 0,
+                    let can_replace = self.editor_recovery.as_ref().is_none_or(|r| {
+                        matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name)
                     });
-                    self.screen = ScreenId::EditorDiagnostics;
+                    if can_replace {
+                        self.editor_recovery = Some(EditorRecoveryState {
+                            target: EditorTarget::Workflow {
+                                name: name.clone(),
+                                place,
+                            },
+                            label: format!("{name}.yaml"),
+                            source,
+                            expected_revision,
+                            diagnostics: diags,
+                            editor_error: None,
+                            conflict_notice: None,
+                            ready_to_save: false,
+                            confirm_discard: false,
+                            scroll: 0,
+                        });
+                        self.screen = ScreenId::EditorDiagnostics;
+                    } else {
+                        self.notice = Some(format!(
+                            "Check failed for {name}.yaml; resolve active recovery buffer first."
+                        ));
+                    }
                 }
             }
             News::WorkflowSaved(saved) => {
                 self.last_error = None;
-                self.editor_recovery = None;
-                if self.screen == ScreenId::EditorDiagnostics {
-                    self.screen = self.previous_screen_before_editor;
+                let matches_recovery = self.editor_recovery.as_ref().is_some_and(|r| {
+                    matches!(&r.target, EditorTarget::Workflow { name, .. } if name == &saved.name)
+                });
+                if matches_recovery {
+                    self.editor_recovery = None;
+                    if self.screen == ScreenId::EditorDiagnostics {
+                        self.screen = self.previous_screen_before_editor;
+                    }
                 }
                 self.notice = Some(format!(
                     "Saved {}.yaml (rev {}).",
@@ -4163,44 +4198,58 @@ impl TuiApp {
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                let (place, source, expected_revision) = self
-                    .editor_recovery
-                    .as_ref()
-                    .map(|r| {
-                        let p = match &r.target {
-                            EditorTarget::Workflow { place, .. } => place.clone(),
-                            EditorTarget::Config { .. } => {
-                                yunta_protocol::views::WorkflowPlace::Project
-                            }
-                        };
-                        (p, r.source.clone(), r.expected_revision.clone())
-                    })
-                    .unwrap_or_else(|| {
-                        let wf = self.start_form.workflow_detail.as_ref();
-                        (
-                            wf.map_or(yunta_protocol::views::WorkflowPlace::Project, |w| {
-                                w.place.clone()
-                            }),
-                            wf.map(|w| w.source.clone()).unwrap_or_default(),
-                            wf.map(|w| w.revision.clone()),
-                        )
+                let can_replace = self.editor_recovery.as_ref().is_none_or(
+                    |r| matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name),
+                );
+                if !can_replace {
+                    self.notice = Some(format!(
+                        "Save conflict (409) on {name}.yaml; active recovery buffer preserved."
+                    ));
+                } else {
+                    let (place, source, expected_revision) = self
+                        .editor_recovery
+                        .as_ref()
+                        .filter(|r| {
+                            matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name)
+                        })
+                        .map(|r| {
+                            let p = match &r.target {
+                                EditorTarget::Workflow { place, .. } => place.clone(),
+                                EditorTarget::Config { .. } => {
+                                    yunta_protocol::views::WorkflowPlace::Project
+                                }
+                            };
+                            (p, r.source.clone(), r.expected_revision.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            let wf = self.start_form.workflow_detail.as_ref();
+                            (
+                                wf.map_or(yunta_protocol::views::WorkflowPlace::Project, |w| {
+                                    w.place.clone()
+                                }),
+                                wf.map(|w| w.source.clone()).unwrap_or_default(),
+                                wf.map(|w| w.revision.clone()),
+                            )
+                        });
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target: EditorTarget::Workflow {
+                            name: name.clone(),
+                            place,
+                        },
+                        label: format!("{name}.yaml"),
+                        source,
+                        expected_revision,
+                        diagnostics: Vec::new(),
+                        editor_error: None,
+                        conflict_notice: Some(format!(
+                            "Save conflict (409) on {name}.yaml: {message}"
+                        )),
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
                     });
-                self.editor_recovery = Some(EditorRecoveryState {
-                    target: EditorTarget::Workflow {
-                        name: name.clone(),
-                        place,
-                    },
-                    label: format!("{name}.yaml"),
-                    source,
-                    expected_revision,
-                    diagnostics: Vec::new(),
-                    editor_error: None,
-                    conflict_notice: Some(format!("Save conflict (409) on {name}.yaml: {message}")),
-                    ready_to_save: false,
-                    confirm_discard: false,
-                    scroll: 0,
-                });
-                self.screen = ScreenId::EditorDiagnostics;
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
             }
             News::MetricsSummaryLoaded(summary) => {
                 self.health.policy_disabled = None;
@@ -4961,6 +5010,22 @@ impl TuiApp {
                 expected_revision,
                 message,
             } => {
+                if self
+                    .editor_recovery
+                    .as_ref()
+                    .is_some_and(|r| r.target != target)
+                {
+                    self.notice = Some(format!(
+                        "Editor failed for {label}; active recovery buffer preserved."
+                    ));
+                    return Vec::new();
+                }
+                let conflict_notice = self
+                    .editor_recovery
+                    .as_ref()
+                    .filter(|r| r.target == target)
+                    .and_then(|r| r.conflict_notice.clone());
+                let ready_to_save = conflict_notice.is_none();
                 self.editor_recovery = Some(EditorRecoveryState {
                     target,
                     label,
@@ -4968,8 +5033,8 @@ impl TuiApp {
                     expected_revision,
                     diagnostics: Vec::new(),
                     editor_error: Some(message),
-                    conflict_notice: None,
-                    ready_to_save: true,
+                    conflict_notice,
+                    ready_to_save,
                     confirm_discard: false,
                     scroll: 0,
                 });
@@ -4983,6 +5048,23 @@ impl TuiApp {
                 expected_revision,
                 local_diagnostics,
             } => {
+                if self.project_config.saving || self.person_config.saving {
+                    self.notice = Some(
+                        "Save already in progress; wait for it to finish before submitting edits."
+                            .to_string(),
+                    );
+                    return Vec::new();
+                }
+                if self
+                    .editor_recovery
+                    .as_ref()
+                    .is_some_and(|r| r.target != target)
+                {
+                    self.notice = Some(format!(
+                        "Active recovery buffer owns editor state; resolve or discard it before editing {label}."
+                    ));
+                    return Vec::new();
+                }
                 if !local_diagnostics.is_empty() {
                     self.editor_recovery = Some(EditorRecoveryState {
                         target,
@@ -4998,15 +5080,6 @@ impl TuiApp {
                     });
                     self.screen = ScreenId::EditorDiagnostics;
                     return Vec::new();
-                }
-                if let EditorTarget::Config { scope } = &target {
-                    if self.config_state(*scope).saving {
-                        self.notice = Some(format!(
-                            "Save already in progress for {} config; wait for it to finish.",
-                            scope.as_str()
-                        ));
-                        return Vec::new();
-                    }
                 }
                 // Retain recovery buffer while daemon checks and performs CAS save so 409 conflicts
                 // and transient RPC failures never lose edits.
@@ -5255,7 +5328,30 @@ impl TuiApp {
         }
     }
 
+    fn active_editor_or_save_owner(&self) -> Option<String> {
+        if self.project_config.saving {
+            Some("project config save".to_string())
+        } else if self.person_config.saving {
+            Some("person config save".to_string())
+        } else if self.pending_editor.is_some()
+            || self.pending_config_edit.is_some()
+            || self.pending_workflow_edit.is_some()
+        {
+            Some("pending external editor session".to_string())
+        } else {
+            self.editor_recovery
+                .as_ref()
+                .map(|recovery| format!("recovery for {}", recovery.label))
+        }
+    }
+
     fn request_edit_active_workflow(&mut self) -> UpdateOutcome {
+        if let Some(owner) = self.active_editor_or_save_owner() {
+            self.notice = Some(format!(
+                "Finish or discard active {owner} before opening the editor."
+            ));
+            return UpdateOutcome::handled(Vec::new());
+        }
         if let Some(wf) = self
             .workflows
             .get(self.start_form.selected_workflow)
@@ -5283,6 +5379,12 @@ impl TuiApp {
     }
 
     fn request_edit_workflow_by_name(&mut self, name: &str) -> UpdateOutcome {
+        if let Some(owner) = self.active_editor_or_save_owner() {
+            self.notice = Some(format!(
+                "Finish or discard active {owner} before opening the editor."
+            ));
+            return UpdateOutcome::handled(Vec::new());
+        }
         if let Some(detail) = self
             .start_form
             .workflow_detail
@@ -5320,14 +5422,13 @@ impl TuiApp {
                 Some("Admin role is required to edit configuration in Settings.".to_string());
             return UpdateOutcome::handled(Vec::new());
         }
-        let cfg = self.config_state(scope).clone();
-        if cfg.saving {
+        if let Some(owner) = self.active_editor_or_save_owner() {
             self.notice = Some(format!(
-                "Save in progress for {} config; wait for it to finish.",
-                scope.as_str()
+                "Finish or discard active {owner} before opening the editor."
             ));
             return UpdateOutcome::handled(Vec::new());
         }
+        let cfg = self.config_state(scope).clone();
         if !cfg.loaded {
             self.pending_config_edit = Some(scope);
             return UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)]);
@@ -6115,11 +6216,15 @@ impl TuiApp {
                     initial_source: recovery.source,
                     expected_revision: recovery.expected_revision,
                     jump_line,
-                    save_unchanged: recovery.ready_to_save || recovery.editor_error.is_some(),
+                    save_unchanged: recovery.conflict_notice.is_none()
+                        && (recovery.ready_to_save || recovery.editor_error.is_some()),
                 });
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('w') if recovery.ready_to_save || recovery.editor_error.is_some() => {
+            KeyCode::Char('w')
+                if recovery.conflict_notice.is_none()
+                    && (recovery.ready_to_save || recovery.editor_error.is_some()) =>
+            {
                 if let Some(scope) = saving_config_scope {
                     self.notice = Some(format!(
                         "Save already in progress for {} config.",
@@ -6849,6 +6954,21 @@ mod voice_tests {
             "different remote source from another writer must not advance dirty draft CAS revision"
         );
 
+        // Cross-scope serialization: while Person is saving, Project cannot start `w` or `e`.
+        app.person_config.saving = true;
+        app.settings_scope = SettingsScope::Project;
+        let cross_w = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            cross_w.effects.is_empty(),
+            "Settings must serialize saves across scopes while another scope is saving"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert!(
+            app.pending_editor.is_none(),
+            "Settings must not launch external editor while another scope save is in flight"
+        );
+        app.person_config.saving = false;
+
         // An unrelated Project save failure must not mutate Person's conflict recovery buffer or enable `w`.
         app.project_config.saving = true;
         app.apply_news(News::ConfigSaveConflict {
@@ -6877,5 +6997,44 @@ mod voice_tests {
             "Project EditorSaveFailed must not enable `w` on Person conflict recovery"
         );
         assert!(person_rec.conflict_notice.is_some());
+
+        // Even if a same-scope EditorSaveFailed sets `editor_error` during conflict recovery,
+        // `w` in EditorDiagnostics must remain blocked until `r` refreshes revision, and returning
+        // to Settings via palette cannot start a competing save or editor session.
+        app.apply_news(News::EditorSaveFailed {
+            label: "person.config.yaml".into(),
+            scope: Some(SettingsScope::Person),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("timeout"),
+                "person transient failure",
+            ),
+        });
+        assert!(app.editor_recovery.as_ref().unwrap().editor_error.is_some());
+        let retry_during_conflict = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            retry_during_conflict.effects.is_empty(),
+            "EditorDiagnostics `w` must stay blocked while conflict_notice is present even if editor_error is set"
+        );
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Person;
+        let palette_return_w = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            palette_return_w.effects.is_empty(),
+            "Settings `w` must stay blocked while an unresolved recovery buffer is active"
+        );
+        app.settings_scope = SettingsScope::Project;
+        let conflict_other_scope = app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Project,
+            message: "project stale".into(),
+        });
+        assert!(conflict_other_scope.is_empty());
+        assert_eq!(
+            app.editor_recovery.as_ref().map(|r| &r.target),
+            Some(&EditorTarget::Config {
+                scope: SettingsScope::Person
+            }),
+            "cross-scope conflict must not overwrite an existing recovery buffer"
+        );
     }
 }
