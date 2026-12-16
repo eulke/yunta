@@ -796,7 +796,6 @@ fn merge_recovered_jira_mappings(
         .filter(|(_, _, is_active)| !*is_active)
         .map(|(_, rid, _)| rid.clone())
         .collect();
-    let mut selected_active = BTreeSet::new();
     for (issue_key, run_id, is_active) in discovered {
         if !run_to_issue.contains_key(&run_id) {
             insert_bounded(
@@ -806,9 +805,10 @@ fn merge_recovered_jira_mappings(
                 MAX_JIRA_CACHE_ENTRIES,
             );
         }
-        if is_active && selected_active.insert(issue_key.clone()) {
-            // Preserve a newer run created concurrently during paginated recovery unless
-            // the scan explicitly observed that existing run as inactive.
+        if is_active {
+            // `run.list` orders by `updated_at_ms DESC, run_id DESC`, so an older active run may
+            // appear before a newer active run. Evaluate every active candidate and prefer the
+            // highest monotonic ULID while still replacing confirmed-inactive mappings.
             let should_update = match issue_to_run.get(&issue_key) {
                 None => true,
                 Some(existing) => existing < &run_id || inactive_runs.contains(existing),
@@ -913,7 +913,10 @@ async fn dispatch_jira_event(
             live_cmd => {
                 let mut resolved_run = ev.run_id.clone();
                 if resolved_run.is_none() {
-                    if let Some(cached) = issue_to_run.lock().await.get(&ev.issue_key).cloned() {
+                    // Drop the mutex guard before branching so recovery/removal never deadlocks
+                    // trying to re-acquire `issue_to_run` across `.await` points.
+                    let cached = issue_to_run.lock().await.get(&ev.issue_key).cloned();
+                    if let Some(cached) = cached {
                         // Revalidate cached mappings against daemon state so a finished run does
                         // not mask a newer active run created after a lost HTTP response.
                         match client
@@ -2065,5 +2068,231 @@ mod tests {
             Some(&active_run_id),
             "paginated recovery must replace a confirmed-inactive mapping with an active run"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_jira_event_revalidates_cached_run_without_deadlock_on_inactive_not_found_and_miss(
+    ) {
+        let finished_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD1").unwrap();
+        let active_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD2").unwrap();
+        let missing_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FD0").unwrap();
+        let stopped_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let make_run_json = |id: &RunId, status: yunta_domain::event::RunStatus| {
+            serde_json::to_value(RunView {
+                id: id.clone(),
+                revision: 1,
+                workflow: "fix".into(),
+                status,
+                stop_reason: None,
+                outcome: None,
+                request: None,
+                base_sha: "abc1234".into(),
+                head_commit: "def5678".into(),
+                branch: None,
+                route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+                tasks: Vec::new(),
+                decisions: Vec::new(),
+                findings: Vec::new(),
+                sessions: Vec::new(),
+                usage: yunta_protocol::views::UsageView {
+                    tokens: Default::default(),
+                    weighted_tokens: 0,
+                    cap: 0,
+                    cache_hit_rate: 0.0,
+                },
+                trees: Vec::new(),
+                delivery: Vec::new(),
+                pull_request: None,
+                receipt: None,
+                worker_recovery: None,
+                work_item_fingerprint: Some("jira:acme:PAY-20".into()),
+                project: None,
+            })
+            .unwrap()
+        };
+
+        let fin_j = make_run_json(&finished_id, yunta_domain::event::RunStatus::Finished);
+        let act_j = make_run_json(&active_id, yunta_domain::event::RunStatus::Running);
+        let fin_str = finished_id.to_string();
+        let act_str = active_id.to_string();
+        let stops_c = Arc::clone(&stopped_targets);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post(move |Json(body): Json<Value>| {
+                let fin_j = fin_j.clone();
+                let act_j = act_j.clone();
+                let fin_str = fin_str.clone();
+                let act_str = act_str.clone();
+                let stops_c = Arc::clone(&stops_c);
+                async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0",
+                                    "capabilities": [],
+                                    "actor_id": "jira-test",
+                                    "role": "admin"
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.get" => {
+                            let rid = body
+                                .pointer("/params/run_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if rid == fin_str {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": fin_j })),
+                                )
+                                    .into_response()
+                            } else if rid == act_str {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": act_j })),
+                                )
+                                    .into_response()
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32004,
+                                            "message": "not found",
+                                            "data": {
+                                                "code": "not_found",
+                                                "rule": "run_not_found",
+                                                "fix": "run does not exist"
+                                            }
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                        }
+                        "run.list" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "items": [act_j, fin_j],
+                                    "next_cursor": null
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.stop" => {
+                            let rid = body
+                                .pointer("/params/run_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            stops_c.lock().await.push(rid);
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "jsonrpc": "2.0", "id": id, "result": act_j })),
+                            )
+                                .into_response()
+                        }
+                        other => (
+                            StatusCode::BAD_REQUEST,
+                            format!("unexpected method {other}"),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpClient::connect(
+            &format!("http://{addr}"),
+            "test-token",
+            "jira-test",
+            "0.1.0",
+            yunta_domain::event::Surface::Bridge,
+        )
+        .await
+        .unwrap();
+        let cfg = JiraBridgeConfig {
+            webhook_secret: "secret".into(),
+            site_id: "acme".into(),
+            allowed_org_groups: vec!["engineering".into()],
+            ..JiraBridgeConfig::default()
+        };
+        let make_stop_ev = |ev_id: &str| JiraWebhookEvent {
+            webhook_event_id: ev_id.into(),
+            issue_key: "PAY-20".into(),
+            summary: "Stop test".into(),
+            description_markdown: String::new(),
+            issue_type: None,
+            labels: Vec::new(),
+            status_name: None,
+            comment_body: Some("/yunta stop".into()),
+            actor_account_id: "acct-1".into(),
+            actor_account_type: "atlassian".into(),
+            actor_groups: vec!["engineering".into()],
+            reporter_account_type: None,
+            reporter_groups: Vec::new(),
+            creator_account_type: None,
+            creator_groups: Vec::new(),
+            run_id: None,
+            decision_id: None,
+            has_bridge_property: false,
+            event_timestamp_ms: None,
+        };
+
+        // 1. Cache miss -> recovers active run without deadlocking.
+        let i2r = Mutex::new(BTreeMap::new());
+        let r2i = Mutex::new(BTreeMap::new());
+        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-miss"), &i2r, &r2i)
+            .await
+            .unwrap();
+        assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
+
+        // 2. Inactive cached run (finished_id) -> revalidates, recovers active_id, dispatches to active_id.
+        i2r.lock()
+            .await
+            .insert("PAY-20".into(), finished_id.clone());
+        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-inactive"), &i2r, &r2i)
+            .await
+            .unwrap();
+        assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
+
+        // 3. NotFound cached run (missing_id) -> removes stale entry, recovers active_id, dispatches to active_id.
+        i2r.lock().await.insert("PAY-20".into(), missing_id.clone());
+        dispatch_jira_event(&client, &cfg, make_stop_ev("ev-notfound"), &i2r, &r2i)
+            .await
+            .unwrap();
+        assert_eq!(i2r.lock().await.get("PAY-20"), Some(&active_id));
+
+        let targets = stopped_targets.lock().await.clone();
+        assert_eq!(
+            targets,
+            vec![
+                active_id.to_string(),
+                active_id.to_string(),
+                active_id.to_string(),
+            ],
+            "all three dispatch paths must resolve and stop the active run without deadlocking"
+        );
+        server.abort();
     }
 }

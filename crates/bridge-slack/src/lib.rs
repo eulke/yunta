@@ -664,9 +664,14 @@ async fn recover_slack_mappings(
     let mut r2t = run_to_thread.lock().await;
     let mut t2r = thread_to_run.lock().await;
     let mut cstate = channel_state.lock().await;
-    // `run.list` returns runs newest-first, so select the FIRST active non-terminal match per channel/thread.
-    let mut selected_active_channels = BTreeSet::new();
-    let mut selected_active_threads = BTreeSet::new();
+    // `run.list` orders by `updated_at_ms DESC, run_id DESC`, so an older recently-updated active
+    // run A can appear before newer active run B. Feed every active candidate through monotonic
+    // ULID selection so the newest active run B always wins.
+    let inactive_runs: BTreeSet<RunId> = discovered
+        .iter()
+        .filter(|(_, _, _, is_active)| !*is_active)
+        .map(|(_, _, rid, _)| rid.clone())
+        .collect();
     for (ch, ts, run_id, is_active) in discovered {
         if !r2t.contains_key(&run_id) {
             insert_bounded(
@@ -678,15 +683,19 @@ async fn recover_slack_mappings(
         }
         if let Some(ref thread_ts) = ts {
             let key = (ch.clone(), thread_ts.clone());
-            if (is_active && selected_active_threads.insert(key.clone())) || !t2r.contains_key(&key)
-            {
+            if is_active {
+                let should_update = match t2r.get(&key) {
+                    None => true,
+                    Some(existing) => existing < &run_id || inactive_runs.contains(existing),
+                };
+                if should_update {
+                    insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+                }
+            } else if !t2r.contains_key(&key) {
                 insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
             }
         }
-        if is_active
-            && !cstate.terminal_runs.contains(&run_id)
-            && selected_active_channels.insert(ch.clone())
-        {
+        if is_active {
             cstate.record_active(ch, run_id);
         }
     }
@@ -2401,6 +2410,127 @@ mod tests {
                 "transient run.get failure must propagate instead of falling back to default_channel",
             );
         assert_eq!(err.code, ErrorCode::Unavailable);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recover_slack_mappings_picks_newer_active_run_b_even_when_older_run_a_is_returned_first(
+    ) {
+        let older_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE1").unwrap();
+        let newer_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FE2").unwrap();
+        let make_run_json = |id: &RunId| {
+            serde_json::to_value(RunView {
+                id: id.clone(),
+                revision: 2,
+                workflow: "fix".into(),
+                status: RunStatus::Running,
+                stop_reason: None,
+                outcome: None,
+                request: None,
+                base_sha: "abc1234".into(),
+                head_commit: "def5678".into(),
+                branch: None,
+                route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+                tasks: Vec::new(),
+                decisions: Vec::new(),
+                findings: Vec::new(),
+                sessions: Vec::new(),
+                usage: yunta_protocol::views::UsageView {
+                    tokens: Default::default(),
+                    weighted_tokens: 0,
+                    cap: 0,
+                    cache_hit_rate: 0.0,
+                },
+                trees: Vec::new(),
+                delivery: Vec::new(),
+                pull_request: None,
+                receipt: None,
+                worker_recovery: None,
+                work_item_fingerprint: Some("slack:C-REC:1700000000.000100".into()),
+                project: None,
+            })
+            .unwrap()
+        };
+        let run_a_json = make_run_json(&older_a);
+        let run_b_json = make_run_json(&newer_b);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post(move |Json(body): Json<Value>| {
+                let run_a_json = run_a_json.clone();
+                let run_b_json = run_b_json.clone();
+                async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0",
+                                    "capabilities": [],
+                                    "actor_id": "slack-test",
+                                    "role": "admin"
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.list" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    // Simulate `updated_at_ms DESC` returning older resumed run A before newer active run B.
+                                    "items": [run_a_json, run_b_json],
+                                    "next_cursor": null
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        other => {
+                            (StatusCode::BAD_REQUEST, format!("unexpected {other}")).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpClient::connect(
+            &format!("http://{addr}"),
+            "test-token",
+            "slack-test",
+            "0.1.0",
+            yunta_domain::event::Surface::Bridge,
+        )
+        .await
+        .unwrap();
+        let r2t = Mutex::new(BTreeMap::new());
+        let t2r = Mutex::new(BTreeMap::new());
+        let cstate = Mutex::new(ChannelRunState::default());
+
+        recover_slack_mappings(&client, &t2r, &r2t, &cstate).await;
+
+        assert_eq!(
+            cstate.lock().await.get_latest("C-REC"),
+            Some(newer_b.clone()),
+            "restart recovery must select newer active run B even when older active run A appears first in run.list"
+        );
+        assert_eq!(
+            t2r.lock()
+                .await
+                .get(&("C-REC".to_string(), "1700000000.000100".to_string())),
+            Some(&newer_b),
+            "thread recovery must also prefer newer active run B"
+        );
         server.abort();
     }
 }
