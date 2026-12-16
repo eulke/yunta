@@ -3091,7 +3091,7 @@ nodes:
             TaskId::parse("t1").unwrap(),
             TaskSpec {
                 files: vec![SpecFile {
-                    path: "tests/spec_check.sh".into(),
+                    path: "./tests//./spec_check.sh".into(),
                     content: "#!/bin/sh\ngrep -q fixed src/app.txt\n".into(),
                 }],
                 tests: vec![SpecTest {

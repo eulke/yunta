@@ -250,12 +250,12 @@ pub(crate) fn validate_tasks_static(
                 ));
             }
             for file in &tspec.files {
-                accepted_proof_files.insert(file.path.clone(), tid.clone());
+                accepted_proof_files.insert(proof_path(&file.path), tid.clone());
             }
         }
         for task in &doc.tasks {
             for ch in &task.changes {
-                if let Some(spec_owner) = accepted_proof_files.get(&ch.at) {
+                if let Some(spec_owner) = accepted_proof_files.get(&proof_path(&ch.at)) {
                     return Err(refusal(
                         RuleId::PlanAgainstSpec,
                         Some(&format!(
@@ -433,24 +433,27 @@ pub fn validate_spec_against_plan(
 
 /// The engine installs proofs before a worker opens. Check each concrete
 /// path under the same policy and approvals as a task's own edits.
+/// Return the checked document with the same relative paths Git uses.
+/// Event digests remain bound to the original, unmodified submission.
 pub(crate) fn validate_spec_for_run(
-    spec: &SpecDocument,
+    mut spec: SpecDocument,
     plan: &TasksDocument,
     config: &Config,
     approved: &BTreeSet<String>,
-) -> Result<(), ToolRefusal> {
-    validate_spec_against_plan(spec, plan)?;
+) -> Result<SpecDocument, ToolRefusal> {
+    validate_spec_against_plan(&spec, plan)?;
     for task in &plan.tasks {
-        let Some(proofs) = spec.tasks.get(&task.id) else {
+        let Some(proofs) = spec.tasks.get_mut(&task.id) else {
             continue;
         };
         let grants = approved_task_paths(&task.scope, approved);
-        for file in &proofs.files {
-            let path = proof_path(&file.path);
-            let protected = path_matches_pattern_list(&path, &config.permissions.paths_deny)
-                || path_matches_pattern_list(&path, &config.judges);
-            if path_matches_pattern_list(&path, &config.permissions.org_paths_deny)
-                || (protected && !path_matches_pattern_list(&path, &grants))
+        for file in &mut proofs.files {
+            file.path = proof_path(&file.path);
+            let path = file.path.as_str();
+            let protected = path_matches_pattern_list(path, &config.permissions.paths_deny)
+                || path_matches_pattern_list(path, &config.judges);
+            if path_matches_pattern_list(path, &config.permissions.org_paths_deny)
+                || (protected && !path_matches_pattern_list(path, &grants))
             {
                 return Err(refusal(
                     RuleId::ProtectedPaths,
@@ -463,7 +466,7 @@ pub(crate) fn validate_spec_for_run(
             }
         }
     }
-    Ok(())
+    Ok(spec)
 }
 
 /// Validates a submitted [`RecommendationDocument`] (`recommendation-valid`):
@@ -868,7 +871,9 @@ mod tests {
         cfg.judges.push(file.clone());
         let approved = BTreeSet::from([file.clone()]);
         let validate = |plan: &TasksDocument, cfg: &Config, grants: &BTreeSet<String>| {
-            validate_spec_for_run(&spec, plan, cfg, grants).map_err(|e| e.rule)
+            validate_spec_for_run(spec.clone(), plan, cfg, grants)
+                .map(|_| ())
+                .map_err(|e| e.rule)
         };
         assert_eq!(
             validate(&plan, &cfg, &BTreeSet::new()),
@@ -901,6 +906,14 @@ mod tests {
         let valid = TasksDocument::example();
         let raw = serde_json::to_value(&valid).unwrap();
         assert!(validate_tasks_static(&valid, &raw, &cfg, None, &[]).is_ok());
+
+        let mut revised = valid.clone();
+        revised.tasks[0].changes[0].at = "tests//./parse.rs".into();
+        let mut spec = SpecDocument::example();
+        spec.tasks.values_mut().next().unwrap().files[0].path = "./tests/parse.rs".into();
+        let revision = serde_json::to_value(&revised).unwrap();
+        let err = validate_tasks_static(&revised, &revision, &cfg, Some(&spec), &[]).unwrap_err();
+        assert_eq!(err.rule, RuleId::PlanAgainstSpec);
 
         // Missing `proof` key -> ProofDeclared
         let mut no_proof = raw.clone();

@@ -486,7 +486,12 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         Some("no accepted `tasks` plan available to validate `spec` against"),
                     ));
                 };
-                validate_spec_for_run(&doc, plan, &self.rt.config, &self.rt.approved_judge_paths)?;
+                let doc = validate_spec_for_run(
+                    doc,
+                    plan,
+                    &self.rt.config,
+                    &self.rt.approved_judge_paths,
+                )?;
                 self.validate_spec_red_at_base(&doc)?;
 
                 let digest = self.put_blob(&raw_bytes)?;

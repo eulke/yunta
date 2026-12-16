@@ -1777,7 +1777,7 @@ async fn classify_spec_files(
     if let (Some(task), Some(spec)) = (current_task, accepted_spec) {
         if let Some(tspec) = spec.tasks.get(&task.id) {
             for f in &tspec.files {
-                let rel = f.path.trim().trim_start_matches("./").replace('\\', "/");
+                let rel = f.path.clone();
                 let tree_owned = tree.to_path_buf();
                 let rel_owned = rel.clone();
                 let read_res = tokio::task::spawn_blocking(move || {

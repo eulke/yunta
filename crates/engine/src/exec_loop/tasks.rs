@@ -1772,8 +1772,8 @@ fn task_contract(
             Some(raw) => {
                 let document: SpecDocument = serde_json::from_str(raw)
                     .map_err(|_| format!("Invalid proof input {name} for {path}"))?;
-                crate::tools::validate::validate_spec_for_run(
-                    &document,
+                let document = crate::tools::validate::validate_spec_for_run(
+                    document,
                     &plan,
                     &state.config,
                     &collect_approved_judge_paths(events),
@@ -1862,15 +1862,17 @@ fn task_contract(
     if (required_spec || spec_selected) && spec.is_none() {
         return Err(format!("Missing proof document for {path}"));
     }
-    if let Some(document) = &spec {
-        crate::tools::validate::validate_spec_for_run(
-            document,
-            &plan,
-            &state.config,
-            &collect_approved_judge_paths(events),
-        )
-        .map_err(|error| format!("Invalid proof document for {path}: {}", error.why))?;
-    }
+    let spec = spec
+        .map(|document| {
+            crate::tools::validate::validate_spec_for_run(
+                document,
+                &plan,
+                &state.config,
+                &collect_approved_judge_paths(events),
+            )
+            .map_err(|error| format!("Invalid proof document for {path}: {}", error.why))
+        })
+        .transpose()?;
     Ok(TaskContract {
         plan,
         spec,
@@ -2862,14 +2864,25 @@ nodes:
         ));
     }
 
+    /// Reached by: `crates/engine/src/tools/validate.rs`
     #[test]
     fn fresh_proofs_replace_tracked_files_but_restored_edits_survive_rejection() {
         let tmp = tempfile::tempdir().unwrap();
         let tree = tmp.path();
-        let task = TasksDocument::example().tasks.pop().unwrap();
-        let spec = SpecDocument::example();
+        let plan = TasksDocument::example();
+        let task = plan.tasks[0].clone();
+        let mut spec = SpecDocument::example();
+        let tracked = "tests/parse.rs";
+        spec.tasks.get_mut(&task.id).unwrap().files[0].path = "./tests//./parse.rs".into();
+        let spec = crate::tools::validate::validate_spec_for_run(
+            spec,
+            &plan,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
         let proof = spec.tasks.get(&task.id).unwrap().files.first().unwrap();
-        let path = tree.join(&proof.path);
+        let path = tree.join(tracked);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "tracked").unwrap();
         #[cfg(unix)]
@@ -2886,7 +2899,7 @@ nodes:
             .unwrap();
         materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Fresh).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
-        git.run(tree, &["restore", "--", &proof.path]).unwrap();
+        git.run(tree, &["restore", "--", tracked]).unwrap();
         // Git applies the process umask on restore. Preserve the actual checkout mode.
         #[cfg(unix)]
         let restored_mode = {
