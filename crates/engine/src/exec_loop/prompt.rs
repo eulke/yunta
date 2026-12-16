@@ -938,6 +938,23 @@ pub(crate) fn collect_recommended_gate_menus(
     out
 }
 
+/// Resolved `TasksDocument` and `SpecDocument` (with digests, originating sessions, and exact
+/// binding sequence boundary including any spec-producer invalidations).
+#[allow(clippy::type_complexity)]
+pub(crate) struct ResolvedPlanAndSpec {
+    pub(crate) plan: Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        TasksDocument,
+    )>,
+    pub(crate) spec: Option<(
+        yunta_domain::id::Digest,
+        Option<yunta_domain::id::SessionId>,
+        SpecDocument,
+    )>,
+    pub(crate) binding_seq: u64,
+}
+
 /// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
 /// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] (matching `spec_ref`
 /// when supplied) from `events`.
@@ -949,7 +966,7 @@ pub(crate) fn latest_plan_and_spec_for_refs(
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    let (plan, spec) = latest_plan_and_spec_with_digests(
+    let resolved = latest_plan_and_spec_with_digests(
         engine,
         events,
         call_prefix,
@@ -957,13 +974,15 @@ pub(crate) fn latest_plan_and_spec_for_refs(
         plan_ref,
         spec_ref,
     );
-    (plan.map(|(_, _, p)| p), spec.map(|(_, _, s)| s))
+    (
+        resolved.plan.map(|(_, _, p)| p),
+        resolved.spec.map(|(_, _, s)| s),
+    )
 }
 
-/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests and
-/// originating sessions) strictly within the requesting workflow frame (`call_prefix`), current
-/// walk (`active_nodes`), and verified accepted-document provenance.
-#[allow(clippy::type_complexity)]
+/// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests,
+/// originating sessions, and binding sequence) strictly within the requesting workflow frame
+/// (`call_prefix`), current walk (`active_nodes`), and verified accepted-document provenance.
 pub(crate) fn latest_plan_and_spec_with_digests(
     engine: &Engine,
     events: &[Event],
@@ -971,18 +990,7 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     active_nodes: Option<&BTreeSet<yunta_domain::id::NodeId>>,
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
-) -> (
-    Option<(
-        yunta_domain::id::Digest,
-        Option<yunta_domain::id::SessionId>,
-        TasksDocument,
-    )>,
-    Option<(
-        yunta_domain::id::Digest,
-        Option<yunta_domain::id::SessionId>,
-        SpecDocument,
-    )>,
-) {
+) -> ResolvedPlanAndSpec {
     let qualify = |ref_node: &str| -> String {
         match call_prefix {
             Some(prefix) => format!("{}/{ref_node}", prefix.as_str()),
@@ -1034,12 +1042,15 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     };
     let explicit_spec = spec_ref.is_some();
 
+    let frame_entry_seq = scoped_events.first().map_or(0, |e| e.seq.get());
     let mut matched_plan: Option<(
+        u64,
         yunta_domain::id::Digest,
         Option<yunta_domain::id::SessionId>,
         TasksDocument,
     )> = None;
     let mut matched_spec: Option<(
+        u64,
         yunta_domain::id::Digest,
         Option<yunta_domain::id::SessionId>,
         SpecDocument,
@@ -1054,8 +1065,12 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                    matched_plan =
-                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), p));
+                    matched_plan = Some((
+                        frame_entry_seq,
+                        doc_ref.digest.clone(),
+                        doc_ref.source_session.clone(),
+                        p,
+                    ));
                 }
             }
         }
@@ -1068,8 +1083,12 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                    matched_spec =
-                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), s));
+                    matched_spec = Some((
+                        frame_entry_seq,
+                        doc_ref.digest.clone(),
+                        doc_ref.source_session.clone(),
+                        s,
+                    ));
                 }
             }
         }
@@ -1077,31 +1096,48 @@ pub(crate) fn latest_plan_and_spec_with_digests(
 
     // Track accepted plans/specs per producer `(node, output)` and evict any bindings on
     // `CallEntered` so a re-entered call that omits an optional export cannot return visit 1's plan/spec.
+    #[allow(clippy::type_complexity)]
     let mut plans_by_producer: Vec<(
         (NodePath, yunta_domain::id::OutputName),
         (
+            u64,
             yunta_domain::id::Digest,
             Option<yunta_domain::id::SessionId>,
             TasksDocument,
         ),
     )> = Vec::new();
+    #[allow(clippy::type_complexity)]
     let mut specs_by_producer: Vec<(
         (NodePath, yunta_domain::id::OutputName),
         (
+            u64,
             yunta_domain::id::Digest,
             Option<yunta_domain::id::SessionId>,
             SpecDocument,
         ),
     )> = Vec::new();
+    let mut explicit_spec_invalidation_seq = 0u64;
+    let mut implicit_spec_invalidation_seq = 0u64;
     for ev in scoped_events {
+        let ev_seq = ev.seq.get();
         match &ev.body {
             EventBody::CallEntered {
                 node: call_node, ..
             } => {
                 plans_by_producer
                     .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
+                let before_specs = specs_by_producer.len();
                 specs_by_producer
                     .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
+                if specs_by_producer.len() < before_specs {
+                    implicit_spec_invalidation_seq = implicit_spec_invalidation_seq.max(ev_seq);
+                }
+                if target_spec_out
+                    .as_ref()
+                    .is_some_and(|(rn, _)| call_node.as_str() == rn)
+                {
+                    explicit_spec_invalidation_seq = explicit_spec_invalidation_seq.max(ev_seq);
+                }
             }
             EventBody::DocumentAccepted {
                 node,
@@ -1125,7 +1161,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                             if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
                                 let key = (node.clone(), output.clone());
                                 plans_by_producer.retain(|(k, _)| k != &key);
-                                plans_by_producer.push((key, (digest.clone(), session.clone(), p)));
+                                plans_by_producer
+                                    .push((key, (ev_seq, digest.clone(), session.clone(), p)));
                             }
                         }
                     }
@@ -1134,7 +1171,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                             if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
                                 let key = (node.clone(), output.clone());
                                 specs_by_producer.retain(|(k, _)| k != &key);
-                                specs_by_producer.push((key, (digest.clone(), session.clone(), s)));
+                                specs_by_producer
+                                    .push((key, (ev_seq, digest.clone(), session.clone(), s)));
                             }
                         }
                     }
@@ -1173,8 +1211,12 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                    fallback_plan =
-                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), p));
+                    fallback_plan = Some((
+                        frame_entry_seq,
+                        doc_ref.digest.clone(),
+                        doc_ref.source_session.clone(),
+                        p,
+                    ));
                 }
             }
         }
@@ -1187,8 +1229,12 @@ pub(crate) fn latest_plan_and_spec_with_digests(
         {
             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                 if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                    fallback_spec =
-                        Some((doc_ref.digest.clone(), doc_ref.source_session.clone(), s));
+                    fallback_spec = Some((
+                        frame_entry_seq,
+                        doc_ref.digest.clone(),
+                        doc_ref.source_session.clone(),
+                        s,
+                    ));
                 }
             }
         }
@@ -1204,7 +1250,19 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     } else {
         fallback_spec
     };
-    (resolved_plan, resolved_spec)
+    let plan_seq = resolved_plan.as_ref().map_or(0, |(seq, _, _, _)| *seq);
+    let spec_seq = resolved_spec.as_ref().map_or(0, |(seq, _, _, _)| *seq);
+    let spec_invalidation_seq = if explicit_spec {
+        explicit_spec_invalidation_seq
+    } else {
+        implicit_spec_invalidation_seq
+    };
+    let binding_seq = plan_seq.max(spec_seq).max(spec_invalidation_seq);
+    ResolvedPlanAndSpec {
+        plan: resolved_plan.map(|(_, d, s, doc)| (d, s, doc)),
+        spec: resolved_spec.map(|(_, d, s, doc)| (d, s, doc)),
+        binding_seq,
+    }
 }
 
 /// Resolves declared `context:` reads on a node into formatted markdown sections, spilling
@@ -2187,12 +2245,15 @@ pub(crate) fn collect_carried_notes(
         })
     });
 
-    let wf_has_non_ref_session = checked.workflow.nodes.values().any(|n| match &n.kind {
-        yunta_domain::workflow::NodeKind::Agent(_) => true,
-        yunta_domain::workflow::NodeKind::Tasks(t) => {
-            matches!(t.plan, yunta_domain::workflow::TaskPlanSource::SelfPlan)
-        }
-        _ => false,
+    let wf_has_non_ref_session = checked.workflow.nodes.iter().any(|(nid, n)| {
+        active_nodes.contains(nid)
+            && match &n.kind {
+                yunta_domain::workflow::NodeKind::Agent(_) => true,
+                yunta_domain::workflow::NodeKind::Tasks(t) => {
+                    matches!(t.plan, yunta_domain::workflow::TaskPlanSource::SelfPlan)
+                }
+                _ => false,
+            }
     });
 
     let mut out = Vec::new();

@@ -403,7 +403,7 @@ pub fn check_workflow(
         check_writers_have_scope(id, node, &mut diags);
         check_known_names(id, node, &workflow, &checked_stub, config, ctx, &mut diags);
         check_gate_rules(id, node, &workflow, &checked_stub, ctx, &mut diags);
-        check_failure_routed(id, node, &workflow, &mut diags);
+        check_failure_routed(id, node, &workflow, ctx, &mut diags);
     }
     check_workflow_outputs(&workflow, &checked_stub, &type_env, &mut diags);
 
@@ -481,7 +481,7 @@ pub fn check_workflow(
     let gate_combos = enumerate_gate_combinations(&workflow, &mut diags);
 
     // 5. Route checks: route-target-valid, route-target-builds, standby-ready, bounded-routes.
-    let standby_routes = check_routes(&workflow, &checked_stub, &gate_combos, &mut diags);
+    let standby_routes = check_routes(&workflow, &checked_stub, ctx, &gate_combos, &mut diags);
 
     // 6. Walk-level checks across every gate combination:
     //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
@@ -2053,9 +2053,10 @@ fn check_failure_routed(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
+    ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
-    let possible = possible_workflow_failures(node);
+    let possible = possible_workflow_failures(id, node, ctx);
     for kind in possible {
         if !kind.requires_workflow_route() {
             continue;
@@ -2079,7 +2080,7 @@ fn check_failure_routed(
     }
 }
 
-fn possible_workflow_failures(node: &Node) -> Vec<FailureKind> {
+fn possible_workflow_failures(id: &NodeId, node: &Node, ctx: &CheckContext) -> Vec<FailureKind> {
     match &node.kind {
         NodeKind::Agent(a) => {
             let mut out = vec![FailureKind::Session];
@@ -2138,7 +2139,28 @@ fn possible_workflow_failures(node: &Node) -> Vec<FailureKind> {
             out
         }
         NodeKind::PullRequest(_) => vec![FailureKind::Forge],
-        NodeKind::Gate(_) | NodeKind::Call(_) => Vec::new(),
+        NodeKind::Call(c) => {
+            let full_path = match &ctx.call_path_prefix {
+                Some(prefix) => prefix.join(id),
+                None => NodePath::from_node(id),
+            };
+            let has_required_export = ctx
+                .called_workflows_by_path
+                .get(&full_path)
+                .or_else(|| ctx.called_workflows.get(c.workflow.as_str()))
+                .is_some_and(|sub_wf| {
+                    sub_wf
+                        .outputs
+                        .values()
+                        .any(|(_, raw)| !raw.trim().ends_with('?'))
+                });
+            if has_required_export {
+                vec![FailureKind::Document]
+            } else {
+                Vec::new()
+            }
+        }
+        NodeKind::Gate(_) => Vec::new(),
     }
 }
 
@@ -2255,6 +2277,7 @@ type StandbyRoutes = BTreeMap<NodeId, BTreeSet<NodeId>>;
 fn check_routes(
     workflow: &Workflow,
     checked: &CheckedWorkflow,
+    ctx: &CheckContext,
     gate_combos: &[GateAssignment],
     diags: &mut Vec<CheckDiagnostic>,
 ) -> StandbyRoutes {
@@ -2265,7 +2288,7 @@ fn check_routes(
 
         // Node-specific rules, including a wildcard, take priority over defaults.
         let local = &node.common.on_failure;
-        let mut possible = possible_workflow_failures(node);
+        let mut possible = possible_workflow_failures(id, node, ctx);
         if !possible.is_empty() {
             possible.extend([
                 FailureKind::Cap,

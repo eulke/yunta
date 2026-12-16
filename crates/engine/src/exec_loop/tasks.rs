@@ -326,7 +326,7 @@ pub async fn execute_run_tasks(
         }
         TaskPlanSource::Ref(plan_ref) => {
             let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
-            let (maybe_plan, maybe_spec) = latest_plan_and_spec_with_digests(
+            let resolved_docs = latest_plan_and_spec_with_digests(
                 engine,
                 events,
                 node.parent().as_ref(),
@@ -334,7 +334,7 @@ pub async fn execute_run_tasks(
                 Some(plan_ref),
                 tasks_node.spec.as_ref().map(|(_, r)| r),
             );
-            let Some((plan_digest, plan_session, plan)) = maybe_plan else {
+            let Some((plan_digest, plan_session, plan)) = resolved_docs.plan else {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -360,7 +360,7 @@ pub async fn execute_run_tasks(
                         | yunta_domain::workflow::ReadKind::Input { optional: true, .. }
                 )
             });
-            if spec_required && maybe_spec.is_none() {
+            if spec_required && resolved_docs.spec.is_none() {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -379,135 +379,15 @@ pub async fn execute_run_tasks(
                 )?;
                 return Ok(false);
             }
-            let (spec_digest, spec_session, accepted_spec) = match maybe_spec {
+            let (spec_digest, spec_session, accepted_spec) = match resolved_docs.spec {
                 Some((sd, ss, s)) => (Some(sd), ss, Some(s)),
                 None => (None, None, None),
             };
 
-            // Seed already-closed tasks from the current plan so retries continue from the
-            // first unclosed task while still enforcing earlier closed tasks as guards.
-            let scoped_events: &[Event] = if let Some(prefix) = node.parent() {
-                events
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(idx, ev)| match &ev.body {
-                        EventBody::CallEntered { node: cn, .. } if cn == &prefix => {
-                            Some(&events[idx..])
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(&events[events.len()..])
-            } else {
-                events
-            };
-            let plan_from_input = plan_ref.trim().trim_end_matches('?').starts_with("inputs.");
-            let target_plan_node_out = plan_ref
-                .trim()
-                .trim_end_matches('?')
-                .strip_prefix("nodes.")
-                .and_then(|rest| rest.split_once('.'))
-                .map(|(n, o)| {
-                    let qualified = match node.parent() {
-                        Some(prefix) => format!("{}/{n}", prefix.as_str()),
-                        None => n.to_string(),
-                    };
-                    (qualified, o.to_string())
-                });
-            let latest_plan_seq = if plan_from_input {
-                scoped_events.first().map_or(0, |e| e.seq.get())
-            } else {
-                scoped_events
-                    .iter()
-                    .rev()
-                    .find_map(|e| match &e.body {
-                        EventBody::DocumentAccepted {
-                            node: doc_node,
-                            output: doc_out,
-                            doc_kind: DocumentKind::Tasks,
-                            ..
-                        } => {
-                            let matches_target =
-                                target_plan_node_out.as_ref().is_none_or(|(rn, ro)| {
-                                    doc_node.as_str() == rn && doc_out.as_str() == ro
-                                });
-                            matches_target.then(|| e.seq.get())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(0)
-            };
-            let spec_invalidation_seq = match tasks_node.spec.as_ref().map(|(_, r)| r) {
-                Some(yunta_domain::workflow::ReadKind::NodeOutput { node: sn, .. }) => {
-                    let expected_node = match node.parent() {
-                        Some(prefix) => format!("{}/{sn}", prefix.as_str()),
-                        None => sn.to_string(),
-                    };
-                    scoped_events
-                        .iter()
-                        .rev()
-                        .find_map(|e| match &e.body {
-                            EventBody::CallEntered {
-                                node: call_node, ..
-                            } if call_node.as_str() == expected_node => Some(e.seq.get()),
-                            _ => None,
-                        })
-                        .unwrap_or(0)
-                }
-                _ => 0,
-            };
-            let latest_spec_seq = if let Some(ref sd) = spec_digest {
-                match tasks_node.spec.as_ref().map(|(_, r)| r) {
-                    Some(yunta_domain::workflow::ReadKind::Input { .. }) => {
-                        scoped_events.first().map_or(0, |e| e.seq.get())
-                    }
-                    Some(yunta_domain::workflow::ReadKind::NodeOutput {
-                        node: sn,
-                        output: so,
-                        ..
-                    }) => {
-                        let expected_node = match node.parent() {
-                            Some(prefix) => format!("{}/{sn}", prefix.as_str()),
-                            None => sn.to_string(),
-                        };
-                        scoped_events
-                            .iter()
-                            .rev()
-                            .find_map(|e| match &e.body {
-                                EventBody::DocumentAccepted {
-                                    node: doc_node,
-                                    output: doc_out,
-                                    doc_kind: DocumentKind::Spec,
-                                    digest,
-                                    ..
-                                } if doc_node.as_str() == expected_node
-                                    && doc_out == so
-                                    && digest == sd =>
-                                {
-                                    Some(e.seq.get())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or(0)
-                    }
-                    _ => scoped_events
-                        .iter()
-                        .rev()
-                        .find_map(|e| match &e.body {
-                            EventBody::DocumentAccepted {
-                                doc_kind: DocumentKind::Spec,
-                                digest,
-                                ..
-                            } if digest == sd => Some(e.seq.get()),
-                            _ => None,
-                        })
-                        .unwrap_or(0),
-                }
-            } else {
-                0
-            }
-            .max(spec_invalidation_seq);
-            let binding_seq = latest_plan_seq.max(latest_spec_seq);
+            // Seed already-closed tasks from the exact `(plan, spec)` binding boundary so retries
+            // continue from the first unclosed task while re-running tasks whenever a plan or spec
+            // (explicit or implicit) is replaced or invalidated.
+            let binding_seq = resolved_docs.binding_seq;
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
                 if ev.seq.get() > binding_seq {

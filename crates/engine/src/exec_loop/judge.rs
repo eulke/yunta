@@ -956,6 +956,18 @@ pub async fn execute_delivery_judge(
     > = BTreeMap::new();
     for ev in events {
         match &ev.body {
+            EventBody::CallEntered {
+                node: call_node, ..
+            } => {
+                last_judged_red_by_owner
+                    .retain(|(n, _), _| n != call_node && n.strip_prefix(call_node).is_none());
+            }
+            EventBody::NodeStarted { node, .. } => {
+                last_judged_red_by_owner.remove(&(node.clone(), None));
+            }
+            EventBody::TaskStarted { node, task, .. } => {
+                last_judged_red_by_owner.remove(&(node.clone(), Some(task.clone())));
+            }
             EventBody::CriteriaJudged {
                 node,
                 task,
@@ -984,6 +996,17 @@ pub async fn execute_delivery_judge(
                 {
                     for name in names {
                         prior_red_on_base_by_plan.insert((plan_digest.clone(), name.clone()));
+                    }
+                }
+                // `plan: self` closing judgment records `task: None` for all tasks in the
+                // self-planned document; attribute each task's criteria to its closed plan digest.
+                if let Some(self_names) = last_judged_red_by_owner.get(&(node.clone(), None)) {
+                    let task_prefix = format!("task:{task}:");
+                    let spec_prefix = format!("spec:{task}:");
+                    for name in self_names {
+                        if name.starts_with(&task_prefix) || name.starts_with(&spec_prefix) {
+                            prior_red_on_base_by_plan.insert((plan_digest.clone(), name.clone()));
+                        }
                     }
                 }
             }
@@ -2884,6 +2907,8 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
 ) -> ActivePlansSummary {
     let mut plans_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
     let mut specs_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
+    let mut call_input_plans: BTreeMap<NodePath, BTreeSet<Digest>> = BTreeMap::new();
+    let mut call_input_specs: BTreeMap<NodePath, BTreeSet<Digest>> = BTreeMap::new();
     let mut plan_order: Vec<(Option<NodePath>, Digest)> = Vec::new();
     let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
     let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
@@ -2903,12 +2928,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 input_documents,
                 ..
             } => {
-                // Re-entering a call evicts prior plans produced inside or exported on `call_node`
-                // and prunes any closed tasks whose plan is no longer referenced by any producer.
+                // Re-entering a call evicts prior plans/specs produced inside or exported on
+                // `call_node` and prunes any bindings whose digest has no surviving source.
                 plans_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
                 specs_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
+                call_input_plans
+                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
+                call_input_specs
+                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
                 latest_plan_by_scope.retain(|scope, _| {
                     scope
                         .as_ref()
@@ -2919,10 +2948,13 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         .as_ref()
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
-                closed_bindings_by_plan.retain(|d, _| plans_by_producer.values().any(|ad| ad == d));
                 for doc_ref in input_documents.values() {
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
+                            call_input_plans
+                                .entry(call_node.clone())
+                                .or_default()
+                                .insert(doc_ref.digest.clone());
                             if plan_docs.contains_key(&doc_ref.digest) {
                                 latest_plan_by_scope
                                     .insert(Some(call_node.clone()), doc_ref.digest.clone());
@@ -2935,6 +2967,10 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             }
                         }
                         DocumentKind::Spec => {
+                            call_input_specs
+                                .entry(call_node.clone())
+                                .or_default()
+                                .insert(doc_ref.digest.clone());
                             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
                                     spec_docs.insert(doc_ref.digest.clone(), doc.clone());
@@ -2948,15 +2984,23 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         _ => {}
                     }
                 }
-                // Prune any closed-task spec bindings whose spec producer was just evicted
-                // and is no longer referenced by any active producer or input document.
+                let plan_alive = |d: &Digest| -> bool {
+                    plans_by_producer.values().any(|ad| ad == d)
+                        || call_input_plans.values().any(|set| set.contains(d))
+                };
+                let spec_alive = |d: &Digest| -> bool {
+                    specs_by_producer.values().any(|ad| ad == d)
+                        || call_input_specs.values().any(|set| set.contains(d))
+                };
+                // Drop dangling parent-scope latest entries whose exported producer was evicted.
+                latest_plan_by_scope.retain(|_, d| plan_alive(d));
+                latest_spec_by_scope.retain(|_, (d, _)| spec_alive(d));
+                closed_bindings_by_plan.retain(|d, _| plan_alive(d));
+                // Prune any closed-task spec bindings whose spec digest is no longer alive.
                 for task_map in closed_bindings_by_plan.values_mut() {
                     for bindings in task_map.values_mut() {
                         bindings.retain(|b| match b {
-                            ClosedTaskSpecBinding::Exact(Some(sd)) => {
-                                specs_by_producer.values().any(|ad| ad == sd)
-                                    || latest_spec_by_scope.values().any(|(ad, _)| ad == sd)
-                            }
+                            ClosedTaskSpecBinding::Exact(Some(sd)) => spec_alive(sd),
                             _ => true,
                         });
                     }

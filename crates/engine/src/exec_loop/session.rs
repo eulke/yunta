@@ -220,20 +220,19 @@ pub async fn execute_run_agent(
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
     let carried_notes = collect_carried_notes(engine, events, state, checked, &node, None);
-    let (accepted_plan_entry, accepted_spec_entry) =
-        crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
-            engine,
-            events,
-            node.parent().as_ref(),
-            Some(&active_nodes),
-            None,
-            None,
-        );
-    let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match accepted_plan_entry {
+    let resolved_docs = crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
+        engine,
+        events,
+        node.parent().as_ref(),
+        Some(&active_nodes),
+        None,
+        None,
+    );
+    let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match resolved_docs.plan {
         Some((d, sess, p)) => (Some(d), sess, Some(p)),
         None => (None, None, None),
     };
-    let (accepted_spec_digest, accepted_spec_session, accepted_spec) = match accepted_spec_entry {
+    let (accepted_spec_digest, accepted_spec_session, accepted_spec) = match resolved_docs.spec {
         Some((d, sess, s)) => (Some(d), sess, Some(s)),
         None => (None, None, None),
     };

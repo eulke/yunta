@@ -38,8 +38,8 @@ pub fn project_run_view(
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
     let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
-    let mut session_tasks = BTreeMap::new();
-    let mut tasks_map: BTreeMap<(Option<NodePath>, String), TaskView> = BTreeMap::new();
+    let mut session_tasks: BTreeMap<SessionId, (NodePath, String)> = BTreeMap::new();
+    let mut tasks_map: BTreeMap<(NodePath, String), TaskView> = BTreeMap::new();
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
     let mut pr_view: Option<PullRequestView> = None;
@@ -62,7 +62,7 @@ pub fn project_run_view(
                 ..
             } => {
                 if let Some(id) = task {
-                    session_tasks.insert(session.clone(), (node.parent(), id.to_string()));
+                    session_tasks.insert(session.clone(), (node.clone(), id.to_string()));
                 }
                 sessions_map.insert(
                     session.clone(),
@@ -159,15 +159,10 @@ pub fn project_run_view(
                 }
             }
             EventBody::TaskStarted { node, task, .. } => {
-                let scope = node.parent();
-                let display_id = match &scope {
-                    Some(cp) => format!("{}/{task}", cp.as_str()),
-                    None => task.to_string(),
-                };
                 tasks_map.insert(
-                    (scope, task.to_string()),
+                    (node.clone(), task.to_string()),
                     TaskView {
-                        id: display_id,
+                        id: task.to_string(),
                         title: task.to_string(),
                         status: "running".to_string(),
                         commit: None,
@@ -182,15 +177,10 @@ pub fn project_run_view(
                 commit,
                 ..
             } => {
-                let scope = node.parent();
-                let display_id = match &scope {
-                    Some(cp) => format!("{}/{task}", cp.as_str()),
-                    None => task.to_string(),
-                };
                 let entry = tasks_map
-                    .entry((scope, task.to_string()))
+                    .entry((node.clone(), task.to_string()))
                     .or_insert_with(|| TaskView {
-                        id: display_id,
+                        id: task.to_string(),
                         title: task.to_string(),
                         status: "closed".to_string(),
                         commit: None,
@@ -379,6 +369,23 @@ pub fn project_run_view(
         cache_hit_rate,
     };
 
+    let mut task_id_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, tid) in tasks_map.keys() {
+        *task_id_counts.entry(tid.clone()).or_insert(0) += 1;
+    }
+    let tasks: Vec<TaskView> = tasks_map
+        .into_iter()
+        .map(|((owner, tid), mut view)| {
+            let duplicate = task_id_counts.get(&tid).copied().unwrap_or(0) > 1;
+            view.id = if duplicate || owner.parent().is_some() {
+                format!("{owner}:{tid}")
+            } else {
+                tid
+            };
+            view
+        })
+        .collect();
+
     RunView {
         id: run_id.clone(),
         revision: state.last_seq,
@@ -395,7 +402,7 @@ pub fn project_run_view(
         head_commit: state.head_commit,
         branch: state.bound_branch,
         route: RouteView { nodes: route_nodes },
-        tasks: tasks_map.into_values().collect(),
+        tasks,
         decisions: decision_summaries.into_values().collect(),
         findings: findings_map.into_values().collect(),
         sessions: sessions_map.into_values().collect(),
@@ -473,8 +480,11 @@ pub fn project_decision_view<B: BlobStore>(
         BTreeMap::new();
     let mut sessions_by_id: BTreeMap<SessionId, (NodePath, u32, String, String)> = BTreeMap::new();
     let mut started_tasks_history: Vec<(u64, NodePath, TaskId)> = Vec::new();
-    let mut opened_decision_meta: BTreeMap<DecisionId, (NodePath, DecisionKind)> = BTreeMap::new();
+    let mut opened_decision_meta: BTreeMap<DecisionId, (u64, NodePath, DecisionKind)> =
+        BTreeMap::new();
+    #[allow(clippy::type_complexity)]
     let mut resolved_decisions_history: Vec<(
+        u64,
         u64,
         DecisionId,
         NodePath,
@@ -675,7 +685,10 @@ pub fn project_decision_view<B: BlobStore>(
                 parked_session,
                 ..
             } => {
-                opened_decision_meta.insert(decision.clone(), (node.clone(), *decision_kind));
+                opened_decision_meta.insert(
+                    decision.clone(),
+                    (ev.seq.get(), node.clone(), *decision_kind),
+                );
                 if decision == decision_id {
                     let task = parked_session
                         .as_ref()
@@ -776,9 +789,12 @@ pub fn project_decision_view<B: BlobStore>(
                     open = false;
                     resolved_option = Some(option.clone());
                     resolved_text = txt;
-                } else if let Some((dec_node, dec_kind)) = opened_decision_meta.get(decision) {
+                } else if let Some((opened_seq, dec_node, dec_kind)) =
+                    opened_decision_meta.get(decision)
+                {
                     resolved_decisions_history.push((
                         ev.seq.get(),
+                        *opened_seq,
                         decision.clone(),
                         dec_node.clone(),
                         *dec_kind,
@@ -807,14 +823,16 @@ pub fn project_decision_view<B: BlobStore>(
     let prev_same_node_decision = resolved_decisions_history
         .iter()
         .rev()
-        .find(|(seq, dec_id, dec_node, dec_kind, _, _)| {
-            *seq >= invocation_start_seq
-                && *seq < target_opened_seq
+        .find(|(resolved_seq, _, dec_id, dec_node, dec_kind, _, _)| {
+            *resolved_seq >= invocation_start_seq
+                && *resolved_seq < target_opened_seq
                 && dec_id != decision_id
                 && dec_node == &node
                 && *dec_kind == kind
         })
-        .map(|(_, dec_id, _, _, opt, txt)| (dec_id.clone(), opt.clone(), txt.clone()));
+        .map(|(_, opened_seq, dec_id, _, _, opt, txt)| {
+            (dec_id.clone(), *opened_seq, opt.clone(), txt.clone())
+        });
 
     let owned_call_workflow: Option<Workflow> = active_call_entry
         .and_then(|(_, _, d, _)| blobs.get(d).ok())
@@ -1395,52 +1413,149 @@ pub fn project_decision_view<B: BlobStore>(
         })
         .collect();
 
-    let previous_round = prev_same_node_decision.map(|(prev_id, opt_taken, ans_text)| {
-        let prev_raw = notes_by_decision.get(&prev_id).cloned().unwrap_or_default();
-        let prev_notes: Vec<NoteView> = prev_raw
-            .iter()
-            .enumerate()
-            .map(|(idx, (k, digest))| {
-                let text = blobs
-                    .get(digest)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_default();
-                let old_lines = extract_passage(
-                    &k.part,
-                    k.passage,
-                    prev_plan.as_ref(),
-                    &proof_files,
-                    &diff_files,
-                )
-                .unwrap_or_default();
-                let part_res = part_lines(&k.part, plan.as_ref(), &proof_files, &diff_files);
-                let new_part_lines = part_res.ok();
-                let pstatus = Some(compare_passage_across_rounds(
-                    &old_lines,
-                    new_part_lines.as_deref(),
-                ));
-                let answers = note_answers.get(k).cloned().unwrap_or_default();
-                NoteView {
-                    index: idx + 1,
-                    author: k.author.clone(),
-                    part: k.part.clone(),
-                    passage: k.passage,
-                    quoted_lines: old_lines,
-                    text,
-                    state: derive_note_state(None, &answers, run_finished),
-                    answers,
-                    passage_status: pstatus,
+    let previous_round =
+        prev_same_node_decision.map(|(prev_id, prev_opened_seq, opt_taken, ans_text)| {
+            // Reconstruct historical plan, proof files, and diff snapshot as of `prev_opened_seq`
+            // so routing back to a child planner/spec-writer preserves the previous round's
+            // exact quoted passages even after the next visit evicts prior call exports.
+            let is_evicted_at_prev = |seq: u64, doc_node: &NodePath| -> bool {
+                call_entries.iter().any(|(reenter_seq, call_node, _, _)| {
+                    seq < *reenter_seq
+                        && *reenter_seq <= prev_opened_seq
+                        && (doc_node == call_node || doc_node.strip_prefix(call_node).is_some())
+                })
+            };
+            let mut prev_hist_plan_digest: Option<Digest> = None;
+            let mut prev_hist_explicit_plan: Option<Digest> = None;
+            let mut prev_hist_spec_digest: Option<Digest> = None;
+            let mut prev_hist_explicit_spec: Option<Digest> = None;
+            for (seq, doc_node, _, doc_out, doc_kind, digest, _) in &accepted_docs_history {
+                if *seq < invocation_start_seq || *seq > prev_opened_seq {
+                    continue;
                 }
-            })
-            .collect();
-        RoundComparisonView {
-            option_taken: opt_taken,
-            answer_text: ans_text,
-            notes: prev_notes,
-            part_changes: BTreeMap::new(),
-        }
-    });
+                if doc_node.parent() != call_parent || is_evicted_at_prev(*seq, doc_node) {
+                    continue;
+                }
+                let is_explicit = shown_node_outputs.contains(&(doc_node.clone(), doc_out.clone()));
+                match doc_kind {
+                    DocumentKind::Tasks => {
+                        prev_hist_plan_digest = Some(digest.clone());
+                        if is_explicit {
+                            prev_hist_explicit_plan = Some(digest.clone());
+                        }
+                    }
+                    DocumentKind::Spec => {
+                        prev_hist_spec_digest = Some(digest.clone());
+                        if is_explicit {
+                            prev_hist_explicit_spec = Some(digest.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, _, _, input_docs)) = active_call_entry {
+                for in_name in &shown_input_names {
+                    if let Some(doc_ref) = input_docs.get(in_name) {
+                        match doc_ref.doc_kind {
+                            DocumentKind::Tasks if prev_hist_explicit_plan.is_none() => {
+                                prev_hist_explicit_plan = Some(doc_ref.digest.clone());
+                            }
+                            DocumentKind::Spec if prev_hist_explicit_spec.is_none() => {
+                                prev_hist_explicit_spec = Some(doc_ref.digest.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if prev_hist_explicit_plan.is_none() && prev_hist_plan_digest.is_none() {
+                    prev_hist_plan_digest = input_docs
+                        .values()
+                        .find(|d| d.doc_kind == DocumentKind::Tasks)
+                        .map(|d| d.digest.clone());
+                }
+                if prev_hist_explicit_spec.is_none() && prev_hist_spec_digest.is_none() {
+                    prev_hist_spec_digest = input_docs
+                        .values()
+                        .find(|d| d.doc_kind == DocumentKind::Spec)
+                        .map(|d| d.digest.clone());
+                }
+            }
+            let effective_prev_plan_digest = prev_hist_explicit_plan
+                .or(prev_hist_plan_digest)
+                .or_else(|| prev_round_plan_digest.clone());
+            let effective_prev_plan: Option<TasksDocument> = effective_prev_plan_digest
+                .as_ref()
+                .and_then(|d| {
+                    blobs
+                        .get(d)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                })
+                .or_else(|| prev_plan.clone());
+            let effective_prev_spec_digest = prev_hist_explicit_spec.or(prev_hist_spec_digest);
+            let mut prev_proof_files: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(sd) = &effective_prev_spec_digest {
+                if let Ok(bytes) = blobs.get(sd) {
+                    if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                        for task_spec in spec.tasks.values() {
+                            for f in &task_spec.files {
+                                prev_proof_files.insert(f.path.clone(), f.content.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_diff_files = decision_diff_files(&prev_id, events, blobs);
+            let effective_prev_diff = if prev_diff_files.is_empty() {
+                &diff_files
+            } else {
+                &prev_diff_files
+            };
+            let prev_raw = notes_by_decision.get(&prev_id).cloned().unwrap_or_default();
+            let prev_notes: Vec<NoteView> = prev_raw
+                .iter()
+                .enumerate()
+                .map(|(idx, (k, digest))| {
+                    let text = blobs
+                        .get(digest)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default();
+                    let old_lines = extract_passage(
+                        &k.part,
+                        k.passage,
+                        effective_prev_plan.as_ref(),
+                        &prev_proof_files,
+                        effective_prev_diff,
+                    )
+                    .unwrap_or_default();
+                    let part_res = part_lines(&k.part, plan.as_ref(), &proof_files, &diff_files);
+                    let new_part_lines = part_res.ok();
+                    let pstatus = Some(compare_passage_across_rounds(
+                        &old_lines,
+                        new_part_lines.as_deref(),
+                    ));
+                    let answers = note_answers.get(k).cloned().unwrap_or_default();
+                    NoteView {
+                        index: idx + 1,
+                        author: k.author.clone(),
+                        part: k.part.clone(),
+                        passage: k.passage,
+                        quoted_lines: old_lines,
+                        text,
+                        state: derive_note_state(None, &answers, run_finished),
+                        answers,
+                        passage_status: pstatus,
+                    }
+                })
+                .collect();
+            RoundComparisonView {
+                option_taken: opt_taken,
+                answer_text: ans_text,
+                notes: prev_notes,
+                part_changes: BTreeMap::new(),
+            }
+        });
 
     let questions: Option<QuestionsDocument> = if kind == DecisionKind::Questions {
         load_questions_document_for_decision(blobs, events, decision_id)
