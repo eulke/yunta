@@ -1174,6 +1174,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             at: Timestamp::example(),
             actor: Actor::engine(),
             body: EventBody::TurnFinished {
+                metrics: None,
                 session: SessionId::example(),
                 usage: TokenTotals {
                     uncached_input: 100,

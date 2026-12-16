@@ -618,6 +618,9 @@ export function useRun(runId: string, enabled = true) {
     queryFn: () => yuntaClient.call("run.get", { run_id: runId }),
     enabled: enabled && runId.length > 0,
     staleTime: 5_000,
+    // Active counters can advance without a durable event or a new revision.
+    refetchInterval: ({ state }) =>
+      state.data?.sessions.some((s) => s.active && s.accounting) ? 5_000 : false,
   });
 }
 

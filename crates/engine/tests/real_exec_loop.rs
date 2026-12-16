@@ -4313,26 +4313,20 @@ nodes:
                         let sock = spec.mcp_socket.as_ref().unwrap();
                         let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                         if turn.prompt.contains("Plan tasks") {
-                            let resp = socket_rpc(
-                                &mut reader,
-                                &mut wr,
-                                1,
-                                "tools/call",
-                                json!({
-                                    "name": "submit",
-                                    "arguments": {
-                                        "output": "tasks",
-                                        "value": serde_json::to_value(&plan).unwrap()
-                                    }
-                                }),
-                            )
-                            .await;
+                            let request = if turn.prompt.contains("Review the prior plan") {
+                                json!({"name":"patch_submission","arguments":{"path":"/description","value":"Expanded after routing"}})
+                            } else {
+                                json!({"name":"submit","arguments":{"output":"tasks","value":serde_json::to_value(&plan).unwrap()}})
+                            };
+                            let resp =
+                                socket_rpc(&mut reader, &mut wr, 1, "tools/call", request).await;
                             assert_eq!(resp["result"]["isError"], false, "{resp}");
                         } else if turn.prompt.contains("Inspect full plan context") {
                             if turn
                                 .prompt
                                 .contains("Four-task plan exceeding quick depth cap")
                                 && turn.prompt.contains("fix-task-4")
+                                && turn.prompt.contains("Expanded after routing")
                             {
                                 saw_full.store(true, Ordering::SeqCst);
                             }
@@ -6552,6 +6546,11 @@ nodes:
         .await
         .unwrap();
     let evs2 = engine.events_for_run(&run2.id).unwrap();
+    assert_eq!(run2.tasks.len(), 1);
+    assert_eq!(
+        (&*run2.tasks[0].id, &*run2.tasks[0].status),
+        ("self1", "passed")
+    );
     assert_eq!(
         run2.status,
         RunStatus::Finished,
@@ -7578,7 +7577,7 @@ nodes:
                                 .await;
                         } else {
                             // Task sessions: update a.txt / b.txt and spend 800 weighted tokens each.
-                            if turn.prompt.contains("t1") {
+                            if turn.prompt.contains("Current Task (`t1`)") {
                                 std::fs::write(tree.join("a.txt"), "done\n").unwrap();
                             } else {
                                 std::fs::write(tree.join("b.txt"), "done\n").unwrap();
@@ -7644,6 +7643,81 @@ nodes:
         )),
         "task 2 must observe task 1's live persisted spend and trigger Failure::Cap(1700 > 1200): {evs2:#?}"
     );
+
+    // A completed turn can exhaust its allowance before the closing judgment.
+    // Recheck the recovered edit against the same proof and guards before buying a turn.
+    let resumed = engine2
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run2.id.clone(),
+                decision_id: run2.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+                option: OptionId::parse("grant").unwrap(),
+                text: Some("2000".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: Some(run2.revision),
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, RunStatus::Finished);
+    assert_eq!(resumed.usage.weighted_tokens, 1700);
+    assert_eq!(resumed.sessions.len(), 3);
+    let charges = resumed
+        .sessions
+        .iter()
+        .map(|s| s.accounting.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        charges
+            .iter()
+            .map(|a| a.tokens.weighted_tokens)
+            .sum::<u64>(),
+        resumed.usage.weighted_tokens
+    );
+    assert!(charges
+        .iter()
+        .all(|a| a.in_flight_weighted == 0 && a.prompt_bytes > 0 && a.turns == 1));
+
+    assert_eq!(
+        resumed
+            .tasks
+            .iter()
+            .filter(|t| t.status == "passed")
+            .count(),
+        2
+    );
+
+    // The planner can spend from the full allowance. Task workers must leave
+    // the configured balance intact, including when a turn lands exactly on it.
+    let config_path = repo2.join(".yunta/config.yaml");
+    let reserved = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("limits:", "limits:\n  downstream_tokens: 300");
+    std::fs::write(&config_path, reserved).unwrap();
+    let held = engine2
+        .start_run(
+            &RunRequest {
+                workflow: "two-task-cap".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.status, RunStatus::Waiting);
+    assert_eq!(held.usage.weighted_tokens, 900);
+    assert_eq!(held.sessions.len(), 2);
+    assert_eq!(held.tasks.len(), 2);
+    assert!(held
+        .tasks
+        .iter()
+        .any(|t| t.id == "t2" && t.status == "pending"));
+    assert!(held
+        .decisions
+        .iter()
+        .any(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Cap));
 
     // 3. `execute_run_command` must propagate `commands.<name>.secrets` and `commands.<name>.network`
     // declared in `.yunta/config.yaml` when invoked via `run: <name>`.

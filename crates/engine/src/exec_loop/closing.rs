@@ -365,7 +365,7 @@ pub(crate) async fn evaluate_closing_judgment(
     let writes_tree =
         inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
     let mut tree_had_changes = false;
-    if writes_tree {
+    if writes_tree && has_checkout(&inv.tree, &inv.base_commit) {
         let (extra_scope, accepted_plan_self) = tool_state
             .lock()
             .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
@@ -444,6 +444,11 @@ pub(crate) async fn evaluate_closing_judgment(
                     failure: Failure::Silenced { lines: silencers },
                 });
             }
+        } else {
+            return Ok(ClosingVerdict::Terminal(Failure::Infra {
+                detail: "Cannot inspect the task checkout before judgment".into(),
+                retries: 0,
+            }));
         }
     }
 
@@ -1280,10 +1285,13 @@ pub(crate) async fn eval_criterion_command(
                 .blobs
                 .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
             let output_digest = put_res.ok();
+            let unavailable = yunta_exec::judge::unavailable_command(outcome.exit_code);
             Ok(CommandEvalOutcome {
                 passed: outcome.passed,
-                exit_code: outcome.exit_code,
-                distilled: if outcome.exit_code.is_none() {
+                exit_code: outcome.exit_code.filter(|_| unavailable.is_none()),
+                distilled: if let Some(reason) = unavailable {
+                    reason
+                } else if outcome.exit_code.is_none() {
                     "command terminated without an exit code".into()
                 } else {
                     outcome.distilled
@@ -1312,6 +1320,12 @@ struct AuditedTree {
     out_of_scope: Vec<String>,
     touched_protected: Vec<String>,
     silencers: Vec<String>,
+}
+
+/// Projects outside Git use a null base. A missing checkout with a real base
+/// still requires an audit and must fail if that audit cannot run.
+fn has_checkout(tree: &Path, base: &str) -> bool {
+    base.bytes().any(|b| b != b'0') || tree.join(".git").exists()
 }
 
 /// Shared tree-audit helper used by both closing judgment and the live `check` tool.
@@ -1552,7 +1566,7 @@ pub(crate) async fn run_live_check(
         touched_protected,
         silencers,
         ..
-    } = if writes_tree {
+    } = if writes_tree && has_checkout(tree, base_commit) {
         audit_tree_against_policy(
             &engine.workspace,
             tree,
@@ -1565,12 +1579,7 @@ pub(crate) async fn run_live_check(
             approved_judge_paths,
         )
         .await
-        .unwrap_or(AuditedTree {
-            changed: Vec::new(),
-            out_of_scope: Vec::new(),
-            touched_protected: Vec::new(),
-            silencers: Vec::new(),
-        })
+        .ok_or_else(|| "Cannot inspect the checkout for a live check".to_string())?
     } else {
         AuditedTree {
             changed: Vec::new(),
@@ -1631,6 +1640,7 @@ pub(crate) async fn run_live_check(
                 "id": v.id,
                 "proves": v.proves,
                 "status": v.status,
+                "cause": v.cause,
                 "output": v.distilled_output,
             }));
         }

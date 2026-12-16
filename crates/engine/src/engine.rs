@@ -133,6 +133,14 @@ pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<Strin
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn empty_append() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        Some("store"),
+        "atomic event append returned no event",
+    )
+}
+
 /// Verifies that the SQLite database file at `path` passes `PRAGMA integrity_check`.
 pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
     yunta_store::server_state::verify_sqlite_database_file(path)
@@ -1088,6 +1096,7 @@ pub struct Engine {
     model_discovery_cache: Arc<ModelDiscoveryCache>,
     codex_discovery_lock: Arc<tokio::sync::Mutex<()>>,
     run_drivers: RunDrivers,
+    pub(crate) budgets: Arc<crate::exec_loop::budget::Budgets>,
     provider_search_path: Arc<Mutex<Option<String>>>,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
@@ -1219,6 +1228,7 @@ impl Engine {
             model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
             codex_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             run_drivers: Arc::default(),
+            budgets: Arc::default(),
             provider_search_path: Arc::new(Mutex::new(None)),
             voice_sink: Arc::new(Mutex::new(None)),
             run_event_sink: Arc::new(Mutex::new(None)),
@@ -1314,6 +1324,7 @@ impl Engine {
             model_discovery_cache: Arc::clone(&self.model_discovery_cache),
             codex_discovery_lock: Arc::clone(&self.codex_discovery_lock),
             run_drivers: Arc::clone(&self.run_drivers),
+            budgets: Arc::clone(&self.budgets),
             provider_search_path: Arc::clone(&self.provider_search_path),
             voice_sink: Arc::clone(&self.voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
@@ -1940,6 +1951,17 @@ impl Engine {
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
+        self.append_next_event_with_handoff(run_id, actor, body, || {})
+    }
+
+    /// Transfer any live state to the durable event before subscribers read the run.
+    pub(crate) fn append_next_event_with_handoff(
+        &self,
+        run_id: &RunId,
+        actor: Actor,
+        body: EventBody,
+        handoff: impl FnOnce(),
+    ) -> Result<(), ProtocolError> {
         if self.is_shutting_down() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
@@ -1947,7 +1969,12 @@ impl Engine {
                 "daemon is shutting down",
             ));
         }
-        self.append_next(run_id, actor, body).map(|_| ())
+        self.persist_next_batch(run_id, vec![(actor, body)])?
+            .pop()
+            .ok_or_else(empty_append)?;
+        handoff();
+        self.emit_run_event(run_id);
+        Ok(())
     }
 
     fn check_session_reopen(
@@ -1990,18 +2017,22 @@ impl Engine {
         run_id: &RunId,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Vec<Event>, ProtocolError> {
-        let at = (self.clock)();
-        let appended = {
-            let store = &*self.store;
-            store
-                .append_next_batch(run_id, at, items)
-                .map_err(store_err)?
-                .ok_or_else(|| ProtocolError::not_found("run", run_id.as_str()))?
-        };
+        let appended = self.persist_next_batch(run_id, items)?;
         if !appended.is_empty() {
             self.emit_run_event(run_id);
         }
         Ok(appended)
+    }
+
+    fn persist_next_batch(
+        &self,
+        run_id: &RunId,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        self.store
+            .append_next_batch(run_id, (self.clock)(), items)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("run", run_id.as_str()))
     }
 
     /// Allocates a new monotonic [`SessionId`].
@@ -8639,7 +8670,7 @@ impl Engine {
 
     /// Returns the folded [`RunView`] snapshot for `run_id`.
     pub fn get_run(&self, run_id: &RunId) -> Result<RunView, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
+        let (events, live) = self.budgets.snapshot(self, run_id)?;
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
@@ -8655,7 +8686,13 @@ impl Engine {
                     _ => None,
                 })
             });
-        Ok(project_run_view(run_id, &events, wf.as_ref(), req))
+        let mut view = project_run_view(run_id, &events, wf.as_ref(), req);
+        for session in &mut view.sessions {
+            if let Some(a) = &mut session.accounting {
+                a.in_flight_weighted = live.get(&session.id).copied().unwrap_or_default();
+            }
+        }
+        Ok(view)
     }
 
     /// Returns `(live_running_count, waiting_count)` from the lock-free atomic snapshot
@@ -13905,13 +13942,7 @@ impl Engine {
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
         let mut appended = self.append_next_batch_raw(run_id, vec![(actor, body)])?;
-        appended.pop().ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("store"),
-                "atomic event append returned no event",
-            )
-        })
+        appended.pop().ok_or_else(empty_append)
     }
 
     fn next_run_id(&self) -> RunId {

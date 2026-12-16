@@ -33,6 +33,7 @@ use yunta_providers::port::{
 use yunta_providers::skills::SkillSpec;
 use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
 use yunta_sandbox::proxy::EgressProxy;
+use yunta_store::traits::BlobStore;
 
 use crate::engine::Engine;
 use crate::exec_loop::closing::{
@@ -217,7 +218,23 @@ pub async fn execute_run_agent(
     let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
-    let (accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
+    let (mut accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
+    // Never seed a planner from a different node or an uncommitted submission.
+    let plan_outputs: Vec<_> = agent_node
+        .outputs
+        .iter()
+        .filter(|(_, ty)| matches!(ty, OutputType::Document(DocumentKind::Tasks)))
+        .collect();
+    if let [(name, _)] = plan_outputs.as_slice() {
+        accepted_plan = state
+            .nodes
+            .get(&node)
+            .and_then(|prior| prior.outputs.get(*name))
+            .and_then(|out| out.get("digest")?.as_str())
+            .and_then(|s| Digest::parse(s).ok())
+            .and_then(|digest| engine.blobs().get(&digest).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    }
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -302,6 +319,7 @@ pub async fn execute_run_agent(
                         approved_judge_paths: BTreeSet::new(),
                         run_approved_judge_paths: run_approved_judge_paths.clone(),
                         keep_open_for_integration: false,
+                        recovered_feedback: None,
                         repairing_integration: false,
                         parked_resume: None,
                         knowledge_rag: agent_node.knowledge_rag.clone(),
@@ -401,6 +419,7 @@ pub async fn execute_run_agent(
             approved_judge_paths: BTreeSet::new(),
             run_approved_judge_paths,
             keep_open_for_integration: false,
+            recovered_feedback: None,
             repairing_integration: false,
             parked_resume,
             knowledge_rag: agent_node.knowledge_rag.clone(),
@@ -482,6 +501,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) base_commit: String,
     pub(crate) runners: Vec<ResolvedRunner>,
     pub(crate) prompt_body: String,
+    /// A rejected recovered edit consumes the first judgment step but no model turn.
+    pub(crate) recovered_feedback: Option<String>,
     pub(crate) context_sections: String,
     pub(crate) decision_resolutions: Vec<String>,
     pub(crate) declared_outputs: BTreeMap<OutputName, OutputType>,
@@ -576,8 +597,8 @@ pub(crate) struct OpenTaskSession {
     attempt: u32,
     steering_turns: u32,
     session_usage: Usage,
-    run_token_cap: u64,
     session_token_cap: u64,
+    requested_effort: Option<String>,
     voice_seq: u64,
     last_response_text: String,
     last_green_criteria: Vec<String>,
@@ -585,59 +606,26 @@ pub(crate) struct OpenTaskSession {
     degraded_caps_logged: BTreeSet<String>,
 }
 
-fn live_run_weighted_tokens(engine: &Engine, run_id: &RunId, fallback: u64) -> u64 {
-    engine
-        .events_for_run(run_id)
-        .map(|evs| {
-            evs.iter().fold(0u64, |acc, ev| match &ev.body {
-                EventBody::TurnFinished { usage, .. } => acc.saturating_add(usage.weighted_tokens),
-                _ => acc,
-            })
-        })
-        .unwrap_or(fallback)
-}
-
 impl OpenTaskSession {
     fn check_token_caps(
         &self,
         engine: &Engine,
-        in_flight_turn_weighted: u64,
-    ) -> Option<SessionFailureCause> {
-        let sess_used = self.session_usage.weighted_tokens;
-        if self.session_token_cap > 0 && sess_used > self.session_token_cap {
-            return Some(SessionFailureCause::CapExceeded {
-                cap: "tokens".to_string(),
-                used: sess_used,
-                limit: self.session_token_cap,
-            });
-        }
-        let persisted_run_used = live_run_weighted_tokens(
-            engine,
-            &self.inv.run_id,
-            self.inv.state.tokens.weighted_tokens,
-        );
-        let run_used = persisted_run_used.saturating_add(in_flight_turn_weighted);
-        let base_run_cap = engine
-            .fold_run_state(&self.inv.run_id)
-            .map(|s| s.effective_token_cap())
-            .unwrap_or(self.run_token_cap);
-        let effective_run_cap = match engine
-            .active_policy()
-            .and_then(|p| p.max_tokens_per_run)
-            .filter(|&c| c > 0)
-        {
-            Some(org_cap) if base_run_cap > 0 => base_run_cap.min(org_cap),
-            Some(org_cap) => org_cap,
-            None => base_run_cap,
-        };
-        if effective_run_cap > 0 && run_used > effective_run_cap {
-            return Some(SessionFailureCause::CapExceeded {
-                cap: "tokens".to_string(),
-                used: run_used,
-                limit: effective_run_cap,
-            });
-        }
-        None
+        active: &super::budget::ActiveTurn,
+        weighted: u64,
+    ) -> Result<Option<SessionFailureCause>, ProtocolError> {
+        let global = active.report(engine, weighted)?;
+        let used = self.session_usage.weighted_tokens;
+        let breached = global.or_else(|| {
+            (self.session_token_cap > 0 && used > self.session_token_cap)
+                .then_some((used, self.session_token_cap))
+        });
+        Ok(
+            breached.map(|(used, limit)| SessionFailureCause::CapExceeded {
+                cap: "tokens".into(),
+                used,
+                limit,
+            }),
+        )
     }
 
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
@@ -685,6 +673,27 @@ impl OpenTaskSession {
                     })),
                 ));
             }
+            if self.session_token_cap > 0
+                && self.session_usage.weighted_tokens >= self.session_token_cap
+            {
+                return Ok((
+                    None,
+                    Some(VisitOutcome::Failed(Failure::Cap {
+                        cap: yunta_domain::event::CapKind::Tokens,
+                        used: self.session_usage.weighted_tokens,
+                        allowed: self.session_token_cap,
+                    })),
+                ));
+            }
+            let mut active = match engine.budgets.begin(
+                engine,
+                &self.inv.run_id,
+                &self.session_id,
+                self.inv.current_task.is_some(),
+            )? {
+                Ok(active) => active,
+                Err(failure) => return Ok((None, Some(VisitOutcome::Failed(failure)))),
+            };
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
             let drained_steers: Vec<(String, Digest)> = self
                 .steer_inbox
@@ -724,6 +733,14 @@ impl OpenTaskSession {
                 },
             )?;
 
+            let mut metrics = yunta_domain::event::TurnMetrics {
+                prompt_bytes: u64::try_from(turn_prompt.len()).unwrap_or(u64::MAX),
+                repair: local_attempts > 0
+                    || self.inv.repairing_integration
+                    || self.inv.recovered_feedback.is_some(),
+                requested_effort: self.requested_effort.clone(),
+                ..Default::default()
+            };
             if let Err(err) = self
                 .session
                 .control
@@ -750,24 +767,39 @@ impl OpenTaskSession {
             let mut turn_stop: Option<ProviderStopReason> = None;
             let mut terminal_fail: Option<SessionFailureCause> = None;
 
-            while let Some(ev) = if let Some(dl) = deadline {
-                match tokio::time::timeout_at(dl, self.session.events.recv()).await {
-                    Ok(ev) => ev,
-                    Err(_) => {
-                        // best-effort: signal interrupt to provider when node timeout expires.
-                        let _ = self.session.control.interrupt().await;
-                        let limit_secs = self.inv.node_timeout.map_or(0, |d| d.as_secs());
-                        terminal_fail = Some(SessionFailureCause::CapExceeded {
-                            cap: "wall_time".to_string(),
-                            used: limit_secs,
-                            limit: limit_secs,
-                        });
-                        None
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    Ok(()) = active.limit.changed(), if terminal_fail.is_none() => {
+                        let breach = *active.limit.borrow_and_update();
+                        if let Some((used, limit)) = breach {
+                            terminal_fail = Some(SessionFailureCause::CapExceeded {
+                                cap: "tokens".into(), used, limit,
+                            });
+                            // best-effort: a sibling crosses the shared ceiling while this provider streams.
+                            let _ = self.session.control.interrupt().await;
+                        }
+                        continue;
                     }
-                }
-            } else {
-                self.session.events.recv().await
-            } {
+                    () = async {
+                        match deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        // best-effort: interrupt the provider at the node deadline.
+                        let _ = self.session.control.interrupt().await;
+                        let limit = self.inv.node_timeout.map_or(0, |d| d.as_secs());
+                        terminal_fail.get_or_insert(SessionFailureCause::CapExceeded {
+                            cap: "wall_time".into(), used: limit, limit,
+                        });
+                        break;
+                    }
+                    incoming = self.session.events.recv() => match incoming {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
                 match ev {
                     SessionEvent::Voice { delta } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
@@ -788,8 +820,12 @@ impl OpenTaskSession {
                     } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
                         let phase_label = match phase {
-                            yunta_providers::port::ToolPhase::Started => "started",
+                            yunta_providers::port::ToolPhase::Started => {
+                                metrics.tool_calls = metrics.tool_calls.saturating_add(1);
+                                "started"
+                            }
                             yunta_providers::port::ToolPhase::Finished { is_error: true } => {
+                                metrics.tool_errors = metrics.tool_errors.saturating_add(1);
                                 "error"
                             }
                             yunta_providers::port::ToolPhase::Finished { is_error: false } => {
@@ -813,10 +849,10 @@ impl OpenTaskSession {
                     SessionEvent::Usage(u) => {
                         turn_usage.saturating_add_assign(u);
                         self.session_usage.saturating_add_assign(u);
+                        let breach =
+                            self.check_token_caps(engine, &active, turn_usage.weighted_tokens)?;
                         if terminal_fail.is_none() {
-                            if let Some(cap_fail) =
-                                self.check_token_caps(engine, turn_usage.weighted_tokens)
-                            {
+                            if let Some(cap_fail) = breach {
                                 // best-effort: signal interrupt to provider when token cap is reached.
                                 let _ = self.session.control.interrupt().await;
                                 terminal_fail = Some(cap_fail);
@@ -874,10 +910,10 @@ impl OpenTaskSession {
                                 self.session_usage.saturating_add_assign(u);
                             }
                         }
+                        let breach =
+                            self.check_token_caps(engine, &active, turn_usage.weighted_tokens)?;
                         if terminal_fail.is_none() {
-                            if let Some(cap_fail) =
-                                self.check_token_caps(engine, turn_usage.weighted_tokens)
-                            {
+                            if let Some(cap_fail) = breach {
                                 terminal_fail = Some(cap_fail);
                             }
                         }
@@ -896,6 +932,7 @@ impl OpenTaskSession {
                 }
             }
 
+            metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
             // Re-check graceful daemon shutdown right after the turn stream ends so an
             // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
             // `NodeFailed`, `SessionLost`, or loops into a steering turn.
@@ -919,13 +956,13 @@ impl OpenTaskSession {
                         None => "ended".to_string(),
                     };
                     // best-effort: record final turn usage while run log is still non-final.
-                    let _ = engine.append_next_event(
-                        &self.inv.run_id,
-                        Actor::engine(),
+                    let _ = active.finish(
+                        engine,
                         EventBody::TurnFinished {
                             session: self.session_id.clone(),
                             usage: turn_usage.to_token_totals(),
                             stop_reason: stop_str,
+                            metrics: Some(metrics),
                         },
                     );
                     engine.record_turn_spend(
@@ -949,13 +986,13 @@ impl OpenTaskSession {
                 Some(ProviderStopReason::Error { message }) => format!("error: {message}"),
                 None => "ended".to_string(),
             };
-            engine.append_next_event(
-                &self.inv.run_id,
-                Actor::engine(),
+            active.finish(
+                engine,
                 EventBody::TurnFinished {
                     session: self.session_id.clone(),
                     usage: turn_usage.to_token_totals(),
                     stop_reason: stop_str,
+                    metrics: Some(metrics),
                 },
             )?;
             engine.record_turn_spend(
@@ -1129,16 +1166,7 @@ impl OpenTaskSession {
                         && self.writes_tree
                         && self.inv.tree.join(".git").exists()
                     {
-                        let ignored_markers =
-                            yunta_sandbox::bwrap::active_markers_under(&self.inv.tree);
-                        match engine.workspace().engine_commit_excluding(
-                            &self.inv.tree,
-                            self.inv.run_id.as_str(),
-                            self.inv.node.as_str(),
-                            &format!("yunta: complete {}", self.inv.node.as_str()),
-                            &ignored_markers,
-                            self.inv.repairing_integration,
-                        ) {
+                        match commit_judged_tree(engine, &self.inv) {
                             Ok(commit) => commit,
                             Err(err @ yunta_workspace::git::WorkspaceError::ConflictMarkers) => {
                                 if local_attempts < max_closing_attempts {
@@ -1164,21 +1192,6 @@ impl OpenTaskSession {
                     } else {
                         None
                     };
-                    // Preserve edits on their recorded base until the run integrates them.
-                    // A repair or shutdown can pause even after the task commit is created.
-                    if self.inv.keep_open_for_integration && commit_sha.is_some() {
-                        engine
-                            .workspace()
-                            .git()
-                            .run(&self.inv.tree, &["reset", "--mixed", &self.inv.base_commit])
-                            .map_err(|err| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("workspace"),
-                                    err.to_string(),
-                                )
-                            })?;
-                    }
                     let outputs = self
                         .tool_state
                         .lock()
@@ -1290,10 +1303,146 @@ pub(crate) enum VisitOutcome {
     Failed(Failure),
 }
 
+fn commit_judged_tree(
+    engine: &Engine,
+    inv: &SessionInvocation,
+) -> Result<Option<String>, yunta_workspace::git::WorkspaceError> {
+    let ignored = yunta_sandbox::bwrap::active_markers_under(&inv.tree);
+    let sha = engine.workspace().engine_commit_excluding(
+        &inv.tree,
+        inv.run_id.as_str(),
+        inv.node.as_str(),
+        &format!("yunta: complete {}", inv.node.as_str()),
+        &ignored,
+        inv.repairing_integration,
+    )?;
+    // Keep an isolated checkout on the recorded base until integration owns its commit.
+    if inv.keep_open_for_integration && sha.is_some() {
+        engine
+            .workspace()
+            .git()
+            .run(&inv.tree, &["reset", "--mixed", &inv.base_commit])?;
+    }
+    Ok(sha)
+}
+
+/// Only an interrupted task with the same plan, base and dirty checkout can
+/// bypass generation. It still runs the entire closing and integration path.
+pub(super) async fn check_recovered_task(
+    engine: &Engine,
+    inv: &mut SessionInvocation,
+    events: &[Event],
+) -> Result<Option<VisitOutcome>, ProtocolError> {
+    let Some(task) = &inv.current_task else {
+        return Ok(None);
+    };
+    if inv.parked_resume.is_some()
+        || !inv.carried_notes.is_empty()
+        || !inv.decision_resolutions.is_empty()
+        || task.criteria.is_empty()
+        || inv.repairing_integration
+    {
+        return Ok(None);
+    }
+    let previous = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, ev)| match &ev.body {
+            EventBody::TaskStarted {
+                task: id,
+                node,
+                base_commit,
+                isolated,
+                ..
+            } if id == &task.id && node == &inv.node => Some((idx, base_commit, *isolated)),
+            _ => None,
+        });
+    let Some((start, base, isolated)) = previous else {
+        return Ok(None);
+    };
+    if base != &inv.base_commit || isolated != inv.keep_open_for_integration {
+        return Ok(None);
+    }
+    let mut owner = None;
+    let mut interrupted = false;
+    for ev in events.iter().skip(start + 1) {
+        match &ev.body {
+            EventBody::SessionOpened {
+                session,
+                task: Some(id),
+                node,
+                ..
+            } if id == &task.id && node == &inv.node => owner = Some(session),
+            EventBody::NodeFailed { node, failure, .. } if node == &inv.node => {
+                interrupted = matches!(
+                    failure,
+                    Failure::Cap { .. } | Failure::Infra { .. } | Failure::Interrupted { .. }
+                )
+            }
+            EventBody::TaskClosed { task: id, node, .. } if id == &task.id && node == &inv.node => {
+                return Ok(None)
+            }
+            _ => {}
+        }
+    }
+    let Some(session) = owner.filter(|_| interrupted) else {
+        return Ok(None);
+    };
+    let git = engine.workspace().git();
+    if git.rev_parse(&inv.tree, "HEAD").as_ref().ok() != Some(&inv.base_commit)
+        || !git.is_dirty(&inv.tree).unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    let verdict = evaluate_closing_judgment(
+        engine,
+        inv,
+        session,
+        1,
+        &Arc::new(Mutex::new(SessionToolState::default())),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .await?;
+    if engine.is_shutting_down()
+        || engine.fold_run_state(&inv.run_id)?.status != yunta_domain::event::RunStatus::Running
+    {
+        return Ok(Some(VisitOutcome::Parked));
+    }
+    match verdict {
+        ClosingVerdict::Passed { needs_commit: true } => {
+            let commit_sha = commit_judged_tree(engine, inv).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+            })?;
+            Ok(Some(VisitOutcome::Finished {
+                outputs: BTreeMap::new(),
+                commit_sha,
+                live_session: None,
+            }))
+        }
+        ClosingVerdict::Passed {
+            needs_commit: false,
+        } => Ok(None),
+        ClosingVerdict::Retryable { feedback, .. } => {
+            inv.recovered_feedback = Some(feedback);
+            Ok(None)
+        }
+        ClosingVerdict::Terminal(failure) => Ok(Some(VisitOutcome::Failed(failure))),
+    }
+}
+
 pub(crate) async fn run_confined_session(
     engine: &Engine,
     inv: SessionInvocation,
 ) -> Result<VisitOutcome, ProtocolError> {
+    if let Some(failure) =
+        engine
+            .budgets
+            .admission_failure(engine, &inv.run_id, inv.current_task.is_some())?
+    {
+        return Ok(VisitOutcome::Failed(failure));
+    }
     let mut handover: Option<HandoverDigest> = None;
     let mut last_stop_reason = RunStopReason::QuotaExhausted;
 
@@ -1523,7 +1672,7 @@ pub(crate) async fn run_confined_session(
                     })?,
             );
 
-            let initial_tool_state = if inv.parked_resume.is_some() {
+            let mut initial_tool_state = if inv.parked_resume.is_some() {
                 let run_events = engine.events_for_run(&inv.run_id).unwrap_or_default();
                 super::prompt::hydrate_parked_tool_state(
                     engine.blobs().as_ref(),
@@ -1536,6 +1685,14 @@ pub(crate) async fn run_confined_session(
             } else {
                 SessionToolState::default()
             };
+            if initial_tool_state.last_submission.is_none() {
+                if let (Some(name), Some(plan)) =
+                    (super::prompt::prior_plan_output(&inv), &inv.accepted_plan)
+                {
+                    initial_tool_state.last_submission =
+                        serde_json::to_value(plan).ok().map(|v| (name, v));
+                }
+            }
             let tool_state = Arc::new(Mutex::new(initial_tool_state));
             let rt_handle = tokio::runtime::Handle::current();
 
@@ -2166,6 +2323,11 @@ pub(crate) async fn run_confined_session(
             }
 
             let driver = (engine.provider_factory())(runner.kind);
+            let requested_effort = super::prompt::task_effort(
+                runner,
+                inv.current_task.as_ref(),
+                inv.repairing_integration || inv.recovered_feedback.is_some() || handover.is_some(),
+            );
             let session_spec = SessionSpec {
                 session_id: session_id.to_string(),
                 step_id: Some(format!("{}@{}", inv.node, inv.visit)),
@@ -2173,7 +2335,7 @@ pub(crate) async fn run_confined_session(
                 program_override: runner.program_override.clone(),
                 extra_args: runner.extra_args.clone(),
                 model: runner.model.clone(),
-                effort: runner.effort.clone(),
+                effort: requested_effort.clone(),
                 system_prompt: Some(build_system_rules(&offered_specs)),
                 tree: inv.tree.clone(),
                 session_dir: sess_dir.clone(),
@@ -2349,13 +2511,9 @@ pub(crate) async fn run_confined_session(
                 },
             );
 
-            let run_token_cap = inv.state.effective_token_cap();
-            let cfg_sess_cap = inv.state.config.limits.weighted_tokens_per_session;
-            let session_token_cap = match (cfg_sess_cap, inv.max_weighted_tokens) {
-                (0, Some(node_cap)) => node_cap,
-                (sess_cap, Some(node_cap)) if node_cap > 0 => sess_cap.min(node_cap),
-                (sess_cap, _) => sess_cap,
-            };
+            let session_token_cap =
+                super::budget::session_ceiling(&inv.state, inv.max_weighted_tokens)
+                    .unwrap_or_default();
             let mut open = OpenTaskSession {
                 inv: inv.clone(),
                 session_id,
@@ -2372,11 +2530,11 @@ pub(crate) async fn run_confined_session(
                 tool_state,
                 steer_inbox,
                 turn_ordinal: 0,
-                attempt: 0,
+                attempt: u32::from(inv.recovered_feedback.is_some()),
                 steering_turns: 0,
                 session_usage: Usage::default(),
-                run_token_cap,
                 session_token_cap,
+                requested_effort,
                 voice_seq: 0,
                 last_response_text: String::new(),
                 last_green_criteria: Vec::new(),

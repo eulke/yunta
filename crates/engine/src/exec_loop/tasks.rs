@@ -210,6 +210,7 @@ pub async fn execute_run_tasks(
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
+                    recovered_feedback: None,
                     repairing_integration: false,
                     parked_resume: find_parked_resume_candidate(events, &node, None),
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
@@ -349,9 +350,15 @@ pub async fn execute_run_tasks(
                 .rev()
                 .find_map(|e| match &e.body {
                     EventBody::DocumentAccepted {
+                        node: owner,
+                        output,
                         doc_kind: DocumentKind::Tasks,
                         ..
-                    } => Some(e.seq.get()),
+                    } if plan_ref.trim().trim_end_matches('?')
+                        == format!("nodes.{owner}.{output}") =>
+                    {
+                        Some(e.seq.get())
+                    }
                     _ => None,
                 })
                 .unwrap_or(0);
@@ -406,6 +413,7 @@ pub async fn execute_run_tasks(
                 // A run without isolation metadata may have a manually restored checkout.
                 // Validate it against the recorded base just like a parked task.
                 let mut saved = BTreeMap::new();
+                let mut shared = BTreeSet::new();
                 for event in plan_events {
                     if let EventBody::TaskStarted {
                         node: n,
@@ -425,13 +433,39 @@ pub async fn execute_run_tasks(
                                     .symlink_metadata()
                                     .is_ok()
                             {
+                                shared.remove(task);
                                 saved.insert(task, (base_commit.as_str(), repair.as_ref()));
+                            } else {
+                                saved.remove(task);
+                                shared.insert(task);
                             }
                         }
                     }
                 }
                 let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _)| *base);
-                for chunk in pending_wave.chunks(max_parallel) {
+                let mut remaining = pending_wave.as_slice();
+                while !remaining.is_empty() {
+                    // Reprice the next batch only after all earlier judgments and integrations.
+                    let snapshot = engine.fold_run_state(run_id)?;
+                    let room = super::budget::ceiling(engine, &snapshot, true)
+                        .map(|cap| cap.saturating_sub(snapshot.tokens.weighted_tokens));
+                    let width = super::budget::task_width(
+                        &engine.events_for_run(run_id)?,
+                        &node,
+                        room,
+                        max_parallel,
+                        super::budget::session_ceiling(&snapshot, tasks_node.max_weighted_tokens),
+                    );
+                    // A grant can widen the next batch. Finish any assignment that
+                    // owns edits in the run checkout there before starting siblings.
+                    let available = remaining
+                        .iter()
+                        .take(width)
+                        .take_while(|t| !shared.contains(&t.id))
+                        .count()
+                        .max(1);
+                    let (chunk, rest) = remaining.split_at(available);
+                    remaining = rest;
                     if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
                             let res = run_single_plan_task(
@@ -1368,67 +1402,68 @@ async fn run_single_plan_task(
         task.scope.clone()
     };
 
-    let outcome = run_confined_session(
-        engine,
-        SessionInvocation {
-            run_id: run_id.clone(),
-            state: state.clone(),
-            checked: checked.clone(),
-            node: node.clone(),
-            visit,
-            node_kind: SessionNodeKind::Tasks,
-            permissions: PermissionsMode::Edit,
-            scope_patterns,
-            granted_scope,
-            tree: tree.to_path_buf(),
-            base_commit: base_commit.to_string(),
-            runners: runners.to_vec(),
-            prompt_body,
-            context_sections,
-            decision_resolutions,
-            declared_outputs: BTreeMap::new(),
-            plan_self: false,
-            current_task: Some(task.clone()),
-            accepted_plan: Some(plan.clone()),
-            accepted_spec: accepted_spec.cloned(),
-            recommended_gate_menus: BTreeMap::new(),
-            node_criteria: Vec::new(),
-            carried_notes,
-            max_attempts: tasks_node.attempts.max(1),
-            network: tasks_node.network.clone(),
-            secrets: node_secrets.to_vec(),
-            mcp_hosts: mcp_hosts.to_vec(),
-            skills,
-            load_person_config,
-            max_weighted_tokens: tasks_node.max_weighted_tokens,
-            spec_protected_files,
-            closed_task_guards: local_guards,
-            approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
-            run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
-            keep_open_for_integration: isolated_tree,
-            repairing_integration: isolated_tree && plan_events.iter().any(|e| {
+    let mut inv = SessionInvocation {
+        run_id: run_id.clone(),
+        state: state.clone(),
+        checked: checked.clone(),
+        node: node.clone(),
+        visit,
+        node_kind: SessionNodeKind::Tasks,
+        permissions: PermissionsMode::Edit,
+        scope_patterns,
+        granted_scope,
+        tree: tree.to_path_buf(),
+        base_commit: base_commit.to_string(),
+        runners: runners.to_vec(),
+        prompt_body,
+        context_sections,
+        decision_resolutions,
+        declared_outputs: BTreeMap::new(),
+        plan_self: false,
+        current_task: Some(task.clone()),
+        accepted_plan: Some(plan.clone()),
+        accepted_spec: accepted_spec.cloned(),
+        recommended_gate_menus: BTreeMap::new(),
+        node_criteria: Vec::new(),
+        carried_notes,
+        max_attempts: tasks_node.attempts.max(1),
+        network: tasks_node.network.clone(),
+        secrets: node_secrets.to_vec(),
+        mcp_hosts: mcp_hosts.to_vec(),
+        skills,
+        load_person_config,
+        max_weighted_tokens: tasks_node.max_weighted_tokens,
+        spec_protected_files,
+        closed_task_guards: local_guards,
+        approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
+        run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
+        keep_open_for_integration: isolated_tree,
+        recovered_feedback: None,
+        repairing_integration: isolated_tree
+            && plan_events.iter().any(|e| {
                 matches!(
                     &e.body, EventBody::TaskStarted { node: owner, task: id, repair: Some(_), .. }
                         if owner == node && id == &task.id
                 )
             }),
-            parked_resume,
-            knowledge_rag: tasks_node.knowledge_rag.clone(),
-            run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
-            node_timeout,
-            node_ask: if checked.workflow.defaults.ask
-                == Some(yunta_domain::config::AskPolicy::Always)
-                || state.config.default_ask == yunta_domain::config::AskPolicy::Always
-            {
-                Some(yunta_domain::config::AskPolicy::Always)
-            } else {
-                checked.workflow.defaults.ask
-            },
-            node_attributes: BTreeMap::new(),
-            allows_protected_proposal: Vec::new(),
+        parked_resume,
+        knowledge_rag: tasks_node.knowledge_rag.clone(),
+        run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
+        node_timeout,
+        node_ask: if checked.workflow.defaults.ask == Some(yunta_domain::config::AskPolicy::Always)
+            || state.config.default_ask == yunta_domain::config::AskPolicy::Always
+        {
+            Some(yunta_domain::config::AskPolicy::Always)
+        } else {
+            checked.workflow.defaults.ask
         },
-    )
-    .await?;
+        node_attributes: BTreeMap::new(),
+        allows_protected_proposal: Vec::new(),
+    };
+    let outcome = match super::session::check_recovered_task(engine, &mut inv, plan_events).await? {
+        Some(outcome) => outcome,
+        None => run_confined_session(engine, inv).await?,
+    };
 
     match outcome {
         VisitOutcome::Finished {

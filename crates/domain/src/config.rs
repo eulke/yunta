@@ -430,6 +430,9 @@ pub struct HooksConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LimitsConfig {
     pub weighted_tokens_per_run: u64,
+    /// Weighted tokens unavailable to task workers, for downstream agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream_tokens: Option<u64>,
     pub weighted_tokens_per_session: u64,
     pub tool_output_inline: ByteSize,
     pub session_idle: DurationSpec,
@@ -483,6 +486,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             weighted_tokens_per_run: DEFAULT_WEIGHTED_TOKENS_PER_RUN,
+            downstream_tokens: None,
             weighted_tokens_per_session: DEFAULT_WEIGHTED_TOKENS_PER_SESSION,
             tool_output_inline: ByteSize(DEFAULT_TOOL_OUTPUT_INLINE_BYTES),
             session_idle: DurationSpec(DEFAULT_SESSION_IDLE_SECS),
@@ -1521,6 +1525,7 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
     reject_unknown_keys(
         map,
         &[
+            "downstream_tokens",
             "weighted_tokens_per_run",
             "weighted_tokens_per_session",
             "tool_output_inline",
@@ -1549,6 +1554,9 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
         layer.explicit_limits.insert(key.clone());
     }
     let lim = &mut layer.config.limits;
+    if let Some((_, v)) = map.get("downstream_tokens") {
+        lim.downstream_tokens = Some(v.as_u64("limits.downstream_tokens")?);
+    }
     if let Some((_, v)) = map.get("weighted_tokens_per_run") {
         lim.weighted_tokens_per_run = v.as_u64("limits.weighted_tokens_per_run")?;
     }
@@ -2849,6 +2857,10 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.default_loads = c.default_loads;
         }
 
+        if let Some(tokens) = c.limits.downstream_tokens {
+            out.limits.downstream_tokens =
+                Some(tokens.max(out.limits.downstream_tokens.unwrap_or_default()));
+        }
         // Ceilings: first explicit trusted layer establishes the ceiling; subsequent lower layers
         // and untrusted project layers only shrink (treating built-in defaults as the initial
         // ceiling for project scope when no upper layer set the key).
@@ -4043,6 +4055,30 @@ runners:
         assert!(resolve_layers(&[empty_upper, widening_proj])
             .env_pass
             .is_empty());
+    }
+
+    #[test]
+    fn downstream_tokens_survive_replay_and_lower_layers() {
+        let layer = |scope, n| {
+            parse_config(
+                &format!("version: 1\nlimits:\n  downstream_tokens: {n}\n"),
+                scope,
+            )
+            .unwrap()
+        };
+        let config = resolve_layers(&[
+            layer(ConfigScope::Machine, 100),
+            layer(ConfigScope::Project, 10),
+        ]);
+        assert_eq!(config.limits.downstream_tokens, Some(100));
+        let bytes = serde_json::to_string(&LimitsConfig::default()).unwrap();
+        assert!(!bytes.contains("downstream_tokens"));
+        assert_eq!(
+            serde_json::from_str::<LimitsConfig>(&bytes)
+                .unwrap()
+                .downstream_tokens,
+            None
+        );
     }
 
     #[test]

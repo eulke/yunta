@@ -1134,9 +1134,15 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
     let uncached_input = total_input
         .saturating_sub(cache_read)
         .saturating_sub(cache_write);
-    let snapshot = Usage::from_counters(uncached_input, cache_write, cache_read, output, None);
+    let mut snapshot = Usage::from_counters(uncached_input, cache_write, cache_read, output, None);
+    snapshot.reasoning = total
+        .get("reasoningOutputTokens")
+        .or_else(|| total.get("reasoning_output_tokens"))
+        .and_then(Value::as_u64)
+        .map(|n| n.min(output));
     let delta = snapshot.delta_from(prev);
-    (!delta.is_zero()).then_some(delta)
+    // A provider can disclose the breakdown after reporting all output.
+    (!delta.is_zero() || delta.reasoning.is_some_and(|n| n > 0)).then_some(delta)
 }
 
 #[cfg(test)]
@@ -1154,6 +1160,12 @@ mod tests {
         assert_eq!(d1.uncached_input, 100);
         assert_eq!(d1.cache_read, 20);
         assert_eq!(d1.output, 40);
+
+        let breakdown = json!({"total": {"reasoningOutputTokens": 25}});
+        let detail = parse_codex_usage_delta(&breakdown, &mut prev).unwrap();
+        assert_eq!(detail.reasoning, Some(25));
+        assert_eq!(detail.weighted_tokens, 0);
+        assert!(parse_codex_usage_delta(&breakdown, &mut prev).is_none());
 
         let d2 = parse_codex_usage_delta(
             &json!({"tokenUsage": {"total": {"inputTokens": 175, "outputTokens": 30, "cachedInputTokens": 25}}}),

@@ -300,9 +300,29 @@ pub struct FindingView {
     pub answer: Option<String>,
 }
 
+/// Per-session accounting from completed turns plus a separate live estimate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionAccounting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub tokens: TokenTotals,
+    pub turns: u64,
+    pub in_flight_weighted: u64,
+    pub prompt_bytes: u64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub repair_turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_effort: Option<String>,
+}
+
 /// Summary of one provider session inside a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<SessionAccounting>,
     pub id: SessionId,
     pub node: NodePath,
     pub visit: u32,

@@ -44,6 +44,20 @@ Set `limits.judgment_timeout` in configuration to budget time for one criterion 
 
 The limit covers checks on the base, proof files, live work, task integration and delivery. A timeout produces `no_result`. It cannot demonstrate a failing test on the base. During closing and integration, Yunta routes inconclusive checks through `on_failure.infra` without asking the agent to repair code. A command node has its own `timeout`.
 
+## Token budgets and task recovery
+
+Yunta counts completed turns once and adds usage reported by every active turn when enforcing the run limit. It asks active providers to interrupt when the total crosses that limit. A provider that reports usage only at the end can exceed the limit before Yunta can intervene.
+
+Set `limits.downstream_tokens` to hold back part of a finite run budget for agents outside assigned tasks, such as reviewers. For example, a run limit of 500000 with 100000 held back gives task workers a cumulative ceiling of 400000, including earlier planning spend. The largest configured reserve applies. Omitting it leaves the full budget available.
+
+The engine sizes each parallel batch from the remaining allowance and the median reported turn for the same task node. It uses the tighter session or node ceiling when history is sparse. Estimates constrain concurrency without adding charges to the run. A single worker can use the remaining allowance.
+
+After a budget or infrastructure interruption, a task with a saved edit on the same base can finish through the usual checks before another model turn. An outstanding question or reviewer note still requires an answer. A check that exits with shell status `126` or `127` supplies no proof. An inconclusive check skips the remaining commands in that phase. Restore the command and retry.
+
+The run detail and `yunta status --json` show completed session totals separately from reported usage in progress. Reasoning counts toward output once. Providers may omit the reasoning breakdown. Prompt bytes measure text sent by Yunta, excluding the provider's own context. Tool counts measure reported activity. Older sessions can lack these details.
+
+A task receives its assignment, direct dependencies and applicable shared contracts. Explicit workflow context reads still deliver their declared content. When planning repeats, the planner can revise its own prior output with `patch_submission`. The engine validates the resulting document and applies normal approvals.
+
 ## Runner configuration (`model` and `effort`)
 
 Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an optional `model`, an optional `effort`, and an optional `fallback` list:
@@ -57,6 +71,8 @@ A named profile in `providers:` takes precedence over a built-in name. A profile
 `yunta provider status` shows each runner's selection under its provider profile. If project pins match an earlier starter template, `yunta doctor`, preflight and `yunta run` show a warning. A match can also be intentional. Review the affected runners with `yunta migrate`. To switch **all matching project pins** to automatic selection, run `yunta migrate --apply --id config.project.auto_models` or choose **Apply migration** in Settings. To keep some matches, edit only the runners you want to change instead. Starting a run leaves the file untouched.
 
 Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
+
+An explicit `effort` always wins. When you omit it, assigned tasks use a supported low setting for a single narrow change, medium for broader work and high for work with invariants, multiple dependencies or integration repairs. A provider without the requested profile setting keeps its own default.
 
 Use `yunta check --config` to verify provider-specific effort values and `yunta provider models` to inspect the host's available choices.
 

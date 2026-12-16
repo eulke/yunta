@@ -1208,13 +1208,14 @@ fn parse_acp_schema_usage_delta(
         .input_tokens
         .saturating_sub(cache_read)
         .saturating_sub(cache_write);
-    let snapshot = Usage::from_counters(
+    let mut snapshot = Usage::from_counters(
         uncached_input,
         cache_write,
         cache_read,
         output_base.saturating_add(thought),
         None,
     );
+    snapshot.reasoning = usage.thought_tokens;
     let delta = snapshot.delta_from(&mut state.prev);
     (!delta.is_zero()).then_some(delta)
 }
@@ -1280,13 +1281,17 @@ fn parse_acp_usage_delta(
     let uncached_input = total_input
         .saturating_sub(cache_read)
         .saturating_sub(cache_write);
-    let snapshot = Usage::from_counters(
+    let mut snapshot = Usage::from_counters(
         uncached_input,
         cache_write,
         cache_read,
         output_base.saturating_add(thought),
         None,
     );
+    snapshot.reasoning = update
+        .get("thoughtTokens")
+        .or_else(|| update.get("thought_tokens"))
+        .and_then(Value::as_u64);
     let mut delta = snapshot.delta_from(&mut state.prev);
     delta.cost_usd = cost_delta;
     (!delta.is_zero() || delta.cost_usd.is_some()).then_some(delta)
@@ -1343,6 +1348,24 @@ fn extract_acp_config_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reasoning_is_a_subset_of_output_even_with_repeated_snapshots() {
+        let mut state = AcpUsageState::default();
+        let update = serde_json::json!({"inputTokens":200,"cachedReadTokens":100,"outputTokens":20,"thoughtTokens":30});
+        let u = parse_acp_usage_delta(&update, None, &mut state).unwrap();
+        assert_eq!(
+            (u.reasoning, u.output, u.weighted_tokens),
+            (Some(30), 50, 360)
+        );
+        assert!(parse_acp_usage_delta(&update, None, &mut state).is_none());
+        let next =
+            parse_acp_usage_delta(&serde_json::json!({"thoughtTokens":32}), None, &mut state)
+                .unwrap();
+        assert_eq!(
+            (next.reasoning, next.output, next.weighted_tokens),
+            (Some(2), 2, 10)
+        );
+    }
 
     #[test]
     fn initialize_params_advertise_zero_fs_or_terminal_capabilities() {

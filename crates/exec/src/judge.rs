@@ -104,6 +104,7 @@ pub struct JudgeOptions<'a> {
 
 /// Evaluates `specs` for `phase` inside `confinement`.
 ///
+/// An inconclusive result stops the phase because it requires an infrastructure retry.
 /// In `Work` and `Delivery` phases, any `is_compile_fast_fail` check runs first;
 /// a definitive failure skips heavier checks. A red delivery guard with a JUnit
 /// report remains provisional until the base comparison finishes.
@@ -138,7 +139,7 @@ where
     let mut verdicts = Vec::with_capacity(ordered.len());
     let mut total_command_ms = 0u64;
     let mut all_ok = true;
-    let mut fast_failed = false;
+    let mut skip_reason: Option<&str> = None;
 
     for (check_idx, spec) in ordered.into_iter().enumerate() {
         if phase == JudgmentPhase::Proof && !spec.has_proof_files {
@@ -158,16 +159,16 @@ where
             continue;
         }
 
-        if fast_failed {
+        if let Some(reason) = skip_reason {
             verdicts.push(CheckVerdict {
                 id: spec.id.clone(),
                 proves: spec.proves.clone(),
                 is_guard: spec.is_guard,
                 status: CheckStatus::Skipped,
                 exit_code: None,
-                cause: Some("earlier compile check failed".to_string()),
+                cause: Some(reason.to_string()),
                 duration_ms: 0,
-                distilled_output: "skipped: earlier compile check failed".to_string(),
+                distilled_output: format!("skipped: {reason}"),
                 full_output: String::new(),
                 report_xml: None,
                 infra_retries: 0,
@@ -198,11 +199,13 @@ where
                 && spec.is_guard
                 && spec.report_junit
                 && status == CheckStatus::Red;
-            if spec.is_compile_fast_fail
+            if status == CheckStatus::NoResult {
+                skip_reason = Some("earlier check could not complete");
+            } else if spec.is_compile_fast_fail
                 && !provisional
                 && matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery)
             {
-                fast_failed = true;
+                skip_reason = Some("earlier compile check failed");
             }
         }
 
@@ -215,6 +218,14 @@ where
         total_command_ms,
         clone_ms,
     })
+}
+
+/// A shell that cannot start the command supplies no evidence about the code.
+pub fn unavailable_command(code: Option<i32>) -> Option<String> {
+    match code {
+        Some(code @ (126 | 127)) => Some(format!("check command unavailable (shell exit {code})")),
+        _ => None,
+    }
 }
 
 /// Executes one check and returns its verdict and elapsed command time including retries.
@@ -285,6 +296,7 @@ pub async fn judge_check(
                 } else {
                     format!("{}\n{}", outcome.stdout, outcome.stderr)
                 };
+                let unavailable = unavailable_command(outcome.exit_code);
                 match outcome.exit_code {
                     Some(0) => (
                         CheckStatus::Green,
@@ -294,6 +306,16 @@ pub async fn judge_check(
                         outcome.distilled,
                         full,
                         report_xml,
+                    ),
+                    // POSIX shells reserve these statuses for a command that cannot start.
+                    Some(code) if unavailable.is_some() => (
+                        CheckStatus::NoResult,
+                        Some(code),
+                        unavailable,
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                        None,
                     ),
                     Some(code) => (
                         CheckStatus::Red,
@@ -346,7 +368,10 @@ pub async fn judge_check(
             Err(other) => return Err(other),
         };
 
-        if outcome_tuple.0 == CheckStatus::NoResult && attempt < max_attempts {
+        if outcome_tuple.0 == CheckStatus::NoResult
+            && outcome_tuple.1.is_none()
+            && attempt < max_attempts
+        {
             infra_retries = infra_retries.saturating_add(1);
             continue;
         }
@@ -455,6 +480,46 @@ mod tests {
         };
 
         (dir, conf)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unavailable_command_cannot_supply_red_proof() {
+        let mark = "judge-missing-command";
+        let (_dir, conf) = test_confinement(mark);
+        let spec = CheckSpec {
+            id: "proof".into(),
+            command: "yunta-absent-executable".into(),
+            has_proof_files: true,
+            repeatable: true,
+            ..CheckSpec::default()
+        };
+        let report = judge_phase(
+            JudgmentPhase::Proof,
+            &[
+                spec,
+                CheckSpec {
+                    id: "later".into(),
+                    command: "exit 1".into(),
+                    has_proof_files: true,
+                    ..CheckSpec::default()
+                },
+            ],
+            &conf,
+            &JudgeOptions {
+                session_mark: mark,
+                timeout: Duration::from_secs(10),
+                inline_limit: 4096,
+                redactor: &SecretRedactor::default(),
+                clone_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.verdicts[0].status, CheckStatus::NoResult);
+        assert_eq!(report.verdicts[0].infra_retries, 0);
+        assert_eq!(report.verdicts[1].status, CheckStatus::Skipped);
     }
 
     #[cfg(unix)]

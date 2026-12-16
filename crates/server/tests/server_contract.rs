@@ -1442,6 +1442,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::TurnFinished {
+                metrics: None,
                 session: yunta_domain::id::SessionId::example(),
                 usage: yunta_domain::document::TokenTotals {
                     uncached_input: 500,

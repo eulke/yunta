@@ -54,6 +54,9 @@ pub struct Usage {
     pub output: u64,
     /// Cost-weighted normalized token units (`1.0*uncached + 1.25*cache_write + 0.1*cache_read + 5.0*output`).
     pub weighted_tokens: u64,
+    /// Separately reported reasoning already included in output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
     pub cost_usd: Option<f64>,
 }
 
@@ -77,6 +80,7 @@ impl Usage {
                 cache_read,
                 output,
             ),
+            reasoning: None,
             cost_usd,
         }
     }
@@ -97,7 +101,13 @@ impl Usage {
             prev.cache_read,
             prev.output,
         );
-        Self::from_counters(du, dw, dr, do_, self.cost_usd)
+        let mut delta = Self::from_counters(du, dw, dr, do_, self.cost_usd);
+        if let Some(total) = self.reasoning {
+            let last = prev.reasoning.unwrap_or_default();
+            delta.reasoning = Some(total.saturating_sub(last));
+            prev.reasoning = Some(last.max(total));
+        }
+        delta
     }
 
     /// Adds `other` into `self` saturating on overflow.
@@ -112,6 +122,9 @@ impl Usage {
             self.cache_read,
             self.output,
         );
+        if let Some(n) = other.reasoning {
+            self.reasoning = Some(self.reasoning.unwrap_or_default().saturating_add(n));
+        }
         if let Some(c) = other.cost_usd {
             self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
         }

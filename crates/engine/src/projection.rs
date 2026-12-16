@@ -40,6 +40,18 @@ pub fn project_run_view(
     let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
     let mut tasks_map: BTreeMap<String, TaskView> = BTreeMap::new();
+    // Only a referenced task document queues work. A self-planned node closes
+    // its own assignments before NodeFinished and must not queue them again.
+    let mut assignments = BTreeMap::new();
+    if let Some(wf) = workflow {
+        for n in wf.nodes.values() {
+            if let NodeKind::Tasks(t) = &n.kind {
+                if let yunta_domain::workflow::TaskPlanSource::Ref(source) = &t.plan {
+                    assignments.insert(source.trim().trim_end_matches('?'), Vec::<String>::new());
+                }
+            }
+        }
+    }
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
     let mut pr_view: Option<PullRequestView> = None;
@@ -67,6 +79,10 @@ pub fn project_run_view(
                 sessions_map.insert(
                     session.clone(),
                     SessionView {
+                        accounting: Some(yunta_protocol::views::SessionAccounting {
+                            task: task.as_ref().map(ToString::to_string),
+                            ..Default::default()
+                        }),
                         id: session.clone(),
                         node: node.clone(),
                         visit: *visit,
@@ -81,6 +97,30 @@ pub fn project_run_view(
                         backend: "os-sandbox".to_string(),
                     },
                 );
+            }
+            EventBody::TurnFinished {
+                session,
+                usage,
+                metrics,
+                ..
+            } => {
+                if let Some(a) = sessions_map
+                    .get_mut(session)
+                    .and_then(|s| s.accounting.as_mut())
+                {
+                    a.turns = a.turns.saturating_add(1);
+                    a.tokens.add_assign(*usage);
+                    if let Some(m) = metrics {
+                        a.prompt_bytes = a.prompt_bytes.saturating_add(m.prompt_bytes);
+                        a.tool_calls = a.tool_calls.saturating_add(m.tool_calls);
+                        a.tool_errors = a.tool_errors.saturating_add(m.tool_errors);
+                        a.repair_turns = a.repair_turns.saturating_add(u64::from(m.repair));
+                        a.requested_effort = m.requested_effort.clone();
+                        if let Some(n) = m.reasoning {
+                            a.reasoning = Some(a.reasoning.unwrap_or_default().saturating_add(n));
+                        }
+                    }
+                }
             }
             EventBody::SessionModelResolved { session, model } => {
                 if let Some(s) = sessions_map.get_mut(session) {
@@ -156,6 +196,33 @@ pub fn project_run_view(
             EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
                 if let Some(f) = findings_map.get_mut(id.as_str()) {
                     f.settled = true;
+                }
+            }
+            EventBody::NodeFinished { node, outputs, .. } => {
+                for (key, value) in outputs {
+                    let source = format!("nodes.{node}.{key}");
+                    let Some(previous) = assignments.get_mut(source.as_str()) else {
+                        continue;
+                    };
+                    let Some(ids) = value.get("tasks").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    for id in previous.drain(..) {
+                        tasks_map.remove(&id);
+                    }
+                    for id in ids.iter().filter_map(|v| v.as_str()) {
+                        previous.push(id.to_string());
+                        tasks_map.insert(
+                            id.to_string(),
+                            TaskView {
+                                id: id.into(),
+                                title: id.into(),
+                                status: "pending".into(),
+                                commit: None,
+                                carried_notes: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
             EventBody::TaskStarted { task, .. } => {

@@ -696,6 +696,64 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
     state
 }
 
+/// Share contracts, not the implementation instructions for unrelated workers.
+/// Explicit workflow context reads remain authoritative and complete.
+fn relevant_plan(plan: &TasksDocument, task: Option<&TaskItem>) -> String {
+    let Some(task) = task else {
+        return serde_json::to_string(plan).unwrap_or_default();
+    };
+    let mut relevant = plan.clone();
+    relevant.tasks.retain(|t| task.depends_on.contains(&t.id));
+    relevant.shapes.retain(|s| {
+        s.owner == task.id || task.depends_on.contains(&s.owner) || task.uses.contains(&s.name)
+    });
+    serde_json::to_string(&relevant).unwrap_or_default()
+}
+
+/// A completed planning visit supplies an editable draft for that same output.
+/// It does not satisfy submit, approval, shape, or base validation on a new visit.
+pub(super) fn prior_plan_output(inv: &SessionInvocation) -> Option<String> {
+    let prior = inv.state.nodes.get(&inv.node)?;
+    let mut outputs = inv
+        .declared_outputs
+        .iter()
+        .filter(|(_, ty)| matches!(ty, OutputType::Document(DocumentKind::Tasks)));
+    let (name, _) = outputs.next()?;
+    if outputs.next().is_some()
+        || prior.last_finished_visit? >= inv.visit
+        || inv.accepted_plan.is_none()
+    {
+        return None;
+    }
+    prior.outputs.get(name)?.get("digest")?.as_str()?;
+    Some(name.to_string())
+}
+
+pub(crate) fn task_effort(
+    runner: &ResolvedRunner,
+    task: Option<&TaskItem>,
+    repair: bool,
+) -> Option<String> {
+    if runner.effort.is_some() {
+        return runner.effort.clone();
+    }
+    let t = task?;
+    let levels = runner.declaration.builtin?.profile().efforts;
+    let level =
+        if repair || !t.invariants.is_empty() || t.depends_on.len() > 1 || t.unproven.is_some() {
+            "high"
+        } else if t.scope.len() == 1
+            && t.criteria.len() == 1
+            && t.changes.len() <= 1
+            && !t.scope.iter().any(|s| s.contains(['*', '?', '[']))
+        {
+            "low"
+        } else {
+            "medium"
+        };
+    levels.contains(&level).then(|| level.to_string())
+}
+
 pub(crate) fn build_compiled_visit_prompt(
     inv: &SessionInvocation,
     compiled_knowledge: &str,
@@ -709,7 +767,7 @@ pub(crate) fn build_compiled_visit_prompt(
     let shared_plan = inv
         .accepted_plan
         .as_ref()
-        .and_then(|p| serde_json::to_string_pretty(p).ok())
+        .map(|p| relevant_plan(p, inv.current_task.as_ref()))
         .map(|j| format!("## Accepted Plan\n```json\n{j}\n```"))
         .unwrap_or_default();
 
@@ -722,6 +780,13 @@ pub(crate) fn build_compiled_visit_prompt(
         volatile.push_str(&format!("### Request\n{req}\n\n"));
     }
     volatile.push_str(&inv.prompt_body);
+    if let Some(feedback) = &inv.recovered_feedback {
+        volatile.push_str("\nRecovered checkout needs correction.\n");
+        volatile.push_str(feedback);
+    }
+    if let Some(output) = prior_plan_output(inv) {
+        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with a path or task_id to revise one part, or submit the full replacement. Revalidation is required.\n"));
+    }
     volatile.push('\n');
 
     if !inv.declared_outputs.is_empty() {
@@ -781,7 +846,7 @@ pub(crate) fn build_compiled_visit_prompt(
     }
 
     if let Some(task) = &inv.current_task {
-        if let Ok(tj) = serde_json::to_string_pretty(task) {
+        if let Ok(tj) = serde_json::to_string(task) {
             volatile.push_str(&format!(
                 "\n### Current Task (`{}`)\n```json\n{tj}\n```\n",
                 task.id
@@ -1958,6 +2023,48 @@ pub(crate) fn collect_note_answers_from_log(
 mod tests {
     use super::*;
     use yunta_domain::config::ProviderConfig;
+
+    #[test]
+    fn task_context_preserves_dependencies_without_copying_every_assignment() {
+        let mut plan = TasksDocument::example();
+        let mut worker = plan.tasks[0].clone();
+        worker.id = TaskId::parse("consumer").unwrap();
+        worker.depends_on = vec![plan.tasks[0].id.clone()];
+        let mut unrelated = worker.clone();
+        unrelated.id = TaskId::parse("independent").unwrap();
+        unrelated.notes = Some("private assignment instructions".repeat(100));
+        plan.tasks.extend([worker.clone(), unrelated]);
+        let scoped = relevant_plan(&plan, Some(&worker));
+        assert!(scoped.len() < relevant_plan(&plan, None).len());
+        let narrowed: TasksDocument = serde_json::from_str(&scoped).unwrap();
+        assert_eq!(narrowed.tasks, vec![plan.tasks[0].clone()]);
+        assert_eq!(narrowed.shapes, plan.shapes);
+        let mut runner = resolve_single_runner(
+            "builder",
+            &ProviderId::parse("claude").unwrap(),
+            None,
+            None,
+            &Config::default(),
+        );
+        worker.invariants.clear();
+        worker.unproven = None;
+        worker.criteria.truncate(1);
+        worker.changes.truncate(1);
+        worker.scope = vec!["one".into()];
+        assert_eq!(
+            task_effort(&runner, Some(&worker), false).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            task_effort(&runner, Some(&worker), true).as_deref(),
+            Some("high")
+        );
+        runner.effort = Some("medium".into());
+        assert_eq!(
+            task_effort(&runner, Some(&worker), true).as_deref(),
+            Some("medium")
+        );
+    }
 
     #[test]
     fn prompt_preserves_document_input_and_evaluates_its_count() {

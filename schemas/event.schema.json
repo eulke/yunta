@@ -1163,6 +1163,16 @@
               "const": "turn_finished",
               "type": "string"
             },
+            "metrics": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnMetrics"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "session": {
               "$ref": "#/$defs/SessionId"
             },
@@ -3397,6 +3407,15 @@
           ],
           "default": null
         },
+        "downstream_tokens": {
+          "description": "Weighted tokens unavailable to task workers, for downstream agents.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "inline_context": {
           "$ref": "#/$defs/ByteSize"
         },
@@ -4496,6 +4515,50 @@
         "cache_read",
         "output",
         "weighted_tokens"
+      ],
+      "type": "object"
+    },
+    "TurnMetrics": {
+      "description": "Measured turn activity. Reasoning is a subset of output when reported.\nTool counts and prompt byte lengths never include tool arguments or content.",
+      "properties": {
+        "prompt_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reasoning": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repair": {
+          "type": "boolean"
+        },
+        "requested_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_errors": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "prompt_bytes",
+        "tool_calls",
+        "tool_errors",
+        "repair"
       ],
       "type": "object"
     },

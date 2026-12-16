@@ -111,7 +111,7 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
     if writes {
         add(
             RunTool::Check,
-            "Run the closing judgment now and return distilled red criteria and audit results.",
+            "Run closing checks and return audit results. If a check reports no_result, end the turn for infrastructure review.",
         );
         add(
             RunTool::RequestScope,
@@ -122,7 +122,7 @@ pub fn tools_for_session(ctx: &SessionToolContext) -> Vec<ToolSpec> {
         add(RunTool::Submit, "Submit a typed node output or document.");
         add(
             RunTool::PatchSubmission,
-            "Patch a single rejected task, criterion, or field of the last submission.",
+            "Patch a task, criterion, or field of the prior submission and validate the full document.",
         );
     }
     if ctx.node_kind == SessionNodeKind::Agent {

@@ -623,6 +623,7 @@ export type EventBody = {
   text: Digest;
 } | {
   kind: "turn_finished";
+  metrics?: TurnMetrics | null | undefined;
   session: SessionId;
   stop_reason: string;
   usage: TokenTotals;
@@ -1384,6 +1385,7 @@ export type LimitsConfig = {
   checkpoint_size: ByteSize;
   contest_rounds: number;
   disk?: ByteSize | null | undefined;
+  downstream_tokens?: number | null | undefined;
   inline_context: ByteSize;
   judgment_timeout?: DurationSpec | undefined;
   knowledge_calls_per_session: number;
@@ -2225,6 +2227,19 @@ export type SecretSource = {
 
 export type Seq = number;
 
+export type SessionAccounting = {
+  in_flight_weighted: number;
+  prompt_bytes: number;
+  reasoning?: number | null | undefined;
+  repair_turns: number;
+  requested_effort?: string | null | undefined;
+  task?: string | null | undefined;
+  tokens: TokenTotals;
+  tool_calls: number;
+  tool_errors: number;
+  turns: number;
+};
+
 export type SessionFailureCause = {
   cause: "died";
 } | {
@@ -2257,6 +2272,7 @@ export type SessionMessageParams = {
 };
 
 export type SessionView = {
+  accounting?: SessionAccounting | null | undefined;
   active: boolean;
   backend: string;
   id: SessionId;
@@ -2469,6 +2485,15 @@ export type TreeView = {
   holder: string;
   mode: string;
   path: string;
+};
+
+export type TurnMetrics = {
+  prompt_bytes: number;
+  reasoning?: number | null | undefined;
+  repair: boolean;
+  requested_effort?: string | null | undefined;
+  tool_calls: number;
+  tool_errors: number;
 };
 
 export type UntrustedMode = "gate_before_any_agent" | "untrusted_safe_workflow";

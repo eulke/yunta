@@ -4054,6 +4054,7 @@ contents:
             worker_id: worker.to_string(),
             lease_epoch: lease.lease_epoch,
             bodies: vec![EventBody::TurnFinished {
+                metrics: None,
                 session: SessionId::example(),
                 usage: yunta_domain::document::TokenTotals {
                     uncached_input: 100_000,

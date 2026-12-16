@@ -164,6 +164,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             answer: Some("Added unique constraint on stripe_event_id".to_string()),
         }],
         sessions: vec![SessionView {
+            accounting: None,
             id: sess_plan.clone(),
             node: node_plan.clone(),
             visit: 2,
@@ -242,6 +243,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         decisions: Vec::new(),
         findings: Vec::new(),
         sessions: vec![SessionView {
+            accounting: None,
             id: sess_impl.clone(),
             node: node_impl.clone(),
             visit: 1,

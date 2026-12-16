@@ -569,6 +569,20 @@ pub struct TaskRepair {
     pub task_commit: String,
 }
 
+/// Measured turn activity. Reasoning is a subset of output when reported.
+/// Tool counts and prompt byte lengths never include tool arguments or content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnMetrics {
+    pub prompt_bytes: u64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub repair: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_effort: Option<String>,
+}
+
 /// Closed set of run event bodies stored in the append-only log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -691,6 +705,8 @@ pub enum EventBody {
         session: SessionId,
         usage: TokenTotals,
         stop_reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<TurnMetrics>,
     },
     SessionClosed {
         session: SessionId,
