@@ -168,6 +168,7 @@ export function WorkflowStudioPage({
   const [loadedSource, setLoadedSource] = useState<string>("");
   const [revision, setRevision] = useState<string | null>(null);
   const [originPlace, setOriginPlace] = useState<WorkflowPlace | null>(null);
+  const [loadedPlace, setLoadedPlace] = useState<WorkflowPlace | null>(null);
   const [savePlace, setSavePlace] = useState<WorkflowPlace>(() =>
     requestedPlace
       ? requestedPlace
@@ -422,13 +423,14 @@ export function WorkflowStudioPage({
       const routeSwitchedPlace =
         requestedPlace !== undefined &&
         encodeSavePlace(requestedPlace) === placeTag &&
-        originPlace !== null &&
-        encodeSavePlace(originPlace) !== placeTag;
+        loadedPlace !== null &&
+        encodeSavePlace(loadedPlace) !== placeTag;
       setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(sourceQuery.data.source);
       setRevision(sourceQuery.data.revision);
       setOriginPlace(nextPlace);
+      setLoadedPlace(nextPlace);
       setSavePlace((prev) =>
         loadedKey === null ||
         routeSwitchedPlace ||
@@ -447,11 +449,25 @@ export function WorkflowStudioPage({
         const switchedToMissingPlace =
           requestedPlace !== undefined && loadedKey !== null && !loadedKey.startsWith(targetPrefix);
         if (loadedKey === null || switchedToMissingPlace) {
+          const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+          if (hasLocalEdits) {
+            setConflictActive(true);
+            setConflictSha(null);
+            setConflictPlace(defaultPlace);
+            setSavePlace(defaultPlace);
+            confirmedAbsentPlaceRef.current = defaultPlace;
+            evictDeletedWorkflowCaches(defaultPlace, false);
+            conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
+            conflictBaselineUpdateCountRef.current = sourceUpdateCount;
+            conflictBaselineErrorCountRef.current = sourceErrorCount;
+            return;
+          }
           setHistory({ yaml: NEW_WORKFLOW_TEMPLATE, undo: [], redo: [] });
           lastEditSourceRef.current = null;
           setLoadedSource(NEW_WORKFLOW_TEMPLATE);
           setRevision(null);
           setOriginPlace(null);
+          setLoadedPlace(defaultPlace);
           setSavePlace(defaultPlace);
           setConflictActive(false);
           setConflictSha(null);
@@ -478,6 +494,7 @@ export function WorkflowStudioPage({
     loadedKey,
     loadedSource,
     originPlace,
+    loadedPlace,
     history.yaml,
     conflictActive,
     conflictPlace,
@@ -795,6 +812,7 @@ export function WorkflowStudioPage({
           setSaveError(null);
           setRevision(res.revision);
           setOriginPlace(res.place);
+          setLoadedPlace(res.place);
           setSavePlace(res.place);
           setLoadedSource(savedYaml);
           setLoadedKey(`${workflowName}:${placeTag}:${res.revision}`);
@@ -964,6 +982,7 @@ export function WorkflowStudioPage({
       setLoadedSource(freshData.source);
       setRevision(freshData.revision);
       setOriginPlace(nextPlace);
+      setLoadedPlace(nextPlace);
       setSavePlace(nextPlace);
       setLoadedKey(`${workflowName}:${placeTag}:${freshData.revision}`);
       setConflictActive(false);
@@ -999,7 +1018,12 @@ export function WorkflowStudioPage({
     );
   }
 
-  if (sourceQuery.isLoading && !yamlText) {
+  const routeMismatch =
+    requestedPlace !== undefined &&
+    loadedKey !== null &&
+    !loadedKey.startsWith(`${workflowName}:${encodeSavePlace(requestedPlace)}:`);
+
+  if (sourceQuery.isLoading && (!yamlText || (routeMismatch && !isDirty))) {
     return (
       <main className="mx-auto w-full max-w-5xl px-4 py-8">
         <LoadingSkeleton rows={4} label={`Loading workflow ${workflowName}`} />
@@ -1009,7 +1033,7 @@ export function WorkflowStudioPage({
 
   const sourceFetchFailed =
     sourceQuery.isError &&
-    !yamlText &&
+    (!yamlText || (routeMismatch && !isDirty)) &&
     (isPackWorkflow || !isNewWorkflowNotFound(sourceQuery.error));
   if (sourceFetchFailed) {
     return (
@@ -1025,6 +1049,14 @@ export function WorkflowStudioPage({
       </main>
     );
   }
+
+  const inlineRouteFetchError =
+    sourceQuery.isError &&
+    routeMismatch &&
+    isDirty &&
+    (isPackWorkflow || !isNewWorkflowNotFound(sourceQuery.error))
+      ? sourceQuery.error
+      : null;
 
   const allNodeIds = (checkResult?.graph?.nodes ?? []).map((n) => n.id);
   const matchingRuns = (runsQuery.data?.items ?? []).filter(
@@ -1396,6 +1428,17 @@ export function WorkflowStudioPage({
       ) : saveError ? (
         <div className="shrink-0 px-4 py-2">
           <ErrorBanner error={saveError} />
+        </div>
+      ) : inlineRouteFetchError ? (
+        <div className="shrink-0 px-4 py-2">
+          <ErrorBanner error={inlineRouteFetchError} onRetry={() => void sourceQuery.refetch()} />
+        </div>
+      ) : sourceQuery.isLoading && routeMismatch && isDirty ? (
+        <div
+          role="status"
+          className="shrink-0 border-b border-border-subtle bg-surface-subtle px-4 py-1.5 text-caption text-ink-muted"
+        >
+          Loading requested destination…
         </div>
       ) : null}
 

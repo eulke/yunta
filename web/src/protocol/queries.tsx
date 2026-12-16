@@ -9,7 +9,13 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { isUnauthenticatedError, type YuntaRpcError, yuntaClient } from "./client";
+import {
+  extractConflictFoundSha,
+  isConflictError,
+  isUnauthenticatedError,
+  type YuntaRpcError,
+  yuntaClient,
+} from "./client";
 import type {
   AdoptionPromoteParams,
   ConfigCheckParams,
@@ -47,6 +53,7 @@ import type {
   WorkflowCheckParams,
   WorkflowPlace,
   WorkflowSaveParams,
+  WorkflowSourceView,
   WorkspacePreviewParams,
 } from "./generated";
 import { type WsConnectionState, YuntaWsStream } from "./ws";
@@ -1104,6 +1111,39 @@ export function useWorkflowMutations() {
         void qc.invalidateQueries({ queryKey: queryKeys.workflowSource(vars.name, vars.place) });
         void qc.invalidateQueries({ queryKey: queryKeys.workflowSource(vars.name, null) });
         void qc.invalidateQueries({ queryKey: ["workflowGraph"] });
+      },
+      onError: (err, vars) => {
+        if (!isConflictError(err) || extractConflictFoundSha(err) !== null) {
+          return;
+        }
+        // Runs at the mutation level even after Studio unmounts; remove inactive caches so remount
+        // cannot hydrate deleted revisions within staleTime, while avoiding spurious refetches on active views.
+        const targetKey = queryKeys.workflowSource(vars.name, vars.place);
+        const targetQuery = qc.getQueryCache().find({ queryKey: targetKey, exact: true });
+        if (!targetQuery || targetQuery.getObserversCount() === 0) {
+          qc.removeQueries({ queryKey: targetKey, exact: true });
+        } else {
+          void qc.invalidateQueries({ queryKey: targetKey, exact: true, refetchType: "none" });
+        }
+        const unqualifiedKey = queryKeys.workflowSource(vars.name, null);
+        const cachedUnqualified = qc.getQueryData<WorkflowSourceView>(unqualifiedKey);
+        if (
+          cachedUnqualified &&
+          JSON.stringify(cachedUnqualified.place) === JSON.stringify(vars.place)
+        ) {
+          const unqualifiedQuery = qc
+            .getQueryCache()
+            .find({ queryKey: unqualifiedKey, exact: true });
+          if (!unqualifiedQuery || unqualifiedQuery.getObserversCount() === 0) {
+            qc.removeQueries({ queryKey: unqualifiedKey, exact: true });
+          } else {
+            void qc.invalidateQueries({
+              queryKey: unqualifiedKey,
+              exact: true,
+              refetchType: "none",
+            });
+          }
+        }
       },
     }),
   };
