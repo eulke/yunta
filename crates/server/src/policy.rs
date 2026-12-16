@@ -363,7 +363,7 @@ impl PolicyManager {
         self.reload_from_store_and_apply(|_| {})
     }
 
-    /// Serializes store reload + verification + engine propagation under [`Self::sync_lock`],
+    /// Serializes store reload + verification + engine propagation under the policy lock,
     /// refusing to regress an already-installed newer `issued_at_ms` bundle or accept a
     /// conflicting bundle at an equal `issued_at_ms`.
     pub fn reload_from_store_and_apply<F>(&self, apply: F) -> Result<(), ProtocolError>
@@ -443,7 +443,7 @@ impl PolicyManager {
     }
 
     /// Signs, durably persists, installs, and propagates a new policy bundle atomically under
-    /// [`Self::sync_lock`], enforcing monotonic `issued_at_ms` across both local state and any
+    /// the policy lock, enforcing monotonic `issued_at_ms` across both local state and any
     /// competing replicas sharing the control store.
     pub fn save_policy_and_apply<F>(
         &self,
@@ -461,7 +461,7 @@ impl PolicyManager {
 
     /// Signs, durably persists monotonically with an optional transactional PostgreSQL
     /// `pg_notify(channel, payload)`, installs, and propagates a new policy bundle atomically
-    /// under [`Self::sync_lock`].
+    /// under the policy lock.
     pub fn save_policy_and_apply_with_notify<F>(
         &self,
         policy: OrgPolicy,
