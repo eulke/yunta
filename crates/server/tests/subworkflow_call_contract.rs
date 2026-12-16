@@ -4521,3 +4521,661 @@ nodes:
         drop(disp);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_revision_route_delivers_qualified_proof_file_notes_only_to_owning_spec_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let spec_wf = r#"version: 1
+description: Child workflow exporting a spec
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan:
+    type: tasks
+  tag:
+    type: text
+outputs:
+  spec: nodes.write-spec.spec
+nodes:
+  write-spec:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "WRITE_SPEC ${inputs.tag}"
+    outputs:
+      spec: spec
+"#;
+    let root_wf = r#"version: 1
+description: Explicit revision route to spec-a must keep spec-a and spec-b proof-file notes isolated
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "WRITE_PLAN"
+    outputs:
+      tasks: tasks
+  spec-a:
+    kind: call
+    after: [plan]
+    workflow: spec-wf
+    inputs:
+      plan: "${nodes.plan.tasks}"
+      tag: "TAG_SPEC_A"
+  spec-b:
+    kind: call
+    after: [spec-a]
+    workflow: spec-wf
+    inputs:
+      plan: "${nodes.plan.tasks}"
+      tag: "TAG_SPEC_B"
+  review-specs:
+    kind: gate
+    ask: always
+    after: [spec-b]
+    shows: [nodes.spec-a.spec, nodes.spec-b.spec]
+    options:
+      - { id: revise-a, label: Revise A, to: spec-a }
+      - { id: approve, label: Approve }
+"#;
+    init_git_repo(&repo, cfg, &[("spec-wf", spec_wf), ("root-wf", root_wf)]);
+
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine()
+        .set_provider_factory(scripted_note_provider::ScriptedProvider::factory(
+            Arc::clone(&prompts),
+            Arc::new(|_tree, prompt| {
+                if prompt.contains("WRITE_PLAN") {
+                    vec![(
+                        "tasks".into(),
+                        json!({
+                            "summary": "Plan",
+                            "tasks": [{
+                                "id": "edit",
+                                "title": "Edit",
+                                "scope": ["**"],
+                                "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
+                                "changes": [{ "at": "README.md", "what": "touch" }],
+                                "unproven": "test"
+                            }]
+                        }),
+                    )]
+                } else if prompt.contains("WRITE_SPEC") {
+                    vec![(
+                        "spec".into(),
+                        json!({
+                            "tasks": {
+                                "edit": {
+                                    "files": [{
+                                        "path": "tests/proof.txt",
+                                        "content": "proof-line-1\nproof-line-2\n"
+                                    }],
+                                    "tests": [{
+                                        "cmd": "test -f done.marker",
+                                        "proves": "marker"
+                                    }]
+                                }
+                            }
+                        }),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }),
+        ));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-specs")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected open review-specs gate, got: {:#?}",
+                paused.decisions
+            )
+        })
+        .id
+        .clone();
+
+    let note_a = "REVISE_SPEC_A_ONLY_NOTE";
+    let note_b = "REVISE_SPEC_B_ONLY_NOTE";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 1,
+                "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+            },
+            "text": note_a,
+        }),
+    )
+    .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 2,
+                "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+            },
+            "text": note_b,
+        }),
+    )
+    .await;
+
+    let paused_round_2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("revise-a").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_round_2.status, RunStatus::Waiting);
+
+    // Prompts: 0=plan, 1=spec-a(visit 1), 2=spec-b(visit 1), 3=spec-a(visit 2), 4=spec-b(visit 2).
+    let recorded = prompts.lock().unwrap();
+    assert!(
+        recorded.len() >= 5,
+        "expected at least 5 prompts, got {}",
+        recorded.len()
+    );
+    assert!(
+        recorded[3].contains("TAG_SPEC_A")
+            && recorded[3].contains(note_a)
+            && !recorded[3].contains(note_b),
+        "`spec-a` revision must receive ONLY slot 1 note and NOT slot 2 note"
+    );
+    assert!(
+        recorded[4].contains("TAG_SPEC_B")
+            && recorded[4].contains(note_b)
+            && !recorded[4].contains(note_a),
+        "`spec-b` revision must receive ONLY slot 2 note and NOT slot 1 note"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spec_only_gate_with_distinct_plans_delivers_continuing_proof_file_notes_same_scope_and_across_call(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let plan_spec_wf = r#"version: 1
+description: Child workflow producing a plan and matching spec
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  tag:
+    type: text
+outputs:
+  tasks: nodes.plan.tasks
+  spec: nodes.write-spec.spec
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "PLAN_${inputs.tag}"
+    outputs:
+      tasks: tasks
+  write-spec:
+    kind: agent
+    runner: coder
+    after: [plan]
+    permissions: read
+    prompt: "SPEC_${inputs.tag}"
+    outputs:
+      spec: spec
+"#;
+    let exec_child_wf = r#"version: 1
+description: Child workflow executing forwarded plan and spec
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan:
+    type: tasks
+  spec:
+    type: spec
+nodes:
+  work:
+    kind: tasks
+    runner: coder
+    plan: inputs.plan
+    spec: inputs.spec
+"#;
+    let root_wf = r#"version: 1
+description: Two distinct plans and two specs reviewed on a spec-only gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  call-a:
+    kind: call
+    workflow: plan-spec-wf
+    inputs:
+      tag: "ALPHA"
+  call-b:
+    kind: call
+    after: [call-a]
+    workflow: plan-spec-wf
+    inputs:
+      tag: "BETA"
+  review-specs:
+    kind: gate
+    ask: always
+    after: [call-b]
+    shows: [nodes.call-a.spec, nodes.call-b.spec]
+    options:
+      - { id: approve, label: Approve }
+  exec-a:
+    kind: tasks
+    runner: coder
+    after: [review-specs]
+    plan: nodes.call-a.tasks
+    spec: nodes.call-a.spec
+  exec-b:
+    kind: call
+    after: [exec-a]
+    workflow: exec-child-wf
+    inputs:
+      plan: "${nodes.call-b.tasks}"
+      spec: "${nodes.call-b.spec}"
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("plan-spec-wf", plan_spec_wf),
+            ("exec-child-wf", exec_child_wf),
+            ("root-wf", root_wf),
+        ],
+    );
+
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine()
+        .set_provider_factory(scripted_note_provider::ScriptedProvider::factory(
+            Arc::clone(&prompts),
+            Arc::new(|tree, prompt| {
+                let mk_plan = |tid: &str| {
+                    json!({
+                        "summary": format!("Plan {tid}"),
+                        "tasks": [{
+                            "id": tid,
+                            "title": format!("Work {tid}"),
+                            "scope": ["**"],
+                            "criteria": [{ "cmd": "true", "proves": "baseline", "guard": true }],
+                            "changes": [{ "at": "README.md", "what": "touch" }],
+                            "unproven": "covered by spec"
+                        }]
+                    })
+                };
+                if prompt.contains("PLAN_ALPHA") {
+                    vec![("tasks".into(), mk_plan("alpha"))]
+                } else if prompt.contains("SPEC_ALPHA") {
+                    vec![(
+                        "spec".into(),
+                        json!({
+                            "tasks": {
+                                "alpha": {
+                                    "files": [{ "path": "tests/alpha.txt", "content": "alpha-proof\n" }],
+                                    "tests": [{ "cmd": "test -f alpha.done", "proves": "alpha done" }]
+                                }
+                            }
+                        }),
+                    )]
+                } else if prompt.contains("PLAN_BETA") {
+                    vec![("tasks".into(), mk_plan("beta"))]
+                } else if prompt.contains("SPEC_BETA") {
+                    vec![(
+                        "spec".into(),
+                        json!({
+                            "tasks": {
+                                "beta": {
+                                    "files": [{ "path": "tests/beta.txt", "content": "beta-proof\n" }],
+                                    "tests": [{ "cmd": "test -f beta.done", "proves": "beta done" }]
+                                }
+                            }
+                        }),
+                    )]
+                } else {
+                    if prompt.contains("alpha") {
+                        let _ = std::fs::write(tree.join("alpha.done"), "ok\n");
+                    }
+                    if prompt.contains("beta") {
+                        let _ = std::fs::write(tree.join("beta.done"), "ok\n");
+                    }
+                    Vec::new()
+                }
+            }),
+        ));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-specs")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected open review-specs gate, got: {:#?}",
+                paused.decisions
+            )
+        })
+        .id
+        .clone();
+
+    let note_a = "DISTINCT_PLAN_SPEC_A_NOTE";
+    let note_b = "DISTINCT_PLAN_SPEC_B_NOTE";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 1,
+                "inner": { "kind": "proof_file", "task": "alpha", "path": "tests/alpha.txt" }
+            },
+            "text": note_a,
+        }),
+    )
+    .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 2,
+                "inner": { "kind": "proof_file", "task": "beta", "path": "tests/beta.txt" }
+            },
+            "text": note_b,
+        }),
+    )
+    .await;
+
+    let finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    // Prompts: 0=plan-a, 1=spec-a, 2=plan-b, 3=spec-b, 4=exec-a(alpha), 5=exec-b/work(beta).
+    let recorded = prompts.lock().unwrap();
+    assert!(
+        recorded.len() >= 6,
+        "expected at least 6 session prompts, got {}",
+        recorded.len()
+    );
+    assert!(
+        recorded[4].contains(note_a) && !recorded[4].contains(note_b),
+        "`exec-a` (same-scope earlier plan + spec-a) must receive ONLY note A even though plan-b was accepted later"
+    );
+    assert!(
+        recorded[5].contains(note_b) && !recorded[5].contains(note_a),
+        "`exec-b/work` (forwarded across call boundary) must receive ONLY note B"
+    );
+}
+
+#[tokio::test]
+async fn continuation_policy_resolves_distinct_recorded_definitions_per_call_path_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  denied-runner:
+    provider: codex
+    model: gpt-5.3-codex
+  allowed-runner:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let worker_allowed = r#"version: 1
+description: Worker using allowed runner
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: agent
+    runner: allowed-runner
+    permissions: read
+    prompt: "Run allowed step"
+    outputs:
+      note: text
+"#;
+    let worker_denied = r#"version: 1
+description: Worker changed to denied runner
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: agent
+    runner: denied-runner
+    permissions: read
+    prompt: "Run denied step"
+    outputs:
+      note: text
+"#;
+    let root_wf = r#"version: 1
+description: Sibling calls to same workflow name capturing distinct recorded definitions
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  call-a:
+    kind: call
+    workflow: worker-wf
+  between:
+    kind: gate
+    ask: always
+    after: [call-a]
+    options:
+      - { id: go, label: Continue }
+  call-b:
+    kind: call
+    after: [between]
+    workflow: worker-wf
+  final-gate:
+    kind: gate
+    ask: always
+    after: [call-b]
+    options:
+      - { id: done, label: Done }
+  finish:
+    kind: agent
+    runner: allowed-runner
+    permissions: read
+    after: [final-gate]
+    prompt: "Finish"
+    outputs:
+      summary: text
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[("worker-wf", worker_allowed), ("root-wf", root_wf)],
+    );
+
+    let mut pol = OrgPolicy::default();
+    pol.providers_allow = vec!["claude".into()];
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    disp.engine().set_active_policy(Some(pol.clone()));
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Override ONLY `call-b/step` (NOT `call-a/step`).
+    let mut runners = BTreeMap::new();
+    runners.insert(
+        "call-b/step".to_string(),
+        yunta_domain::id::RunnerName::parse("allowed-runner").unwrap(),
+    );
+    let paused_1: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            runners,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused_1.status, RunStatus::Waiting);
+    let dec_between = paused_1
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "between")
+        .expect("open between gate")
+        .id
+        .clone();
+
+    // While paused between `call-a` and `call-b`, update `worker-wf.yaml` on disk to declare
+    // `denied-runner`. `call-a` already recorded the allowed definition; `call-b` has an override.
+    std::fs::write(repo.join(".yunta/workflows/worker-wf.yaml"), worker_denied)
+        .expect("update worker-wf on disk");
+
+    let paused_2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_1.id.clone(),
+            decision_id: dec_between,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_2.status, RunStatus::Waiting);
+    let dec_final = paused_2
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "final-gate")
+        .expect("open final-gate")
+        .id
+        .clone();
+
+    // Restart daemon and resolve `final-gate`: continuation policy must evaluate `call-a` against
+    // its recorded allowed definition rather than overwriting it with `call-b`'s denied definition.
+    drop(disp);
+    let restarted = build_dispatcher(&repo, &data, &person);
+    restarted.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    restarted.engine().set_active_policy(Some(pol));
+
+    let finished: RunView = rpc_ok(
+        &restarted,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_1.id.clone(),
+            decision_id: dec_final,
+            option: OptionId::parse("done").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        finished.status,
+        RunStatus::Finished,
+        "continuation policy must evaluate each recorded call path using its own recorded definition across restart"
+    );
+}

@@ -21,10 +21,7 @@ use yunta_protocol::views::{
 };
 use yunta_store::traits::BlobStore;
 
-use crate::notes::{
-    compare_passage_across_rounds, derive_note_state, extract_passage, part_lines,
-    route_note_for_option,
-};
+use crate::notes::{compare_passage_across_rounds, derive_note_state, route_note_for_option};
 use crate::workflows::sha256_hex;
 
 /// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
@@ -429,19 +426,35 @@ pub fn project_run_view(
 pub(crate) struct ShownSlotDocs {
     pub(crate) plan: Option<TasksDocument>,
     pub(crate) proof_files: BTreeMap<String, String>,
+    pub(crate) task_proof_files: BTreeMap<(TaskId, String), String>,
     pub(crate) spec_writer_node: Option<NodePath>,
     pub(crate) unstarted_tasks: Option<BTreeSet<TaskId>>,
 }
 
-/// Resolves the `(plan, proof_files)` pair that `part` addresses: for `Part::QualifiedShown`,
-/// returns the exact 1-based `shows` slot's documents when `shown_slots` is non-empty;
-/// otherwise returns the decision's default `(plan, proof_files)`.
+/// Companion slot context returned alongside [`DecisionView`] so note validation,
+/// passage quoting, and note routing share one resolver and preserve `(TaskId, path)`
+/// proof-file ownership.
+#[derive(Clone, Default)]
+pub(crate) struct DecisionSlotContext {
+    pub(crate) shown_slots: Vec<ShownSlotDocs>,
+    pub(crate) default_task_proof_files: BTreeMap<(TaskId, String), String>,
+}
+
+/// Resolves the `(plan, proof_files, task_proof_files)` tuple that `part` addresses: for
+/// `Part::QualifiedShown`, returns the exact 1-based `shows` slot's documents when `shown_slots`
+/// is non-empty; otherwise returns the decision's default documents.
+#[allow(clippy::type_complexity)]
 pub(crate) fn resolve_part_docs<'a>(
     part: &yunta_domain::document::Part,
     default_plan: Option<&'a TasksDocument>,
     default_proof_files: &'a BTreeMap<String, String>,
+    default_task_proof_files: &'a BTreeMap<(TaskId, String), String>,
     shown_slots: &'a [ShownSlotDocs],
-) -> (Option<&'a TasksDocument>, &'a BTreeMap<String, String>) {
+) -> (
+    Option<&'a TasksDocument>,
+    &'a BTreeMap<String, String>,
+    &'a BTreeMap<(TaskId, String), String>,
+) {
     if let yunta_domain::document::Part::QualifiedShown { index, .. } = part {
         if !shown_slots.is_empty() {
             if let Some(slot) = usize::try_from(*index)
@@ -449,11 +462,15 @@ pub(crate) fn resolve_part_docs<'a>(
                 .and_then(|n| n.checked_sub(1))
                 .and_then(|i| shown_slots.get(i))
             {
-                return (slot.plan.as_ref(), &slot.proof_files);
+                return (
+                    slot.plan.as_ref(),
+                    &slot.proof_files,
+                    &slot.task_proof_files,
+                );
             }
         }
     }
-    (default_plan, default_proof_files)
+    (default_plan, default_proof_files, default_task_proof_files)
 }
 
 /// Hydrates a complete [`DecisionView`] for `decision_id` by folding `events` and
@@ -477,7 +494,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     events: &[Event],
     workflow: Option<&Workflow>,
     blobs: &B,
-) -> Result<(DecisionView, Vec<ShownSlotDocs>), ProtocolError> {
+) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
@@ -1469,6 +1486,112 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         latest_plan_source.as_ref(),
     );
 
+    let spec_binding_for_task_start =
+        |start_seq: u64, task_node: &NodePath| -> Option<(SelectedPlanSource, Digest)> {
+            let wf = effective_workflow?;
+            let wf_node = wf.nodes.get(&task_node.leaf())?;
+            let NodeKind::Tasks(t) = &wf_node.kind else {
+                return None;
+            };
+            match t.spec.as_ref().map(|(_, r)| r) {
+                Some(yunta_domain::workflow::ReadKind::Input { name, .. }) => active_call_entry
+                    .and_then(|(_, _, _, docs)| docs.get(name.as_str()))
+                    .filter(|d| d.doc_kind == DocumentKind::Spec)
+                    .map(|d| {
+                        (
+                            SelectedPlanSource::CallInput(name.as_str().to_string()),
+                            d.digest.clone(),
+                        )
+                    }),
+                Some(yunta_domain::workflow::ReadKind::NodeOutput {
+                    node: src_nid,
+                    output: src_out,
+                    ..
+                }) => {
+                    let full_src = match &call_parent {
+                        Some(cp) => cp.join(src_nid),
+                        None => NodePath::from_node(src_nid),
+                    };
+                    accepted_docs_history
+                        .iter()
+                        .rev()
+                        .find(|(s, doc_node, _, out, dk, _, _)| {
+                            *s >= invocation_start_seq
+                                && *s <= start_seq
+                                && doc_node == &full_src
+                                && out == src_out
+                                && *dk == DocumentKind::Spec
+                                && !is_evicted_at(*s, doc_node, start_seq)
+                        })
+                        .map(|(_, doc_node, _, out, _, d, _)| {
+                            (
+                                SelectedPlanSource::NodeOutput(doc_node.clone(), out.clone()),
+                                d.clone(),
+                            )
+                        })
+                }
+                None => accepted_docs_history
+                    .iter()
+                    .rev()
+                    .find(|(s, doc_node, _, _, dk, _, _)| {
+                        *s >= invocation_start_seq
+                            && *s <= start_seq
+                            && doc_node.parent() == call_parent
+                            && *dk == DocumentKind::Spec
+                            && !is_evicted_at(*s, doc_node, start_seq)
+                    })
+                    .map(|(_, doc_node, _, out, _, d, _)| {
+                        (
+                            SelectedPlanSource::NodeOutput(doc_node.clone(), out.clone()),
+                            d.clone(),
+                        )
+                    })
+                    .or_else(|| {
+                        active_call_entry.and_then(|(_, _, _, docs)| {
+                            docs.iter()
+                                .find(|(_, d)| d.doc_kind == DocumentKind::Spec)
+                                .map(|(in_name, d)| {
+                                    (
+                                        SelectedPlanSource::CallInput(in_name.clone()),
+                                        d.digest.clone(),
+                                    )
+                                })
+                        })
+                    }),
+                _ => None,
+            }
+        };
+    let started_tasks_for_spec = |cutoff_seq: u64,
+                                  spec_seq: u64,
+                                  sel_digest: &Digest,
+                                  sel_source: &SelectedPlanSource|
+     -> BTreeSet<TaskId> {
+        started_tasks_history
+            .iter()
+            .filter(|(seq, task_node, _)| {
+                if *seq < spec_seq || *seq > cutoff_seq || task_node.parent() != call_parent {
+                    return false;
+                }
+                let known_tasks_node = effective_workflow.is_some_and(|wf| {
+                    wf.nodes
+                        .get(&task_node.leaf())
+                        .is_some_and(|n| matches!(n.kind, NodeKind::Tasks(_)))
+                });
+                if known_tasks_node {
+                    match spec_binding_for_task_start(*seq, task_node) {
+                        Some((started_src, started_digest)) => {
+                            &started_digest == sel_digest && &started_src == sel_source
+                        }
+                        None => false,
+                    }
+                } else {
+                    true
+                }
+            })
+            .map(|(_, _, tid)| tid.clone())
+            .collect()
+    };
+
     let resolve_shown_slots_at = |cutoff_seq: u64| -> Vec<ShownSlotDocs> {
         let Some(g) = gate_node_def else {
             return Vec::new();
@@ -1527,15 +1650,33 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 if let Ok(bytes) = blobs.get(digest) {
                                     if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes)
                                     {
-                                        for task_spec in spec.tasks.values() {
+                                        let src = SelectedPlanSource::NodeOutput(
+                                            full_src.clone(),
+                                            src_out.clone(),
+                                        );
+                                        let started = started_tasks_for_spec(
+                                            cutoff_seq, *doc_seq, digest, &src,
+                                        );
+                                        let unstarted: BTreeSet<TaskId> = spec
+                                            .tasks
+                                            .keys()
+                                            .filter(|id| !started.contains(*id))
+                                            .cloned()
+                                            .collect();
+                                        for (tid, task_spec) in &spec.tasks {
                                             for file in &task_spec.files {
                                                 slot.proof_files.insert(
                                                     file.path.clone(),
                                                     file.content.clone(),
                                                 );
+                                                slot.task_proof_files.insert(
+                                                    (tid.clone(), file.path.clone()),
+                                                    file.content.clone(),
+                                                );
                                             }
                                         }
                                         slot.spec_writer_node = Some(full_src);
+                                        slot.unstarted_tasks = Some(unstarted);
                                     }
                                 }
                             }
@@ -1576,14 +1717,34 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 if let Ok(bytes) = blobs.get(&doc_ref.digest) {
                                     if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes)
                                     {
-                                        for task_spec in spec.tasks.values() {
+                                        let src = SelectedPlanSource::CallInput(
+                                            name.as_str().to_string(),
+                                        );
+                                        let started = started_tasks_for_spec(
+                                            cutoff_seq,
+                                            invocation_start_seq,
+                                            &doc_ref.digest,
+                                            &src,
+                                        );
+                                        let unstarted: BTreeSet<TaskId> = spec
+                                            .tasks
+                                            .keys()
+                                            .filter(|id| !started.contains(*id))
+                                            .cloned()
+                                            .collect();
+                                        for (tid, task_spec) in &spec.tasks {
                                             for file in &task_spec.files {
                                                 slot.proof_files.insert(
                                                     file.path.clone(),
                                                     file.content.clone(),
                                                 );
+                                                slot.task_proof_files.insert(
+                                                    (tid.clone(), file.path.clone()),
+                                                    file.content.clone(),
+                                                );
                                             }
                                         }
+                                        slot.unstarted_tasks = Some(unstarted);
                                     }
                                 }
                             }
@@ -1613,12 +1774,15 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     });
 
     let mut proof_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut task_proof_files: BTreeMap<(TaskId, String), String> = BTreeMap::new();
     if let Some(spec_digest) = &latest_spec_digest {
         if let Ok(bytes) = blobs.get(spec_digest) {
             if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                for task_spec in spec.tasks.values() {
+                for (tid, task_spec) in &spec.tasks {
                     for file in &task_spec.files {
                         proof_files.insert(file.path.clone(), file.content.clone());
+                        task_proof_files
+                            .insert((tid.clone(), file.path.clone()), file.content.clone());
                     }
                 }
             }
@@ -1852,11 +2016,22 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .unwrap_or_default();
-            let (part_plan, part_proofs) =
-                resolve_part_docs(&k.part, plan.as_ref(), &proof_files, &shown_slots);
-            let quoted_lines =
-                extract_passage(&k.part, k.passage, part_plan, part_proofs, &diff_files)
-                    .unwrap_or_default();
+            let (part_plan, part_proofs, part_task_proofs) = resolve_part_docs(
+                &k.part,
+                plan.as_ref(),
+                &proof_files,
+                &task_proof_files,
+                &shown_slots,
+            );
+            let quoted_lines = crate::notes::extract_passage_with_task_proofs(
+                &k.part,
+                k.passage,
+                part_plan,
+                part_proofs,
+                Some(part_task_proofs),
+                &diff_files,
+            )
+            .unwrap_or_default();
             let answers = note_answers.get(k).cloned().unwrap_or_default();
             let dest = chosen_entry.and_then(|e| {
                 e.note_routing
@@ -1959,12 +2134,15 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .or_else(|| prev_plan.clone());
             let effective_prev_spec_digest = prev_hist_explicit_spec.or(prev_hist_spec_digest);
             let mut prev_proof_files: BTreeMap<String, String> = BTreeMap::new();
+            let mut prev_task_proof_files: BTreeMap<(TaskId, String), String> = BTreeMap::new();
             if let Some(sd) = &effective_prev_spec_digest {
                 if let Ok(bytes) = blobs.get(sd) {
                     if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                        for task_spec in spec.tasks.values() {
+                        for (tid, task_spec) in &spec.tasks {
                             for f in &task_spec.files {
                                 prev_proof_files.insert(f.path.clone(), f.content.clone());
+                                prev_task_proof_files
+                                    .insert((tid.clone(), f.path.clone()), f.content.clone());
                             }
                         }
                     }
@@ -1982,18 +2160,36 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok())
                         .unwrap_or_default();
-                    let (old_plan, old_proofs) = resolve_part_docs(
+                    let (old_plan, old_proofs, old_task_proofs) = resolve_part_docs(
                         &k.part,
                         effective_prev_plan.as_ref(),
                         &prev_proof_files,
+                        &prev_task_proof_files,
                         &prev_shown_slots,
                     );
-                    let old_lines =
-                        extract_passage(&k.part, k.passage, old_plan, old_proofs, &prev_diff_files)
-                            .unwrap_or_default();
-                    let (new_plan, new_proofs) =
-                        resolve_part_docs(&k.part, plan.as_ref(), &proof_files, &shown_slots);
-                    let part_res = part_lines(&k.part, new_plan, new_proofs, &diff_files);
+                    let old_lines = crate::notes::extract_passage_with_task_proofs(
+                        &k.part,
+                        k.passage,
+                        old_plan,
+                        old_proofs,
+                        Some(old_task_proofs),
+                        &prev_diff_files,
+                    )
+                    .unwrap_or_default();
+                    let (new_plan, new_proofs, new_task_proofs) = resolve_part_docs(
+                        &k.part,
+                        plan.as_ref(),
+                        &proof_files,
+                        &task_proof_files,
+                        &shown_slots,
+                    );
+                    let part_res = crate::notes::part_lines_with_task_proofs(
+                        &k.part,
+                        new_plan,
+                        new_proofs,
+                        Some(new_task_proofs),
+                        &diff_files,
+                    );
                     let new_part_lines = part_res.ok();
                     let pstatus = Some(compare_passage_across_rounds(
                         &old_lines,
@@ -2064,7 +2260,10 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             resolved_option,
             resolved_text,
         },
-        shown_slots,
+        DecisionSlotContext {
+            shown_slots,
+            default_task_proof_files: task_proof_files,
+        },
     ))
 }
 
@@ -3181,5 +3380,325 @@ nodes:
             !report.ok,
             "missing cited call prompt blob must fail receipt verification"
         );
+    }
+
+    #[test]
+    fn spec_slot_enforces_task_proof_ownership_and_routes_disjoint_plan_proof_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = LocalBlobStore::open(tmp.path()).unwrap();
+
+        let make_plan = |tid: &str| TasksDocument {
+            summary: format!("Plan {tid}"),
+            description: None,
+            design: None,
+            choices: Vec::new(),
+            shapes: Vec::new(),
+            risks: Vec::new(),
+            out_of_scope: Vec::new(),
+            tasks: vec![yunta_domain::document::TaskItem {
+                id: TaskId::parse(tid).unwrap(),
+                title: format!("Task {tid}"),
+                scope: vec!["**".into()],
+                criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
+                    cmd: "true".into(),
+                    proves: "ok".into(),
+                    proof: Vec::new(),
+                    guard: true,
+                    environment: None,
+                }],
+                changes: Vec::new(),
+                uses: Vec::new(),
+                depends_on: Vec::new(),
+                invariants: Vec::new(),
+                notes: None,
+                unproven: Some("test".into()),
+            }],
+        };
+        let plan_a_digest = blobs
+            .put(&serde_json::to_vec(&make_plan("alpha")).unwrap(), 65_536)
+            .unwrap();
+        let plan_b_digest = blobs
+            .put(&serde_json::to_vec(&make_plan("beta")).unwrap(), 65_536)
+            .unwrap();
+
+        // Spec A has `alpha` owning `tests/shared.rs` ("alpha-proof-1\nalpha-proof-2") AND
+        // `gamma` owning `tests/shared.rs` ("gamma-proof-1\ngamma-proof-2") — same path, two tasks!
+        let mut spec_a_tasks = BTreeMap::new();
+        spec_a_tasks.insert(
+            TaskId::parse("alpha").unwrap(),
+            yunta_domain::document::TaskSpec {
+                files: vec![yunta_domain::document::SpecFile {
+                    path: "tests/shared.rs".into(),
+                    content: "alpha-proof-1\nalpha-proof-2\n".into(),
+                }],
+                tests: vec![yunta_domain::document::SpecTest {
+                    cmd: "false".into(),
+                    proves: "alpha".into(),
+                }],
+            },
+        );
+        spec_a_tasks.insert(
+            TaskId::parse("gamma").unwrap(),
+            yunta_domain::document::TaskSpec {
+                files: vec![yunta_domain::document::SpecFile {
+                    path: "tests/shared.rs".into(),
+                    content: "gamma-proof-1\ngamma-proof-2\n".into(),
+                }],
+                tests: vec![yunta_domain::document::SpecTest {
+                    cmd: "false".into(),
+                    proves: "gamma".into(),
+                }],
+            },
+        );
+        let spec_a_digest = blobs
+            .put(
+                &serde_json::to_vec(&SpecDocument {
+                    tasks: spec_a_tasks,
+                })
+                .unwrap(),
+                65_536,
+            )
+            .unwrap();
+
+        let mut spec_b_tasks = BTreeMap::new();
+        spec_b_tasks.insert(
+            TaskId::parse("beta").unwrap(),
+            yunta_domain::document::TaskSpec {
+                files: vec![yunta_domain::document::SpecFile {
+                    path: "tests/b.rs".into(),
+                    content: "beta-proof-1\n".into(),
+                }],
+                tests: vec![yunta_domain::document::SpecTest {
+                    cmd: "false".into(),
+                    proves: "beta".into(),
+                }],
+            },
+        );
+        let spec_b_digest = blobs
+            .put(
+                &serde_json::to_vec(&SpecDocument {
+                    tasks: spec_b_tasks,
+                })
+                .unwrap(),
+                65_536,
+            )
+            .unwrap();
+
+        let wf_yaml = r#"version: 1
+description: Spec-only gate with disjoint plans
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  plan-a:
+    kind: agent
+    prompt: p
+    outputs:
+      tasks: tasks
+  plan-b:
+    kind: agent
+    after: [plan-a]
+    prompt: p
+    outputs:
+      tasks: tasks
+  spec-a:
+    kind: agent
+    after: [plan-a]
+    prompt: s
+    outputs:
+      spec: spec
+  spec-b:
+    kind: agent
+    after: [plan-b]
+    prompt: s
+    outputs:
+      spec: spec
+  review-specs:
+    kind: gate
+    ask: always
+    after: [spec-a, spec-b]
+    shows: [nodes.spec-a.spec, nodes.spec-b.spec]
+    options:
+      - { id: approve, label: Approve }
+"#;
+        let wf = yunta_domain::workflow::parse_workflow(wf_yaml).unwrap();
+        let run_id = RunId::example();
+        let dec_id = DecisionId::from_parts(1_750_000_000_000, 1);
+        let note_digest = blobs.put(b"check proof", 65_536).unwrap();
+        let ev = |seq: u64, body: EventBody| Event {
+            run: run_id.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1) * 10),
+            actor: Actor::engine(),
+            body,
+        };
+        let alpha_part = yunta_domain::document::Part::QualifiedShown {
+            index: 1,
+            inner: Box::new(yunta_domain::document::Part::ProofFile {
+                task: TaskId::parse("alpha").unwrap(),
+                path: "tests/shared.rs".into(),
+            }),
+        };
+        let gamma_part = yunta_domain::document::Part::QualifiedShown {
+            index: 1,
+            inner: Box::new(yunta_domain::document::Part::ProofFile {
+                task: TaskId::parse("gamma").unwrap(),
+                path: "tests/shared.rs".into(),
+            }),
+        };
+        let mismatched_part = yunta_domain::document::Part::QualifiedShown {
+            index: 1,
+            inner: Box::new(yunta_domain::document::Part::ProofFile {
+                task: TaskId::parse("beta").unwrap(),
+                path: "tests/shared.rs".into(),
+            }),
+        };
+        let events = vec![
+            ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_a_digest,
+                    session: None,
+                    origin_seq: Some(1),
+                },
+            ),
+            ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_b_digest,
+                    session: None,
+                    origin_seq: Some(2),
+                },
+            ),
+            ev(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_a_digest,
+                    session: None,
+                    origin_seq: Some(3),
+                },
+            ),
+            ev(
+                4,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("spec-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_b_digest,
+                    session: None,
+                    origin_seq: Some(4),
+                },
+            ),
+            ev(
+                5,
+                EventBody::DecisionOpened {
+                    decision: dec_id.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("review-specs").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("approve").unwrap(),
+                        label: "Approve".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                6,
+                EventBody::DecisionNoted {
+                    decision: dec_id.clone(),
+                    part: alpha_part.clone(),
+                    passage: Some(yunta_domain::document::Passage { start: 1, end: 1 }),
+                    text: Some(note_digest.clone()),
+                },
+            ),
+            ev(
+                7,
+                EventBody::DecisionNoted {
+                    decision: dec_id.clone(),
+                    part: gamma_part.clone(),
+                    passage: Some(yunta_domain::document::Passage { start: 2, end: 2 }),
+                    text: Some(note_digest),
+                },
+            ),
+        ];
+
+        let (view, slot_ctx) =
+            project_decision_view_with_slots(&run_id, &dec_id, &events, Some(&wf), &blobs).unwrap();
+
+        // 1. Mismatched `(beta, tests/shared.rs)` on slot 1 must be rejected with NotFound.
+        let (part_plan, part_proofs, part_task_proofs) = resolve_part_docs(
+            &mismatched_part,
+            view.plan.as_ref(),
+            &view.proof_files,
+            &slot_ctx.default_task_proof_files,
+            &slot_ctx.shown_slots,
+        );
+        let err = crate::notes::validate_part_exists_with_task_proofs(
+            &mismatched_part,
+            part_plan,
+            part_proofs,
+            Some(part_task_proofs),
+            &BTreeMap::new(),
+            None,
+            Some(2),
+        )
+        .expect_err("mismatched (task, path) proof file must be rejected");
+        assert_eq!(err.code, yunta_protocol::error::ErrorCode::NotFound);
+
+        // 2. Duplicate path `tests/shared.rs` across `alpha` and `gamma` must quote each task's
+        //    own lines without overwriting.
+        let alpha_note = view
+            .notes
+            .iter()
+            .find(|n| n.part == alpha_part)
+            .expect("alpha note");
+        let gamma_note = view
+            .notes
+            .iter()
+            .find(|n| n.part == gamma_part)
+            .expect("gamma note");
+        assert_eq!(
+            alpha_note.quoted_lines,
+            vec![(1usize, "alpha-proof-1".to_string())]
+        );
+        assert_eq!(
+            gamma_note.quoted_lines,
+            vec![(2usize, "gamma-proof-2".to_string())]
+        );
+
+        // 3. Even though `plan-b` (`beta`) is the latest plan, slot 1's `shown:1#proof-file:alpha:...`
+        //    must route to `task: alpha` (`builder_cannot_edit_proof: true`) under continuing `approve`.
+        let approve = view
+            .menu
+            .iter()
+            .find(|m| m.option.as_str() == "approve")
+            .expect("approve option");
+        let alpha_dest = approve
+            .note_routing
+            .iter()
+            .find(|r| r.part == alpha_part)
+            .expect("alpha route");
+        assert_eq!(alpha_dest.target_kind, "task");
+        assert_eq!(alpha_dest.target_name.as_deref(), Some("alpha"));
+        assert!(alpha_dest.builder_cannot_edit_proof);
     }
 }

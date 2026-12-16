@@ -19,6 +19,19 @@ pub fn part_lines(
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
+    part_lines_with_task_proofs(part, plan, proof_files, None, diff_files)
+}
+
+/// Resolves the numbered lines or items of `part`, enforcing exact `(TaskId, path)` ownership for
+/// `Part::ProofFile` whenever `task_proof_files` is provided so cross-task path collisions and
+/// mismatched `(task, path)` pairs are never conflated.
+pub(crate) fn part_lines_with_task_proofs(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<Vec<(usize, String)>, ProtocolError> {
     match part {
         Part::Change { task, path } => {
             let p = plan.ok_or_else(|| {
@@ -73,10 +86,15 @@ pub fn part_lines(
                 .map(|(i, c)| (i + 1, serde_json::to_string(c).unwrap_or_default()))
                 .collect())
         }
-        Part::ProofFile { path, .. } => {
-            let content = proof_files
-                .get(path)
-                .ok_or_else(|| ProtocolError::not_found("proof_file", path))?;
+        Part::ProofFile { task, path } => {
+            let content = match task_proof_files {
+                Some(owned) => owned.get(&(task.clone(), path.clone())).ok_or_else(|| {
+                    ProtocolError::not_found("proof_file", &format!("{task}:{path}"))
+                })?,
+                None => proof_files
+                    .get(path)
+                    .ok_or_else(|| ProtocolError::not_found("proof_file", path))?,
+            };
             Ok(split_lines(content)
                 .into_iter()
                 .enumerate()
@@ -107,7 +125,9 @@ pub fn part_lines(
             .get(path)
             .cloned()
             .ok_or_else(|| ProtocolError::not_found("changed_file", path)),
-        Part::QualifiedShown { inner, .. } => part_lines(inner, plan, proof_files, diff_files),
+        Part::QualifiedShown { inner, .. } => {
+            part_lines_with_task_proofs(inner, plan, proof_files, task_proof_files, diff_files)
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -130,6 +150,27 @@ pub fn validate_part_exists_in_decision(
     part: &Part,
     plan: Option<&TasksDocument>,
     proof_files: &BTreeMap<String, String>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+    finding_ids: Option<&[&str]>,
+    shown_count: Option<usize>,
+) -> Result<(), ProtocolError> {
+    validate_part_exists_with_task_proofs(
+        part,
+        plan,
+        proof_files,
+        None,
+        diff_files,
+        finding_ids,
+        shown_count,
+    )
+}
+
+/// Validates `part` existence while enforcing exact `(TaskId, path)` proof-file ownership.
+pub(crate) fn validate_part_exists_with_task_proofs(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
     finding_ids: Option<&[&str]>,
     shown_count: Option<usize>,
@@ -177,7 +218,10 @@ pub fn validate_part_exists_in_decision(
         | Part::Shape { .. }
         | Part::Proof { .. }
         | Part::ProofFile { .. }
-        | Part::ChangedFile { .. } => part_lines(part, plan, proof_files, diff_files).map(|_| ()),
+        | Part::ChangedFile { .. } => {
+            part_lines_with_task_proofs(part, plan, proof_files, task_proof_files, diff_files)
+                .map(|_| ())
+        }
         Part::QualifiedShown { index, inner } => {
             if let Some(count) = shown_count {
                 let idx = usize::try_from(*index).unwrap_or(usize::MAX);
@@ -185,10 +229,11 @@ pub fn validate_part_exists_in_decision(
                     return Err(ProtocolError::not_found("shown", &index.to_string()));
                 }
             }
-            validate_part_exists_in_decision(
+            validate_part_exists_with_task_proofs(
                 inner,
                 plan,
                 proof_files,
+                task_proof_files,
                 diff_files,
                 finding_ids,
                 shown_count,
@@ -214,7 +259,28 @@ pub fn extract_passage(
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
-    validate_part_exists(part, plan, proof_files, diff_files)?;
+    extract_passage_with_task_proofs(part, passage, plan, proof_files, None, diff_files)
+}
+
+/// Extracts exact lines addressed by `passage` while enforcing `(TaskId, path)` ownership for
+/// `Part::ProofFile`.
+pub(crate) fn extract_passage_with_task_proofs(
+    part: &Part,
+    passage: Option<Passage>,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    task_proof_files: Option<&BTreeMap<(TaskId, String), String>>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<Vec<(usize, String)>, ProtocolError> {
+    validate_part_exists_with_task_proofs(
+        part,
+        plan,
+        proof_files,
+        task_proof_files,
+        diff_files,
+        None,
+        None,
+    )?;
     let Some(pass) = passage else {
         return Ok(Vec::new());
     };
@@ -225,7 +291,7 @@ pub fn extract_passage(
         ));
     }
 
-    let lines = part_lines(part, plan, proof_files, diff_files)?;
+    let lines = part_lines_with_task_proofs(part, plan, proof_files, task_proof_files, diff_files)?;
     let start = usize::try_from(pass.start).unwrap_or(1);
     let end = usize::try_from(pass.end).unwrap_or(start);
 

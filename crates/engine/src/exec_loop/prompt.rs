@@ -38,7 +38,6 @@ use crate::exec_loop::{
     effective_inline_limit, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
-use crate::notes::extract_passage;
 use crate::projection::decision_diff_files;
 use crate::tools::session_handler::CarriedNoteInfo;
 use crate::tools::validate::is_safe_tree_relative_path;
@@ -2156,12 +2155,19 @@ pub(crate) fn collect_carried_notes(
         &SpecDocument,
     )>,
 ) -> Vec<CarriedNoteInfo> {
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     enum NoteRouteOrigin {
-        SameScopeExplicit,
+        SameScopeExplicit {
+            to_node: NodePath,
+        },
         SameScopeContinuing,
-        AncestorExplicit,
-        AncestorContinuing { anc_idx: usize },
+        AncestorExplicit {
+            call_path: NodePath,
+            to_node: NodePath,
+        },
+        AncestorContinuing {
+            anc_idx: usize,
+        },
     }
     type DocSlotBinding = (PlanSource, super::DocIdentity);
     let full_events = events;
@@ -2210,10 +2216,12 @@ pub(crate) fn collect_carried_notes(
             )
         };
     let mut proof_files = BTreeMap::new();
+    let mut task_proof_files: BTreeMap<(TaskId, String), String> = BTreeMap::new();
     if let Some(s) = &spec {
-        for ts in s.tasks.values() {
+        for (tid, ts) in &s.tasks {
             for f in &ts.files {
                 proof_files.insert(f.path.clone(), f.content.clone());
+                task_proof_files.insert((tid.clone(), f.path.clone()), f.content.clone());
             }
         }
     }
@@ -2654,7 +2662,9 @@ pub(crate) fn collect_carried_notes(
                     .and_then(|o| o.to.as_ref());
                 let dec_parent = dec_nodes.get(decision).and_then(NodePath::parent);
                 let dec_plan = dec_plan_binding.get(decision).and_then(|opt| opt.as_ref());
+                let dec_spec = dec_spec_binding.get(decision).and_then(|opt| opt.as_ref());
                 let shown_plans = dec_shown_plans.get(decision);
+                let shown_specs = dec_shown_specs.get(decision);
                 let plan_matches_same_scope = |binding: &DocSlotBinding| -> bool {
                     match current_plan_id.as_ref() {
                         Some((cpd, cpo)) => {
@@ -2664,6 +2674,17 @@ pub(crate) fn collect_carried_notes(
                                     .is_none_or(|csrc| csrc == &binding.0)
                         }
                         None => true,
+                    }
+                };
+                let spec_matches_same_scope = |binding: &DocSlotBinding| -> bool {
+                    match current_spec_id.as_ref() {
+                        Some((csd, cso)) => {
+                            super::doc_identity_matches(csd, *cso, &binding.1)
+                                && current_spec_source
+                                    .as_ref()
+                                    .is_none_or(|csrc| csrc == &binding.0)
+                        }
+                        None => false,
                     }
                 };
                 let same_scope_plan_ok = match dec_plan {
@@ -2677,30 +2698,69 @@ pub(crate) fn collect_carried_notes(
                     None => true,
                     Some(_) => false,
                 };
+                let same_scope_spec_ok = match dec_spec {
+                    Some(b) if spec_matches_same_scope(b) => true,
+                    _ if shown_specs.is_some_and(|slots| {
+                        slots.iter().flatten().any(spec_matches_same_scope)
+                    }) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                // Collect every spec writer node recorded on this decision so explicit revision
+                // routes (`to: X`) can route `ProofFile` notes directly to their spec writer,
+                // matching `notes::route_note_for_option`.
+                let spec_writers: Vec<&NodePath> = dec_spec
+                    .into_iter()
+                    .chain(shown_specs.into_iter().flat_map(|s| s.iter().flatten()))
+                    .filter_map(|(src, _)| match src {
+                        PlanSource::NodeOutput(p, _) => Some(p),
+                        PlanSource::CallInput(_) => None,
+                    })
+                    .collect();
                 if ev_seq >= invocation_start_seq && dec_parent == node.parent() {
-                    if to_node == Some(node) {
-                        routed_decisions
-                            .push((decision.clone(), NoteRouteOrigin::SameScopeExplicit));
-                    } else if to_node.is_none() && task_id.is_some() && same_scope_plan_ok {
+                    if let Some(target) = to_node {
+                        if target == node || spec_writers.contains(&node) {
+                            routed_decisions.push((
+                                decision.clone(),
+                                NoteRouteOrigin::SameScopeExplicit {
+                                    to_node: target.clone(),
+                                },
+                            ));
+                        }
+                    } else if task_id.is_some() && (same_scope_plan_ok || same_scope_spec_ok) {
                         routed_decisions
                             .push((decision.clone(), NoteRouteOrigin::SameScopeContinuing));
                     }
-                } else if ancestor_windows.iter().any(|w| {
-                    ev_seq >= w.parent_start_seq
-                        && ev_seq < w.entered_seq
-                        && dec_parent == w.call_path.parent()
-                        && to_node == Some(&w.call_path)
-                }) {
-                    routed_decisions.push((decision.clone(), NoteRouteOrigin::AncestorExplicit));
-                } else if task_id.is_some() && to_node.is_none() {
-                    // Continuing-option approval notes on a parent plan carry into a child task
-                    // session when that exact accepted plan identity and producer lineage were
-                    // forwarded along every call boundary from the decision's scope down to here.
-                    let candidate_bindings: Vec<&DocSlotBinding> = dec_plan
+                } else if let Some(target) = to_node {
+                    if let Some(win) = ancestor_windows.iter().find(|w| {
+                        ev_seq >= w.parent_start_seq
+                            && ev_seq < w.entered_seq
+                            && dec_parent == w.call_path.parent()
+                            && (target == &w.call_path || spec_writers.contains(&&w.call_path))
+                    }) {
+                        routed_decisions.push((
+                            decision.clone(),
+                            NoteRouteOrigin::AncestorExplicit {
+                                call_path: win.call_path.clone(),
+                                to_node: target.clone(),
+                            },
+                        ));
+                    }
+                } else if task_id.is_some() {
+                    // Continuing-option approval notes on a parent plan or spec carry into a child
+                    // task session when that exact accepted plan or spec lineage was forwarded
+                    // along every call boundary from the decision's scope down to here.
+                    let plan_candidates: Vec<&DocSlotBinding> = dec_plan
                         .into_iter()
                         .chain(shown_plans.into_iter().flat_map(|s| s.iter().flatten()))
                         .collect();
-                    let matched_anc_idx = current_plan_id.as_ref().and_then(|(cpd, cpo)| {
+                    let spec_candidates: Vec<&DocSlotBinding> = dec_spec
+                        .into_iter()
+                        .chain(shown_specs.into_iter().flat_map(|s| s.iter().flatten()))
+                        .collect();
+                    let plan_anc_idx = current_plan_id.as_ref().and_then(|(cpd, cpo)| {
                         ancestor_windows.iter().enumerate().find_map(|(idx, w)| {
                             if !(ev_seq >= w.parent_start_seq
                                 && ev_seq < w.entered_seq
@@ -2713,7 +2773,7 @@ pub(crate) fn collect_carried_notes(
                             {
                                 return None;
                             }
-                            let any_match = candidate_bindings.iter().any(|(dsrc, dpid)| {
+                            let any_match = plan_candidates.iter().any(|(dsrc, dpid)| {
                                 if !super::doc_identity_matches(cpd, *cpo, dpid) {
                                     return false;
                                 }
@@ -2735,7 +2795,42 @@ pub(crate) fn collect_carried_notes(
                             any_match.then_some(idx)
                         })
                     });
-                    if let Some(anc_idx) = matched_anc_idx {
+                    let spec_anc_idx = current_spec_id.as_ref().and_then(|(csd, cso)| {
+                        ancestor_windows.iter().enumerate().find_map(|(idx, w)| {
+                            if !(ev_seq >= w.parent_start_seq
+                                && ev_seq < w.entered_seq
+                                && dec_parent == w.call_path.parent()
+                                && ancestor_windows[..=idx].iter().all(|aw| {
+                                    aw.input_spec_ids
+                                        .iter()
+                                        .any(|id| super::doc_identity_matches(csd, *cso, id))
+                                }))
+                            {
+                                return None;
+                            }
+                            let any_match = spec_candidates.iter().any(|(dsrc, dsid)| {
+                                if !super::doc_identity_matches(csd, *cso, dsid) {
+                                    return false;
+                                }
+                                if let Some(mut traced) = current_spec_source.clone() {
+                                    for aw in &ancestor_windows[..=idx] {
+                                        let PlanSource::CallInput(in_name) = traced else {
+                                            return false;
+                                        };
+                                        let Some(next) = aw.input_sources.get(&in_name) else {
+                                            return false;
+                                        };
+                                        traced = next.clone();
+                                    }
+                                    &traced == dsrc
+                                } else {
+                                    true
+                                }
+                            });
+                            any_match.then_some(idx)
+                        })
+                    });
+                    if let Some(anc_idx) = plan_anc_idx.or(spec_anc_idx) {
                         routed_decisions.push((
                             decision.clone(),
                             NoteRouteOrigin::AncestorContinuing { anc_idx },
@@ -2796,7 +2891,7 @@ pub(crate) fn collect_carried_notes(
     let mut out = Vec::new();
     let mut idx = 0usize;
     for (dec_id, route_origin) in routed_decisions {
-        let via_ancestor_call = matches!(route_origin, NoteRouteOrigin::AncestorExplicit);
+        let via_ancestor_call = matches!(route_origin, NoteRouteOrigin::AncestorExplicit { .. });
         let diff_files = decision_diff_files(&dec_id, full_events, engine.blobs().as_ref());
         let decision_plan_binding = dec_plan_binding.get(&dec_id).and_then(|opt| opt.as_ref());
         let decision_spec_binding = dec_spec_binding.get(&dec_id).and_then(|opt| opt.as_ref());
@@ -2851,6 +2946,39 @@ pub(crate) fn collect_carried_notes(
                 } else {
                     decision_spec_binding
                 };
+                // Enforce per-note explicit revision routing matching `notes::route_note_for_option`:
+                // `ProofFile` notes route to their owning spec writer node rather than an unrelated
+                // sibling `to: X` target, while all other notes route to `to_node`.
+                match &route_origin {
+                    NoteRouteOrigin::SameScopeExplicit { to_node } => {
+                        let effective_dest = if is_spec_proof_part {
+                            match note_spec_binding {
+                                Some((PlanSource::NodeOutput(writer_path, _), _)) => writer_path,
+                                _ => to_node,
+                            }
+                        } else {
+                            to_node
+                        };
+                        if effective_dest != node {
+                            continue;
+                        }
+                    }
+                    NoteRouteOrigin::AncestorExplicit { call_path, to_node } => {
+                        let effective_dest = if is_spec_proof_part {
+                            match note_spec_binding {
+                                Some((PlanSource::NodeOutput(writer_path, _), _)) => writer_path,
+                                _ => to_node,
+                            }
+                        } else {
+                            to_node
+                        };
+                        if effective_dest != call_path {
+                            continue;
+                        }
+                    }
+                    NoteRouteOrigin::SameScopeContinuing
+                    | NoteRouteOrigin::AncestorContinuing { .. } => {}
+                }
                 // Enforce exact per-note plan lineage on continuing routes so multi-plan gates
                 // never deliver `shown:1#task:edit` to `shown:2`'s producer (or vice versa).
                 if is_plan_part || (qualified_idx.is_some() && !is_spec_proof_part) {
@@ -2879,6 +3007,13 @@ pub(crate) fn collect_carried_notes(
                                     if !super::doc_identity_matches(cpd, *cpo, dpid) {
                                         return false;
                                     }
+                                    if !ancestor_windows[..=anc_idx].iter().all(|aw| {
+                                        aw.input_plan_ids
+                                            .iter()
+                                            .any(|id| super::doc_identity_matches(cpd, *cpo, id))
+                                    }) {
+                                        return false;
+                                    }
                                     if let Some(mut traced) = current_plan_source.clone() {
                                         for aw in &ancestor_windows[..=anc_idx] {
                                             let PlanSource::CallInput(in_name) = traced else {
@@ -2898,7 +3033,8 @@ pub(crate) fn collect_carried_notes(
                                 continue;
                             }
                         }
-                        NoteRouteOrigin::SameScopeExplicit | NoteRouteOrigin::AncestorExplicit => {}
+                        NoteRouteOrigin::SameScopeExplicit { .. }
+                        | NoteRouteOrigin::AncestorExplicit { .. } => {}
                     }
                 }
                 // Only `Part::ProofFile` belongs to a `SpecDocument`; `Part::Proof` addresses
@@ -2956,7 +3092,8 @@ pub(crate) fn collect_carried_notes(
                                 continue;
                             }
                         }
-                        NoteRouteOrigin::SameScopeExplicit | NoteRouteOrigin::AncestorExplicit => {}
+                        NoteRouteOrigin::SameScopeExplicit { .. }
+                        | NoteRouteOrigin::AncestorExplicit { .. } => {}
                     }
                 }
                 if let Some(tid) = task_id {
@@ -2994,32 +3131,42 @@ pub(crate) fn collect_carried_notes(
                 } else {
                     None
                 };
-                let slot_proof_override: Option<BTreeMap<String, String>> =
-                    if qualified_idx.is_some() {
-                        note_spec_binding.and_then(|(_, (d, _))| {
-                            engine
-                                .blobs()
-                                .get(d)
-                                .ok()
-                                .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok())
-                                .map(|s| {
-                                    let mut map = BTreeMap::new();
-                                    for ts in s.tasks.values() {
-                                        for f in &ts.files {
-                                            map.insert(f.path.clone(), f.content.clone());
-                                        }
+                #[allow(clippy::type_complexity)]
+                let slot_proof_override: Option<(
+                    BTreeMap<String, String>,
+                    BTreeMap<(TaskId, String), String>,
+                )> = if qualified_idx.is_some() {
+                    note_spec_binding.and_then(|(_, (d, _))| {
+                        engine
+                            .blobs()
+                            .get(d)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok())
+                            .map(|s| {
+                                let mut flat = BTreeMap::new();
+                                let mut owned = BTreeMap::new();
+                                for (tid, ts) in s.tasks {
+                                    for f in ts.files {
+                                        flat.insert(f.path.clone(), f.content.clone());
+                                        owned.insert((tid.clone(), f.path), f.content);
                                     }
-                                    map
-                                })
-                        })
-                    } else {
-                        None
-                    };
-                let excerpt = extract_passage(
+                                }
+                                (flat, owned)
+                            })
+                    })
+                } else {
+                    None
+                };
+                let (effective_proofs, effective_task_proofs) = match &slot_proof_override {
+                    Some((flat, owned)) => (flat, owned),
+                    None => (&proof_files, &task_proof_files),
+                };
+                let excerpt = crate::notes::extract_passage_with_task_proofs(
                     &key.part,
                     key.passage,
                     slot_plan_override.as_ref().or(plan.as_ref()),
-                    slot_proof_override.as_ref().unwrap_or(&proof_files),
+                    effective_proofs,
+                    Some(effective_task_proofs),
                     &diff_files,
                 )
                 .ok()

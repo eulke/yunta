@@ -166,6 +166,61 @@ impl AcceptedContests {
     }
 }
 
+/// Infers the originating sequence for a historical pre-origin document reference (`origin == None`).
+/// Prefers an exact `(digest, source_session)` producer match when unique; otherwise accepts a
+/// digest-only match ONLY when exactly one distinct surviving origin exists across active producers.
+/// Returns `None` when ambiguous across multiple independent byte-identical sibling producers so
+/// re-entering or replacing one sibling can never evict another sibling's closures or waivers.
+pub(crate) fn infer_historical_doc_origin<'a>(
+    digest: &yunta_domain::id::Digest,
+    source_session: Option<&yunta_domain::id::SessionId>,
+    producers: impl Iterator<Item = (&'a DocIdentity, Option<&'a yunta_domain::id::SessionId>)> + Clone,
+) -> Option<u64> {
+    if let Some(sid) = source_session {
+        let mut session_origins: BTreeSet<u64> = BTreeSet::new();
+        for ((d, orig), psid) in producers.clone() {
+            if d == digest && psid == Some(sid) {
+                if let Some(o) = orig {
+                    session_origins.insert(*o);
+                }
+            }
+        }
+        if session_origins.len() == 1 {
+            return session_origins.into_iter().next();
+        }
+    }
+    let mut digest_origins: BTreeSet<u64> = BTreeSet::new();
+    for ((d, orig), _) in producers {
+        if d == digest {
+            if let Some(o) = orig {
+                digest_origins.insert(*o);
+            }
+        }
+    }
+    if digest_origins.len() == 1 {
+        digest_origins.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `target` belongs to the outgoing `old` lineage and should be evicted:
+/// exact origin matches always evict, while origin-less historical `(digest, None)` entries evict
+/// only when no surviving producer still holds `old.0`.
+pub(crate) fn doc_identity_evicted_by_replacement(
+    old: &DocIdentity,
+    target: &DocIdentity,
+    digest_still_alive: bool,
+) -> bool {
+    if target.0 != old.0 {
+        return false;
+    }
+    match (old.1, target.1) {
+        (Some(a), Some(b)) => a == b,
+        (_, None) | (None, Some(_)) => !digest_still_alive,
+    }
+}
+
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`,
 /// scoped by exact recorded `(plan_digest, plan_origin)` / `(spec_digest, spec_origin)`
 /// lineage and workflow frame.
@@ -191,11 +246,11 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
     > = BTreeMap::new();
     let mut tasks_by_producer: BTreeMap<
         (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
-        DocIdentity,
+        (DocIdentity, Option<yunta_domain::id::SessionId>),
     > = BTreeMap::new();
     let mut specs_by_producer: BTreeMap<
         (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
-        DocIdentity,
+        (DocIdentity, Option<yunta_domain::id::SessionId>),
     > = BTreeMap::new();
     let mut latest_plan_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocIdentity> =
         BTreeMap::new();
@@ -225,14 +280,20 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 });
                 for doc_ref in input_documents.values() {
                     let resolved_origin = doc_ref.origin_seq.or_else(|| match doc_ref.doc_kind {
-                        yunta_domain::document::DocumentKind::Tasks => tasks_by_producer
-                            .values()
-                            .find(|(d, _)| d == &doc_ref.digest)
-                            .and_then(|(_, o)| *o),
-                        yunta_domain::document::DocumentKind::Spec => specs_by_producer
-                            .values()
-                            .find(|(d, _)| d == &doc_ref.digest)
-                            .and_then(|(_, o)| *o),
+                        yunta_domain::document::DocumentKind::Tasks => infer_historical_doc_origin(
+                            &doc_ref.digest,
+                            doc_ref.source_session.as_ref(),
+                            tasks_by_producer
+                                .values()
+                                .map(|(id, sess)| (id, sess.as_ref())),
+                        ),
+                        yunta_domain::document::DocumentKind::Spec => infer_historical_doc_origin(
+                            &doc_ref.digest,
+                            doc_ref.source_session.as_ref(),
+                            specs_by_producer
+                                .values()
+                                .map(|(id, sess)| (id, sess.as_ref())),
+                        ),
                         _ => None,
                     });
                     let id = (doc_ref.digest.clone(), resolved_origin);
@@ -251,12 +312,12 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 let plan_alive = |id: &DocIdentity| -> bool {
                     tasks_by_producer
                         .values()
-                        .any(|ad| doc_identity_matches(&id.0, id.1, ad))
+                        .any(|(ad, _)| doc_identity_matches(&id.0, id.1, ad))
                 };
                 let spec_alive = |id: &DocIdentity| -> bool {
                     specs_by_producer
                         .values()
-                        .any(|ad| doc_identity_matches(&id.0, id.1, ad))
+                        .any(|(ad, _)| doc_identity_matches(&id.0, id.1, ad))
                 };
                 // Drop dangling parent-scope latest entries whose exported producer was evicted.
                 latest_plan_by_scope.retain(|_, id| plan_alive(id));
@@ -316,17 +377,39 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 criterion,
                 plan_digest,
                 plan_origin,
+                plan_session,
                 spec_digest,
                 spec_origin,
+                spec_session,
                 ..
             } => {
+                let resolved_plan = plan_digest.as_ref().map(|d| {
+                    let orig = plan_origin.or_else(|| {
+                        infer_historical_doc_origin(
+                            d,
+                            plan_session.as_ref(),
+                            tasks_by_producer
+                                .values()
+                                .map(|(id, sess)| (id, sess.as_ref())),
+                        )
+                    });
+                    (d.clone(), orig)
+                });
+                let resolved_spec = spec_digest.as_ref().map(|d| {
+                    let orig = spec_origin.or_else(|| {
+                        infer_historical_doc_origin(
+                            d,
+                            spec_session.as_ref(),
+                            specs_by_producer
+                                .values()
+                                .map(|(id, sess)| (id, sess.as_ref())),
+                        )
+                    });
+                    (d.clone(), orig)
+                });
                 contest_bindings.insert(
                     dec_id.clone(),
-                    (
-                        plan_digest.as_ref().map(|d| (d.clone(), *plan_origin)),
-                        spec_digest.as_ref().map(|d| (d.clone(), *spec_origin)),
-                        criterion.clone(),
-                    ),
+                    (resolved_plan, resolved_spec, criterion.clone()),
                 );
             }
             EventBody::DocumentAccepted {
@@ -334,33 +417,47 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 output,
                 doc_kind: yunta_domain::document::DocumentKind::Tasks,
                 digest,
+                session,
                 origin_seq,
                 ..
             } => {
                 let scope = node.parent();
                 let new_id: DocIdentity =
                     (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
-                let is_reexport = tasks_by_producer.values().any(|id| id == &new_id);
-                let prev = tasks_by_producer.insert((node.clone(), output.clone()), new_id.clone());
+                let is_reexport = tasks_by_producer.values().any(|(id, _)| id == &new_id);
+                let prev = tasks_by_producer.insert(
+                    (node.clone(), output.clone()),
+                    (new_id.clone(), session.clone()),
+                );
                 latest_plan_by_scope.insert(scope.clone(), new_id.clone());
                 // Always evict waivers bound to an outgoing lineage when its last producer changes,
                 // even when the replacement digest is already live on another producer.
-                if let Some(old) = prev {
-                    if old != new_id && !tasks_by_producer.values().any(|id| id == &old) {
+                if let Some((old, _)) = prev {
+                    if old != new_id && !tasks_by_producer.values().any(|(id, _)| id == &old) {
+                        let digest_still_alive =
+                            tasks_by_producer.values().any(|((d, _), _)| d == &old.0);
                         latest_plan_by_scope.retain(|_, id| id != &old);
                         entries.retain(|(_, pd, _, crit)| {
                             !((crit.starts_with("task:") || crit.starts_with("spec:"))
-                                && pd
-                                    .as_ref()
-                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
+                                && pd.as_ref().is_some_and(|id| {
+                                    doc_identity_evicted_by_replacement(
+                                        &old,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                }))
                         });
                         open.retain(|_, (_, pd, _, crit)| {
                             !(crit
                                 .as_deref()
                                 .is_none_or(|c| c.starts_with("task:") || c.starts_with("spec:"))
-                                && pd
-                                    .as_ref()
-                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
+                                && pd.as_ref().is_some_and(|id| {
+                                    doc_identity_evicted_by_replacement(
+                                        &old,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                }))
                         });
                     }
                 }
@@ -386,31 +483,45 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 output,
                 doc_kind: yunta_domain::document::DocumentKind::Spec,
                 digest,
+                session,
                 origin_seq,
                 ..
             } => {
                 let scope = node.parent();
                 let new_id: DocIdentity =
                     (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
-                let is_reexport = specs_by_producer.values().any(|id| id == &new_id);
-                let prev = specs_by_producer.insert((node.clone(), output.clone()), new_id.clone());
+                let is_reexport = specs_by_producer.values().any(|(id, _)| id == &new_id);
+                let prev = specs_by_producer.insert(
+                    (node.clone(), output.clone()),
+                    (new_id.clone(), session.clone()),
+                );
                 latest_spec_by_scope.insert(scope.clone(), new_id.clone());
                 // Always evict waivers bound to an outgoing spec lineage when its last producer
                 // changes, even when the replacement digest is already live on another producer.
-                if let Some(old) = prev {
-                    if old != new_id && !specs_by_producer.values().any(|id| id == &old) {
+                if let Some((old, _)) = prev {
+                    if old != new_id && !specs_by_producer.values().any(|(id, _)| id == &old) {
+                        let digest_still_alive =
+                            specs_by_producer.values().any(|((d, _), _)| d == &old.0);
                         latest_spec_by_scope.retain(|_, id| id != &old);
                         entries.retain(|(_, _, sd, crit)| {
                             !(crit.starts_with("spec:")
-                                && sd
-                                    .as_ref()
-                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
+                                && sd.as_ref().is_some_and(|id| {
+                                    doc_identity_evicted_by_replacement(
+                                        &old,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                }))
                         });
                         open.retain(|_, (_, _, sd, crit)| {
                             !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
-                                && sd
-                                    .as_ref()
-                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
+                                && sd.as_ref().is_some_and(|id| {
+                                    doc_identity_evicted_by_replacement(
+                                        &old,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                }))
                         });
                     }
                 }

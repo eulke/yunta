@@ -1283,22 +1283,26 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         })?;
         if let FindingLocation::Document { part, passage, .. } = &item.location {
             let mut proof_files = BTreeMap::new();
+            let mut task_proof_files: BTreeMap<(yunta_domain::id::TaskId, String), String> =
+                BTreeMap::new();
             let mut task_proof_paths: BTreeSet<(String, String)> = BTreeSet::new();
             if let Some(spec) = &self.rt.accepted_spec {
                 for (tid, ts) in &spec.tasks {
                     for f in &ts.files {
                         proof_files.insert(f.path.clone(), f.content.clone());
+                        task_proof_files.insert((tid.clone(), f.path.clone()), f.content.clone());
                         task_proof_paths.insert((tid.as_str().to_string(), f.path.clone()));
                     }
                 }
             }
             let diff_files = BTreeMap::new();
             if passage.is_some() {
-                crate::notes::extract_passage(
+                crate::notes::extract_passage_with_task_proofs(
                     part,
                     *passage,
                     self.rt.accepted_plan.as_ref(),
                     &proof_files,
+                    Some(&task_proof_files),
                     &diff_files,
                 )
                 .map_err(|e| refusal(RuleId::Shape, Some(&e.fix)))?;

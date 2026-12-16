@@ -77,7 +77,6 @@ use crate::exec_loop::{
 };
 use crate::knowledge::KnowledgeRegistry;
 use crate::merge_queue::QueueJudgment;
-use crate::notes::extract_passage;
 use crate::packs::PackManager;
 use crate::projection::{
     compute_stats, decision_diff_files, load_questions_document_for_decision,
@@ -5458,6 +5457,7 @@ impl Engine {
                                 self.external_sandbox,
                                 pol,
                                 &BTreeMap::new(),
+                                &BTreeMap::new(),
                                 &req.runners,
                                 None,
                             )
@@ -5884,6 +5884,7 @@ impl Engine {
                 allow_person,
                 self.external_sandbox,
                 pol,
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &req.runners,
                 None,
@@ -7138,7 +7139,7 @@ impl Engine {
                 }
             }
         }
-        let (current_view, shown_slots) = crate::projection::project_decision_view_with_slots(
+        let (current_view, slot_ctx) = crate::projection::project_decision_view_with_slots(
             &first.run_id,
             &first.decision_id,
             &events,
@@ -7152,25 +7153,28 @@ impl Engine {
             .map(|f| f.id.as_str())
             .collect();
         for params in notes {
-            let (part_plan, part_proofs) = crate::projection::resolve_part_docs(
+            let (part_plan, part_proofs, part_task_proofs) = crate::projection::resolve_part_docs(
                 &params.part,
                 current_view.plan.as_ref(),
                 &current_view.proof_files,
-                &shown_slots,
+                &slot_ctx.default_task_proof_files,
+                &slot_ctx.shown_slots,
             );
-            crate::notes::validate_part_exists_in_decision(
+            crate::notes::validate_part_exists_with_task_proofs(
                 &params.part,
                 part_plan,
                 part_proofs,
+                Some(part_task_proofs),
                 &diff_files,
                 Some(&finding_ids),
                 Some(shown_count),
             )?;
-            let _extracted = extract_passage(
+            let _extracted = crate::notes::extract_passage_with_task_proofs(
                 &params.part,
                 params.passage,
                 part_plan,
                 part_proofs,
+                Some(part_task_proofs),
                 &diff_files,
             )?;
         }
@@ -7256,7 +7260,7 @@ impl Engine {
                 }
             }
 
-            let (current_view, shown_slots) = crate::projection::project_decision_view_with_slots(
+            let (current_view, slot_ctx) = crate::projection::project_decision_view_with_slots(
                 &first.run_id,
                 &first.decision_id,
                 &events,
@@ -7272,25 +7276,29 @@ impl Engine {
 
             // Validate every note in the batch before persisting any blob or event.
             for params in notes {
-                let (part_plan, part_proofs) = crate::projection::resolve_part_docs(
-                    &params.part,
-                    current_view.plan.as_ref(),
-                    &current_view.proof_files,
-                    &shown_slots,
-                );
-                crate::notes::validate_part_exists_in_decision(
+                let (part_plan, part_proofs, part_task_proofs) =
+                    crate::projection::resolve_part_docs(
+                        &params.part,
+                        current_view.plan.as_ref(),
+                        &current_view.proof_files,
+                        &slot_ctx.default_task_proof_files,
+                        &slot_ctx.shown_slots,
+                    );
+                crate::notes::validate_part_exists_with_task_proofs(
                     &params.part,
                     part_plan,
                     part_proofs,
+                    Some(part_task_proofs),
                     &diff_files,
                     Some(&finding_ids),
                     Some(shown_count),
                 )?;
-                let _extracted = extract_passage(
+                let _extracted = crate::notes::extract_passage_with_task_proofs(
                     &params.part,
                     params.passage,
                     part_plan,
                     part_proofs,
+                    Some(part_task_proofs),
                     &diff_files,
                 )?;
             }
@@ -8419,6 +8427,7 @@ impl Engine {
         let mut recorded_call_packs: BTreeMap<String, (Workflow, Option<String>, Option<Digest>)> =
             BTreeMap::new();
         let mut recorded_call_wfs: BTreeMap<String, Workflow> = BTreeMap::new();
+        let mut recorded_call_wfs_by_path: BTreeMap<NodePath, Workflow> = BTreeMap::new();
         let mut recorded_provenance: Vec<(
             WorkflowName,
             Digest,
@@ -8430,6 +8439,7 @@ impl Engine {
             BTreeSet::new();
         for ev in &events {
             if let EventBody::CallEntered {
+                node: call_node,
                 workflow: sub_name,
                 workflow_digest: sub_digest,
                 workflow_pack,
@@ -8473,6 +8483,9 @@ impl Engine {
                         workflow_pack_digest.clone(),
                     ),
                 );
+                recorded_call_wfs_by_path
+                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
+                recorded_call_wfs_by_path.insert(call_node.clone(), sub_wf.clone());
                 recorded_call_wfs.insert(sub_name.as_str().to_string(), sub_wf);
             }
         }
@@ -8588,6 +8601,7 @@ impl Engine {
             allow_person,
             self.external_sandbox,
             org,
+            &recorded_call_wfs_by_path,
             &recorded_call_wfs,
             &state.runner_overrides,
             None,
@@ -8653,6 +8667,7 @@ impl Engine {
                 allow_person,
                 self.external_sandbox,
                 org,
+                &recorded_call_wfs_by_path,
                 &recorded_call_wfs,
                 &state.runner_overrides,
                 Some(call_path),
@@ -15852,6 +15867,7 @@ impl Engine {
                 self.external_sandbox,
                 pol,
                 &BTreeMap::new(),
+                &BTreeMap::new(),
                 &root_state.runner_overrides,
                 Some(&full_call_path),
             )?;
@@ -16399,6 +16415,7 @@ fn validate_policy_for_run(
         policy,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         None,
     )
 }
@@ -16411,6 +16428,7 @@ fn validate_policy_for_run_with_recorded(
     allow_person: bool,
     external_sandbox: bool,
     policy: &OrgPolicy,
+    recorded_calls_by_path: &BTreeMap<NodePath, Workflow>,
     recorded_calls: &BTreeMap<String, Workflow>,
     runner_overrides: &BTreeMap<String, RunnerName>,
     root_call_prefix: Option<&NodePath>,
@@ -16467,21 +16485,29 @@ fn validate_policy_for_run_with_recorded(
                         None => NodePath::from_node(nid),
                     };
                     if visited_paths.insert((Some(child_path.clone()), target.clone())) {
-                        let mut sub_wf = if let Some(rec_wf) = recorded_calls.get(&target) {
+                        let mut sub_wf = if let Some(rec_wf) =
+                            recorded_calls_by_path.get(&child_path)
+                        {
+                            rec_wf.clone()
+                        } else if let Ok((_, disk_wf, _)) =
+                            workflows.get_with_path_scoped(&target, None, allow_person)
+                        {
+                            disk_wf
+                        } else if let Some(rec_wf) = recorded_calls.get(&target) {
                             rec_wf.clone()
                         } else {
                             workflows
-                                .get_with_path_scoped(&target, None, allow_person)
-                                .map_err(|err| {
-                                    ProtocolError::refused(
-                                        "policy_unresolved_call",
-                                        format!(
-                                            "cannot evaluate organization policy for called workflow `{target}`: {}",
-                                            err.fix
-                                        ),
-                                    )
-                                })?
-                                .1
+                                    .get_with_path_scoped(&target, None, allow_person)
+                                    .map_err(|err| {
+                                        ProtocolError::refused(
+                                            "policy_unresolved_call",
+                                            format!(
+                                                "cannot evaluate organization policy for called workflow `{target}`: {}",
+                                                err.fix
+                                            ),
+                                        )
+                                    })?
+                                    .1
                         };
                         if !runner_overrides.is_empty() {
                             let mut dummy_gates = BTreeMap::new();
