@@ -65,6 +65,22 @@ mod tests {
     }
 
     #[test]
+    fn approval_shows_pending_proof_commands_even_without_a_plan_or_files() {
+        let mut view = sample_plan_review_decision();
+        view.plan = None;
+        view.proof_files.clear();
+        let criterion = &mut view.base_criteria[0];
+        criterion.base_status = "pending".into();
+        criterion.criterion_id = "spec:global-flag:t1".into();
+        criterion.command = "test -f required".into();
+        criterion.proof_files.clear();
+        let doc = render_decision(&view);
+        let output = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
+        assert!(output.contains("test -f required"));
+        assert!(output.contains("spec:global-flag:t1"));
+    }
+
+    #[test]
     fn decision_page_keeps_identical_line_and_item_numbers_in_cells_and_markdown() {
         let decision = sample_plan_review_decision();
         let doc = render_decision(&decision);

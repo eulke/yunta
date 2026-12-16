@@ -2543,18 +2543,20 @@ fn collect_delivery_checks(
         }
     }
 
-    let gate = NodeId::parse(delivery_point).ok().filter(|id| {
-        *step != StepId::run_level(StepKind::DeliveryJudge, 1)
-            && checked
+    let preview = *step != StepId::run_level(StepKind::DeliveryJudge, 1)
+        && NodeId::parse(delivery_point).is_ok_and(|id| {
+            checked
                 .workflow
                 .nodes
-                .get(id)
+                .get(&id)
                 .is_some_and(|node| matches!(node.kind, NodeKind::Gate(_)))
-    });
-    let point = gate.as_ref().map_or(
-        super::tasks::Checkpoint::Delivery,
-        super::tasks::Checkpoint::BeforeGate,
-    );
+                && yunta_domain::scheduler::precedes_edits(&id, checked)
+        });
+    let point = if preview {
+        super::tasks::Checkpoint::Edit
+    } else {
+        super::tasks::Checkpoint::Delivery
+    };
     match super::tasks::applied_checks(engine, state, events, checked, &state.config, point) {
         Ok(tasks) => DeliveryChecks {
             specs,

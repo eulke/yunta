@@ -1911,10 +1911,8 @@ fn task_contract<'a>(
 /// An editor guards completed work. Delivery also requires every assignment
 /// of each applied plan to close against its current proof document.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Checkpoint<'a> {
+pub(super) enum Checkpoint {
     Edit,
-    /// The gate can itself be a prerequisite of the next implementation.
-    BeforeGate(&'a NodeId),
     Delivery,
 }
 
@@ -1978,7 +1976,8 @@ fn include_approved_plans<'a>(
     let mut plans: BTreeSet<_> = contracts.iter().map(|(_, c)| c.plan_sequence).collect();
     let mut proofs: BTreeSet<_> = contracts.iter().map(|(_, c)| c.spec_sequence).collect();
     let current = |node, output, digest, seq| {
-        publications.get(&(node, output)) == Some(&seq)
+        !excluded.contains_key(node)
+            && publications.get(&(node, output)) == Some(&seq)
             && current_document(state, node, output, digest)
     };
     for (gate, opened) in approvals {
@@ -2109,19 +2108,41 @@ fn applied_contracts<'a>(
     state: &RunState,
     events: &'a [Event],
     checked: &CheckedWorkflow,
-    point: Checkpoint<'_>,
+    point: Checkpoint,
 ) -> Result<Vec<(NodePath, TaskContract<'a>)>, String> {
-    let nodes: BTreeSet<_> = events
-        .iter()
-        .filter_map(|event| match &event.body {
-            EventBody::TaskClosed {
-                node, passed: true, ..
-            } => Some(node),
-            _ => None,
-        })
-        .collect();
+    let published = super::published_documents(events);
+    let mut owners = BTreeMap::new();
+    for event in events {
+        if let EventBody::TaskClosed {
+            node, passed: true, ..
+        } = &event.body
+        {
+            owners.insert(node, event.seq);
+        }
+    }
     let mut contracts = Vec::new();
-    for path in nodes {
+    for (path, last_close) in owners {
+        if point == Checkpoint::Edit {
+            // A later plan can require a new proof author after this gate.
+            // Establish that the applied version has a closure before
+            // loading either document and validating the pair.
+            let definition = NodeId::parse(path.as_str())
+                .ok()
+                .and_then(|id| checked.workflow.nodes.get(&id))
+                .ok_or_else(|| format!("Missing workflow node {path}"))?;
+            if events
+                .iter()
+                .rev()
+                .take_while(|e| e.seq > last_close)
+                .any(|e| {
+                    matches!(&e.body, EventBody::DocumentAccepted{node,output,doc_kind,..}
+                    if published.contains_key(&e.seq.get()) &&
+                       uses_document(definition,path,node,output,*doc_kind))
+                })
+            {
+                continue;
+            }
+        }
         let mut contract = task_contract(engine, state, events, checked, path)?;
         let closed: BTreeSet<_> = contract
             .history
@@ -2137,11 +2158,7 @@ fn applied_contracts<'a>(
                 _ => None,
             })
             .collect();
-        // Before an upstream gate we can verify completed assignments only.
-        // A revised plan still needs this decision before its tasks can run.
-        let pending = matches!(point, Checkpoint::BeforeGate(gate)
-            if NodeId::parse(path.as_str()).is_ok_and(|id| checked.ancestors(&id).contains(gate)));
-        if point == Checkpoint::Edit || pending {
+        if point == Checkpoint::Edit {
             contract.plan.tasks.retain(|task| closed.contains(&task.id));
         } else if let Some(task) = contract
             .plan
@@ -2156,8 +2173,7 @@ fn applied_contracts<'a>(
         }
         contracts.push((path.clone(), contract));
     }
-    if point != Checkpoint::Edit {
-        let published = super::published_documents(events);
+    if point == Checkpoint::Delivery {
         for event in events
             .iter()
             .filter(|e| published.contains_key(&e.seq.get()))
@@ -2209,7 +2225,7 @@ pub(super) fn applied_checks(
     events: &[Event],
     checked: &CheckedWorkflow,
     config: &yunta_domain::config::Config,
-    point: Checkpoint<'_>,
+    point: Checkpoint,
 ) -> Result<TaskChecks, String> {
     let contracts = applied_contracts(engine, state, events, checked, point)?;
     let mut seen = BTreeSet::new();
@@ -2999,6 +3015,85 @@ nodes:
     }
 
     #[test]
+    fn a_new_plan_can_wait_for_new_proofs_before_execution() {
+        use yunta_domain::id::{Seq, Timestamp};
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            tmp.path().to_owned(),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            std::sync::Arc::new(yunta_forge::port::InMemoryForge::new()),
+            std::sync::Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        let cfg = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners: {worker: {provider: claude}}\n",
+        )
+        .unwrap();
+        let wf=yunta_domain::workflow::parse_workflow(r#"
+version: 1
+defaults: {runner: worker, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, shows: [nodes.plan.tasks, changes], options: [{id: ok, label: Approve}]}
+  proofs: {kind: agent, after: [approve], prompt: Prove, context: [nodes.plan.tasks], outputs: {checks: spec}}
+  implement: {kind: tasks, plan: nodes.plan.tasks, spec: nodes.proofs.checks, prompt: Implement}
+"#).unwrap();
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &Default::default()).unwrap();
+        let mut events = Vec::new();
+        let mut append = |body| {
+            events.push(Event {
+                run: RunId::example(),
+                actor: Actor::engine(),
+                body,
+                seq: Seq::new(u64::try_from(events.len()).unwrap() + 1).unwrap(),
+                at: Timestamp::from_millis(1),
+            });
+        };
+        publish_plan_and_proofs(
+            &engine,
+            &mut append,
+            &TasksDocument::example(),
+            &SpecDocument::example(),
+        );
+        let mut revised = TasksDocument::example();
+        append(EventBody::TaskClosed {
+            node: NodePath::parse("implement").unwrap(),
+            task: revised.tasks[0].id.clone(),
+            passed: true,
+            commit: Some("work".into()),
+        });
+        revised.tasks[0].scope = vec!["src/**".into()];
+        let digest = engine
+            .blobs()
+            .put(&serde_json::to_vec(&revised).unwrap(), 1_000_000)
+            .unwrap();
+        let node = NodePath::parse("plan").unwrap();
+        let output = OutputName::parse("tasks").unwrap();
+        append(EventBody::DocumentAccepted {
+            node: node.clone(),
+            visit: 2,
+            output: output.clone(),
+            doc_kind: DocumentKind::Tasks,
+            digest: digest.clone(),
+            session: None,
+        });
+        append(EventBody::NodeFinished {
+            node,
+            visit: 2,
+            outputs: BTreeMap::from([(output, serde_json::json!({"digest": digest}))]),
+        });
+        let state = events
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        let current =
+            applied_checks(&engine, &state, &events, &checked, &cfg, Checkpoint::Edit).unwrap();
+        assert!(current.proofs.is_empty() && current.specs.is_empty());
+        assert!(delivery_tasks(&engine, &state, &events, &checked, &cfg).is_err());
+    }
+
+    #[test]
     fn repeated_approval_keeps_additional_proofs_without_repeating_the_plan() {
         use yunta_domain::id::{Seq, Timestamp};
         let tmp = tempfile::tempdir().unwrap();
@@ -3015,15 +3110,18 @@ nodes:
             "version: 1\nrunners: {worker: {provider: claude}}\n",
         )
         .unwrap();
-        let wf = yunta_domain::workflow::parse_workflow(r#"
+        let wf = yunta_domain::workflow::parse_workflow(
+            r#"
 version: 1
 defaults: {runner: worker, on_failure: {"*": ask}}
 nodes:
-  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
-  approve: {kind: gate, shows: [nodes.plan.tasks], options: [{id: ok, label: Approve}]}
-  proofs: {kind: agent, prompt: Prove, after: [approve], context: [nodes.plan.tasks], outputs: {checks: spec}}
+  plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0', outputs: {tasks: tasks}}
+  approve: {kind: gate, shows: ["nodes.plan.tasks?"], options: [{id: ok, label: Approve}]}
+  proofs: {kind: agent, prompt: Prove, after: [approve, plan], outputs: {checks: spec}}
   verify: {kind: gate, shows: [nodes.proofs.checks], options: [{id: ok, label: Verify}]}
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let checked = yunta_domain::check::check_workflow(wf, &cfg, &Default::default()).unwrap();
         let mut events = Vec::new();
         let mut append = |body| {
@@ -3050,6 +3148,40 @@ nodes:
         let checks = delivery_tasks(&engine, &state, &events, &checked, &cfg).unwrap();
         assert!(!checks.proofs.is_empty());
         assert_eq!(checks.specs.len(), 2);
+        let mut excluded = state.clone();
+        excluded.changed_paths.insert("changed".into());
+        let inactive = delivery_tasks(&engine, &excluded, &events, &checked, &cfg).unwrap();
+        assert!(inactive.proofs.is_empty() && inactive.specs.is_empty());
+        let verify = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::DecisionOpened { node, decision, .. } if node.as_str() == "verify" => {
+                    Some(decision)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let view = crate::projection::project_decision_view(
+            &RunId::example(),
+            verify,
+            &events,
+            Some(&checked.workflow),
+            engine.blobs().as_ref(),
+        )
+        .unwrap();
+        assert!(view.plan.is_none());
+        let test = &SpecDocument::example()
+            .tasks
+            .into_values()
+            .next()
+            .unwrap()
+            .tests[0];
+        assert!(view
+            .base_criteria
+            .iter()
+            .any(|criterion| criterion.command == test.cmd
+                && criterion.proves == test.proves
+                && criterion.base_status == "pending"));
         let mut joined = checked.clone();
         let approve = joined.workflow.nodes[&NodeId::parse("approve").unwrap()].clone();
         let NodeKind::Gate(first) = approve.kind else {

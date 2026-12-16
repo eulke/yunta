@@ -30,6 +30,28 @@ import {
 } from "./DecisionPlaces";
 import { OverviewPlace, TaskPlace } from "./DecisionPlaceViews";
 
+it("shows proposed proof commands without a plan or attached files", () => {
+  const decision = {
+    ...SAMPLE_DECISION,
+    plan: undefined,
+    proof_files: {},
+    base_criteria: [
+      {
+        criterion_id: "spec:manual:t1",
+        task_id: "manual",
+        proves: "The manual exists",
+        command: "test -f manual",
+        base_status: "pending",
+        is_guard: false,
+        proof_files: [],
+      },
+    ],
+  };
+  render(<OverviewPlace decision={decision} onJumpPlace={() => {}} />);
+  expect(screen.getByText("test -f manual")).toBeTruthy();
+  expect(screen.getByText(/The manual exists/)).toBeTruthy();
+});
+
 it("shows the exact request even when a plan is attached", () => {
   const question = "Allow cli-reference to edit checks.rs?\nThe renderer needs an exception.";
   render(

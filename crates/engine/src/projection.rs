@@ -632,11 +632,21 @@ pub fn project_decision_view<B: BlobStore>(
         .unwrap_or(events.len());
     let history = events.get(..until_decision).unwrap_or_default();
     let sources = match target.zip(workflow) {
-        Some(((path, _), workflow)) => {
+        // A guard failure can describe a selection that cannot be made.
+        // Its recovery menu must remain readable without that selection.
+        Some(((path, DecisionKind::Failure), workflow))
+            if yunta_domain::id::NodeId::parse(path.as_str())
+                .ok()
+                .and_then(|id| workflow.nodes.get(&id))
+                .is_some_and(|node| matches!(&node.kind, NodeKind::Gate(_))) =>
+        {
+            Some(yunta_domain::scheduler::GateOutputs::default())
+        }
+        Some(((path, DecisionKind::Gate | DecisionKind::Reopen), workflow)) => {
             crate::exec_loop::gate_outputs(workflow, path, history, None)
                 .map_err(|detail| ProtocolError::refused("gate_inputs", &detail))?
         }
-        None => None,
+        _ => None,
     };
     let published = crate::exec_loop::published_documents(history);
     let mut prior = None;
@@ -901,6 +911,10 @@ pub fn project_decision_view<B: BlobStore>(
                             if let Some(detail) = infrastructure.get(node) {
                                 request_question =
                                     Some(format!("Check unavailable on `{node}`. {detail}"));
+                            } else if let [stop] = menu.as_slice() {
+                                if stop.id.as_str() == "stop" {
+                                    request_question = Some(stop.label.clone());
+                                }
                             }
                         }
                         DecisionKind::Scope => {
@@ -1020,7 +1034,26 @@ pub fn project_decision_view<B: BlobStore>(
     if let Some(spec_digest) = &latest_spec_digest {
         if let Ok(bytes) = blobs.get(spec_digest) {
             if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                for task_spec in spec.tasks.values() {
+                for (id, task_spec) in &spec.tasks {
+                    if sources.is_some()
+                        && matches!(kind, DecisionKind::Gate | DecisionKind::Reopen)
+                    {
+                        for test in crate::exec_loop::closing::proof_checks(id, task_spec) {
+                            base_criteria.push(BaseCriterionView {
+                                task_id: id.to_string(),
+                                criterion_id: test.id,
+                                command: test.command,
+                                proves: test.proves,
+                                base_status: "pending".into(),
+                                is_guard: test.is_guard,
+                                proof_files: task_spec
+                                    .files
+                                    .iter()
+                                    .map(|file| file.path.clone())
+                                    .collect(),
+                            });
+                        }
+                    }
                     for file in &task_spec.files {
                         proof_files.insert(file.path.clone(), file.content.clone());
                     }

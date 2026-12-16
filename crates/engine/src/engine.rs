@@ -15493,6 +15493,139 @@ nodes:
         (tmp, engine, forge)
     }
 
+    async fn open_approval_case(source: &str) -> (TempDir, Engine, yunta_protocol::views::RunView) {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+        let (temp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root.join(".yunta/config.yaml"),
+            "version: 1\nrunners: {builder: {provider: codex}}\n",
+        )
+        .unwrap();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfillWithPlanGuard {
+                command: "grep -q base README.md".into(),
+            },
+            TestProviderTrace::new(),
+        ));
+        engine
+            .workflows()
+            .save(
+                "approval",
+                &WorkflowPlace::Project,
+                source,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "approval".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        (temp, engine, run)
+    }
+
+    async fn answer_open(
+        engine: &Engine,
+        run: &yunta_protocol::views::RunView,
+        choice: &str,
+    ) -> yunta_protocol::views::RunView {
+        let gate = run.decisions.iter().find(|d| d.open).unwrap();
+        engine
+            .resolve_decision(
+                &DecisionResolveParams {
+                    run_id: run.id.clone(),
+                    decision_id: gate.id.clone(),
+                    option: OptionId::parse(choice).unwrap(),
+                    text: None,
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: Some(run.revision),
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn a_conflicting_plan_selection_still_shows_its_failure_and_accepts_stop() {
+        let (_temp, engine, run) = open_approval_case(
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {also: {type: bool, default: true}}
+nodes:
+  a: {kind: agent, prompt: A, outputs: {doc: tasks}}
+  b: {kind: agent, prompt: B, outputs: {doc: tasks}}
+  agree:
+    kind: gate
+    shows: [nodes.a.doc, {read: nodes.b.doc, when: 'inputs.also'}]
+    ask: always
+    options: [{id: ok, label: Approve}]
+"#,
+        )
+        .await;
+        let id = &run.decisions.iter().find(|d| d.open).unwrap().id;
+        let view = engine.get_decision(&run.id, id).unwrap();
+        assert_eq!(view.kind, DecisionKind::Failure);
+        assert!(view.plan.is_none());
+        assert!(
+            view.question.contains("both tasks documents"),
+            "{}",
+            view.question
+        );
+        assert_eq!(view.menu[0].option.as_str(), "stop");
+        assert_eq!(
+            answer_open(&engine, &run, "stop").await.status,
+            RunStatus::Stopped
+        );
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn an_intermediate_diff_cannot_demand_or_certify_future_work() {
+        let source = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  confirm: {kind: gate, after: [approve], shows: [changes], ask: always, options: [{id: ok, label: Continue}]}
+  implement: {kind: command, after: [confirm], permissions: edit, scope: tree, script: "true"}
+  publish: {kind: pull_request, after: [implement]}
+"#;
+        for tasks in [true, false] {
+            let workflow = if tasks {
+                source.replace("kind: command, after: [confirm], permissions: edit, scope: tree, script: \"true\"","kind: tasks, after: [confirm], plan: nodes.plan.tasks, prompt: Apply")
+            } else {
+                source.into()
+            };
+            let (_tmp, engine, run) = open_approval_case(&workflow).await;
+            let confirm = answer_open(&engine, &run, "ok").await;
+            let decision = confirm.decisions.iter().find(|d| d.open).unwrap();
+            assert_eq!(
+                (decision.node.as_str(), decision.kind),
+                ("confirm", DecisionKind::Gate),
+                "{:?}",
+                confirm.decisions
+            );
+            if !tasks {
+                let final_check = answer_open(&engine, &confirm, "ok").await;
+                assert!(final_check.pull_request.is_none());
+                assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e|matches!(&e.body,
+                    EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                        matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+            }
+        }
+    }
+
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
     #[tokio::test]
     async fn a_revised_plan_can_be_approved_before_its_implementation_restarts() {

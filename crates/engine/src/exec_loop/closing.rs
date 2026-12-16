@@ -1696,6 +1696,26 @@ pub(crate) async fn run_live_check(
     }))
 }
 
+/// The review and both judgments address the same command by the same ID.
+pub(crate) fn proof_checks<'a>(
+    task: &'a yunta_domain::id::TaskId,
+    proof: &'a yunta_domain::document::TaskSpec,
+) -> impl Iterator<Item = CheckSpec> + 'a {
+    proof
+        .tests
+        .iter()
+        .enumerate()
+        .map(move |(index, test)| CheckSpec {
+            id: format!("spec:{task}:t{}", index + 1),
+            proves: test.proves.clone(),
+            command: test.cmd.clone(),
+            is_guard: false,
+            is_compile_fast_fail: false,
+            requires_base_proof: true,
+            ..CheckSpec::default()
+        })
+}
+
 pub(crate) fn task_check_specs(
     task: &TaskItem,
     config: &Config,
@@ -1748,17 +1768,7 @@ pub(crate) fn task_check_specs(
     }
     if let Some(spec) = accepted_spec {
         if let Some(tspec) = spec.tasks.get(&task.id) {
-            for (idx, t) in tspec.tests.iter().enumerate() {
-                specs.push(CheckSpec {
-                    id: format!("spec:{}:t{}", task.id, idx + 1),
-                    proves: t.proves.clone(),
-                    command: t.cmd.clone(),
-                    is_guard: false,
-                    is_compile_fast_fail: false,
-                    requires_base_proof: true,
-                    ..CheckSpec::default()
-                });
-            }
+            specs.extend(proof_checks(&task.id, tspec));
         }
     }
     specs
@@ -1857,20 +1867,7 @@ fn task_proof_specs(
     if let Some(spec) = accepted_spec {
         if let Some(tspec) = spec.tasks.get(&task.id) {
             let files: Vec<String> = tspec.files.iter().map(|f| f.path.clone()).collect();
-            for (idx, t) in tspec.tests.iter().enumerate() {
-                out.push((
-                    CheckSpec {
-                        id: format!("spec:{}:t{}", task.id, idx + 1),
-                        proves: t.proves.clone(),
-                        command: t.cmd.clone(),
-                        is_guard: false,
-                        is_compile_fast_fail: false,
-                        requires_base_proof: true,
-                        ..CheckSpec::default()
-                    },
-                    files.clone(),
-                ));
-            }
+            out.extend(proof_checks(&task.id, tspec).map(|check| (check, files.clone())));
         }
     }
     out

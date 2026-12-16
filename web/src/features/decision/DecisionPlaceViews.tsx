@@ -69,6 +69,7 @@ export function OverviewPlace({
     (t) => Boolean(t.unproven) || t.criteria.length === 0,
   );
   const baseCriteria = decision.base_criteria ?? [];
+  const proposed = baseCriteria.filter((check) => check.base_status === "pending");
   const failingBase = baseCriteria.filter((c) => !c.is_guard && c.base_status === "red").length;
   const greenGuards = baseCriteria.filter((c) => c.is_guard && c.base_status === "green").length;
 
@@ -115,6 +116,23 @@ export function OverviewPlace({
           <p className="mt-1.5 text-body text-ink-primary">{decision.recommendation.reason}</p>
         </section>
       ) : null}
+
+      {proposed.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="text-title2 text-ink-primary">Proposed checks</h2>
+          {proposed.map((check) => (
+            <div key={check.criterion_id} className="space-y-1 text-body text-ink-primary">
+              <p>
+                <span className="font-mono text-ink-muted">{check.criterion_id}</span> ·{" "}
+                {check.proves}
+              </p>
+              <pre className="whitespace-pre-wrap break-words rounded-md bg-surface-base p-2 font-mono">
+                {check.command}
+              </pre>
+            </div>
+          ))}
+        </section>
+      )}
 
       <section className="space-y-2">
         <h2 className="text-title2 text-ink-primary">The change</h2>
