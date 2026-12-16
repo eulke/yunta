@@ -5766,7 +5766,8 @@ mod tests {
         // 9. Retained-owner selection when an indexed owner stops: given shared-thread runs
         // A < B < C with B active and C indexed then stopped, completing A's delayed introduction
         // must promote newer active B rather than binding older A.
-        let tri_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FHH").unwrap();
+        let tri_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FJ3").unwrap();
+        assert!(active_a < stopped_mid_scan_b && stopped_mid_scan_b < tri_c);
         {
             let mut tbl = miss_state.correlations.lock().await;
             let empty_term = BTreeSet::new();
@@ -5793,6 +5794,11 @@ mod tests {
                 true,
                 Some(true),
                 &empty_term,
+            );
+            assert_eq!(
+                tbl.get_thread("C-TRI", "1700000000.000800"),
+                Some(&tri_c),
+                "newest active run C must own the thread immediately before stopping"
             );
             // C stops while remaining indexed; B stays active in `runs`.
             tbl.set_live(&tri_c, false);
