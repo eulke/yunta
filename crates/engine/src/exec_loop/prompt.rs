@@ -1011,7 +1011,7 @@ pub(crate) fn latest_plan_and_spec(
     for event in events
         .iter()
         .rev()
-        .filter(|ev| selected.contains(&ev.seq.get()))
+        .filter(|ev| selected.contains_key(&ev.seq.get()))
     {
         if let EventBody::DocumentAccepted {
             doc_kind, digest, ..

@@ -67,12 +67,13 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
     s.get(s.len().saturating_sub(10)..).unwrap_or(s)
 }
 
-/// A submission is a proposal until the producer publishes that exact digest.
+/// Maps a submission sequence to the index of the first finish that publishes
+/// that exact output. A later visit can propose the same bytes without finishing.
 /// Roles can submit in either order or complete on separate visits.
-pub(crate) fn published_documents(events: &[Event]) -> BTreeSet<u64> {
+pub(crate) fn published_documents(events: &[Event]) -> BTreeMap<u64, usize> {
     let mut submitted = BTreeMap::new();
-    let mut selected = BTreeSet::new();
-    for event in events {
+    let mut selected = BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
         match &event.body {
             EventBody::DocumentAccepted {
                 node,
@@ -88,7 +89,7 @@ pub(crate) fn published_documents(events: &[Event]) -> BTreeSet<u64> {
                         continue;
                     };
                     if let Some(seq) = submitted.get(&(node, output, digest)) {
-                        selected.insert(*seq);
+                        selected.entry(*seq).or_insert(index);
                     }
                 }
             }
@@ -114,6 +115,7 @@ pub(crate) fn criterion_evidence(
 ) -> CriterionEvidence {
     use yunta_domain::document::DocumentKind;
     use yunta_domain::event::{CriterionPhase, CriterionVerdict, DecisionKind};
+    let mut published = None;
     let mut evidence = CriterionEvidence::default();
     let mut open = BTreeSet::new();
     let mut base_only = BTreeSet::new();
@@ -131,6 +133,15 @@ pub(crate) fn criterion_evidence(
                 tasks::uses_document(wf_node, owner, node, output, *doc_kind)
             }) =>
             {
+                // A self-planner judges its own proposal before publication.
+                // Other nodes only consume outputs the producer publishes.
+                if node != owner
+                    && !published
+                        .get_or_insert_with(|| published_documents(events))
+                        .contains_key(&ev.seq.get())
+                {
+                    continue;
+                }
                 open.clear();
                 if *doc_kind == DocumentKind::Tasks {
                     evidence = CriterionEvidence::default();
@@ -484,7 +495,8 @@ mod tests {
 defaults: {runner: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
-  implement: {kind: tasks, plan: nodes.plan.tasks, prompt: Work}
+  proofs: {kind: agent, after: [plan], prompt: Prove, outputs: {checks: spec}}
+  implement: {kind: tasks, plan: nodes.plan.tasks, spec: nodes.proofs.checks, prompt: Work}
 "#,
         )
         .unwrap();
@@ -540,11 +552,65 @@ nodes:
             .collect();
         assert_eq!(required, ["task:edit:c2"]);
 
+        let publish = EventBody::NodeFinished {
+            node: NodePath::parse("plan").unwrap(),
+            visit: 2,
+            outputs: BTreeMap::from([(
+                OutputName::parse("tasks").unwrap(),
+                serde_json::json!({"digest": Digest::example()}),
+            )]),
+        };
         let mut events = vec![event(1, open.clone()), event(2, reply.clone())];
         assert!(evidence(&events).waived.contains("task:edit:c1"));
         events.push(event(3, replace.clone()));
+        assert!(evidence(&events).waived.contains("task:edit:c1"));
+        let mut proof_only = approved.to_vec();
+        proof_only.push(event(4, replace.clone()));
+        assert!(evidence(&proof_only).waived_proofs.contains("task:edit:c1"));
+        events.push(event(4, publish.clone()));
         assert!(evidence(&events).waived.is_empty());
-        let late = [event(1, open), event(2, replace), event(3, reply)];
+        assert!(evidence(&events).waived_proofs.is_empty());
+        let mut spec_events = vec![
+            event(1, open.clone()),
+            event(
+                2,
+                EventBody::ContestResolved {
+                    decision: DecisionId::example(),
+                    accepted_criterion: Some("spec:edit:t1".into()),
+                },
+            ),
+            event(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("proofs").unwrap(),
+                    visit: 2,
+                    output: OutputName::parse("checks").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: Digest::example(),
+                    session: None,
+                },
+            ),
+        ];
+        assert!(evidence(&spec_events).waived.contains("spec:edit:t1"));
+        spec_events.push(event(
+            4,
+            EventBody::NodeFinished {
+                node: NodePath::parse("proofs").unwrap(),
+                visit: 2,
+                outputs: BTreeMap::from([(
+                    OutputName::parse("checks").unwrap(),
+                    serde_json::json!(Digest::example()),
+                )]),
+            },
+        ));
+        assert!(evidence(&spec_events).waived.is_empty());
+
+        let late = [
+            event(1, open),
+            event(2, replace),
+            event(3, publish),
+            event(4, reply),
+        ];
         assert!(evidence(&late).waived.is_empty());
     }
 }

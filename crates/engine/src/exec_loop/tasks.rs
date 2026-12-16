@@ -1656,7 +1656,10 @@ enum IntegrationJudgment {
 
 /// One published plan and the proof document that applies to it. A task
 /// closure belongs to both sources, even when only the proof visit changes.
-struct TaskContract {
+struct TaskContract<'a> {
+    /// A self-planner closes its tasks before publishing. Later drafts and
+    /// their decisions belong to a different visit, even for identical bytes.
+    history: &'a [Event],
     plan: TasksDocument,
     spec: Option<SpecDocument>,
     sequence: u64,
@@ -1702,13 +1705,13 @@ pub(super) fn uses_document(
     }
 }
 
-fn task_contract(
+fn task_contract<'a>(
     engine: &Engine,
     state: &RunState,
-    events: &[Event],
+    events: &'a [Event],
     checked: &CheckedWorkflow,
     path: &NodePath,
-) -> Result<TaskContract, String> {
+) -> Result<TaskContract<'a>, String> {
     use yunta_domain::workflow::ReadKind;
     let wf_node = NodeId::parse(path.as_str())
         .ok()
@@ -1734,7 +1737,7 @@ fn task_contract(
             .ok_or_else(|| format!("Missing or corrupt task document {digest}"))
     };
     let selected_documents = super::published_documents(events);
-    let (plan_seq, plan_digest) = events
+    let (plan_seq, plan_digest, published_at) = events
         .iter()
         .rev()
         .find_map(|event| {
@@ -1748,15 +1751,26 @@ fn task_contract(
             else {
                 return None;
             };
-            let selected = uses_document(wf_node, path, node, output, DocumentKind::Tasks)
-                && (matches!(tasks.plan, TaskPlanSource::SelfPlan)
-                    || (published(node, output, digest)
-                        && selected_documents.contains(&event.seq.get())));
-            selected.then_some((event.seq.get(), digest))
+            let index = selected_documents.get(&event.seq.get())?;
+            (uses_document(wf_node, path, node, output, DocumentKind::Tasks)
+                && published(node, output, digest))
+            .then_some((event.seq.get(), digest, *index))
         })
         .ok_or_else(|| format!("Missing published plan for {path}"))?;
     let plan = serde_json::from_slice(&verified(plan_digest)?)
         .map_err(|_| format!("Invalid tasks document {plan_digest}"))?;
+
+    if matches!(tasks.plan, TaskPlanSource::SelfPlan) {
+        return Ok(TaskContract {
+            history: events
+                .get(..=published_at)
+                .ok_or_else(|| format!("Missing publication for {path}"))?,
+            plan,
+            spec: None,
+            sequence: plan_seq,
+            spec_sequence: 0,
+        });
+    }
 
     // The input is frozen with the run. A missing optional value cannot
     // select an unrelated output or acquire its publication sequence.
@@ -1787,6 +1801,7 @@ fn task_contract(
             }
         };
         return Ok(TaskContract {
+            history: events,
             plan,
             spec,
             sequence: plan_seq,
@@ -1798,14 +1813,9 @@ fn task_contract(
     // change run.changed before a retry, delivery, or queue judgment.
     let starts_here =
         |event: &Event| matches!(&event.body, EventBody::NodeStarted { node, .. } if node == path);
-    let entry = match tasks.plan {
-        TaskPlanSource::Ref(_) => events
-            .iter()
-            .position(|e| e.seq.get() > plan_seq && starts_here(e)),
-        TaskPlanSource::SelfPlan => events
-            .iter()
-            .rposition(|e| e.seq.get() < plan_seq && starts_here(e)),
-    };
+    let entry = events
+        .iter()
+        .position(|e| e.seq.get() > plan_seq && starts_here(e));
     let at_entry = entry.and_then(|index| events.get(..index)).map(|prefix| {
         prefix
             .iter()
@@ -1834,13 +1844,12 @@ fn task_contract(
         else {
             continue;
         };
-        if *doc_kind == DocumentKind::Spec {
+        if *doc_kind == DocumentKind::Spec && selected_documents.contains_key(&event.seq.get()) {
             // The work can activate a previously excluded producer. A new
             // publication supersedes evidence from before it became active.
             let published_later = at_entry
                 .as_ref()
-                .is_some_and(|s| event.seq.get() > s.last_seq)
-                && selected_documents.contains(&event.seq.get());
+                .is_some_and(|s| event.seq.get() > s.last_seq);
             let selected = uses_document(wf_node, path, node, output, DocumentKind::Spec)
                 && (published_later
                     || if tasks.spec.is_some() {
@@ -1852,7 +1861,7 @@ fn task_contract(
                 continue;
             }
             spec_selected = true;
-            if !published(node, output, digest) || !selected_documents.contains(&event.seq.get()) {
+            if !published(node, output, digest) {
                 continue;
             }
             spec = Some(
@@ -1878,6 +1887,7 @@ fn task_contract(
         })
         .transpose()?;
     Ok(TaskContract {
+        history: events,
         plan,
         spec,
         sequence: plan_seq.max(spec_seq),
@@ -1893,18 +1903,21 @@ enum Checkpoint {
     Delivery,
 }
 
-fn applied_contracts(
+fn applied_contracts<'a>(
     engine: &Engine,
     state: &RunState,
-    events: &[Event],
+    events: &'a [Event],
     checked: &CheckedWorkflow,
     point: Checkpoint,
-) -> Result<Vec<(NodePath, TaskContract)>, String> {
+) -> Result<Vec<(NodePath, TaskContract<'a>)>, String> {
     if point == Checkpoint::Delivery {
         // A gate can approve a plan even when a command performs the work. Its
         // supporting documents remain required independently of task execution.
         let published = super::published_documents(events);
-        for event in events.iter().filter(|e| published.contains(&e.seq.get())) {
+        for event in events
+            .iter()
+            .filter(|e| published.contains_key(&e.seq.get()))
+        {
             if let EventBody::DocumentAccepted {
                 digest,
                 doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
@@ -1933,7 +1946,8 @@ fn applied_contracts(
     let mut contracts = Vec::new();
     for path in nodes {
         let mut contract = task_contract(engine, state, events, checked, path)?;
-        let closed: BTreeSet<_> = events
+        let closed: BTreeSet<_> = contract
+            .history
             .iter()
             .filter(|e| e.seq.get() > contract.sequence)
             .filter_map(|e| match &e.body {
@@ -2005,7 +2019,7 @@ fn applied_checks(
     }
     let mut checks = TaskChecks::default();
     for (owner, contract) in &contracts {
-        let evidence = criterion_evidence(events, checked, owner);
+        let evidence = criterion_evidence(contract.history, checked, owner);
         for task in &contract.plan.tasks {
             if let Some(spec) = contract
                 .spec
@@ -2136,7 +2150,7 @@ fn unchanged_assignments(
     let published = super::published_documents(events);
     for event in events.iter().rev() {
         if matches!(event.body, EventBody::DocumentAccepted { .. })
-            && !published.contains(&event.seq.get())
+            && !published.contains_key(&event.seq.get())
         {
             continue;
         }
@@ -2457,6 +2471,7 @@ nodes:
             &SpecDocument::example(),
         );
         let task = TaskId::parse("edit").unwrap();
+        let mut revisits = Vec::new();
         for name in ["first", "second"] {
             let node = NodePath::parse(name).unwrap();
             let mut plan = TasksDocument::example();
@@ -2532,12 +2547,70 @@ nodes:
                 passed: true,
                 commit: Some(name.into()),
             });
+            revisits.push((node.clone(), digest.clone()));
             append(EventBody::NodeFinished {
                 node,
                 visit: 1,
                 outputs: BTreeMap::from([(output, serde_json::json!({"digest":digest}))]),
             });
         }
+
+        // Repeating the same bytes is also a draft. Neither attempt publishes
+        // its plan, even if a failure resolution finishes with empty outputs.
+        for (node, prior) in revisits {
+            let digest = if node.as_str() == "first" {
+                engine
+                    .blobs()
+                    .put(
+                        &serde_json::to_vec(&TasksDocument::example()).unwrap(),
+                        1_000_000,
+                    )
+                    .unwrap()
+            } else {
+                prior
+            };
+            append(EventBody::NodeStarted {
+                node: node.clone(),
+                visit: 2,
+                base_commit: "second".into(),
+                reads: Vec::new(),
+                owed_by_route: None,
+                run_changed_digest: None,
+            });
+            append(EventBody::DocumentAccepted {
+                node: node.clone(),
+                visit: 2,
+                output: OutputName::parse("tasks").unwrap(),
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                session: None,
+            });
+            append(EventBody::NodeFailed {
+                node: node.clone(),
+                visit: 2,
+                failure: Failure::Document {
+                    output: OutputName::parse("tasks").unwrap(),
+                    problems: vec!["rejected".into()],
+                },
+                retry_at: None,
+            });
+            append(EventBody::NodeFinished {
+                node,
+                visit: 2,
+                outputs: BTreeMap::new(),
+            });
+        }
+        let first = NodePath::parse("first").unwrap();
+        let draft = events
+            .iter()
+            .position(|e| {
+                matches!(&e.body,
+            EventBody::NodeFailed { node, .. } if node == &first)
+            })
+            .unwrap();
+        assert!(criterion_evidence(&events[..draft], &checked, &first)
+            .waived
+            .is_empty());
         let state = events
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold);

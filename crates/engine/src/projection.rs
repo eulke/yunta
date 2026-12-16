@@ -750,7 +750,7 @@ pub fn project_decision_view<B: BlobStore>(
                                 | DocumentKind::Recommendation
                                 | DocumentKind::Findings
                         )
-                        && !published.contains(&ev.seq.get()))
+                        && !published.contains_key(&ev.seq.get()))
                 {
                     continue;
                 }
