@@ -2500,14 +2500,17 @@ nodes:
             assert!(!log
                 .iter()
                 .any(|e| matches!(e.body, EventBody::TaskClosed { .. })));
+            let run_tree = log
+                .iter()
+                .find_map(|e| match &e.body {
+                    EventBody::TreeLeased { tree, .. } => {
+                        Some(engine.workspace().worktrees_root().join(tree))
+                    }
+                    _ => None,
+                })
+                .expect("run must record TreeLeased event");
             assert_eq!(
-                std::fs::read_to_string(
-                    tmp.path()
-                        .join("data/worktrees/r")
-                        .join(&pending.id.as_str()[pending.id.as_str().len().saturating_sub(10)..])
-                        .join("src/a.txt")
-                )
-                .unwrap(),
+                std::fs::read_to_string(run_tree.join("src/a.txt")).unwrap(),
                 "base\n"
             );
         } else {
