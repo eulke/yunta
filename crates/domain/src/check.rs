@@ -1886,18 +1886,6 @@ fn check_known_names(
         NodeKind::Call(c) => {
             let target = c.workflow.as_str();
             subtree_reachable.insert(target.to_string());
-            if (ctx.known_workflows_authoritative || !ctx.known_workflows.is_empty())
-                && !ctx.known_workflows.contains(target)
-            {
-                diags.push(CheckDiagnostic {
-                    rule: CheckRule::KnownNames,
-                    span: node.common.span,
-                    node: Some(id.clone()),
-                    message: format!("unknown called workflow `{target}`"),
-                    fix: "declare the workflow or install the pack that provides it".to_string(),
-                });
-                return;
-            }
             let mut active_stack = ctx.call_stack.clone();
             if let Some(cur) = &ctx.current_workflow {
                 if !active_stack.iter().any(|w| w == cur) {
@@ -1915,6 +1903,18 @@ fn check_known_names(
                     message: format!("workflow `call` cycle detected: {}", chain.join(" -> ")),
                     fix: "remove the recursive `call` edge so sub-workflows form an acyclic graph"
                         .to_string(),
+                });
+                return;
+            }
+            if (ctx.known_workflows_authoritative || !ctx.known_workflows.is_empty())
+                && !ctx.known_workflows.contains(target)
+            {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("unknown called workflow `{target}`"),
+                    fix: "declare the workflow or install the pack that provides it".to_string(),
                 });
                 return;
             }
@@ -4303,7 +4303,7 @@ nodes:
             "d1".into(),
             crate::workflow::parse_workflow(&mk_diamond("d2")).unwrap(),
         );
-        let ancestor_diags = check_workflow(root_wf, &cfg, &ancestor_cycle_ctx)
+        let ancestor_diags = check_workflow(root_wf.clone(), &cfg, &ancestor_cycle_ctx)
             .expect_err("40-wide ancestor cycle root -> d1 -> d2 -> d3 -> root must fail fast");
         assert!(
             ancestor_diags.len() <= width + 4,
@@ -4315,6 +4315,28 @@ nodes:
                 .iter()
                 .any(|d| d.rule == CheckRule::ForwardAcyclic && d.message.contains("root")),
             "expected ancestor cycle diagnostic mentioning `root`, got: {ancestor_diags:?}"
+        );
+
+        // Same 40-wide ancestor cycle when authoritative `known_workflows` omits `root`
+        // (e.g., during replay after the root file disappeared from disk): cycle detection MUST
+        // run before unknown-name rejection so `required_ancestors` records `root` and every
+        // equivalent arm still hits the cache instead of expanding 40^4 diagnostics.
+        let mut auth_ancestor_ctx = ancestor_cycle_ctx;
+        auth_ancestor_ctx.known_workflows_authoritative = true;
+        auth_ancestor_ctx.known_workflows =
+            BTreeSet::from(["d1".to_string(), "d2".to_string(), "d3".to_string()]);
+        let auth_ancestor_diags = check_workflow(root_wf, &cfg, &auth_ancestor_ctx)
+            .expect_err("40-wide ancestor cycle with authoritative {d1, d2, d3} must fail fast");
+        assert!(
+            auth_ancestor_diags.len() <= width + 4,
+            "authoritative 40-wide ancestor cycle must stay bounded, got {}",
+            auth_ancestor_diags.len()
+        );
+        assert!(
+            auth_ancestor_diags
+                .iter()
+                .any(|d| d.rule == CheckRule::ForwardAcyclic && d.message.contains("root")),
+            "expected ForwardAcyclic cycle diagnostic mentioning `root`, got: {auth_ancestor_diags:?}"
         );
 
         // Soundness: caching a visit on `first` MUST NOT mask a cycle on `second`.
