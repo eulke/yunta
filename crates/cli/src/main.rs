@@ -384,20 +384,17 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
 
     #[cfg(unix)]
     {
-        let skip_auto_start = matches!(
+        let is_stop = matches!(
             cli.command,
             Some(Command::Daemon {
-                action: DaemonAction::Stop | DaemonAction::Status
+                action: DaemonAction::Stop
             })
         );
-        let transport = yunta::SocketRpcTransport::new(
-            socket,
-            yunta_domain::event::Surface::Cli,
-            !skip_auto_start,
-        )
-        .with_cwd_project_root()
-        .with_quiet_notices(flags.json || flags.tsv)
-        .with_skip_upgrade_check(skip_auto_start);
+        let transport =
+            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
+                .with_cwd_project_root()
+                .with_quiet_notices(flags.json || flags.tsv)
+                .with_skip_upgrade_check(is_stop);
         let out = execute_parsed(cli, &transport, stream).await;
         emit_cli_output(&out)
     }
