@@ -8250,6 +8250,7 @@ nodes:
                 Ok(Session {
                     control: Arc::new(ReviewControl {
                         model: spec.model,
+                        tree: spec.tree,
                         socket: spec.mcp_socket.unwrap(),
                         summary: if self.kind == ProviderKind::Claude {
                             "logic passes"
@@ -8269,6 +8270,7 @@ nodes:
     }
 
     struct ReviewControl {
+        tree: std::path::PathBuf,
         model: Option<String>,
         socket: std::path::PathBuf,
         summary: &'static str,
@@ -8367,19 +8369,58 @@ nodes:
                 } else {
                     self.summary
                 };
-                let (mut reader, mut writer) = connect_mcp_socket(&self.socket).await;
-                let result = socket_rpc(
-                    &mut reader,
-                    &mut writer,
-                    1,
-                    "tools/call",
-                    json!({
-                        "name": "submit",
-                        "arguments": { "output": "summary", "value": summary }
-                    }),
-                )
-                .await;
-                assert_eq!(result["result"]["isError"], false, "{result}");
+                let (submission, input) = match self.model.as_deref() {
+                    Some("reference-plan") => {
+                        let tasks: Vec<_> = (1..=8).map(|i| {
+                            let page = format!("page-{i}.md");
+                            json!({
+                                "id": format!("page-{i}"), "title": format!("Create page {i}"),
+                                "scope": [page],
+                                "criteria": [{"cmd": format!("test -s {page}"), "proves": "Page contains text", "proof": []}]
+                            })
+                        }).collect();
+                        (
+                            Some(
+                                json!({"output": "tasks", "value": {"summary": "Write the guide", "tasks": tasks}}),
+                            ),
+                            505_222,
+                        )
+                    }
+                    Some("reference-writer") => {
+                        let id = (1..=8)
+                            .find(|i| turn.prompt.contains(&format!("Write page-{i}.")))
+                            .unwrap();
+                        std::fs::write(
+                            self.tree.join(format!("page-{id}.md")),
+                            format!("Page {id}\n"),
+                        )
+                        .unwrap();
+                        (None, 550_000)
+                    }
+                    model => {
+                        let input = if model == Some("reference-logic") {
+                            600_000
+                        } else {
+                            100
+                        };
+                        (
+                            Some(json!({ "output": "summary", "value": summary })),
+                            input,
+                        )
+                    }
+                };
+                if let Some(arguments) = submission {
+                    let (mut reader, mut writer) = connect_mcp_socket(&self.socket).await;
+                    let result = socket_rpc(
+                        &mut reader,
+                        &mut writer,
+                        1,
+                        "tools/call",
+                        json!({"name": "submit", "arguments": arguments}),
+                    )
+                    .await;
+                    assert_eq!(result["result"]["isError"], false, "{result}");
+                }
                 let (stop_reason, charge) = if self.interrupted {
                     self.completed.notified().await;
                     (
@@ -8389,7 +8430,7 @@ nodes:
                         17,
                     )
                 } else {
-                    (TurnStop::EndTurn, 100)
+                    (TurnStop::EndTurn, input)
                 };
                 self.tx
                     .send(SessionEvent::TurnEnded {
@@ -8659,6 +8700,93 @@ nodes:
             .menu
             .iter()
             .any(|e| e.option.as_str() == "grant" && e.offered));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn eight_integrated_tasks_and_one_review_survive_a_budget_stop_and_restart() {
+        let tmp = project(false);
+        let project = tmp.path().join("repo/.yunta");
+        let person = tmp.path().join("person");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("config.yaml"),
+            "version: 1\nlimits:\n  weighted_tokens_per_run: 6000000\n  weighted_tokens_per_session: 600000\n"
+        ).unwrap();
+        std::fs::write(
+            project.join("config.yaml"),
+            r#"version: 1
+runners:
+  planner: {provider: claude, model: reference-plan}
+  builder: {provider: claude, model: reference-writer}
+  logic: {provider: claude, model: reference-logic}
+  compatibility: {provider: codex, model: reference-api}
+"#,
+        )
+        .unwrap();
+        std::fs::write(project.join("workflows/review.yaml"), r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, runner: planner, prompt: Plan pages, outputs: {tasks: tasks}}
+  build: {kind: tasks, runner: builder, plan: nodes.plan.tasks, concurrency: 1, prompt: "Write ${task.id}."}
+  review:
+    kind: agent
+    after: [build]
+    permissions: read
+    runners: [logic, compatibility]
+    prompt: Review the guide
+    outputs: {summary: text}
+"#).unwrap();
+        let engine = open(&tmp);
+        let calls = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+        assert_eq!(run.tasks.len(), 8, "{run:?}");
+        assert!(
+            run.tasks
+                .iter()
+                .all(|t| t.status == "passed" && t.commit.is_some()),
+            "{run:?}"
+        );
+        assert_eq!(run.review_progress(), (1, 2), "{run:?}");
+        assert_eq!(calls.opened_providers.lock().unwrap().len(), 10);
+        assert_eq!(run.usage.weighted_tokens, 5_505_222);
+        assert_eq!(run.available_tokens(), Some(494_778));
+        let decision = run.decisions.iter().find(|d| d.open).unwrap();
+        assert_eq!(decision.kind, yunta_domain::event::DecisionKind::Cap);
+        assert_eq!(decision.node.as_str(), "review");
+        let view = engine.get_decision(&run.id, &decision.id).unwrap();
+        assert!(
+            view.question.contains("Shortfall is 105222."),
+            "{}",
+            view.question
+        );
+        assert!(view
+            .menu
+            .iter()
+            .any(|item| item.offered && item.option.as_str() == "grant"));
+        drop(engine);
+
+        let recovered = open(&tmp);
+        let resumed = reviewers(&recovered, None);
+        let reply = yunta_protocol::methods::DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: decision.id.clone(),
+            option: yunta_domain::id::OptionId::parse("grant").unwrap(),
+            expected_revision: Some(run.revision),
+            text: Some("105222".into()),
+            delegated_actor: None,
+            answers: BTreeMap::new(),
+        };
+        let done = recovered
+            .resolve_decision(&reply, Actor::person("owner", Surface::Cli))
+            .await
+            .unwrap();
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(done.review_progress(), (2, 2));
+        assert_eq!(done.tasks, run.tasks);
+        assert_eq!(done.usage.cap, 6_105_222);
+        assert_eq!(done.usage.weighted_tokens, 5_505_322);
+        assert_eq!(*resumed.opened_providers.lock().unwrap(), ["codex"]);
     }
 
     #[tokio::test]
