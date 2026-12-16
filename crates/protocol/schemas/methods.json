@@ -15074,7 +15074,6 @@
               },
               "judgment_timeout": {
                 "$ref": "#/$defs/DurationSpec",
-                "default": 600,
                 "description": "Per invocation, including proof against the base, live checks and delivery."
               },
               "knowledge_calls_per_session": {
@@ -23167,7 +23166,6 @@
               },
               "judgment_timeout": {
                 "$ref": "#/$defs/DurationSpec",
-                "default": 600,
                 "description": "Per invocation, including proof against the base, live checks and delivery."
               },
               "knowledge_calls_per_session": {
@@ -35836,7 +35834,6 @@
               },
               "judgment_timeout": {
                 "$ref": "#/$defs/DurationSpec",
-                "default": 600,
                 "description": "Per invocation, including proof against the base, live checks and delivery."
               },
               "knowledge_calls_per_session": {

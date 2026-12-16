@@ -36,6 +36,21 @@ fn allocate(scratch: &Path, templates: &Path, checkout: Option<&Path>) -> io::Re
         {
             Ok(owner) => {
                 let root = owner.path().canonicalize()?.join("private");
+                // Seatbelt grants access to resolved paths, and a descendant can
+                // outlive cleanup. Keep the public name stable while each profile
+                // grants access only to its own fresh target. A Linux bind mount
+                // already pins the private directory to one mount namespace.
+                #[cfg(target_os = "macos")]
+                {
+                    let backing = tempfile::Builder::new()
+                        .permissions(private)
+                        .prefix("copy-")
+                        .tempdir_in(owner.path())?;
+                    symlink(backing.path().canonicalize()?, &root)?;
+                    // The enclosing TempDir now owns the backing directory.
+                    drop(backing.keep());
+                }
+                #[cfg(not(target_os = "macos"))]
                 fs::create_dir(&root)?;
                 return Ok(PrivateCopy { owner, root });
             }

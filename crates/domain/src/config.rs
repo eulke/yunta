@@ -377,7 +377,12 @@ pub struct LimitsConfig {
     pub tool_output_inline: ByteSize,
     pub session_idle: DurationSpec,
     /// Per invocation, including proof against the base, live checks and delivery.
-    #[serde(default = "default_judgment_timeout")]
+    // Receipts hash serialized events. Replaying a configuration without this
+    // field must preserve its exact wire representation.
+    #[serde(
+        default = "default_judgment_timeout",
+        skip_serializing_if = "is_default_judgment_timeout"
+    )]
     pub judgment_timeout: DurationSpec,
     #[serde(default)]
     pub session_wall: Option<DurationSpec>,
@@ -403,6 +408,10 @@ pub struct LimitsConfig {
 
 fn default_judgment_timeout() -> DurationSpec {
     DurationSpec(DEFAULT_JUDGMENT_TIMEOUT_SECS)
+}
+
+fn is_default_judgment_timeout(value: &DurationSpec) -> bool {
+    *value == default_judgment_timeout()
 }
 
 impl LimitsConfig {
@@ -3742,7 +3751,8 @@ runners:
         let replay: LimitsConfig = serde_json::from_value(frozen.clone()).unwrap();
         assert_eq!(replay, resolved.limits);
         frozen.as_object_mut().unwrap().remove("judgment_timeout");
-        let replay: LimitsConfig = serde_json::from_value(frozen).unwrap();
+        let replay: LimitsConfig = serde_json::from_value(frozen.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&replay).unwrap(), frozen);
         assert_eq!(replay.judgment_timeout, DurationSpec(600));
     }
 

@@ -191,9 +191,13 @@ pub async fn judge_phase(
             )
             .await;
 
-            let report_xml = match report_path.as_ref() {
-                Some(p) => read_bounded_redacted_report(p, opts.redactor).await,
-                None => None,
+            // A command can emit a complete-looking report before a timeout or
+            // signal. Only a normal exit can supply evidence for flake diagnosis.
+            let report_xml = match (&exec_res, report_path.as_ref()) {
+                (Ok(outcome), Some(p)) if outcome.exit_code.is_some() => {
+                    read_bounded_redacted_report(p, opts.redactor).await
+                }
+                _ => None,
             };
             if let Some(ref p) = report_path {
                 // best-effort: clean up temporary JUnit XML report file.
@@ -416,7 +420,10 @@ mod tests {
         let (_dir, conf) = test_confinement(mark);
         let spec = CheckSpec {
             id: "proof".into(),
-            command: "mkfifo pipe && { cat pipe & exit 0; }".into(),
+            command:
+                r#"echo '<testsuite/>' > "$YUNTA_REPORT"; mkfifo pipe && { cat pipe & exit 0; }"#
+                    .into(),
+            report_junit: true,
             has_proof_files: true,
             repeatable: true,
             ..CheckSpec::default()
@@ -443,6 +450,7 @@ mod tests {
         let verdict = report.verdicts.first().unwrap();
         assert_eq!(verdict.status, CheckStatus::NoResult);
         assert_eq!(verdict.infra_retries, 0);
+        assert!(verdict.report_xml.is_none());
         assert_eq!(verdict.cause.as_deref(), Some(timeout_message(1).as_str()));
         assert_eq!(report.total_command_ms, 1000);
     }

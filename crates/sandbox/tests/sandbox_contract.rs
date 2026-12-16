@@ -184,6 +184,49 @@ mod unix_contract {
         }
     }
 
+    /// The old profile must not gain access to the next copy at the same path.
+    /// Reached by: `crates/sandbox/src/cache.rs`, `crates/sandbox/src/seatbelt.rs`
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_cache_grants_do_not_follow_the_next_command() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("data");
+        let templates = data.join("cache-templates");
+        let tree = root.path().join("checkout");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir_all(templates.join("TOOL_HOME")).unwrap();
+        std::fs::write(templates.join("TOOL_HOME/seed"), "private").unwrap();
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone()],
+            vec![],
+            vec![data],
+            vec![],
+            Network::None,
+            vec![],
+            "old-grant",
+            &tree,
+        );
+        conf.cache_templates = Some(CacheTemplates::Command(templates));
+        let wrap = || {
+            wrap_command(&conf, Path::new("/bin/sh"), &["-c".into(),
+            r#"if cat "$TOOL_HOME/seed" || echo changed > "$TOOL_HOME/seed"; then exit 1; fi; exit 0"#.into()]).unwrap()
+        };
+        let first = wrap();
+        let args = first.args.clone();
+        let path = first.env["TOOL_HOME"].clone();
+        drop(first);
+        let mut next = wrap();
+        assert_eq!(next.env["TOOL_HOME"], path);
+        next.args = args;
+        let mut child = ConfinedChild::spawn(next, "old-grant".into()).unwrap();
+        assert!(child.child.wait().await.unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&path).join("seed")).unwrap(),
+            "private"
+        );
+    }
+
     #[tokio::test]
     async fn sandbox_probe_succeeds_on_supported_unix_host() {
         let report = probe_sandbox(false).expect("OS sandbox probe must pass");

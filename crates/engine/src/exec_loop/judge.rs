@@ -26,7 +26,9 @@ use yunta_domain::naming::{
 };
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
-use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
+use yunta_exec::judge::{
+    judge_phase, CheckSpec, CheckStatus, CheckVerdict, JudgeOptions, JudgmentPhase,
+};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::proxy::EgressProxy;
@@ -997,7 +999,7 @@ pub async fn execute_delivery_judge(
             .map(|f| f.test_id)
             .collect();
 
-        for v in report.verdicts {
+        for mut v in report.verdicts {
             if v.infra_retries > 0 {
                 // best-effort: record advisory infra_flake classification event.
                 let _ = engine.append_next_event(
@@ -1009,22 +1011,13 @@ pub async fn execute_delivery_judge(
                     },
                 );
             }
-            let out_digest = if v.full_output.is_empty() {
-                None
-            } else {
-                engine
-                    .blobs()
-                    .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
-                    .ok()
-            };
             let check_spec = spec_by_id.get(&v.id);
-            let mut final_status = v.status;
             let mut guard_red_on_base = false;
 
             // `preexisting_base_flake`: only when a red guard declared `report: junit_xml`,
             // wrote valid JUnit XML (`$YUNTA_REPORT`), and all failing head tests also fail
             // across the union of 3 passes on fresh `base_sha` judgment trees (`F_head != empty && F_head <= F_base`).
-            if final_status == CheckStatus::Red
+            if v.status == CheckStatus::Red
                 && v.is_guard
                 && check_spec.is_some_and(|s| s.report_junit)
             {
@@ -1056,7 +1049,7 @@ pub async fn execute_delivery_judge(
                         head_xml,
                         &base_refs,
                     ) {
-                        final_status = CheckStatus::Green;
+                        v.status = CheckStatus::Green;
                         guard_red_on_base = true;
                     }
                 }
@@ -1064,7 +1057,7 @@ pub async fn execute_delivery_judge(
 
             // `new_criterion_flake`: opt-in `flake_sensitive: true` or known flaky test in the
             // project executes `stability_runs: 3` consecutively over fresh head trees and reset/re-seeded virgin envs.
-            let needs_stability = final_status == CheckStatus::Green
+            let needs_stability = v.status == CheckStatus::Green
                 && !v.is_guard
                 && check_spec.is_some_and(|s| {
                     s.flake_sensitive
@@ -1075,20 +1068,24 @@ pub async fn execute_delivery_judge(
             if needs_stability {
                 if let Some(spec) = check_spec {
                     for pass in 1..STABILITY_TOTAL_PASSES {
-                        let stab_jt = if !state.head_commit.is_empty()
-                            && engine.project_root().join(".git").exists()
-                        {
+                        let stab_jt = if delivery_jt.is_some() {
                             let stab_label =
                                 format!("{}-stab-{nonce}-p{pass}", short_run_id(run_id));
-                            engine
-                                .workspace()
-                                .prepare_judgment_tree_with_warm(
-                                    &stab_label,
-                                    &state.head_commit,
-                                    &state.config.workspace.warm,
-                                    None,
-                                )
-                                .ok()
+                            match engine.workspace().prepare_judgment_tree_with_warm(
+                                &stab_label,
+                                &commit,
+                                &state.config.workspace.warm,
+                                None,
+                            ) {
+                                Ok(tree) => Some(tree),
+                                Err(_) => {
+                                    v = unavailable_stability_pass(
+                                        v,
+                                        "cannot prepare a clean stability checkout",
+                                    );
+                                    break;
+                                }
+                            }
                         } else {
                             None
                         };
@@ -1110,7 +1107,10 @@ pub async fn execute_delivery_judge(
                                     // best-effort: clean up stability worktree after env reset error.
                                     let _ = engine.workspace().remove_tree(&jt.path);
                                 }
-                                final_status = CheckStatus::NoResult;
+                                v = unavailable_stability_pass(
+                                    v,
+                                    "cannot reset stability environment",
+                                );
                                 break;
                             }
                         }
@@ -1135,7 +1135,7 @@ pub async fn execute_delivery_judge(
                             external_sandbox: engine.is_external_sandbox(),
                             helper_binary: super::confinement::resolve_helper_binary(),
                         });
-                        let pass_green = match stab_conf_res {
+                        let next_verdict = match stab_conf_res {
                             Ok(mut stab_conf) => {
                                 if let Some(ref lease) = virgin_lease {
                                     super::confinement::apply_env_endpoints(
@@ -1159,16 +1159,23 @@ pub async fn execute_delivery_judge(
                                     },
                                 )
                                 .await;
-                                stab_rep.is_ok_and(|r| r.passed)
+                                stab_rep.ok().and_then(|r| r.verdicts.into_iter().next())
                             }
-                            Err(_) => false,
+                            Err(_) => None,
                         };
                         if let Some(jt) = stab_jt {
                             // best-effort: clean up temporary stability pass worktree.
                             let _ = engine.workspace().remove_tree(&jt.path);
                         }
-                        if !pass_green {
-                            final_status = CheckStatus::Red;
+                        let Some(next) = next_verdict else {
+                            v = unavailable_stability_pass(v, "cannot execute stability check");
+                            break;
+                        };
+                        if next.status == CheckStatus::Green {
+                            continue;
+                        }
+                        v = next;
+                        if v.status == CheckStatus::Red {
                             // best-effort: record new_criterion_flake classification event.
                             let _ = engine.append_next_event(
                                 run_id,
@@ -1179,16 +1186,24 @@ pub async fn execute_delivery_judge(
                                         yunta_domain::event::FlakeClass::NewCriterionFlake,
                                 },
                             );
-                            break;
                         }
+                        break;
                     }
                 }
             }
 
-            if final_status != CheckStatus::Green && final_status != CheckStatus::Skipped {
+            let out_digest = if v.full_output.is_empty() {
+                None
+            } else {
+                engine
+                    .blobs()
+                    .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                    .ok()
+            };
+            if v.status != CheckStatus::Green && v.status != CheckStatus::Skipped {
                 all_passed = false;
             }
-            let verdict = match final_status {
+            let verdict = match v.status {
                 CheckStatus::Green => CriterionVerdict::Green,
                 CheckStatus::Red => CriterionVerdict::Red {
                     exit_code: v.exit_code.unwrap_or(1),
@@ -2483,6 +2498,19 @@ pub fn emit_run_stopped(
     engine.append_next_event(run_id, Actor::engine(), EventBody::RunStopped { reason })
 }
 
+/// Discard evidence from the earlier green check when a required pass cannot run.
+fn unavailable_stability_pass(mut check: CheckVerdict, cause: &str) -> CheckVerdict {
+    check.status = CheckStatus::NoResult;
+    check.exit_code = None;
+    check.cause = Some(cause.into());
+    check.full_output = cause.into();
+    check.distilled_output = cause.into();
+    check.duration_ms = 0;
+    check.report_xml = None;
+    check.infra_retries = 0;
+    check
+}
+
 /// Executes one fresh `base_sha` judgment pass for `spec` and returns the captured `$YUNTA_REPORT`
 /// JUnit XML contents if written.
 async fn run_single_base_flake_pass(
@@ -2575,6 +2603,7 @@ async fn run_single_base_flake_pass(
     // best-effort: clean up temporary base-flake diagnosis worktree.
     let _ = engine.workspace().remove_tree(&jt.path);
     res.and_then(|r| r.verdicts.into_iter().next())
+        .filter(|v| v.status == CheckStatus::Red)
         .and_then(|v| v.report_xml)
 }
 
@@ -2735,6 +2764,19 @@ mod tests {
             repeatable: true,
             environment: None,
         };
+        let mut timed = state.clone();
+        timed.config.limits.judgment_timeout = yunta_domain::id::DurationSpec(1);
+        let partial = CheckSpec {
+            command: spec
+                .command
+                .replace("exit 1", "mkfifo blocked && cat blocked"),
+            ..spec.clone()
+        };
+        assert!(
+            run_single_base_flake_pass(&engine, &run_id, &timed, &partial, None, 10, 0)
+                .await
+                .is_none()
+        );
         let xml_p1 = run_single_base_flake_pass(&engine, &run_id, &state, &spec, None, 10, 1)
             .await
             .expect("base pass 1 junit xml");

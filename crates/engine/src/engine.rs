@@ -76,6 +76,7 @@ use crate::exec_loop::{
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::knowledge::KnowledgeRegistry;
+use crate::merge_queue::QueueJudgment;
 use crate::notes::extract_passage;
 use crate::packs::PackManager;
 use crate::projection::{
@@ -7697,7 +7698,7 @@ impl Engine {
         };
 
         // 2. Execute real DeliveryJudge over union of target_branch guards + parent criteria.
-        let (rejudgment_passed, failure_summary) = self
+        let judgment = self
             .evaluate_merge_queue_rejudgment(&item, &synced_sha)
             .await;
 
@@ -7709,7 +7710,7 @@ impl Engine {
             &cfg,
             item,
             &synced_sha,
-            rejudgment_passed,
+            &judgment,
             now,
         )?;
 
@@ -7718,7 +7719,7 @@ impl Engine {
             return Ok(Some(updated));
         }
 
-        if !rejudgment_passed {
+        if let QueueJudgment::Failed(failure_summary) = judgment {
             let handled = self
                 .handle_merge_queue_repair_or_evict(updated, &cfg, &failure_summary, now)
                 .await?;
@@ -7732,7 +7733,7 @@ impl Engine {
         &self,
         item: &yunta_domain::merge_queue::MergeQueueItem,
         synced_sha: &str,
-    ) -> (bool, String) {
+    ) -> QueueJudgment {
         let cfg = self.load_config();
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
@@ -7823,8 +7824,7 @@ impl Engine {
         }
 
         if !self.project_root.join(".git").exists() {
-            return (
-                false,
+            return QueueJudgment::Unavailable(
                 "merge queue rejudgment requires a Git repository at project root".to_string(),
             );
         }
@@ -7862,29 +7862,26 @@ impl Engine {
         let commit_sha = match checkout_ref {
             Ok(sha) => sha,
             Err(reason) => {
-                return (
-                    false,
-                    format!("failed to resolve synced PR commit `{synced_sha}`: {reason}"),
-                );
+                return QueueJudgment::Failed(format!(
+                    "failed to resolve synced PR commit `{synced_sha}`: {reason}"
+                ));
             }
         };
 
         if specs.is_empty() && gone_checks.is_empty() {
-            return (true, String::new());
+            return QueueJudgment::Passed;
         }
 
         let Ok(tmp_dir) = tempfile::TempDir::new() else {
-            return (
-                false,
+            return QueueJudgment::Unavailable(
                 "failed to create temp worktree for rejudgment".to_string(),
             );
         };
         let wt_path = tmp_dir.path().join("rejudge-tree");
         if let Err(err) = git.add_worktree(&self.project_root, &wt_path, &commit_sha) {
-            return (
-                false,
-                format!("failed to checkout synced PR worktree: {err}"),
-            );
+            return QueueJudgment::Unavailable(format!(
+                "failed to checkout synced PR worktree: {err}"
+            ));
         }
 
         // Provision virgin isolated environments via shared helper (enforces `parallel_environments` + `seed_command`).
@@ -7912,20 +7909,18 @@ impl Engine {
                 Err(err) => {
                     // best-effort: remove temporary rejudgment worktree on provisioning failure.
                     let _ = git.remove_worktree(&self.project_root, &wt_path);
-                    return (
-                        false,
-                        format!(
-                            "failed to provision virgin environments for rejudgment: {}",
-                            err.fix
-                        ),
-                    );
+                    return QueueJudgment::Unavailable(format!(
+                        "failed to provision virgin environments for rejudgment: {}",
+                        err.fix
+                    ));
                 }
             }
         } else {
             None
         };
 
-        let mut failures: Vec<String> = Vec::new();
+        let mut unavailable = None;
+        let mut failures = Vec::new();
         for (id, needle, in_glob) in &gone_checks {
             if crate::exec_loop::judge::evaluate_gone_criterion(&wt_path, needle, in_glob) {
                 failures.push(format!("{id} (gone_still_present)"));
@@ -7976,28 +7971,28 @@ impl Engine {
                     )
                     .await;
                     match judge_out {
-                        Ok(outcome) if outcome.passed => {}
                         Ok(outcome) => {
-                            for v in &outcome.verdicts {
-                                if matches!(
-                                    v.status,
-                                    yunta_exec::judge::CheckStatus::Red
-                                        | yunta_exec::judge::CheckStatus::NoResult
-                                ) {
-                                    let status_label = match v.status {
-                                        yunta_exec::judge::CheckStatus::Red => "red",
-                                        yunta_exec::judge::CheckStatus::NoResult => "no_result",
-                                        yunta_exec::judge::CheckStatus::Green
-                                        | yunta_exec::judge::CheckStatus::Skipped => continue,
-                                    };
-                                    failures.push(format!("{} ({status_label})", v.id));
+                            for v in outcome.verdicts {
+                                match v.status {
+                                    yunta_exec::judge::CheckStatus::NoResult => {
+                                        unavailable = Some(format!(
+                                            "{}: {}",
+                                            v.id,
+                                            v.cause.unwrap_or(v.distilled_output)
+                                        ));
+                                    }
+                                    yunta_exec::judge::CheckStatus::Red => {
+                                        failures.push(format!("{} (red)", v.id))
+                                    }
+                                    yunta_exec::judge::CheckStatus::Green
+                                    | yunta_exec::judge::CheckStatus::Skipped => {}
                                 }
                             }
                         }
-                        Err(err) => failures.push(format!("judge error: {err}")),
+                        Err(err) => unavailable = Some(format!("judge error: {err}")),
                     }
                 }
-                Err(err) => failures.push(format!("confinement setup failed: {err}")),
+                Err(err) => unavailable = Some(format!("confinement setup failed: {err}")),
             }
         }
 
@@ -8007,13 +8002,15 @@ impl Engine {
         // best-effort: remove temporary rejudgment worktree after verdicts are collected.
         let _ = git.remove_worktree(&self.project_root, &wt_path);
 
-        if failures.is_empty() {
-            (true, String::new())
+        if let Some(reason) = unavailable {
+            QueueJudgment::Unavailable(reason)
+        } else if failures.is_empty() {
+            QueueJudgment::Passed
         } else {
-            (
-                false,
-                format!("delivery rejudgment failed: {}", failures.join(", ")),
-            )
+            QueueJudgment::Failed(format!(
+                "delivery rejudgment failed: {}",
+                failures.join(", ")
+            ))
         }
     }
 

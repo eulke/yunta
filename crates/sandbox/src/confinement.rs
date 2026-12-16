@@ -560,17 +560,22 @@ pub fn wrap_command(
             prepared.writable.push(copy.root.clone());
             prepared.readable.push(copy.root.clone());
         }
-        let mut wrapped = wrap_prepared(&prepared, program, args)?;
+        let alias = cache
+            .as_ref()
+            .map(|copy| copy.root.as_path())
+            .filter(|path| path.is_symlink());
+        let mut wrapped = wrap_prepared(&prepared, program, args, alias)?;
         wrapped.cache = cache.map(|copy| copy.owner);
         return Ok(wrapped);
     }
-    wrap_prepared(confinement, program, args)
+    wrap_prepared(confinement, program, args, None)
 }
 
 fn wrap_prepared(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
+    _cache_alias: Option<&Path>,
 ) -> Result<WrappedCommand, SandboxError> {
     if confinement.external {
         return Ok(WrappedCommand {
@@ -586,7 +591,7 @@ fn wrap_prepared(
 
     #[cfg(target_os = "macos")]
     {
-        crate::seatbelt::wrap(confinement, program, args)
+        crate::seatbelt::wrap_with_alias(confinement, program, args, _cache_alias)
     }
 
     #[cfg(target_os = "linux")]

@@ -344,6 +344,15 @@ pub fn wrap(
     program: &Path,
     args: &[String],
 ) -> Result<WrappedCommand, SandboxError> {
+    wrap_with_alias(confinement, program, args, None)
+}
+
+pub(crate) fn wrap_with_alias(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+    cache_alias: Option<&Path>,
+) -> Result<WrappedCommand, SandboxError> {
     verify_no_protected_symlink_escapes(confinement)?;
     let bin = PathBuf::from(SANDBOX_EXEC_BIN);
     if !bin.is_file() {
@@ -353,7 +362,14 @@ pub fn wrap(
             remediation: "macOS confinement requires `/usr/bin/sandbox-exec`".to_string(),
         });
     }
-    let profile = render_profile_for(confinement, Some(program));
+    let mut profile = render_profile_for(confinement, Some(program));
+    // Allow traversal of the link itself. All subtree grants name its fresh target.
+    if let Some(alias) = cache_alias {
+        profile.push_str(&format!(
+            "(allow file-read-data file-read-metadata (literal \"{}\"))\n",
+            escape_scheme(alias)
+        ));
+    }
     let mut wrapped_args = Vec::with_capacity(args.len() + 3);
     wrapped_args.push("-p".to_string());
     wrapped_args.push(profile);

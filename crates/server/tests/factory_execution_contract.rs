@@ -909,6 +909,28 @@ commands:
             pr_head_sha: broken_sha.clone(),
         })
         .unwrap();
+    // An unavailable check pauses the item without paying for a repair.
+    let config_path = project.join(".yunta/config.yaml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let blocked = config
+        .replace(
+            "guards: [junit-guard]",
+            "limits: {judgment_timeout: 1s}\nguards: [junit-guard]",
+        )
+        .replace("test -f ok.flag", "mkfifo blocked && cat blocked");
+    std::fs::write(&config_path, blocked).unwrap();
+    let before = engine.list_runs().unwrap().len();
+    let paused = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.state, MergeQueueItemState::Paused);
+    assert_eq!(paused.repair_count, 0);
+    assert!(paused.rejudgment_receipt.is_some());
+    assert_eq!(engine.list_runs().unwrap().len(), before);
+    std::fs::write(config_path, config).unwrap();
+    engine.merge_queue_resume(&paused.item_id).unwrap();
     let repaired = engine
         .merge_queue_reconcile_next(Some("default"))
         .await

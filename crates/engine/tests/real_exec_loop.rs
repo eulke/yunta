@@ -1193,7 +1193,7 @@ nodes:
 }
 
 /// An inconclusive check cannot consume another provider turn or grant delivery.
-/// Reached by: crates/engine/src/exec_loop/closing.rs crates/exec/src/judge.rs crates/domain/src/config.rs
+/// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/exec/src/judge.rs`, `crates/domain/src/config.rs`
 #[tokio::test]
 async fn judgment_deadline_routes_to_infra_without_an_agent_repair_turn() {
     use yunta_domain::event::{CriterionVerdict, Failure};
@@ -2403,7 +2403,7 @@ nodes:
 
     // Sub-case 2: parallel task `t2` breaks `t1`'s criterion during judged integration ->
     // `Failure::Merge` is emitted AND `run_tree` is rolled back cleanly (regressed commit does NOT land!).
-    let mut plan_reg = plan_doc;
+    let mut plan_reg = plan_doc.clone();
     plan_reg.tasks[1].scope.push("src/poison.txt".into());
     // Repair starts on the integrated sibling's commit. Preserve that base across a pause.
     let repair_plan = plan_reg.clone();
@@ -2446,6 +2446,71 @@ nodes:
         .await
         .unwrap();
     assert_eq!(repaired.status, RunStatus::Finished, "{repaired:?}");
+
+    // Missing evidence on the integrated tree or on a later stability check
+    // never becomes a code regression or an automatic repair request.
+    let cfg_path = proj.join(".yunta/config.yaml");
+    let original = std::fs::read_to_string(&cfg_path).unwrap();
+    for pattern in ["int-*", "judge-*-s1"] {
+        let config = format!("{original}commands:\n  verify-a:\n    flake_sensitive: true\n    cmd: |\n      case \"$YUNTA_SESSION\" in {pattern}) kill -TERM $$ ;; esac\n      sh tests/test_a.sh\n");
+        std::fs::write(&cfg_path, config).unwrap();
+        let mut plan = plan_doc.clone();
+        plan.tasks[0].criteria[0] = TaskCriterion::Run {
+            run: yunta_domain::id::CommandName::parse("verify-a").unwrap(),
+            proves: "a.txt updated".into(),
+            proof: vec!["tests/test_a.sh".into()],
+            guard: false,
+            environment: None,
+        };
+        engine.set_provider_factory(Arc::new(move |_| {
+            Box::new(ParallelTaskDouble {
+                race: None,
+                plan: plan.clone(),
+                scenario: Scenario::Clean,
+            })
+        }));
+        let pending = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "real-parallel".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.status, RunStatus::Waiting, "{pattern}");
+        let log = engine.events_for_run(&pending.id).unwrap();
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e.body, EventBody::FlakeDiagnosed { .. })));
+        if pattern == "int-*" {
+            assert!(log.iter().any(|e| matches!(
+                e.body,
+                EventBody::NodeFailed {
+                    failure: yunta_domain::event::Failure::Infra { .. },
+                    ..
+                }
+            )));
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e.body, EventBody::TaskClosed { .. })));
+            assert_eq!(
+                std::fs::read_to_string(
+                    tmp.path()
+                        .join("data/worktrees/r")
+                        .join(&pending.id.as_str()[pending.id.as_str().len().saturating_sub(10)..])
+                        .join("src/a.txt")
+                )
+                .unwrap(),
+                "base\n"
+            );
+        } else {
+            assert!(log.iter().any(|e| matches!(&e.body, EventBody::DeliveryJudged { results, .. }
+                if results.iter().any(|r| matches!(&r.verdict, yunta_domain::event::CriterionVerdict::NoResult { cause } if cause.contains("signal"))))));
+        }
+    }
+    std::fs::write(cfg_path, original).unwrap();
 
     let engine2 = Engine::open(
         proj,
