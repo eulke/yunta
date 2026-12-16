@@ -701,10 +701,12 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
     assert!(prune_res.deleted_runs.contains(&run_a.id));
     let mut saw_pruned = false;
     while let Ok(notif) = prune_rx.try_recv() {
-        if let Ok(SubscriptionEvent::RunDeleted { run_id, .. }) =
-            serde_json::from_value::<SubscriptionEvent>(notif.params)
+        if let Ok(SubscriptionEvent::RunDeleted {
+            run_id, project_id, ..
+        }) = serde_json::from_value::<SubscriptionEvent>(notif.params)
         {
             if run_id == run_a.id {
+                assert_eq!(project_id.as_deref(), Some("proj-a"));
                 saw_pruned = true;
             }
         }
@@ -11187,6 +11189,29 @@ nodes:
             runner.release_run(&rb_run.id, epoch, "done").await.unwrap();
         }
 
+        for explicit in [false, true] {
+            engine
+                .store_arc()
+                .enqueue_worker_run(&WorkerQueueRow {
+                    work_spec_json: None,
+                    ..rb_row.clone()
+                })
+                .unwrap();
+            let empty = if explicit {
+                runner.claim_run_full(&rb_run.id).await.unwrap().0
+            } else {
+                runner.claim_next_wfq(Some("rb-pool")).await.unwrap()
+            };
+            assert!(
+                empty.work_spec.is_none(),
+                "a new no-op must not replay the previous command"
+            );
+            runner
+                .release_run(&rb_run.id, empty.lease.lease_epoch, "done")
+                .await
+                .unwrap();
+        }
+
         // 5c. Ordinary workflow node literally named `"worker"` failing with a `retry` option
         //     CANNOT impersonate a Control-Plane worker interruption (must neither enqueue
         //     `worker_queue` nor grant `WorkerRetryAuthorization`).
@@ -11619,18 +11644,117 @@ nodes:
             }),
             "claim_run_full must return the full WorkerClaimResult including retry_authorization"
         );
+        // Stopping a retry revokes its authorization and leaves a fresh decision,
+        // even when no new checkpoint reaches the control plane before stop.
+        engine
+            .stop_run(&parked_run.id, Actor::engine())
+            .await
+            .unwrap();
+        let stop_events = engine.events_for_run(&parked_run.id).unwrap();
+        let stopped_decision = stop_events
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.body {
+                EventBody::WorkerInterruptionRecorded {
+                    decision,
+                    lease_epoch,
+                    ..
+                } if lease_epoch.0 == 2 => Some(decision.clone()),
+                _ => None,
+            })
+            .expect("stop records a fresh interruption for the active retry");
+        assert_ne!(recorded_binding.0, stopped_decision);
+        engine
+            .resume_run(
+                &yunta_protocol::methods::RunResumeParams {
+                    run_id: parked_run.id.clone(),
+                    grant_tokens: None,
+                    runner_override: None,
+                    delegated_actor: None,
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        assert!(runner.claim_run_full(&parked_run.id).await.is_err());
+        // Choosing stop defers the question until resume. It never grants a retry.
         let _: Value = rpc_ok(
             &disp,
             &admin,
-            "worker.release",
-            json!(WorkerReleaseParams {
+            "decision.resolve",
+            json!(DecisionResolveParams {
                 run_id: parked_run.id.clone(),
-                worker_id: wid.clone(),
-                lease_epoch: 2,
-                reason: "done".into(),
+                decision_id: stopped_decision.clone(),
+                option: OptionId::parse("stop").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
             }),
         )
         .await;
+        engine
+            .resume_run(
+                &yunta_protocol::methods::RunResumeParams {
+                    run_id: parked_run.id.clone(),
+                    grant_tokens: None,
+                    runner_override: None,
+                    delegated_actor: None,
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let resumed_decision = engine
+            .events_for_run(&parked_run.id)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find_map(|ev| match ev.body {
+                EventBody::WorkerInterruptionRecorded { decision, .. } => Some(decision),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(resumed_decision, stopped_decision);
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: parked_run.id.clone(),
+                decision_id: resumed_decision,
+                option: OptionId::parse("treat_done").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: parked_run.id.to_string(),
+                work_spec_json: Some(serde_json::to_string(&repeatable_spec).unwrap()),
+                ..rb_row.clone()
+            })
+            .unwrap();
+        let next_step = runner.claim_next_wfq(Some("rb-pool")).await.unwrap();
+        assert!(next_step.retry_authorization.is_none());
+        let outcome = execute_claimed_run(
+            &mut runner,
+            &next_step,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.passed && outcome.distilled_output.contains("repeatable"));
+        runner
+            .release_run(&parked_run.id, next_step.lease.lease_epoch, "done")
+            .await
+            .unwrap();
 
         // 5f. Graceful parking of `Waiting` runs with NO checkpoint:
         //     (1) non-repeatable work_spec must open `WorkerInterruptionRecorded` + `DecisionOpened`
@@ -12009,6 +12133,41 @@ nodes:
         engine.store_arc().enqueue_worker_run(&corrupt).unwrap();
         assert!(runner.claim_run_full(&hard_loss_rep.id).await.is_err());
         assert!(runner.claim_next_wfq(Some(&recovery.pool)).await.is_err());
+        let healthy = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: healthy.id.as_str().into(),
+                enqueued_at_ms: recovery.enqueued_at_ms + 1,
+                ..recovery.clone()
+            })
+            .unwrap();
+        let next = runner
+            .claim_next_wfq(Some(&recovery.pool))
+            .await
+            .expect("invalid queue data cannot starve another run");
+        assert_eq!(next.lease.run_id, healthy.id.as_str());
+        runner
+            .release_run(&healthy.id, next.lease.lease_epoch, "done")
+            .await
+            .unwrap();
+        assert!(engine
+            .store_arc()
+            .list_worker_queue(Some(&recovery.pool))
+            .unwrap()
+            .iter()
+            .any(
+                |row| row.run_id == corrupt.run_id && row.work_spec_json == corrupt.work_spec_json
+            ));
         engine.store_arc().enqueue_worker_run(&recovery).unwrap();
         let recovered = runner.claim_next_wfq(Some(&recovery.pool)).await.unwrap();
         assert_eq!(recovered.lease.lease_epoch, 3);

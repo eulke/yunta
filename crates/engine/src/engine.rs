@@ -646,6 +646,12 @@ const MERGE_QUEUE_RECONCILE_LOCK_MS: i64 = 60_000;
 /// Milliseconds per second used when deriving `GateNode.expires` deadlines.
 const MS_PER_SECOND: i64 = 1_000;
 
+/// Four attempts absorb racing checkpoints while bounding a contended worker transition.
+const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
+
+/// Thirty seconds tolerates six missed heartbeats at the default worker cadence.
+pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
+
 fn effective_object_size_limit(cfg: &Config) -> u64 {
     if cfg.limits.object_size.0 == 0 {
         DEFAULT_MAX_OBJECT_BYTES
@@ -1083,6 +1089,7 @@ pub struct Engine {
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
     run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
     worker_control_signals: Arc<Mutex<BTreeMap<RunId, PendingWorkerSignals>>>,
+    worker_lease_ttl_ms: Arc<std::sync::atomic::AtomicI64>,
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -1213,6 +1220,9 @@ impl Engine {
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
             run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
+            worker_lease_ttl_ms: Arc::new(std::sync::atomic::AtomicI64::new(
+                DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS,
+            )),
             external_sandbox,
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1305,6 +1315,7 @@ impl Engine {
             run_prs: Arc::clone(&self.run_prs),
             run_pushed_shas: Arc::clone(&self.run_pushed_shas),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
+            worker_lease_ttl_ms: Arc::clone(&self.worker_lease_ttl_ms),
             external_sandbox: self.external_sandbox,
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
@@ -6880,6 +6891,18 @@ impl Engine {
             _ => {}
         }
         let interruption = state.worker_interruptions.get(&params.decision_id);
+        if let Some(binding) = interruption.filter(|_| will_stop_run) {
+            // Stop postpones the choice. Keep a fresh question bound to the
+            // same effect so resume can neither run it silently nor strand it.
+            let step = yunta_domain::cluster::worker_step_history(&events);
+            let digest = step.interruption.and_then(|(_, digest)| digest).cloned();
+            batch.extend(self.worker_interruption_decision(
+                open_dec.node.clone(),
+                binding.lease_epoch.0,
+                binding.checkpoint_digest.clone(),
+                digest,
+            ));
+        }
         if interruption.is_some() || expected_revision.is_some() || batch.len() > 1 {
             let expected_rev = state.last_seq;
             let at = (self.clock)();
@@ -7631,17 +7654,63 @@ impl Engine {
         actor: Actor,
         reason: StopReason,
     ) -> Result<(), ProtocolError> {
-        self.store
-            .stop_run_and_fence_workers_atomic(run_id, (self.clock)(), actor, reason)
-            .map_err(|err| match err {
-                yunta_store::traits::StoreError::RunFinalized { .. } => ProtocolError::refused(
-                    "run_already_final",
-                    format!("run `{run_id}` is already finalized and cannot be stopped"),
-                ),
-                other => store_err(other),
-            })?;
-        self.emit_run_event(run_id);
-        Ok(())
+        use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
+        for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
+            let fence = if let Some(lease) = self
+                .store
+                .get_worker_lease_with_meta(run_id.as_str())
+                .map_err(store_err)?
+            {
+                let events = self.events_for_run(run_id)?;
+                let step = yunta_domain::cluster::worker_step_history(&events);
+                let (spec, review) =
+                    self.classify_worker_interruption(&lease, step.unsettled_checkpoint())?;
+                let interruption = if review {
+                    self.build_interrupted_non_repeatable_events(
+                        spec.as_ref(),
+                        lease.lease_epoch,
+                        step.checkpoint.cloned(),
+                    )?
+                } else {
+                    Vec::new()
+                };
+                Some(WorkerStopFence {
+                    lease_epoch: lease.lease_epoch,
+                    last_seq: events.last().map_or(0, |ev| ev.seq.get()),
+                    interruption,
+                })
+            } else {
+                None
+            };
+            match self.store.stop_run_and_fence_workers_atomic(
+                run_id,
+                (self.clock)(),
+                actor.clone(),
+                reason.clone(),
+                fence,
+            ) {
+                Ok(AtomicLeaseTransition::Applied) => {
+                    self.emit_run_event(run_id);
+                    return Ok(());
+                }
+                Ok(AtomicLeaseTransition::NotMatched) => {
+                    return Err(ProtocolError::not_found("run", run_id.as_str()))
+                }
+                Ok(AtomicLeaseTransition::SequenceChanged) => continue,
+                Err(StoreError::RunFinalized { .. }) => {
+                    return Err(ProtocolError::refused(
+                        "run_already_final",
+                        format!("run `{run_id}` is already finalized and cannot be stopped"),
+                    ))
+                }
+                Err(err) => return Err(store_err(err)),
+            }
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("concurrent_run_event"),
+            "worker changed while stopping the run, retry",
+        ))
     }
 
     /// Stops an active run cleanly (terminating live sessions, releasing worker leases
@@ -8080,7 +8149,7 @@ impl Engine {
     ) -> Result<RunPruneResult, ProtocolError>
     where
         F: Fn(&RunId) -> PruneRunOwner,
-        P: Fn(&RunId) -> bool,
+        P: FnMut(&RunId) -> bool,
     {
         self.prune_runs_inner(params, resolve_owner, include_run, public_event_kind)
     }
@@ -8104,12 +8173,12 @@ impl Engine {
         &self,
         params: &RunPruneParams,
         resolve_owner: F,
-        include_run: P,
+        mut include_run: P,
         public_event_kind: Option<&str>,
     ) -> Result<RunPruneResult, ProtocolError>
     where
         F: Fn(&RunId) -> PruneRunOwner,
-        P: Fn(&RunId) -> bool,
+        P: FnMut(&RunId) -> bool,
     {
         struct RepoPrunePlan {
             owner: Option<Arc<Engine>>,
@@ -11518,6 +11587,9 @@ impl Engine {
                     )
                     .await
                 {
+                    if !check_lock()? {
+                        return Err(pub_err);
+                    }
                     let permanent_pub_err = pub_err.code == ErrorCode::Refused
                         || pub_err.code == ErrorCode::NotFound
                         || matches!(
@@ -12228,36 +12300,19 @@ impl Engine {
                 ),
             ));
         }
-        let checkpoint_digest = events.iter().rev().find_map(|ev| match &ev.body {
-            EventBody::CheckpointSaved { digest, .. } => Some(digest.clone()),
-            _ => None,
-        });
+        let step = yunta_domain::cluster::worker_step_history(&events);
+        let checkpoint_digest = step.checkpoint.cloned();
         let retry_authorization = yunta_domain::cluster::derive_worker_retry_authorization(
             &events,
             lease.lease_epoch,
             checkpoint_digest.as_ref(),
         );
-        // A completed step ends its interruption window. Neither a rolled-back
-        // allocation nor a later command inherits a retry from a previous step.
-        let interruption = events
-            .iter()
-            .rev()
-            .find_map(|ev| match &ev.body {
-                EventBody::WorkerInterruptionRecorded {
-                    work_spec_digest, ..
-                } => Some(Some(work_spec_digest)),
-                EventBody::WorkerReleased {
-                    reason: yunta_domain::event::WorkerReleaseReason::Completed,
-                    ..
-                } => Some(None),
-                _ => None,
-            })
-            .flatten();
-        let retry_required = interruption.is_some();
+        let retry_required = step.interruption.is_some();
         if retry_required
             && (retry_authorization.is_none()
-                || interruption
-                    .and_then(Option::as_ref)
+                || step
+                    .interruption
+                    .and_then(|(_, digest)| digest)
                     .is_some_and(|expected| {
                         work_spec
                             .as_ref()
@@ -12300,14 +12355,28 @@ impl Engine {
             }
         }
         Ok(yunta_protocol::methods::WorkerClaimResult {
+            lease_ttl_ms: self.worker_lease_ttl_ms(),
             lease,
             source_bundle_digest,
             checkpoint_digest,
             base_sha,
             work_spec,
             retry_required,
+            checkpoint_settled: step.checkpoint_settled,
             retry_authorization,
         })
+    }
+
+    /// Sets the reaping threshold advertised to workers by this control plane.
+    pub fn set_worker_lease_ttl_ms(&self, ttl_ms: i64) {
+        self.worker_lease_ttl_ms
+            .store(ttl_ms.max(1), std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn worker_lease_ttl_ms(&self) -> i64 {
+        self.worker_lease_ttl_ms
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Updates a worker's heartbeat timestamp, verifies an optional active lease, and
@@ -12337,6 +12406,7 @@ impl Engine {
             }
         }
         Ok(yunta_protocol::methods::WorkerHeartbeatResult {
+            lease_ttl_ms: self.worker_lease_ttl_ms(),
             ok: true,
             server_time_ms: now_ms,
             lease_valid,
@@ -12832,10 +12902,6 @@ impl Engine {
         &self,
         params: &yunta_protocol::methods::WorkerReleaseParams,
     ) -> Result<(), ProtocolError> {
-        /// Maximum optimistic-concurrency retries when event sequence advances between reading
-        /// checkpoint evidence and committing an atomic worker lease release.
-        const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
-
         let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
         let reason = match params.reason.as_str() {
@@ -12889,12 +12955,10 @@ impl Engine {
                 self.active_worker_meta(&params.run_id, &params.worker_id, params.lease_epoch)?;
             let events = self.events_for_run(&params.run_id)?;
             let observed_last_seq = events.last().map_or(0, |ev| ev.seq.get());
-            let cp_digest = events.iter().rev().find_map(|ev| match &ev.body {
-                EventBody::CheckpointSaved { digest, .. } => Some(digest.clone()),
-                _ => None,
-            });
+            let step = yunta_domain::cluster::worker_step_history(&events);
+            let cp_digest = step.checkpoint.cloned();
             let (work_spec, non_repeatable_effect) =
-                self.classify_worker_interruption(&lease_meta, cp_digest.as_ref())?;
+                self.classify_worker_interruption(&lease_meta, step.unsettled_checkpoint())?;
             let always_events = vec![(
                 Actor::engine(),
                 EventBody::WorkerReleased {
@@ -12971,24 +13035,44 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let dec_id = self.next_decision_id();
-        Ok(vec![
-            (
-                Actor::engine(),
-                EventBody::NodeFailed {
-                    node: node.clone(),
-                    visit: 1,
-                    failure: yunta_domain::event::Failure::Interrupted {
-                        step: yunta_domain::id::StepId::run_level(
-                            yunta_domain::id::StepKind::Command,
-                            1,
-                        ),
-                        network,
-                        secrets: Vec::new(),
-                    },
-                    retry_at: None,
+        let mut events = vec![(
+            Actor::engine(),
+            EventBody::NodeFailed {
+                node: node.clone(),
+                visit: 1,
+                failure: yunta_domain::event::Failure::Interrupted {
+                    step: yunta_domain::id::StepId::run_level(
+                        yunta_domain::id::StepKind::Command,
+                        1,
+                    ),
+                    network,
+                    secrets: Vec::new(),
                 },
-            ),
+                retry_at: None,
+            },
+        )];
+        let work_spec_digest = work_spec
+            .map(yunta_domain::cluster::WorkerWorkSpec::digest)
+            .transpose()
+            .map_err(|e| store_err(StoreError::Serde(e)))?;
+        events.extend(self.worker_interruption_decision(
+            node,
+            lease_epoch,
+            checkpoint_digest,
+            work_spec_digest,
+        ));
+        Ok(events)
+    }
+
+    fn worker_interruption_decision(
+        &self,
+        node: NodePath,
+        lease_epoch: u64,
+        checkpoint_digest: Option<Digest>,
+        work_spec_digest: Option<Digest>,
+    ) -> [(Actor, EventBody); 2] {
+        let dec_id = self.next_decision_id();
+        [
             (
                 Actor::engine(),
                 EventBody::DecisionOpened {
@@ -13032,13 +13116,10 @@ impl Engine {
                     decision: dec_id,
                     lease_epoch: yunta_domain::id::LeaseEpoch(lease_epoch),
                     checkpoint_digest,
-                    work_spec_digest: work_spec
-                        .map(yunta_domain::cluster::WorkerWorkSpec::digest)
-                        .transpose()
-                        .map_err(|e| store_err(StoreError::Serde(e)))?,
+                    work_spec_digest,
                 },
             ),
-        ])
+        ]
     }
 
     /// Scans active worker leases for workers whose heartbeat expired beyond
@@ -13050,10 +13131,6 @@ impl Engine {
         now_ms: i64,
         heartbeat_timeout_ms: i64,
     ) -> Result<Vec<(RunId, String, u64)>, ProtocolError> {
-        /// Maximum optimistic-concurrency retries when event sequence advances between reading
-        /// checkpoint evidence and committing an atomic stale-lease reap.
-        const MAX_REAP_SEQ_RETRIES: usize = 4;
-
         let leases = self.store.list_active_worker_leases().map_err(store_err)?;
         if leases.is_empty() {
             return Ok(Vec::new());
@@ -13070,7 +13147,7 @@ impl Engine {
             let stale_cutoff_ms = now_ms.saturating_sub(heartbeat_timeout_ms);
             let wid = yunta_domain::id::WorkerId::parse(&lease.worker_id)
                 .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
-            for _attempt in 0..MAX_REAP_SEQ_RETRIES {
+            for _attempt in 0..MAX_WORKER_TRANSITION_RETRIES {
                 let events = match self.events_for_run(&run_id) {
                     Ok(evs) => evs,
                     Err(err) => {
@@ -13083,12 +13160,10 @@ impl Engine {
                     }
                 };
                 let observed_last_seq = events.last().map_or(0, |ev| ev.seq.get());
-                let cp_digest = events.iter().rev().find_map(|ev| match &ev.body {
-                    EventBody::CheckpointSaved { digest, .. } => Some(digest.clone()),
-                    _ => None,
-                });
+                let step = yunta_domain::cluster::worker_step_history(&events);
+                let cp_digest = step.checkpoint.cloned();
                 let (work_spec, non_repeatable_effect) = match self
-                    .classify_worker_interruption(&lease, cp_digest.as_ref())
+                    .classify_worker_interruption(&lease, step.unsettled_checkpoint())
                 {
                     Ok(result) => result,
                     Err(err) => {
@@ -13167,24 +13242,18 @@ impl Engine {
         cause: &str,
         replacement_worker_id: &str,
     ) -> Result<(yunta_domain::cluster::WorkerLeaseRecord, Option<Digest>), ProtocolError> {
-        /// Maximum optimistic-concurrency retries when event sequence advances between reading
-        /// checkpoint evidence and recording a hard worker loss.
-        const MAX_LOSS_SEQ_RETRIES: usize = 4;
-
         let wid = yunta_domain::id::WorkerId::parse(lost_worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
         yunta_domain::id::WorkerId::parse(replacement_worker_id)
             .map_err(|e| ProtocolError::invalid("replacement_worker_id", e.to_string()))?;
-        for _attempt in 0..MAX_LOSS_SEQ_RETRIES {
+        for _attempt in 0..MAX_WORKER_TRANSITION_RETRIES {
             let lease_meta = self.active_worker_meta(run_id, lost_worker_id, lost_epoch)?;
             let events = self.events_for_run(run_id)?;
             let observed_last_seq = events.last().map_or(0, |ev| ev.seq.get());
-            let cp_digest = events.iter().rev().find_map(|ev| match &ev.body {
-                EventBody::CheckpointSaved { digest, .. } => Some(digest.clone()),
-                _ => None,
-            });
+            let step = yunta_domain::cluster::worker_step_history(&events);
+            let cp_digest = step.checkpoint.cloned();
             let (work_spec, non_repeatable_effect) =
-                self.classify_worker_interruption(&lease_meta, cp_digest.as_ref())?;
+                self.classify_worker_interruption(&lease_meta, step.unsettled_checkpoint())?;
             let always_events = vec![(
                 Actor::engine(),
                 EventBody::WorkerLost {

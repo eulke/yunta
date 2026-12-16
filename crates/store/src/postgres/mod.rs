@@ -665,6 +665,9 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
+                tx.execute("SELECT 1 FROM incidents WHERE active_run_id = $1 ORDER BY fingerprint FOR UPDATE", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
@@ -1052,9 +1055,9 @@ impl PostgresStore {
                                priority = EXCLUDED.priority,
                                enqueued_at_ms = EXCLUDED.enqueued_at_ms,
                                is_merge_repair = EXCLUDED.is_merge_repair,
-                               source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_queue.source_bundle_digest),
-                               base_sha = COALESCE(EXCLUDED.base_sha, worker_queue.base_sha),
-                               work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_queue.work_spec_json)",
+                               source_bundle_digest = EXCLUDED.source_bundle_digest,
+                               base_sha = EXCLUDED.base_sha,
+                               work_spec_json = EXCLUDED.work_spec_json",
                             &[
                                 &wq_row.run_id,
                                 &wq_row.project_id,
@@ -1202,9 +1205,9 @@ impl PostgresStore {
                                priority = EXCLUDED.priority,
                                enqueued_at_ms = EXCLUDED.enqueued_at_ms,
                                is_merge_repair = EXCLUDED.is_merge_repair,
-                               source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_queue.source_bundle_digest),
-                               base_sha = COALESCE(EXCLUDED.base_sha, worker_queue.base_sha),
-                               work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_queue.work_spec_json)",
+                               source_bundle_digest = EXCLUDED.source_bundle_digest,
+                               base_sha = EXCLUDED.base_sha,
+                               work_spec_json = EXCLUDED.work_spec_json",
                             &[
                                 &wq_row.run_id,
                                 &wq_row.project_id,
@@ -1314,7 +1317,8 @@ impl PostgresStore {
         at: Timestamp,
         actor: Actor,
         reason: yunta_domain::event::StopReason,
-    ) -> Result<Option<(String, u64)>, StoreError> {
+        fence: Option<crate::traits::WorkerStopFence>,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
         let run_clone = run.clone();
@@ -1336,7 +1340,7 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let Some(row) = existing else {
-                return Ok(None);
+                return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
             };
             let status_s: String = row.get(0);
             let last_seq_i: i64 = row.get(1);
@@ -1351,6 +1355,13 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
+            if !crate::traits::WorkerStopFence::matches(
+                fence.as_ref(),
+                active_lease.as_ref().map(|row| row.get(1)),
+                last_seq_i,
+            ) {
+                return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+            }
             tx.execute(
                 "UPDATE worker_leases SET active = FALSE WHERE run_id = $1 AND active = TRUE",
                 &[&run_clone.as_str()],
@@ -1365,7 +1376,7 @@ impl PostgresStore {
             .map_err(pg_err)?;
             let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
             let mut last_appended: Option<Event> = None;
-            let fenced_lease = if let Some(lr) = active_lease {
+            if let Some(lr) = active_lease {
                 let wid_s: String = lr.get(0);
                 let epoch_i: i64 = lr.get(1);
                 let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
@@ -1385,10 +1396,21 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &rel_ev).await?;
                 last_appended = Some(rel_ev);
                 next_seq = next_seq.saturating_add(1);
-                Some((wid_s, epoch_u))
-            } else {
-                None
-            };
+                if let Some(fence) = fence {
+                    for (actor, body) in fence.interruption {
+                        let event = Event {
+                            run: run_clone.clone(),
+                            seq: Seq::new(next_seq)?,
+                            at,
+                            actor,
+                            body,
+                        };
+                        insert_event_and_projections_in_tx(&tx, &event).await?;
+                        last_appended = Some(event);
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                }
+            }
             if status_s != "stopped" {
                 let stop_ev = Event {
                     run: run_clone.clone(),
@@ -1406,7 +1428,7 @@ impl PostgresStore {
             let counts = count_live_and_waiting_on_tx(&tx).await?;
             tx.commit().await.map_err(pg_err)?;
             run_counts.store(counts.0, counts.1);
-            Ok(fenced_lease)
+            Ok(crate::traits::AtomicLeaseTransition::Applied)
         })
     }
 
@@ -1601,9 +1623,9 @@ impl PostgresStore {
                            priority = EXCLUDED.priority,
                            enqueued_at_ms = EXCLUDED.enqueued_at_ms,
                            is_merge_repair = EXCLUDED.is_merge_repair,
-                           source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_queue.source_bundle_digest),
-                           base_sha = COALESCE(EXCLUDED.base_sha, worker_queue.base_sha),
-                           work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_queue.work_spec_json)",
+                           source_bundle_digest = EXCLUDED.source_bundle_digest,
+                           base_sha = EXCLUDED.base_sha,
+                           work_spec_json = EXCLUDED.work_spec_json",
                         &[
                             &wq_row.run_id,
                             &wq_row.project_id,
@@ -3207,6 +3229,15 @@ async fn lock_incident_fingerprints(
             (SELECT DISTINCT hashtextextended(fp, 1) AS k FROM unnest($1::text[]) AS t(fp) ORDER BY k) AS keys",
         &[&keys],
     ).await.map_err(pg_err)?;
+    // A prune deletes incidents in run order before publishing its outbox event.
+    // Take the same row locks before any item in this batch can publish.
+    tx.execute(
+        "SELECT 1 FROM incidents WHERE fingerprint = ANY($1::text[])
+         ORDER BY active_run_id, fingerprint FOR UPDATE",
+        &[&keys],
+    )
+    .await
+    .map_err(pg_err)?;
     Ok(())
 }
 

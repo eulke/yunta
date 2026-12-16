@@ -785,9 +785,9 @@ impl SqliteStore {
                        priority = excluded.priority,
                        enqueued_at_ms = excluded.enqueued_at_ms,
                        is_merge_repair = excluded.is_merge_repair,
-                       source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
-                       base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
-                       work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+                       source_bundle_digest = excluded.source_bundle_digest,
+                       base_sha = excluded.base_sha,
+                       work_spec_json = excluded.work_spec_json",
                 )?
                 .execute(params![
                     wq_row.run_id.as_str(),
@@ -2265,9 +2265,9 @@ impl SqliteStore {
                priority = excluded.priority,
                enqueued_at_ms = excluded.enqueued_at_ms,
                is_merge_repair = excluded.is_merge_repair,
-               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
-               base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
-               work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+               source_bundle_digest = excluded.source_bundle_digest,
+               base_sha = excluded.base_sha,
+               work_spec_json = excluded.work_spec_json",
         )?
         .execute(params![
             row.run_id,
@@ -2496,22 +2496,15 @@ impl SqliteStore {
             tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
                 .execute([run_id])?;
         }
-        let bundle_s = queued
-            .as_ref()
-            .and_then(|q| q.source_bundle_digest.clone())
-            .or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|e| e.source_bundle_digest.clone())
-            });
-        let base_sha = queued
-            .as_ref()
-            .and_then(|q| q.base_sha.clone())
-            .or_else(|| existing.as_ref().and_then(|e| e.base_sha.clone()));
-        let work_spec_json = queued
-            .as_ref()
-            .and_then(|q| q.work_spec_json.clone())
-            .or_else(|| existing.as_ref().and_then(|e| e.work_spec_json.clone()));
+        let (bundle_s, base_sha, work_spec_json) = match (&queued, &existing) {
+            (Some(q), _) => (
+                q.source_bundle_digest.clone(),
+                q.base_sha.clone(),
+                q.work_spec_json.clone(),
+            ),
+            (None, Some(e)) => (e.source_bundle_digest.clone(), e.base_sha.clone(), None),
+            (None, None) => (None, None, None),
+        };
         let work_spec = work_spec_json
             .as_deref()
             .map(serde_json::from_str)
@@ -2531,9 +2524,9 @@ impl SqliteStore {
                worker_id = excluded.worker_id,
                lease_epoch = excluded.lease_epoch,
                active = 1,
-               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
-               base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
-               work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
+               source_bundle_digest = excluded.source_bundle_digest,
+               base_sha = excluded.base_sha,
+               work_spec_json = excluded.work_spec_json,
                leased_at_ms = excluded.leased_at_ms,
                last_heartbeat_ms = excluded.last_heartbeat_ms",
         )?
@@ -2610,9 +2603,6 @@ impl SqliteStore {
             q_base: Option<String>,
             q_spec: Option<String>,
             lease_epoch: i64,
-            e_bundle: Option<String>,
-            e_base: Option<String>,
-            e_spec: Option<String>,
             queue_label: String,
         }
         let mut conn = self.lock()?;
@@ -2623,7 +2613,7 @@ impl SqliteStore {
                         COALESCE(rs.project_id, ''),
                         wq.pool, wq.priority, wq.enqueued_at_ms,
                         wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
-                        COALESCE(wl.lease_epoch, 0), wl.source_bundle_digest, wl.base_sha, wl.work_spec_json, wq.project_id
+                        COALESCE(wl.lease_epoch, 0), wq.project_id
                  FROM worker_queue wq
                  JOIN runs r ON r.run_id = wq.run_id
                  LEFT JOIN run_starters rs ON rs.run_id = wq.run_id
@@ -2635,7 +2625,7 @@ impl SqliteStore {
                        SELECT 1 FROM decisions d
                        WHERE d.run_id = wq.run_id AND d.kind = 'failure'
                    )
-                 ORDER BY wq.enqueued_at_ms ASC",
+                 ORDER BY wq.enqueued_at_ms ASC, wq.run_id ASC",
             )?;
             let rows = stmt.query_map([pool], |r| {
                 Ok(CandidateQueueRow {
@@ -2649,16 +2639,14 @@ impl SqliteStore {
                     q_base: r.get(7)?,
                     q_spec: r.get(8)?,
                     lease_epoch: r.get(9)?,
-                    e_bundle: r.get(10)?,
-                    e_base: r.get(11)?,
-                    e_spec: r.get(12)?,
-                    queue_label: r.get(13)?,
+                    queue_label: r.get(10)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
         let mut candidates = Vec::new();
+        let mut invalid = None;
         for row in raw_queue {
             let norm_proj = worker_project(Some(&row.project_id)).to_string();
             if let Some(scoped) = project_scope {
@@ -2666,12 +2654,21 @@ impl SqliteStore {
                     continue;
                 }
             }
-            let priority: yunta_domain::cluster::QueuePriority =
-                serde_json::from_str(&row.priority_json)?;
+            let priority = match crate::traits::WorkerQueueRow::scheduling_priority(
+                &row.priority_json,
+                row.q_bundle.as_deref(),
+                row.q_spec.as_deref(),
+            ) {
+                Ok(priority) => priority,
+                Err(err) => {
+                    invalid = Some(err);
+                    continue;
+                }
+            };
             candidates.push((norm_proj, priority, row));
         }
         if candidates.is_empty() {
-            return Ok(None);
+            return invalid.map_or(Ok(None), Err);
         }
 
         let active_per_project = active_worker_slots(&tx)?;
@@ -2719,9 +2716,9 @@ impl SqliteStore {
             base_sha: chosen.q_base.clone(),
             work_spec_json: chosen.q_spec.clone(),
         });
-        let bundle_s = chosen.q_bundle.or(chosen.e_bundle);
-        let base_sha = chosen.q_base.or(chosen.e_base);
-        let work_spec_json = chosen.q_spec.or(chosen.e_spec);
+        let bundle_s = chosen.q_bundle;
+        let base_sha = chosen.q_base;
+        let work_spec_json = chosen.q_spec;
         let work_spec = work_spec_json
             .as_deref()
             .map(serde_json::from_str)
@@ -2741,9 +2738,9 @@ impl SqliteStore {
                worker_id = excluded.worker_id,
                lease_epoch = excluded.lease_epoch,
                active = 1,
-               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
-               base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
-               work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
+               source_bundle_digest = excluded.source_bundle_digest,
+               base_sha = excluded.base_sha,
+               work_spec_json = excluded.work_spec_json,
                leased_at_ms = excluded.leased_at_ms,
                last_heartbeat_ms = excluded.last_heartbeat_ms",
         )?
@@ -2914,9 +2911,9 @@ impl SqliteStore {
                            priority = excluded.priority,
                            enqueued_at_ms = excluded.enqueued_at_ms,
                            is_merge_repair = excluded.is_merge_repair,
-                           source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
-                           base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
-                           work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+                           source_bundle_digest = excluded.source_bundle_digest,
+                           base_sha = excluded.base_sha,
+                           work_spec_json = excluded.work_spec_json",
                     )?
                     .execute(params![
                         wq_row.run_id.as_str(),
@@ -3052,9 +3049,9 @@ impl SqliteStore {
                            priority = excluded.priority,
                            enqueued_at_ms = excluded.enqueued_at_ms,
                            is_merge_repair = excluded.is_merge_repair,
-                           source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
-                           base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
-                           work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+                           source_bundle_digest = excluded.source_bundle_digest,
+                           base_sha = excluded.base_sha,
+                           work_spec_json = excluded.work_spec_json",
                     )?
                     .execute(params![
                         wq_row.run_id.as_str(),
@@ -3147,7 +3144,8 @@ impl SqliteStore {
         at: Timestamp,
         actor: Actor,
         reason: yunta_domain::event::StopReason,
-    ) -> Result<Option<(String, u64)>, StoreError> {
+        fence: Option<crate::traits::WorkerStopFence>,
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<(String, i64)> = tx
@@ -3155,7 +3153,7 @@ impl SqliteStore {
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let Some((status_s, last_seq_i)) = existing else {
-            return Ok(None);
+            return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
         };
         if status_s == "finished" || status_s == "closed" {
             return Err(StoreError::RunFinalized { run: run.clone() });
@@ -3167,12 +3165,19 @@ impl SqliteStore {
             )?
             .query_row([run.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        if !crate::traits::WorkerStopFence::matches(
+            fence.as_ref(),
+            active_lease.as_ref().map(|row| row.1),
+            last_seq_i,
+        ) {
+            return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+        }
         tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
             .execute([run.as_str()])?;
         tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
             .execute([run.as_str()])?;
         let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
-        let fenced_lease = if let Some((wid_s, epoch_i)) = active_lease {
+        if let Some((wid_s, epoch_i)) = active_lease {
             let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
             let wid = yunta_domain::id::WorkerId::parse(&wid_s)
                 .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
@@ -3189,10 +3194,20 @@ impl SqliteStore {
             };
             append_event_unchecked_in_tx(&tx, &rel_ev)?;
             next_seq = next_seq.saturating_add(1);
-            Some((wid_s, epoch_u))
-        } else {
-            None
-        };
+            if let Some(fence) = fence {
+                for (actor, body) in fence.interruption {
+                    let event = Event {
+                        run: run.clone(),
+                        seq: Seq::new(next_seq)?,
+                        at,
+                        actor,
+                        body,
+                    };
+                    append_event_unchecked_in_tx(&tx, &event)?;
+                    next_seq = next_seq.saturating_add(1);
+                }
+            }
+        }
         let mut status_changed = false;
         if status_s != "stopped" {
             status_changed = true;
@@ -3214,7 +3229,7 @@ impl SqliteStore {
         if let Some((running, waiting)) = counts {
             self.run_counts.store(running, waiting);
         }
-        Ok(fenced_lease)
+        Ok(crate::traits::AtomicLeaseTransition::Applied)
     }
 
     /// Atomically closes a non-final run, deactivates any active worker lease, removes any

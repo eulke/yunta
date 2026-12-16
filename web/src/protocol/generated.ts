@@ -2583,9 +2583,11 @@ export type WorkerClaimParams = {
 export type WorkerClaimResult = {
   base_sha?: string | null | undefined;
   checkpoint_digest?: Digest | null | undefined;
+  checkpoint_settled?: boolean | undefined;
   lease_epoch: number;
+  lease_ttl_ms?: number | undefined;
   retry_authorization?: WorkerRetryAuthorization | null | undefined;
-  retry_required: boolean;
+  retry_required?: boolean | undefined;
   run_id: string;
   source_bundle_digest?: Digest | null | undefined;
   work_spec?: WorkerWorkSpec | null | undefined;
@@ -2620,6 +2622,7 @@ export type WorkerHeartbeatParams = {
 
 export type WorkerHeartbeatResult = {
   control_signals?: Array<WorkerControlSignal> | undefined;
+  lease_ttl_ms?: number | undefined;
   lease_valid: boolean;
   ok: boolean;
   server_time_ms: number;

@@ -232,7 +232,15 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
     })
     .await
     .unwrap();
-    let (lease_b, _) = intruder.claim_run(&run_b.id).await.unwrap();
+    engine.set_worker_lease_ttl_ms(17_000);
+    let (claim_b, _) = intruder.claim_run_full(&run_b.id).await.unwrap();
+    assert_eq!(claim_b.lease_ttl_ms, 17_000);
+    let lease_b = claim_b.lease;
+    let hb = intruder
+        .heartbeat(Some(&run_b.id), Some(lease_b.lease_epoch))
+        .await
+        .unwrap();
+    assert_eq!(hb.lease_ttl_ms, 17_000);
     let cross_run_err = intruder
         .presign_get(&run_b.id, lease_b.lease_epoch, &checkpoint_digest)
         .await

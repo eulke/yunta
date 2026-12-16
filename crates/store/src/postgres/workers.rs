@@ -136,9 +136,9 @@ impl PostgresStore {
                    priority = EXCLUDED.priority,
                    enqueued_at_ms = EXCLUDED.enqueued_at_ms,
                    is_merge_repair = EXCLUDED.is_merge_repair,
-                   source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_queue.source_bundle_digest),
-                   base_sha = COALESCE(EXCLUDED.base_sha, worker_queue.base_sha),
-                   work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_queue.work_spec_json)",
+                   source_bundle_digest = EXCLUDED.source_bundle_digest,
+                   base_sha = EXCLUDED.base_sha,
+                   work_spec_json = EXCLUDED.work_spec_json",
                 &[
                     &r.run_id,
                     &r.project_id,
@@ -374,12 +374,11 @@ impl PostgresStore {
                 }
                 None => None,
             };
-            let e_bundle: Option<String> = existing.as_ref().and_then(|r| r.get(1));
-            let e_base: Option<String> = existing.as_ref().and_then(|r| r.get(2));
-            let e_spec: Option<String> = existing.as_ref().and_then(|r| r.get(3));
-            let bundle_s = q_bundle.or(e_bundle);
-            let base_sha = q_base.or(e_base);
-            let work_spec_json = q_spec.or(e_spec);
+            let (bundle_s, base_sha, work_spec_json) = match (&queued_peek, &existing) {
+                (Some(_), _) => (q_bundle, q_base, q_spec),
+                (None, Some(e)) => (e.get(1), e.get(2), None),
+                (None, None) => (None, None, None),
+            };
             let work_spec = work_spec_json.as_deref().map(serde_json::from_str).transpose()?;
             let source_bundle_digest = match bundle_s.as_deref() {
                 Some(s) => Some(Digest::parse(s)?),
@@ -394,9 +393,9 @@ impl PostgresStore {
                        worker_id = EXCLUDED.worker_id,
                        lease_epoch = worker_leases.lease_epoch + 1,
                        active = TRUE,
-                       source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
-                       base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
-                       work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
+                       source_bundle_digest = EXCLUDED.source_bundle_digest,
+                       base_sha = EXCLUDED.base_sha,
+                       work_spec_json = EXCLUDED.work_spec_json,
                        leased_at_ms = EXCLUDED.leased_at_ms,
                        last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
                      RETURNING lease_epoch",
@@ -461,7 +460,8 @@ impl PostgresStore {
                     .query(
                         "SELECT wq.run_id,
                                 COALESCE(rs.project_id, ''),
-                                wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair
+                                wq.pool, wq.priority, wq.enqueued_at_ms, wq.is_merge_repair,
+                                wq.source_bundle_digest, wq.work_spec_json
                          FROM worker_queue wq
                          JOIN runs r ON r.run_id = wq.run_id
                          LEFT JOIN run_starters rs ON rs.run_id = wq.run_id
@@ -473,7 +473,7 @@ impl PostgresStore {
                                SELECT 1 FROM decisions d
                                WHERE d.run_id = wq.run_id AND d.kind = 'failure'
                            )
-                         ORDER BY wq.enqueued_at_ms ASC",
+                         ORDER BY wq.enqueued_at_ms ASC, wq.run_id ASC",
                         &[&p_name],
                     )
                     .await
@@ -487,6 +487,7 @@ impl PostgresStore {
                     is_merge_repair: bool,
                 }
                 let mut candidates: Vec<PgCandidateQueueRow> = Vec::new();
+                let mut invalid = None;
                 for r in rows {
                     let candidate_rid: String = r.get(0);
                     if skipped_run_ids.contains(&candidate_rid) {
@@ -500,9 +501,15 @@ impl PostgresStore {
                             continue;
                         }
                     }
-                    let prio_s: String = r.get(3);
-                    let priority: yunta_domain::cluster::QueuePriority =
-                        serde_json::from_str(&prio_s)?;
+                    let priority = match crate::traits::WorkerQueueRow::scheduling_priority(
+                        r.get(3), r.get(6), r.get(7),
+                    ) {
+                        Ok(priority) => priority,
+                        Err(err) => {
+                            invalid = Some(err);
+                            continue;
+                        }
+                    };
                     candidates.push(PgCandidateQueueRow {
                         norm_proj,
                         priority,
@@ -513,7 +520,7 @@ impl PostgresStore {
                     });
                 }
                 if candidates.is_empty() {
-                    return Ok(None);
+                    return invalid.map_or(Ok(None), Err);
                 }
                 let active_per_project = active_worker_slots(&tx).await?;
                 let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
@@ -576,8 +583,7 @@ impl PostgresStore {
                 }
                 let live_lease = tx
                     .query_opt(
-                        "SELECT active, source_bundle_digest, base_sha, work_spec_json
-                         FROM worker_leases WHERE run_id = $1 FOR UPDATE",
+                        "SELECT active FROM worker_leases WHERE run_id = $1 FOR UPDATE",
                         &[&rid],
                     )
                     .await
@@ -681,12 +687,9 @@ impl PostgresStore {
                     base_sha: del_q_base.clone(),
                     work_spec_json: del_q_spec.clone(),
                 });
-                let e_bundle: Option<String> = live_lease.as_ref().and_then(|r| r.get(1));
-                let e_base: Option<String> = live_lease.as_ref().and_then(|r| r.get(2));
-                let e_spec: Option<String> = live_lease.as_ref().and_then(|r| r.get(3));
-                let bundle_s = del_q_bundle.or(e_bundle);
-                let base_sha = del_q_base.or(e_base);
-                let work_spec_json = del_q_spec.or(e_spec);
+                let bundle_s = del_q_bundle;
+                let base_sha = del_q_base;
+                let work_spec_json = del_q_spec;
                 let work_spec = work_spec_json.as_deref().map(serde_json::from_str).transpose()?;
                 let source_bundle_digest = match bundle_s.as_deref() {
                     Some(s) => Some(Digest::parse(s)?),
@@ -701,9 +704,9 @@ impl PostgresStore {
                            worker_id = EXCLUDED.worker_id,
                            lease_epoch = worker_leases.lease_epoch + 1,
                            active = TRUE,
-                           source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
-                           base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
-                           work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
+                           source_bundle_digest = EXCLUDED.source_bundle_digest,
+                           base_sha = EXCLUDED.base_sha,
+                           work_spec_json = EXCLUDED.work_spec_json,
                            leased_at_ms = EXCLUDED.leased_at_ms,
                            last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
                          RETURNING lease_epoch",

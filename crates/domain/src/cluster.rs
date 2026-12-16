@@ -228,6 +228,60 @@ pub struct WorkerInterruptionBinding {
     pub checkpoint_digest: Option<Digest>,
 }
 
+/// Evidence for the current worker step. A settled checkpoint still restores
+/// workspace files, but its interruption flag belongs to the completed step.
+#[derive(Default)]
+pub struct WorkerStepHistory<'a> {
+    pub checkpoint: Option<&'a Digest>,
+    pub checkpoint_settled: bool,
+    pub interruption: Option<(&'a crate::id::DecisionId, Option<&'a Digest>)>,
+}
+
+impl WorkerStepHistory<'_> {
+    #[must_use]
+    pub fn unsettled_checkpoint(&self) -> Option<&Digest> {
+        self.checkpoint.filter(|_| !self.checkpoint_settled)
+    }
+}
+
+#[must_use]
+pub fn worker_step_history(events: &[crate::event::Event]) -> WorkerStepHistory<'_> {
+    use crate::event::{EventBody, WorkerReleaseReason};
+    let mut step = WorkerStepHistory::default();
+    for event in events {
+        match &event.body {
+            EventBody::CheckpointSaved { digest, .. } => {
+                step.checkpoint = Some(digest);
+                step.checkpoint_settled = false;
+            }
+            EventBody::WorkerInterruptionRecorded {
+                decision,
+                work_spec_digest,
+                ..
+            } => {
+                step.interruption = Some((decision, work_spec_digest.as_ref()));
+            }
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } if option.as_str() == "treat_done"
+                && step.interruption.is_some_and(|(id, _)| id == decision) =>
+            {
+                step.interruption = None;
+                step.checkpoint_settled = step.checkpoint.is_some();
+            }
+            EventBody::WorkerReleased {
+                reason: WorkerReleaseReason::Completed,
+                ..
+            } => {
+                step.interruption = None;
+                step.checkpoint_settled = step.checkpoint.is_some();
+            }
+            _ => {}
+        }
+    }
+    step
+}
+
 /// Derives a strictly one-use [`WorkerRetryAuthorization`] from the immutable run event log
 /// when an explicit Control-Plane [`crate::event::EventBody::WorkerInterruptionRecorded`] binding
 /// matching `checkpoint_digest` (including `None` for checkpoint-free interruptions or an older

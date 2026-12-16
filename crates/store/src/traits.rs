@@ -159,6 +159,24 @@ pub struct WorkerQueueRow {
     pub work_spec_json: Option<String>,
 }
 
+impl WorkerQueueRow {
+    /// Checks the whole queued payload before ranking so a corrupt winner cannot
+    /// starve healthy runs. Leave rejected rows intact for inspection and repair.
+    pub(crate) fn scheduling_priority(
+        priority: &str,
+        bundle: Option<&str>,
+        work: Option<&str>,
+    ) -> Result<yunta_domain::cluster::QueuePriority, StoreError> {
+        if let Some(raw) = work {
+            serde_json::from_str::<yunta_domain::cluster::WorkerWorkSpec>(raw)?;
+        }
+        if let Some(raw) = bundle {
+            Digest::parse(raw)?;
+        }
+        Ok(serde_json::from_str(priority)?)
+    }
+}
+
 /// Result of atomically dequeuing a run from `worker_queue` and claiming its lease in
 /// `worker_leases` within a single store transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +223,27 @@ pub enum EnqueueMergeQueueOutcome {
     CasConflict,
     /// Parent run is already bound in `tracked_prs` or `merge_queue_items` to another PR number.
     ParentPrMismatch(u64),
+}
+
+/// Evidence for a stop that revokes an active worker. Both stores compare the
+/// observed epoch and log position before committing the interruption and stop.
+pub struct WorkerStopFence {
+    pub lease_epoch: u64,
+    pub last_seq: u64,
+    pub interruption: Vec<(yunta_domain::event::Actor, yunta_domain::event::EventBody)>,
+}
+
+impl WorkerStopFence {
+    pub(crate) fn matches(expected: Option<&Self>, active: Option<i64>, seq: i64) -> bool {
+        match (expected, active) {
+            (None, None) => true,
+            (Some(fence), Some(epoch)) => {
+                u64::try_from(epoch) == Ok(fence.lease_epoch)
+                    && u64::try_from(seq) == Ok(fence.last_seq)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Outcome of an atomic sequence-fenced worker lease release or stale-lease reap.

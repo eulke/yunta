@@ -823,6 +823,10 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            // A concurrent reload shares the policy lock with this writer.
+            tx.batch_execute("SET LOCAL statement_timeout = '4s'")
+                .await
+                .map_err(pg_err)?;
             let row = tx
                 .query_opt(
                     "INSERT INTO policy_state (id, bundle_json, updated_at_ms)

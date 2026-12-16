@@ -152,7 +152,8 @@ pub async fn execute_claimed_run_with_steering(
                 format!("cannot parse prior checkpoint `{cp_digest}`: {e}"),
             )
         })?;
-        checkpoint_interrupted_non_repeatable = artifact.interrupted_non_repeatable;
+        checkpoint_interrupted_non_repeatable =
+            artifact.interrupted_non_repeatable && !claim.checkpoint_settled;
         if checkpoint_interrupted_non_repeatable {
             let valid_auth = claim.retry_authorization.as_ref().is_some_and(|auth| {
                 auth.checkpoint_digest.as_ref() == Some(cp_digest)

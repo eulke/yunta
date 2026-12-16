@@ -612,7 +612,14 @@ impl LocalDaemon {
                                                     }
                                                 }
                                             }
-                                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                                if subscribed.iter().any(|topic| topic.ends_with("/voice")) {
+                                                    let resync = crate::dispatch::voice_resync();
+                                                    if write_json_line(&mut write_half, &resync).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                             Err(broadcast::error::RecvError::Closed) => break,
                                         }
                                     }

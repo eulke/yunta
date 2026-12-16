@@ -526,6 +526,91 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(live_refs.contains(&ingest_blob));
 }
 
+#[test]
+fn postgres_claims_skip_corrupt_rows_and_never_inherit_completed_commands() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let pg = PostgresStore::connect(PostgresConfig {
+        dsn,
+        schema: unique_test_schema("claims"),
+        ..PostgresConfig::default()
+    })
+    .unwrap();
+    let bad = RunId::from_parts(1_700_000_300_000, 41);
+    let good = RunId::from_parts(1_700_000_300_000, 42);
+    let worker = yunta_domain::id::WorkerId::from_parts(1_700_000_300_000, 1);
+    for id in [&bad, &good] {
+        pg.append(&run_created_event(id)).unwrap();
+    }
+    let mut row = yunta_store::traits::WorkerQueueRow {
+        run_id: bad.to_string(),
+        project_id: "untrusted".into(),
+        pool: "pool".into(),
+        priority: yunta_domain::cluster::QueuePriority::Normal,
+        enqueued_at_ms: 1,
+        is_merge_repair: false,
+        source_bundle_digest: None,
+        base_sha: None,
+        work_spec_json: Some("{".into()),
+    };
+    pg.enqueue_worker_run(&row).unwrap();
+    assert!(pg
+        .claim_explicit_queued_run_atomic(bad.as_str(), worker.as_str(), 2, None)
+        .is_err());
+    row.run_id = good.to_string();
+    row.enqueued_at_ms = 3;
+    row.work_spec_json = Some(r#"{"command":"echo once","has_network_or_secrets":true}"#.into());
+    pg.enqueue_worker_run(&row).unwrap();
+    let claim_next = || {
+        pg.claim_next_queued_run_atomic(
+            "pool",
+            Some("default"),
+            worker.as_str(),
+            4,
+            &BTreeMap::new(),
+            Some(1),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let claim = claim_next();
+    assert_eq!(claim.run_id, good.as_str());
+    assert_eq!(claim.work_spec.unwrap().command, "echo once");
+    assert_eq!(
+        pg.release_worker_lease_atomic(
+            &good,
+            worker.as_str(),
+            1,
+            Some(1),
+            Timestamp::from_millis(5),
+            vec![(
+                Actor::engine(),
+                EventBody::WorkerReleased {
+                    worker_id: worker.clone(),
+                    lease_epoch: yunta_domain::id::LeaseEpoch(1),
+                    reason: yunta_domain::event::WorkerReleaseReason::Completed,
+                }
+            )],
+            vec![],
+            None,
+        )
+        .unwrap(),
+        yunta_store::traits::AtomicLeaseTransition::Applied
+    );
+    row.work_spec_json = None;
+    pg.enqueue_worker_run(&row).unwrap();
+    let empty = claim_next();
+    assert!(empty.work_spec.is_none());
+    assert!(pg
+        .get_worker_lease_with_meta(good.as_str())
+        .unwrap()
+        .unwrap()
+        .work_spec_json
+        .is_none());
+    assert_eq!(pg.list_worker_queue(Some("pool")).unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn postgres_real_listen_notify_cross_connection_delivery() {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
@@ -552,6 +637,7 @@ async fn postgres_real_listen_notify_cross_connection_delivery() {
     .await
     .expect("start PgPubSub");
     let mut rx = pubsub.subscribe();
+    let mut voice_rx = pubsub.subscribe_voice();
 
     let run = RunId::from_parts(1_700_000_300_000, 42);
     pg.append(&run_created_event(&run)).unwrap();
@@ -560,11 +646,24 @@ async fn postgres_real_listen_notify_cross_connection_delivery() {
     pg.notify(PG_CHANNEL_WORKER_CONTROL, "{\"kind\":\"interrupt\"}")
         .unwrap();
 
+    for index in 0..600 {
+        pg.notify(PG_CHANNEL_VOICE, &index.to_string()).unwrap();
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match voice_rx.recv().await {
+                Ok(note) if note.payload == "599" => return true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .expect("voice flood arrives before checking the state receiver"));
     let mut seen_run = false;
-    let mut seen_voice = false;
     let mut seen_control = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !(seen_run && seen_voice && seen_control) {
+    while !(seen_run && seen_control) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let note = tokio::time::timeout(remaining, rx.recv())
             .await
@@ -572,8 +671,6 @@ async fn postgres_real_listen_notify_cross_connection_delivery() {
             .expect("pubsub channel closed");
         if note.channel == PG_CHANNEL_RUN_EVENTS && note.payload.contains(run.as_str()) {
             seen_run = true;
-        } else if note.channel == PG_CHANNEL_VOICE && note.payload.contains("voice") {
-            seen_voice = true;
         } else if note.channel == PG_CHANNEL_WORKER_CONTROL && note.payload.contains("interrupt") {
             seen_control = true;
         }

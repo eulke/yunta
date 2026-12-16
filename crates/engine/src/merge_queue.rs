@@ -491,6 +491,12 @@ where
             return Ok(None);
         }
     }
+    if matches!(
+        item.state,
+        MergeQueueItemState::Merged | MergeQueueItemState::Evicted
+    ) {
+        return Ok(None);
+    }
     let prev_rev = item.updated_at_ms;
     let prev_state = item.state;
     if increment_repair_count {

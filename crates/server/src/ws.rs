@@ -262,7 +262,15 @@ pub async fn serve_axum_ws(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if subscribed.iter().any(|topic| topic.ends_with("/voice")) {
+                            let resync = crate::dispatch::voice_resync();
+                            let raw = serde_json::to_string(&resync).unwrap_or_default();
+                            if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }

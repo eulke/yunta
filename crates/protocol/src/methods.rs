@@ -2457,10 +2457,18 @@ pub struct WorkerClaimParams {
     pub pool: Option<String>,
 }
 
+// A peer omitting its timeout may use the shortest configurable server lease.
+fn minimum_worker_lease_ms() -> i64 {
+    1_000
+}
+
 /// Internal result for `worker.claim`, flattening [`WorkerLeaseRecord`] with optional
 /// source bundle, checkpoint recovery digest, and work execution payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerClaimResult {
+    /// Control plane reaping threshold measured from the last successful lease renewal.
+    #[serde(default = "minimum_worker_lease_ms")]
+    pub lease_ttl_ms: i64,
     #[serde(flatten)]
     pub lease: WorkerLeaseRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2472,7 +2480,11 @@ pub struct WorkerClaimResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_spec: Option<yunta_domain::cluster::WorkerWorkSpec>,
     /// The current step resumes a durable interruption, even without a checkpoint.
+    #[serde(default)]
     pub retry_required: bool,
+    /// The latest checkpoint predates completion or an explicit human acceptance.
+    #[serde(default)]
+    pub checkpoint_settled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_authorization: Option<yunta_domain::cluster::WorkerRetryAuthorization>,
 }
@@ -2490,6 +2502,9 @@ pub struct WorkerHeartbeatParams {
 /// Internal result for `worker.heartbeat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerHeartbeatResult {
+    /// Control plane reaping threshold measured from the last successful lease renewal.
+    #[serde(default = "minimum_worker_lease_ms")]
+    pub lease_ttl_ms: i64,
     pub ok: bool,
     pub server_time_ms: i64,
     pub lease_valid: bool,

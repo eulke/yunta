@@ -1261,6 +1261,11 @@ impl Dispatcher {
         self.notify_control_sync(ControlSyncKind::SessionRevoked { session_hash });
     }
 
+    pub(crate) fn on_pg_voice_lagged(&self) {
+        // best-effort: inform voice subscribers without loading policy or crowding out state.
+        let _ = self.shared.voice_tx.send(voice_resync());
+    }
+
     /// Handles PostgreSQL `LISTEN` broadcast lag by invalidating local caches and instructing
     /// subscribed clients to resync their views.
     pub(crate) async fn on_pg_pubsub_lagged(&self) {
@@ -2712,10 +2717,7 @@ impl Dispatcher {
                 )?;
                 // Resolve owning project BEFORE deleting the run row so project-scoped
                 // subscribers still receive `RunDeleted` without losing tenant filtering.
-                let deleted_project = Some(
-                    self.resolve_run_spend_project(&p.run_id)
-                        .unwrap_or_else(|| "default".to_string()),
-                );
+                let deleted_project = self.resolve_run_spend_project(&p.run_id);
                 let res = eng
                     .delete_run_with_repo_available(&p, repo_available)
                     .await?;
@@ -2725,51 +2727,28 @@ impl Dispatcher {
             "run.prune" => {
                 let p: RunPruneParams = parse_params(params)?;
                 self.policy.check_run_deletion_allowed()?;
-                // Snapshot owning project per run BEFORE pruning deletes the rows.
-                let pre_prune_projects: BTreeMap<RunId, String> = if !p.dry_run {
-                    self.engine
-                        .list_runs()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|r| {
-                            let proj = self
-                                .resolve_run_spend_project(&r.id)
-                                .unwrap_or_else(|| "default".to_string());
-                            (r.id, proj)
-                        })
-                        .collect()
-                } else {
-                    BTreeMap::new()
-                };
                 let atomic_outbox = !p.dry_run && self.outbox.is_persistent();
-                let res = if let Some(scoped) = auth.project.as_deref() {
-                    self.engine.prune_runs_with_resolver_filtered(
-                        &p,
-                        |rid| self.prune_owner_for_run(rid),
-                        |rid| self.run_belongs_to_project(rid, scoped),
-                        if atomic_outbox {
-                            Some("RunsPruned")
-                        } else {
-                            None
-                        },
-                    )?
-                } else if atomic_outbox {
-                    self.engine.prune_runs_with_resolver_and_public_event(
-                        &p,
-                        |rid| self.prune_owner_for_run(rid),
-                        "RunsPruned",
-                    )?
-                } else {
-                    self.engine
-                        .prune_runs_with_resolver(&p, |rid| self.prune_owner_for_run(rid))?
-                };
+                // Capture the owner while filtering the exact candidates held under
+                // the prune lock. Missing ownership never implies default access.
+                let mut owners = BTreeMap::new();
+                let res = self.engine.prune_runs_with_resolver_filtered(
+                    &p,
+                    |rid| self.prune_owner_for_run(rid),
+                    |rid| {
+                        let Some(owner) = self.resolve_run_spend_project(rid) else {
+                            return false;
+                        };
+                        if auth.project.as_ref().is_some_and(|scope| scope != &owner) {
+                            return false;
+                        }
+                        owners.insert(rid.clone(), owner);
+                        true
+                    },
+                    atomic_outbox.then_some("RunsPruned"),
+                )?;
                 if !p.dry_run {
                     for rid in &res.deleted_runs {
-                        let proj = pre_prune_projects
-                            .get(rid)
-                            .cloned()
-                            .or_else(|| Some("default".to_string()));
-                        self.publish_run_deleted(rid, proj);
+                        self.publish_run_deleted(rid, owners.remove(rid));
                     }
                     if atomic_outbox {
                         self.outbox.notify_deliveries();
@@ -6568,7 +6547,12 @@ impl Dispatcher {
     /// Resolves the persisted spend-accounting project key for `run_id` from `run_starters`,
     /// falling back to `RunCreated.spend_project` and then `RunCreated.project` when non-placeholder.
     fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
-        if let Ok(Some(proj)) = self.engine.store_arc().get_run_project(run_id.as_str()) {
+        if let Some(proj) = self
+            .engine
+            .store_arc()
+            .get_run_project(run_id.as_str())
+            .ok()?
+        {
             return Some(yunta_domain::cluster::worker_project(Some(&proj)).to_owned());
         }
         let events = self.engine.events_for_run(run_id).ok()?;
@@ -6585,8 +6569,7 @@ impl Dispatcher {
                 {
                     return Some(sp.to_string());
                 }
-                let s = project.as_str();
-                (s != yunta_domain::id::ProjectId::example().as_str()).then(|| s.to_string())
+                Some(yunta_domain::cluster::worker_project(Some(project.as_str())).to_owned())
             }
             _ => None,
         })
@@ -8003,16 +7986,7 @@ impl Dispatcher {
     }
 
     fn run_belongs_to_project(&self, run_id: &RunId, scoped: &str) -> bool {
-        if let Some(proj) = self.resolve_run_spend_project(run_id) {
-            return proj == scoped;
-        }
-        self.engine
-            .store_arc()
-            .get_run_status(run_id.as_str())
-            .ok()
-            .flatten()
-            .is_some()
-            && scoped == "default"
+        self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
     }
 
     fn require_run_project_access(
@@ -8027,7 +8001,7 @@ impl Dispatcher {
         self.ensure_run_exists(run_id)?;
         let target_proj = self
             .resolve_run_spend_project(run_id)
-            .unwrap_or_else(|| "default".to_string());
+            .ok_or_else(|| ProtocolError::not_found("run", run_id.as_str()))?;
         require_project_access(auth, &target_proj, action)
     }
 
@@ -8355,6 +8329,14 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     yunta_engine::engine::store_error_to_protocol(err)
 }
 
+pub(crate) fn voice_resync() -> RpcNotification {
+    yunta_protocol::views::SubscriptionEvent::ResyncRequired {
+        topic: "*".to_string(),
+        reason: "voice_lagged".to_string(),
+    }
+    .into_notification()
+}
+
 fn publish_voice_frame(
     voice: &VoiceRing,
     events_tx: &broadcast::Sender<RpcNotification>,
@@ -8580,6 +8562,15 @@ pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNoti
     else {
         return false;
     };
+    if topic == "*"
+        && notif
+            .params
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            == Some("voice_lagged")
+    {
+        return subscribed.iter().any(|topic| topic.ends_with("/voice"));
+    }
     if topic == "*" || subscribed.contains(topic) {
         return true;
     }

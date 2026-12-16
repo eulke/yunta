@@ -40,8 +40,7 @@ pub const DEFAULT_LEADER_ELECTION_INTERVAL_MS: u64 = 2_000;
 /// Default leader lease TTL in milliseconds advertised in `leader_leases` (15 seconds).
 pub const DEFAULT_LEADER_LEASE_TTL_MS: i64 = 15_000;
 
-/// Default worker heartbeat timeout in milliseconds before the Active Leader fences and reaps a lease (30 seconds).
-pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
+pub use yunta_engine::engine::DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS;
 
 /// Default presigned blob URL TTL in seconds (15 minutes) when callers omit `ttl_secs`.
 pub const DEFAULT_BLOB_PRESIGN_TTL_SECS: u64 = 900;
@@ -499,6 +498,9 @@ impl ClusterRuntimeHandle {
             "local"
         };
 
+        dispatcher
+            .engine()
+            .set_worker_lease_ttl_ms(cfg.worker_heartbeat_timeout_ms);
         let mut cfg = cfg;
         cfg.internal_url = normalize_advertised_internal_url(&cfg.internal_url);
         if !cfg.internal_url.trim().is_empty() {
@@ -570,18 +572,28 @@ impl ClusterRuntimeHandle {
                 ProtocolError::new(ErrorCode::Internal, Some("pubsub"), err.to_string())
             })?;
 
-            // Cross-pod LISTEN/NOTIFY fan-out task.
-            let mut rx = pubsub.subscribe();
-            let fanout_disp = Arc::clone(&dispatcher);
-            let fanout_cancel = cancel.clone();
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = fanout_cancel.cancelled() => break,
-                        res = rx.recv() => {
-                            match res {
+            for (mut rx, voice) in [
+                (pubsub.subscribe(), false),
+                (pubsub.subscribe_voice(), true),
+            ] {
+                let fanout_disp = Arc::clone(&dispatcher);
+                let fanout_cancel = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    let drain = async {
+                        loop {
+                            match rx.recv().await {
                                 Ok(note) => {
-                                    handle_pg_notification(&fanout_disp, &note.channel, &note.payload).await;
+                                    handle_pg_notification(
+                                        &fanout_disp,
+                                        &note.channel,
+                                        &note.payload,
+                                    )
+                                    .await
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                                    if voice =>
+                                {
+                                    fanout_disp.on_pg_voice_lagged();
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     fanout_disp.on_pg_pubsub_lagged().await;
@@ -589,9 +601,13 @@ impl ClusterRuntimeHandle {
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
                         }
+                    };
+                    tokio::select! {
+                        () = fanout_cancel.cancelled() => {}
+                        () = drain => {}
                     }
-                }
-            }));
+                }));
+            }
 
             // Independent single-flight periodic policy reconciliation task so blocked policy
             // queries or lock contention never delay leader election renewal or stale-worker reaping.
@@ -653,7 +669,7 @@ impl ClusterRuntimeHandle {
                                             });
                                         }
                                         was_active = true;
-                                        reap_stale_workers(&loop_disp, now_ms, loop_cfg.worker_heartbeat_timeout_ms).await;
+                                        reap_stale_workers(&loop_disp, now_ms).await;
                                     } else {
                                         was_active = false;
                                     }
@@ -693,7 +709,6 @@ impl ClusterRuntimeHandle {
                             reap_stale_workers(
                                 &loop_disp,
                                 current_epoch_ms(),
-                                loop_cfg.worker_heartbeat_timeout_ms,
                             )
                             .await;
                         }
@@ -780,12 +795,12 @@ fn apply_election_result(
     }
 }
 
-async fn reap_stale_workers(disp: &Arc<Dispatcher>, now_ms: i64, timeout_ms: i64) {
+async fn reap_stale_workers(disp: &Arc<Dispatcher>, now_ms: i64) {
     let disp_blocking = Arc::clone(disp);
     let res = tokio::task::spawn_blocking(move || {
         let reaped = disp_blocking
             .engine()
-            .worker_reap_stale_leases(now_ms, timeout_ms)?;
+            .worker_reap_stale_leases(now_ms, disp_blocking.engine().worker_lease_ttl_ms())?;
         let mut views = Vec::with_capacity(reaped.len());
         for (run_id, _worker_id, _epoch) in reaped {
             if let Ok(run) = disp_blocking.engine().get_run(&run_id) {

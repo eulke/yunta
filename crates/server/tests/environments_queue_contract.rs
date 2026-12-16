@@ -818,6 +818,11 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .await
         .unwrap();
     assert_eq!(evicted.state, MergeQueueItemState::Evicted);
+    assert!(dispatcher
+        .engine()
+        .merge_queue_record_repair(&item4.item_id, &repair_spec, "late")
+        .await
+        .is_err());
     assert!(!forge.comments_for(pr4.number).is_empty());
 
     let status: MergeQueueStatusView = client

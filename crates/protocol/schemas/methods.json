@@ -33053,9 +33053,20 @@
               }
             ]
           },
+          "checkpoint_settled": {
+            "default": false,
+            "description": "The latest checkpoint predates completion or an explicit human acceptance.",
+            "type": "boolean"
+          },
           "lease_epoch": {
             "format": "uint64",
             "minimum": 0,
+            "type": "integer"
+          },
+          "lease_ttl_ms": {
+            "default": 1000,
+            "description": "Control plane reaping threshold measured from the last successful lease renewal.",
+            "format": "int64",
             "type": "integer"
           },
           "retry_authorization": {
@@ -33069,6 +33080,7 @@
             ]
           },
           "retry_required": {
+            "default": false,
             "description": "The current step resumes a durable interruption, even without a checkpoint.",
             "type": "boolean"
           },
@@ -33102,8 +33114,7 @@
         "required": [
           "run_id",
           "worker_id",
-          "lease_epoch",
-          "retry_required"
+          "lease_epoch"
         ],
         "title": "WorkerClaimResult",
         "type": "object"
@@ -33227,6 +33238,12 @@
               "$ref": "#/$defs/WorkerControlSignal"
             },
             "type": "array"
+          },
+          "lease_ttl_ms": {
+            "default": 1000,
+            "description": "Control plane reaping threshold measured from the last successful lease renewal.",
+            "format": "int64",
+            "type": "integer"
           },
           "lease_valid": {
             "type": "boolean"
