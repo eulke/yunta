@@ -102,13 +102,16 @@ function renderStudio(workflowName: string, search: EditorSearchParams, queryCli
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
 
-  return render(
-    <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>
-    </ThemeProvider>,
-  );
+  return {
+    ...render(
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </ThemeProvider>,
+    ),
+    router,
+  };
 }
 
 function makeFakeEngine(onCheck?: (yaml: string, cfg?: Config | null) => WasmWorkflowCheckResult) {
@@ -1478,6 +1481,7 @@ describe("WorkflowStudioPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
 
     let unqualifiedCalls = 0;
+    let deletedOnDisk = false;
     let rejectExplicitReload!: (err: unknown) => void;
     const explicitReloadPromise = new Promise((_, rej) => {
       rejectExplicitReload = rej;
@@ -1495,6 +1499,14 @@ describe("WorkflowStudioPage", () => {
           return (await explicitReloadPromise) as never;
         }
         unqualifiedCalls += 1;
+        if (deletedOnDisk) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "Workflow file is absent.",
+          });
+        }
         return {
           name: "fragua",
           place: { kind: "project" },
@@ -1516,7 +1528,7 @@ describe("WorkflowStudioPage", () => {
     });
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    renderStudio("fragua", {}, qc);
+    const first = renderStudio("fragua", {}, qc);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
@@ -1538,6 +1550,7 @@ describe("WorkflowStudioPage", () => {
     expect(unqualifiedCalls).toBe(2);
 
     // Explicit Reload now confirms workflow deletion.
+    deletedOnDisk = true;
     await act(async () => {
       rejectExplicitReload(
         new YuntaRpcError({
@@ -1558,6 +1571,99 @@ describe("WorkflowStudioPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
     await waitFor(() => {
       expect(screen.getByText(/disk revision: absent/i)).toBeTruthy();
+    });
+
+    // Unmounting and remounting within the 10-second staleTime must NOT hydrate the deleted revision.
+    first.unmount();
+    expect(qc.getQueryData(["workflowSource", "fragua", null])).toBeUndefined();
+
+    renderStudio("fragua", {}, qc);
+    await waitFor(() => {
+      expect(unqualifiedCalls).toBe(3);
+    });
+    expect(qc.getQueryData(["workflowSource", "fragua", null])).toBeUndefined();
+  });
+
+  it("ignores a delayed save completion after switching to another ?place= route on the same workflow", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let resolveSave!: (val: unknown) => void;
+    const savePromise = new Promise((res) => {
+      resolveSave = res;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string; project?: string } } | undefined)
+          ?.place;
+        if (place?.kind === "other_project") {
+          return {
+            name: "fragua",
+            place: { kind: "other_project", project: "beta" },
+            revision: "rev-beta-1",
+            source: "version: 1\ndescription: Beta\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-1",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { router } = renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+
+    // Start a deferred cross-destination save from project to person.
+    fireEvent.change(screen.getByLabelText("Save destination"), { target: { value: "person" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // While Save is pending, navigate to another ?place= on the SAME workflow (keeps Studio mounted).
+    await act(async () => {
+      await router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "other:beta" },
+      });
+      await Promise.resolve();
+    });
+
+    // Now the earlier save to `person` resolves -> must NOT navigate back to `?place=person` or replace state.
+    await act(async () => {
+      resolveSave({
+        name: "fragua",
+        place: { kind: "person" },
+        revision: "rev-person-new",
+      });
+      await Promise.resolve();
+    });
+
+    expect(router.state.location.searchStr).toContain("other%3Abeta");
+    expect(screen.queryByText(/saved fragua/i)).toBeNull();
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "other:beta",
+      );
     });
   });
 

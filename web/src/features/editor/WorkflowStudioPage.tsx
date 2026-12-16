@@ -225,9 +225,33 @@ export function WorkflowStudioPage({
   const [reloadError, setReloadError] = useState<unknown>(null);
   const editEpochRef = useRef<number>(0);
   const pendingPlaceNavRef = useRef<string | null>(null);
+  const confirmedAbsentPlaceRef = useRef<WorkflowPlace | null>(null);
   const mountedRef = useRef(true);
   const currentPlaceSearchRef = useRef(search.place);
   currentPlaceSearchRef.current = search.place;
+  const currentRunSearchRef = useRef(search.run);
+  currentRunSearchRef.current = search.run;
+
+  const evictDeletedWorkflowCaches = useCallback(
+    (absentPlace: WorkflowPlace, includeActiveSourceKey: boolean) => {
+      const targetKey = queryKeys.workflowSource(workflowName, absentPlace);
+      const activeTag = requestedPlace ? encodeSavePlace(requestedPlace) : null;
+      const absentTag = encodeSavePlace(absentPlace);
+      if (includeActiveSourceKey || activeTag !== absentTag) {
+        qc.removeQueries({ queryKey: targetKey, exact: true });
+      }
+      const unqualifiedKey = queryKeys.workflowSource(workflowName, null);
+      const cachedUnqualified = qc.getQueryData<WorkflowSourceView>(unqualifiedKey);
+      if (
+        cachedUnqualified &&
+        encodeSavePlace(cachedUnqualified.place) === absentTag &&
+        (includeActiveSourceKey || requestedPlace !== undefined)
+      ) {
+        qc.removeQueries({ queryKey: unqualifiedKey, exact: true });
+      }
+    },
+    [qc, workflowName, requestedPlace],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -235,6 +259,14 @@ export function WorkflowStudioPage({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (confirmedAbsentPlaceRef.current) {
+        evictDeletedWorkflowCaches(confirmedAbsentPlaceRef.current, true);
+      }
+    };
+  }, [evictDeletedWorkflowCaches]);
   const conflictFloorSeqRef = useRef<number>(0);
   const conflictBaselineUpdateCountRef = useRef<number>(0);
   const conflictBaselineErrorCountRef = useRef<number>(0);
@@ -312,6 +344,11 @@ export function WorkflowStudioPage({
         conflictBaselineErrorCountRef.current = sourceErrorCount;
         if (matchesPlace) {
           setConflictSha(null);
+          const absentPlace = conflictPlace ?? requestedPlace ?? null;
+          if (absentPlace) {
+            confirmedAbsentPlaceRef.current = absentPlace;
+            evictDeletedWorkflowCaches(absentPlace, false);
+          }
         }
         return;
       }
@@ -319,6 +356,7 @@ export function WorkflowStudioPage({
         const placeTag = encodeSavePlace(sourceQuery.data.place);
         conflictBaselineUpdateCountRef.current = sourceUpdateCount;
         if (conflictPlace === null || encodeSavePlace(conflictPlace) === placeTag) {
+          confirmedAbsentPlaceRef.current = null;
           setConflictSha(sourceQuery.data.revision);
           setConflictPlace(sourceQuery.data.place);
         } else if (
@@ -328,6 +366,8 @@ export function WorkflowStudioPage({
         ) {
           // Unqualified resolution checks the project layer before the personal layer;
           // falling through to the personal layer proves the project copy is absent.
+          confirmedAbsentPlaceRef.current = conflictPlace;
+          evictDeletedWorkflowCaches(conflictPlace, false);
           setConflictSha(null);
         }
         return;
@@ -348,9 +388,12 @@ export function WorkflowStudioPage({
           sourceQuery.data.place.kind === "person"
         ) {
           // Unqualified resolution fell through from project to person, proving the project copy is absent.
+          confirmedAbsentPlaceRef.current = originPlace;
+          evictDeletedWorkflowCaches(originPlace, false);
           setConflictSha(null);
           setConflictPlace(originPlace);
         } else {
+          confirmedAbsentPlaceRef.current = null;
           setConflictSha(sourceQuery.data.revision);
           setConflictPlace(sourceQuery.data.place);
         }
@@ -360,6 +403,11 @@ export function WorkflowStudioPage({
         return;
       }
       const nextPlace = sourceQuery.data.place;
+      const routeSwitchedPlace =
+        requestedPlace !== undefined &&
+        encodeSavePlace(requestedPlace) === placeTag &&
+        originPlace !== null &&
+        encodeSavePlace(originPlace) !== placeTag;
       setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(sourceQuery.data.source);
@@ -367,6 +415,7 @@ export function WorkflowStudioPage({
       setOriginPlace(nextPlace);
       setSavePlace((prev) =>
         loadedKey === null ||
+        routeSwitchedPlace ||
         (originPlace !== null && encodeSavePlace(prev) === encodeSavePlace(originPlace))
           ? nextPlace
           : prev,
@@ -407,6 +456,7 @@ export function WorkflowStudioPage({
     history.yaml,
     conflictActive,
     conflictPlace,
+    evictDeletedWorkflowCaches,
   ]);
 
   // Run debounced authoritative daemon `workflow.check` alongside client-side WASM checking
@@ -673,8 +723,10 @@ export function WorkflowStudioPage({
     }
     setSaveNotice(null);
     setReloadError(null);
+    const placeAtStart = currentPlaceSearchRef.current;
+    const targetSavePlace = savePlace;
     const samePlace =
-      originPlace !== null && encodeSavePlace(originPlace) === encodeSavePlace(savePlace);
+      originPlace !== null && encodeSavePlace(originPlace) === encodeSavePlace(targetSavePlace);
     const expected: ExpectedRevision =
       expectedOverride ??
       (samePlace && revision ? { kind: "revision", sha256: revision } : { kind: "absent" });
@@ -683,7 +735,7 @@ export function WorkflowStudioPage({
     mutations.saveWorkflow.mutate(
       {
         name: workflowName,
-        place: savePlace,
+        place: targetSavePlace,
         source: savedYaml,
         expected,
       },
@@ -708,6 +760,12 @@ export function WorkflowStudioPage({
               buildView,
             );
           }
+          // If the user unmounted or switched to a different ?place= route while saving,
+          // do not overwrite the newer route's editor state or redirect back.
+          if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
+            return;
+          }
+          confirmedAbsentPlaceRef.current = null;
           setRevision(res.revision);
           setOriginPlace(res.place);
           setSavePlace(res.place);
@@ -730,13 +788,13 @@ export function WorkflowStudioPage({
               ? `Saved to ${res.revision}.`
               : `Saved ${res.name} (${res.revision.slice(0, 10)}).`,
           );
-          if (mountedRef.current && search.place !== placeTag) {
+          if (currentPlaceSearchRef.current !== placeTag) {
             pendingPlaceNavRef.current = placeTag;
             void navigate({
               to: "/editor/$workflow",
               params: { workflow: workflowName },
               search: {
-                ...(search.run ? { run: search.run } : {}),
+                ...(currentRunSearchRef.current ? { run: currentRunSearchRef.current } : {}),
                 place: placeTag,
               },
               replace: true,
@@ -744,17 +802,27 @@ export function WorkflowStudioPage({
           }
         },
         onError: (err) => {
+          if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
+            return;
+          }
           if (isConflictError(err)) {
             const liveState = qc.getQueryState(sourceQueryKey);
+            const foundSha = extractConflictFoundSha(err);
             conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
             conflictBaselineUpdateCountRef.current =
               liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
             conflictBaselineErrorCountRef.current =
               liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
             void qc.cancelQueries({ queryKey: sourceQueryKey });
+            if (foundSha === null) {
+              confirmedAbsentPlaceRef.current = targetSavePlace;
+              evictDeletedWorkflowCaches(targetSavePlace, false);
+            } else {
+              confirmedAbsentPlaceRef.current = null;
+            }
             setConflictActive(true);
-            setConflictSha(extractConflictFoundSha(err));
-            setConflictPlace(savePlace);
+            setConflictSha(foundSha);
+            setConflictPlace(targetSavePlace);
           }
         },
       },
@@ -814,6 +882,13 @@ export function WorkflowStudioPage({
             conflictBaselineErrorCountRef.current =
               liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
             void qc.cancelQueries({ queryKey: sourceQueryKey });
+            confirmedAbsentPlaceRef.current = targetPlace;
+            evictDeletedWorkflowCaches(targetPlace, false);
+            void qc.invalidateQueries({
+              queryKey: sourceQueryKey,
+              exact: true,
+              refetchType: "none",
+            });
             setConflictSha(null);
           }
         }
@@ -837,6 +912,7 @@ export function WorkflowStudioPage({
           liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
         conflictBaselineErrorCountRef.current =
           liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
+        confirmedAbsentPlaceRef.current = null;
         setConflictSha(freshData.revision);
         setConflictPlace(freshData.place);
         return;
@@ -844,6 +920,7 @@ export function WorkflowStudioPage({
 
       const nextPlace = freshData.place;
       const placeTag = encodeSavePlace(nextPlace);
+      confirmedAbsentPlaceRef.current = null;
       setHistory({ yaml: freshData.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(freshData.source);
@@ -862,7 +939,7 @@ export function WorkflowStudioPage({
           to: "/editor/$workflow",
           params: { workflow: workflowName },
           search: {
-            ...(search.run ? { run: search.run } : {}),
+            ...(currentRunSearchRef.current ? { run: currentRunSearchRef.current } : {}),
             place: placeTag,
           },
           replace: true,
