@@ -27,6 +27,12 @@ An option with `requires` is available only when the expression evaluates to tru
 
 An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling.
 
+## Time limits for checks
+
+Set `limits.judgment_timeout` in configuration to budget time for one criterion or guard, including a build from a clean checkout. The default is `10m`. Use a positive duration such as `90s` or `15m`. Machine and personal settings establish the ceiling. A project can shorten it. Yunta records the effective value when a run starts.
+
+The limit covers checks on the base, proof files, live work, task integration and delivery. A timeout produces `no_result`. It cannot demonstrate a failing test on the base. During closing and integration, Yunta routes inconclusive checks through `on_failure.infra` without asking the agent to repair code. A command node has its own `timeout`.
+
 ## Runner configuration (`model` and `effort`)
 
 Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an optional `model`, an optional `effort`, and an optional `fallback` list:

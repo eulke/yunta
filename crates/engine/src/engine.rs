@@ -7968,7 +7968,7 @@ impl Engine {
                         &confinement,
                         &yunta_exec::judge::JudgeOptions {
                             session_mark: &session_mark,
-                            timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                            timeout: cfg.limits.judgment_timeout(),
                             inline_limit: MAX_STORED_OUTPUT_BYTES as usize,
                             redactor: &redactor,
                             clone_ms: 0,

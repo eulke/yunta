@@ -1192,6 +1192,92 @@ nodes:
     );
 }
 
+/// An inconclusive check cannot consume another provider turn or grant delivery.
+/// Reached by: crates/engine/src/exec_loop/closing.rs crates/exec/src/judge.rs crates/domain/src/config.rs
+#[tokio::test]
+async fn judgment_deadline_routes_to_infra_without_an_agent_repair_turn() {
+    use yunta_domain::event::{CriterionVerdict, Failure};
+
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+    std::fs::write(proj.join("README.md"), "hello\n").unwrap();
+    std::fs::write(
+        proj.join(".yunta/config.yaml"),
+        "version: 1\nlimits:\n  judgment_timeout: 1s\nrunners:\n  builder:\n    provider: claude\n",
+    )
+    .unwrap();
+    init_git_repo(&proj, &tmp.path().join("git-init"));
+    let engine = Engine::open(
+        proj,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    let trace = TestProviderTrace::new();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AutoFulfill,
+        Arc::clone(&trace),
+    ));
+    engine
+        .workflows()
+        .save(
+            "deadline",
+            &WorkflowPlace::Project,
+            r#"
+version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  draft:
+    kind: agent
+    prompt: Draft analysis.
+    permissions: edit
+    scope: [README.md]
+    criteria:
+      - { cmd: 'mkfifo "$TMPDIR/blocked" && cat "$TMPDIR/blocked"', proves: waits for input }
+"#,
+            &ExpectedRevision::Absent,
+        )
+        .unwrap();
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        engine.start_run(
+            &RunRequest {
+                workflow: "deadline".into(),
+                request: Some("check".into()),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let events = engine.events_for_run(&run.id).unwrap();
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert_eq!(trace.received_prompts.lock().unwrap().len(), 1);
+    let decision = events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::DecisionOpened { decision, .. } => Some(decision),
+            _ => None,
+        })
+        .unwrap();
+    let view = engine.get_decision(&run.id, decision).unwrap();
+    assert!(
+        view.question.contains("draft:c1") && view.question.contains("limits.judgment_timeout")
+    );
+    assert!(events.iter().any(|e| matches!(&e.body, EventBody::CriteriaJudged { results, .. }
+        if results.iter().any(|r| matches!(&r.verdict, CriterionVerdict::NoResult { cause } if cause.contains("1s"))))));
+    assert!(events.iter().any(|e| matches!(&e.body, EventBody::NodeFailed { failure: Failure::Infra { detail, retries: 0 }, .. }
+        if detail.contains("draft:c1") && detail.contains("limits.judgment_timeout"))));
+}
+
 #[tokio::test]
 async fn quota_exhausted_fallback_handover_and_exhausted_stop_resume_with_runner() {
     let tmp = TempDir::new().unwrap();

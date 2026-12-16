@@ -956,7 +956,7 @@ pub async fn execute_delivery_judge(
             &conf,
             &JudgeOptions {
                 session_mark: &format!("judge-{run_id}-{delivery_point}-{nonce}"),
-                timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                timeout: state.config.limits.judgment_timeout(),
                 inline_limit: effective_inline_limit(&state.config),
                 redactor: &redactor,
                 clone_ms,
@@ -1152,7 +1152,7 @@ pub async fn execute_delivery_judge(
                                         session_mark: &format!(
                                             "judge-{run_id}-{delivery_point}-{nonce}-s{pass}"
                                         ),
-                                        timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                                        timeout: state.config.limits.judgment_timeout(),
                                         inline_limit: effective_inline_limit(&state.config),
                                         redactor: &redactor,
                                         clone_ms: 0,
@@ -2564,7 +2564,7 @@ async fn run_single_base_flake_pass(
         &conf,
         &JudgeOptions {
             session_mark: &format!("bf-{run_id}-{nonce}-p{pass}"),
-            timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+            timeout: state.config.limits.judgment_timeout(),
             inline_limit: effective_inline_limit(&state.config),
             redactor: &redactor,
             clone_ms: 0,

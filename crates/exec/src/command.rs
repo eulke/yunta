@@ -60,32 +60,15 @@ pub async fn run_confined_command(
     let t0 = Instant::now();
     let mut child = ConfinedChild::spawn(wrapped, session_mark.to_string())?;
 
-    let mut stdout_pipe = child.child.stdout.take();
-    let mut stderr_pipe = child.child.stderr.take();
+    let stdout_pipe = child.child.stdout.take();
+    let stderr_pipe = child.child.stderr.take();
 
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            // best-effort: capture stdout until EOF.
-            // best-effort: drain child output pipe before process exit.
-            let _ = r.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            // best-effort: capture stderr until EOF.
-            // best-effort: drain child output pipe before process exit.
-            let _ = r.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let wait_res = tokio::time::timeout(timeout, child.child.wait()).await;
-    let status = match wait_res {
-        Ok(Ok(st)) => st,
-        Ok(Err(e)) => return Err(ExecError::Io(e)),
+    // A descendant can outlive the shell and keep either pipe open. The same
+    // deadline owns the wait and both drains, including their cancellation.
+    let capture =
+        async { tokio::try_join!(child.child.wait(), drain(stdout_pipe), drain(stderr_pipe)) };
+    let (status, stdout, stderr) = match tokio::time::timeout(timeout, capture).await {
+        Ok(result) => result?,
         Err(_) => {
             child.terminate_and_sweep().await;
             return Err(ExecError::TimedOut {
@@ -94,8 +77,8 @@ pub async fn run_confined_command(
         }
     };
 
-    let raw_stdout = redactor.redact(&out_task.await.unwrap_or_default());
-    let raw_stderr = redactor.redact(&err_task.await.unwrap_or_default());
+    let raw_stdout = redactor.redact(&stdout);
+    let raw_stderr = redactor.redact(&stderr);
     let combined = if raw_stderr.is_empty() {
         raw_stdout.clone()
     } else if raw_stdout.is_empty() {
@@ -120,4 +103,12 @@ pub async fn run_confined_command(
         stderr: raw_stderr,
         distilled,
     })
+}
+
+async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    if let Some(mut reader) = pipe {
+        reader.read_to_end(&mut buf).await?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }

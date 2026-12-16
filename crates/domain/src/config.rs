@@ -36,6 +36,8 @@ pub const DEFAULT_WEIGHTED_TOKENS_PER_RUN: u64 = 2_000_000;
 pub const DEFAULT_WEIGHTED_TOKENS_PER_SESSION: u64 = 600_000;
 /// Default inline tool/judgment output cap (8 KiB).
 pub const DEFAULT_TOOL_OUTPUT_INLINE_BYTES: u64 = 8 * 1024;
+/// Allow a clean build plus tests on a small runner, with a finite deadline per check.
+pub const DEFAULT_JUDGMENT_TIMEOUT_SECS: u64 = 600;
 /// Default session idle timeout in seconds (10 minutes).
 pub const DEFAULT_SESSION_IDLE_SECS: u64 = 600;
 /// Default parallel sessions ceiling.
@@ -374,6 +376,9 @@ pub struct LimitsConfig {
     pub weighted_tokens_per_session: u64,
     pub tool_output_inline: ByteSize,
     pub session_idle: DurationSpec,
+    /// Per invocation, including proof against the base, live checks and delivery.
+    #[serde(default = "default_judgment_timeout")]
+    pub judgment_timeout: DurationSpec,
     #[serde(default)]
     pub session_wall: Option<DurationSpec>,
     #[serde(default)]
@@ -396,6 +401,18 @@ pub struct LimitsConfig {
     pub disk: Option<ByteSize>,
 }
 
+fn default_judgment_timeout() -> DurationSpec {
+    DurationSpec(DEFAULT_JUDGMENT_TIMEOUT_SECS)
+}
+
+impl LimitsConfig {
+    /// Budget for a single confined criterion or guard.
+    #[must_use]
+    pub fn judgment_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.judgment_timeout.0)
+    }
+}
+
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
@@ -403,6 +420,7 @@ impl Default for LimitsConfig {
             weighted_tokens_per_session: DEFAULT_WEIGHTED_TOKENS_PER_SESSION,
             tool_output_inline: ByteSize(DEFAULT_TOOL_OUTPUT_INLINE_BYTES),
             session_idle: DurationSpec(DEFAULT_SESSION_IDLE_SECS),
+            judgment_timeout: default_judgment_timeout(),
             session_wall: None,
             session_memory: None,
             session_processes: None,
@@ -1428,6 +1446,7 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
             "weighted_tokens_per_session",
             "tool_output_inline",
             "session_idle",
+            "judgment_timeout",
             "session_wall",
             "session_memory",
             "session_processes",
@@ -1462,6 +1481,17 @@ fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlErro
     }
     if let Some((_, v)) = map.get("session_idle") {
         lim.session_idle = parse_duration_node(v, "limits.session_idle")?;
+    }
+    if let Some((_, v)) = map.get("judgment_timeout") {
+        lim.judgment_timeout = parse_duration_node(v, "limits.judgment_timeout")?;
+        if lim.judgment_timeout.0 == 0 {
+            return Err(YamlError::at(
+                "invalid-duration",
+                v.span,
+                "limits.judgment_timeout must be positive",
+                None,
+            ));
+        }
     }
     if let Some((_, v)) = map.get("session_wall") {
         lim.session_wall = Some(parse_duration_node(v, "limits.session_wall")?);
@@ -2742,6 +2772,15 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         merge_u64_ceiling(
             &layer.explicit_limits,
             &mut had_limit_ceiling,
+            "judgment_timeout",
+            &mut out.limits.judgment_timeout.0,
+            c.limits.judgment_timeout.0,
+            ZeroLimitSemantics::ZeroIsStrictest,
+            is_project_layer,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
             "session_idle",
             &mut out.limits.session_idle.0,
             c.limits.session_idle.0,
@@ -3675,6 +3714,36 @@ runners:
         assert!(resolve_layers(&[empty_upper, widening_proj])
             .env_pass
             .is_empty());
+    }
+
+    #[test]
+    fn judgment_timeout_is_positive_frozen_and_cannot_be_raised_by_a_project() {
+        let layer = |value: &str, scope| {
+            parse_config(
+                &format!("version: 1\nlimits:\n  judgment_timeout: {value}\n"),
+                scope,
+            )
+        };
+        assert!(layer("0s", ConfigScope::Machine).is_err());
+        let machine = layer("20m", ConfigScope::Machine).unwrap();
+        let project = layer("1h", ConfigScope::Project).unwrap();
+        let shorter = layer("42s", ConfigScope::Project).unwrap();
+        let resolved = resolve_layers(&[machine.clone(), project.clone()]);
+        assert_eq!(resolved.limits.judgment_timeout, DurationSpec(1200));
+        assert_eq!(
+            resolve_layers(&[project]).limits.judgment_timeout,
+            DurationSpec(600)
+        );
+        assert_eq!(
+            resolve_layers(&[machine, shorter]).limits.judgment_timeout,
+            DurationSpec(42)
+        );
+        let mut frozen = serde_json::to_value(&resolved.limits).unwrap();
+        let replay: LimitsConfig = serde_json::from_value(frozen.clone()).unwrap();
+        assert_eq!(replay, resolved.limits);
+        frozen.as_object_mut().unwrap().remove("judgment_timeout");
+        let replay: LimitsConfig = serde_json::from_value(frozen).unwrap();
+        assert_eq!(replay.judgment_timeout, DurationSpec(600));
     }
 
     #[test]

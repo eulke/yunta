@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use yunta_contract::tools::SessionNodeKind;
@@ -34,14 +33,25 @@ use crate::exec_loop::prompt::collect_note_answers_from_log;
 use crate::exec_loop::session::SessionInvocation;
 use crate::exec_loop::{
     collect_accepted_contested_criteria, effective_inline_limit, is_non_contestable_criterion,
-    next_temp_nonce, short_run_id, EngineRuntimeHandle, DEFAULT_CMD_TIMEOUT_SECS,
-    MAX_STORED_OUTPUT_BYTES,
+    next_temp_nonce, short_run_id, EngineRuntimeHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::unanswered_notes_for_session;
 use crate::tools::session_handler::{CommandEvalOutcome, CommandEvalTarget, SessionToolState};
 use crate::tools::validate::{
     detect_added_silencers, is_hard_protected_path, path_in_scope_list, path_matches_pattern_list,
 };
+
+/// Inconclusive checks require an infrastructure decision, never code repair.
+pub(super) fn inconclusive_check(v: &yunta_exec::judge::CheckVerdict) -> Option<Failure> {
+    (v.status == CheckStatus::NoResult).then(|| Failure::Infra {
+        detail: format!(
+            "{}: {}",
+            v.id,
+            v.cause.as_deref().unwrap_or(&v.distilled_output)
+        ),
+        retries: v.infra_retries,
+    })
+}
 
 pub(crate) enum ClosingVerdict {
     Passed {
@@ -358,6 +368,7 @@ pub(crate) async fn evaluate_closing_judgment(
             },
         )?;
 
+        let mut inconclusive = None;
         let mut proof_results = Vec::new();
         let mut proof_failures = Vec::new();
         let mut proof_feedback = Vec::new();
@@ -365,6 +376,9 @@ pub(crate) async fn evaluate_closing_judgment(
         let has_git = inv.tree.join(".git").exists() && !inv.base_commit.is_empty();
 
         for (spec, proof_files) in proof_checks {
+            if inconclusive.is_some() {
+                break;
+            }
             if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                 && accepted_contested.contains(&spec.id)
             {
@@ -456,7 +470,7 @@ pub(crate) async fn evaluate_closing_judgment(
                         &conf,
                         &JudgeOptions {
                             session_mark: &format!("pf-{short_run}-{nonce}"),
-                            timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                            timeout: inv.state.config.limits.judgment_timeout(),
                             inline_limit: effective_inline_limit(&inv.state.config),
                             redactor: &redactor,
                             clone_ms: u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
@@ -518,12 +532,8 @@ pub(crate) async fn evaluate_closing_judgment(
                         });
                     }
                     CheckStatus::NoResult => {
-                        let cause = v.cause.unwrap_or_else(|| v.distilled_output.clone());
-                        proof_failures.push(v.id.clone());
-                        proof_feedback.push(format!(
-                            "- PROOF NO_RESULT `{}` ({}): {cause}",
-                            v.id, v.proves
-                        ));
+                        inconclusive = inconclusive.or_else(|| inconclusive_check(&v));
+                        let cause = v.cause.unwrap_or(v.distilled_output);
                         proof_results.push(CriterionJudgment {
                             name: v.id,
                             verdict: CriterionVerdict::NoResult { cause },
@@ -576,6 +586,9 @@ pub(crate) async fn evaluate_closing_judgment(
             },
         )?;
 
+        if let Some(failure) = inconclusive {
+            return Ok(ClosingVerdict::Terminal(failure));
+        }
         if !proof_failures.is_empty() {
             return Ok(ClosingVerdict::Retryable {
                 feedback: format!(
@@ -612,6 +625,7 @@ pub(crate) async fn evaluate_closing_judgment(
         )?;
 
         let mut results = Vec::new();
+        let mut inconclusive = None;
         let mut red_criteria = Vec::new();
         let mut red_guards = Vec::new();
         let mut feedback_lines = Vec::new();
@@ -669,7 +683,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 &conf,
                 &JudgeOptions {
                     session_mark: &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
-                    timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                    timeout: inv.state.config.limits.judgment_timeout(),
                     inline_limit: effective_inline_limit(&inv.state.config),
                     redactor: &redactor,
                     clone_ms: 0,
@@ -724,15 +738,8 @@ pub(crate) async fn evaluate_closing_judgment(
                         });
                     }
                     CheckStatus::NoResult => {
-                        let cause = v.cause.unwrap_or_else(|| v.distilled_output.clone());
-                        last_red.push(format!("{}: {} ({cause})", v.id, v.proves));
-                        feedback_lines
-                            .push(format!("- NO_RESULT `{}` ({}): {cause}", v.id, v.proves));
-                        if v.is_guard {
-                            red_guards.push(v.id.clone());
-                        } else {
-                            red_criteria.push(v.id.clone());
-                        }
+                        inconclusive = inconclusive.or_else(|| inconclusive_check(&v));
+                        let cause = v.cause.unwrap_or(v.distilled_output);
                         results.push(CriterionJudgment {
                             name: v.id,
                             verdict: CriterionVerdict::NoResult { cause },
@@ -844,6 +851,9 @@ pub(crate) async fn evaluate_closing_judgment(
             },
         )?;
 
+        if let Some(failure) = inconclusive {
+            return Ok(ClosingVerdict::Terminal(failure));
+        }
         if !red_guards.is_empty() {
             return Ok(ClosingVerdict::Retryable {
                 feedback: format!(
@@ -1014,7 +1024,7 @@ pub(crate) async fn eval_criterion_command(
         &conf,
         cmd,
         &format!("eval-{short_run}-{nonce}"),
-        Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+        config.limits.judgment_timeout(),
         effective_inline_limit(config),
         &redactor,
     )
@@ -1040,14 +1050,18 @@ pub(crate) async fn eval_criterion_command(
             Ok(CommandEvalOutcome {
                 passed: outcome.passed,
                 exit_code: outcome.exit_code,
-                distilled: outcome.distilled,
+                distilled: if outcome.exit_code.is_none() {
+                    "command terminated without an exit code".into()
+                } else {
+                    outcome.distilled
+                },
                 output_digest,
             })
         }
         Err(ExecError::TimedOut { secs }) => Ok(CommandEvalOutcome {
             passed: false,
             exit_code: None,
-            distilled: format!("command timed out after {secs}s"),
+            distilled: yunta_exec::judge::timeout_message(secs),
             output_digest: None,
         }),
         Err(ExecError::Sandbox(err)) => Ok(CommandEvalOutcome {
@@ -1352,7 +1366,7 @@ pub(crate) async fn run_live_check(
             &conf,
             &JudgeOptions {
                 session_mark: &format!("chk-{short_run}-{nonce}"),
-                timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                timeout: config.limits.judgment_timeout(),
                 inline_limit: effective_inline_limit(config),
                 redactor: &redactor,
                 clone_ms: 0,

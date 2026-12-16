@@ -26,7 +26,7 @@ pub enum JudgmentPhase {
     Delivery,
 }
 
-/// Maximum automatic infrastructure retries for repeatable checks returning `NoResult`.
+/// Maximum automatic infrastructure retries for repeatable checks with transient `NoResult`.
 pub const MAX_INFRA_FLAKE_RETRIES: u32 = 2;
 
 /// 2 MiB upper bound on JUnit XML `$YUNTA_REPORT` files prevents oversized reports from exhausting daemon memory.
@@ -241,16 +241,20 @@ pub async fn judge_phase(
                     }
                 }
                 Err(ExecError::TimedOut { secs }) => {
-                    let msg = format!("command timed out after {secs}s");
-                    (
+                    // Repeating a command with the same exhausted budget only delays the
+                    // decision. Other transient failures retain the repeatable retry policy.
+                    let elapsed = secs.saturating_mul(1000);
+                    total_command_ms = total_command_ms.saturating_add(elapsed);
+                    let msg = timeout_message(secs);
+                    break (
                         CheckStatus::NoResult,
                         None,
                         Some(msg.clone()),
-                        secs.saturating_mul(1000),
+                        elapsed,
                         msg.clone(),
                         msg,
                         report_xml,
-                    )
+                    );
                 }
                 Err(ExecError::Sandbox(err)) => {
                     let msg = format!("sandbox refused command: {err}");
@@ -319,6 +323,11 @@ pub async fn judge_phase(
     })
 }
 
+/// Explains the command deadline consistently for interactive and automatic checks.
+pub fn timeout_message(secs: u64) -> String {
+    format!("command timed out after {secs}s (limits.judgment_timeout)")
+}
+
 async fn read_bounded_redacted_report(
     path: &std::path::Path,
     redactor: &SecretRedactor,
@@ -356,8 +365,7 @@ mod tests {
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn work_phase_fast_fails_after_compile_red() {
+    fn test_confinement(mark: &str) -> (TempDir, Confinement) {
         let dir = TempDir::new().unwrap();
         let tree = dir.path().join("tree");
         let sess = dir.path().join("sess");
@@ -371,7 +379,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "yunta",
             shell: "/bin/sh",
-            session_mark: "judge-test",
+            session_mark: mark,
             step_id: Some("judge"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
@@ -398,6 +406,51 @@ mod tests {
             helper_binary: None,
         };
 
+        (dir, conf)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proof_deadline_includes_pipes_and_never_counts_as_red_or_retries() {
+        let mark = "judge-proof-pipe";
+        let (_dir, conf) = test_confinement(mark);
+        let spec = CheckSpec {
+            id: "proof".into(),
+            command: "mkfifo pipe && { cat pipe & exit 0; }".into(),
+            has_proof_files: true,
+            repeatable: true,
+            ..CheckSpec::default()
+        };
+        let report = tokio::time::timeout(
+            Duration::from_secs(10),
+            judge_phase(
+                JudgmentPhase::Proof,
+                &[spec],
+                &conf,
+                &JudgeOptions {
+                    session_mark: mark,
+                    timeout: Duration::from_secs(1),
+                    inline_limit: 4096,
+                    redactor: &SecretRedactor::default(),
+                    clone_ms: 0,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!report.passed);
+        let verdict = report.verdicts.first().unwrap();
+        assert_eq!(verdict.status, CheckStatus::NoResult);
+        assert_eq!(verdict.infra_retries, 0);
+        assert_eq!(verdict.cause.as_deref(), Some(timeout_message(1).as_str()));
+        assert_eq!(report.total_command_ms, 1000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_phase_fast_fails_after_compile_red() {
+        let (_dir, conf) = test_confinement("judge-test");
         let specs = vec![
             CheckSpec {
                 id: "slow-test".into(),
