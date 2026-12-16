@@ -101,7 +101,7 @@ yunta prune --dry-run
 yunta prune --finished --apply
 ```
 
-Project-scoped pruning only reclaims worktrees, branches, and unshared blobs belonging to eligible runs in that project. Only unscoped pruning sweeps unowned worktrees and blobs.
+Project-scoped pruning only reclaims worktrees, branches, and unshared blobs belonging to eligible runs in that project. Only unscoped pruning sweeps unowned worktrees and blobs. If filesystem cleanup fails after deletion, the run stays deleted and subscribers receive the deletion notice. Use `yunta gc` to reclaim leftover worktrees and blobs.
 
 On remote servers, `yunta delete` and `yunta prune` require the `admin` role, record a durable audit entry, and are refused when organization policy sets `immutable_run_retention: true`.
 

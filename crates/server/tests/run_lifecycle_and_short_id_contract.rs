@@ -707,6 +707,59 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .any(|r| r.method == "run.delete" && r.allowed));
 }
 
+/// A committed deletion invalidates subscribers even when the blob shard refuses cleanup.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn deletion_notifies_before_fallible_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    use yunta_protocol::views::SubscriptionEvent;
+    for method in ["run.delete", "run.prune"] {
+        let (tmp, _, engine, disp) = setup_fixture();
+        let admin = AuthContext::local_admin("local-admin".into());
+        let run: RunView = rpc_ok(&disp, &admin, "run.start", json!({"workflow":"quick"})).await;
+        let blob = engine.blobs().put(b"reclaim me", 1024).unwrap();
+        let yunta_store::backend::BlobBackend::Local(local) = &**engine.blobs() else {
+            unreachable!()
+        };
+        local
+            .set_modified_time(&blob, std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        engine
+            .store_arc()
+            .record_object_ref(ObjectRefOwner::Run, run.id.as_str(), &blob)
+            .unwrap();
+        let shard = tmp.path().join("data/objects").join(&blob.hex()[..2]);
+        let original = std::fs::metadata(&shard).unwrap().permissions();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut rx = disp.subscribe_notifications();
+        let args = if method == "run.delete" {
+            json!({"run_id":run.id})
+        } else {
+            json!({"include_finished":true,"dry_run":false})
+        };
+        let result = rpc_raw(&disp, &admin, method, args).await;
+        std::fs::set_permissions(&shard, original).unwrap();
+        // Privileged test processes may successfully unlink through a read-only directory.
+        if local.size(&blob).is_some() {
+            assert!(result.is_err());
+        }
+        assert!(engine.get_run(&run.id).is_err());
+        let mut deletions = 0;
+        while let Ok(notif) = rx.try_recv() {
+            if matches!(serde_json::from_value::<SubscriptionEvent>(notif.params),
+                Ok(SubscriptionEvent::RunDeleted {run_id,..}) if run_id == run.id)
+            {
+                deletions += 1;
+            }
+        }
+        assert_eq!(
+            deletions, 1,
+            "{method} loses or duplicates a committed deletion"
+        );
+    }
+}
+
 #[tokio::test]
 async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
     let (_tmp, _project, engine, disp) = setup_fixture();

@@ -514,8 +514,18 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(remaining_refs.contains(&ingest_blob));
 
     assert_eq!(pg.run_counts().snapshot(), (3, 0));
-    let deleted = pg
-        .delete_runs_records(std::slice::from_ref(&run_u))
+    assert!(matches!(
+        pg.delete_runs_records_with_public_event(std::slice::from_ref(&run_u), true, None),
+        Err(StoreError::RunActive { .. })
+    ));
+    pg.append_next_batch(
+        &run_u,
+        Timestamp::from_millis(1_700_000_000_100),
+        vec![(Actor::engine(), EventBody::RunClosed)],
+    )
+    .unwrap();
+    let (deleted, _) = pg
+        .delete_runs_records_with_public_event(std::slice::from_ref(&run_u), false, None)
         .unwrap();
     assert_eq!(deleted, vec![run_u.clone()]);
     assert_eq!(pg.run_counts().snapshot(), (2, 0));
@@ -524,6 +534,147 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     let live_refs = pg.referenced_objects().unwrap();
     assert!(!live_refs.contains(&run_blob));
     assert!(live_refs.contains(&ingest_blob));
+}
+
+fn check_run_admission(store: &yunta_store::backend::ControlStore) {
+    use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem};
+    let prepare = |key: &str, n| {
+        let id = RunId::from_parts(1_700_000_310_000, n);
+        let mut created = run_created_event(&id);
+        if let EventBody::RunCreated { config, .. } = &mut created.body {
+            config.limits.parallel_runs = 1;
+        }
+        PreparedIngestItem::prepare(
+            key.into(),
+            1_700_000_310_000,
+            60_000,
+            created,
+            &[],
+            "default".into(),
+        )
+        .unwrap()
+    };
+    let outcomes = store
+        .ingest_incident_and_create_run_batch(vec![
+            prepare("first", 1),
+            prepare("second", 2),
+            prepare("first", 3),
+        ])
+        .unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [
+                Ok((IncidentCheck::Accepted, _)),
+                Err(StoreError::ParallelRuns),
+                Ok((
+                    IncidentCheck::Deduplicated {
+                        occurrence_count: 2,
+                        ..
+                    },
+                    _
+                ))
+            ]
+        ),
+        "the first item reserves the last slot but duplicates still count"
+    );
+    assert_eq!(store.count_running_runs().unwrap(), 1);
+    let first = RunId::from_parts(1_700_000_310_000, 1);
+    store
+        .append_next_batch(
+            &first,
+            Timestamp::from_millis(1_700_000_310_001),
+            vec![(Actor::engine(), EventBody::RunClosed)],
+        )
+        .unwrap();
+    let retried = store
+        .ingest_incident_and_create_run_batch(vec![prepare("second", 2)])
+        .unwrap();
+    assert!(
+        matches!(retried.as_slice(), [Ok((IncidentCheck::Accepted, _))]),
+        "rejected items must roll back their incident registration"
+    );
+    let second = RunId::from_parts(1_700_000_310_000, 2);
+    let at = Timestamp::from_millis(1_700_000_310_002);
+    assert!(matches!(
+        store.delete_runs_records_with_public_event(std::slice::from_ref(&second), true, None),
+        Err(StoreError::RunActive { .. })
+    ));
+    store
+        .append_next_batch(
+            &second,
+            at,
+            vec![(
+                Actor::engine(),
+                EventBody::RunStopped {
+                    reason: yunta_domain::event::StopReason::Person,
+                },
+            )],
+        )
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let third = RunId::from_parts(1_700_000_310_000, 4);
+    let (resumed, started) = std::thread::scope(|scope| {
+        let resume = scope.spawn(|| {
+            barrier.wait();
+            store.append_admitted_batch(
+                &second,
+                at,
+                vec![
+                    (
+                        Actor::engine(),
+                        EventBody::GrantRecorded {
+                            cap: yunta_domain::event::CapKind::Tokens,
+                            amount: 1,
+                        },
+                    ),
+                    (
+                        Actor::engine(),
+                        EventBody::RunResumed {
+                            runner_override: None,
+                        },
+                    ),
+                ],
+                1,
+            )
+        });
+        barrier.wait();
+        let start = store.append_admitted_batch(
+            &third,
+            at,
+            vec![(Actor::engine(), run_created_event(&third).body)],
+            1,
+        );
+        (resume.join().unwrap(), start)
+    });
+    assert!(matches!(
+        (&resumed, &started),
+        (Ok(Some(_)), Err(StoreError::ParallelRuns)) | (Err(StoreError::ParallelRuns), Ok(Some(_)))
+    ));
+    assert_eq!(store.count_running_runs().unwrap(), 1);
+    assert_eq!(
+        store.events_for_run(&second).unwrap().len(),
+        if resumed.is_ok() { 4 } else { 2 }
+    );
+}
+
+#[test]
+fn sqlite_run_admission() {
+    check_run_admission(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+}
+
+#[test]
+fn postgres_run_admission() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+        dsn,
+        schema: unique_test_schema("admission"),
+        ..PostgresConfig::default()
+    })
+    .unwrap();
+    check_run_admission(&store);
 }
 
 #[test]

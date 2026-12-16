@@ -4067,13 +4067,6 @@ impl Engine {
                 }
             }
         }
-        let active_running = self.count_active_running_runs()?;
-        if active_running >= usize::try_from(cfg.limits.parallel_runs).unwrap_or(usize::MAX) {
-            return Err(ProtocolError::refused(
-                "parallel_runs",
-                "wait for an active running run to pause or finish, or raise `limits.parallel_runs`",
-            ));
-        }
         {
             let mut no_gates = BTreeMap::new();
             enforce_adoption_level_on_workflow(
@@ -5490,13 +5483,6 @@ impl Engine {
         } else {
             (*cfg_report.effective).clone()
         };
-        let active_running = self.count_active_running_runs()?;
-        if active_running >= usize::try_from(cfg.limits.parallel_runs).unwrap_or(usize::MAX) {
-            return Err(ProtocolError::refused(
-                "parallel_runs",
-                "wait for an active running run to pause or finish, or raise `limits.parallel_runs`",
-            ));
-        }
 
         let (src_view, mut wf, wf_path) =
             self.workflows
@@ -5675,7 +5661,15 @@ impl Engine {
                     "organization policy changed concurrently before run creation; retry",
                 ))
             } else {
-                self.store.append(&created).map_err(store_err)
+                self.store
+                    .append_admitted_batch(
+                        &run_id,
+                        created.at,
+                        vec![(created.actor, created.body)],
+                        cfg.limits.parallel_runs,
+                    )
+                    .map(|_| ())
+                    .map_err(store_err)
             }
         };
         if append_res.is_ok() {
@@ -7831,13 +7825,6 @@ impl Engine {
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
         let cfg = self.load_config();
-        let active_running = self.count_active_running_runs()?;
-        if active_running >= usize::try_from(cfg.limits.parallel_runs).unwrap_or(usize::MAX) {
-            return Err(ProtocolError::refused(
-                "parallel_runs",
-                "wait for an active running run to pause or finish, or raise `limits.parallel_runs`",
-            ));
-        }
         if let Some(org) = self.active_policy() {
             let state = self.load_existing_run_state(&params.run_id)?;
             self.validate_run_continuation_policy_with_org(&params.run_id, &state, &org)?;
@@ -7845,24 +7832,33 @@ impl Engine {
                 validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
             }
         }
+        let mut batch = Vec::new();
         if let Some(amount) = params.grant_tokens {
             self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
-            self.append_next(
-                &params.run_id,
+            batch.push((
                 actor.clone(),
                 EventBody::GrantRecorded {
                     cap: CapKind::Tokens,
                     amount,
                 },
-            )?;
+            ));
         }
-        self.append_next(
-            &params.run_id,
+        batch.push((
             actor.clone(),
             EventBody::RunResumed {
                 runner_override: params.runner_override.clone(),
             },
-        )?;
+        ));
+        self.store
+            .append_admitted_batch(
+                &params.run_id,
+                (self.clock)(),
+                batch,
+                cfg.limits.parallel_runs,
+            )
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("run", params.run_id.as_str()))?;
+        self.emit_run_event(&params.run_id);
         // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
         let _ = self.rehydrate_rag_replay(&params.run_id);
         self.drive_run(&params.run_id, actor).await?;
@@ -8008,7 +8004,8 @@ impl Engine {
         &self,
         params: &RunDeleteParams,
     ) -> Result<RunDeleteResult, ProtocolError> {
-        self.delete_run_with_repo_available(params, true).await
+        self.delete_run_with_repo_available(params, true, |_| {})
+            .await
     }
 
     /// Variant of [`Self::delete_run`] that skips local git branch deletion and repo-scoped
@@ -8018,6 +8015,7 @@ impl Engine {
         &self,
         params: &RunDeleteParams,
         repo_available: bool,
+        on_deleted: impl FnOnce(&RunId),
     ) -> Result<RunDeleteResult, ProtocolError> {
         let run_id = &params.run_id;
         // Pre-check status before taking the synchronous GC lock so any lingering
@@ -8043,13 +8041,14 @@ impl Engine {
         let excluded_for_branches = BTreeSet::from([run_id]);
         let kept_branches = self.kept_branches_excluding(&summaries, &excluded_for_branches);
 
-        let deleted = self
+        let (deleted, _) = self
             .store
-            .delete_runs_records(std::slice::from_ref(run_id))
+            .delete_runs_records_with_public_event(std::slice::from_ref(run_id), params.force, None)
             .map_err(store_err)?;
         if deleted.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
+        on_deleted(run_id);
         self.evict_run_in_memory_state(run_id);
 
         let mut removed_trees = Vec::new();
@@ -8102,7 +8101,7 @@ impl Engine {
                 continue;
             }
             let size = self.blobs.size(&digest).unwrap_or(0);
-            if self.blobs.delete(&digest).map_err(store_err)? {
+            if self.reclaim_unreferenced_blob(&digest, grace)? {
                 removed_blobs = removed_blobs.saturating_add(1);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(size);
             }
@@ -8118,6 +8117,21 @@ impl Engine {
             removed_blobs,
             reclaimed_bytes,
         })
+    }
+
+    fn reclaim_unreferenced_blob(
+        &self,
+        digest: &Digest,
+        grace: Duration,
+    ) -> Result<bool, ProtocolError> {
+        if self.is_blob_pinned_in_flight(digest)
+            || self.store.is_object_referenced(digest).map_err(store_err)?
+        {
+            return Ok(false);
+        }
+        self.blobs
+            .delete_if_older_than(digest, grace)
+            .map_err(store_err)
     }
 
     fn ensure_deletable_status(
@@ -8153,6 +8167,7 @@ impl Engine {
             None,
             |_| Ok(("default".into(), PruneRunOwner::DefaultRepo)),
             None,
+            |_, _| {},
         )
     }
 
@@ -8167,6 +8182,7 @@ impl Engine {
         scope: Option<&str>,
         mut resolve_owner: F,
         public_event_kind: Option<&str>,
+        mut on_deleted: impl FnMut(&RunId, String),
     ) -> Result<RunPruneResult, ProtocolError>
     where
         F: FnMut(&RunId) -> Result<(String, PruneRunOwner), ProtocolError>,
@@ -8182,6 +8198,7 @@ impl Engine {
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
         let summaries = self.store.list_runs().map_err(store_err)?;
         let mut candidates = Vec::new();
+        let mut projects = BTreeMap::new();
         let mut keep_runs = BTreeSet::new();
 
         let self_root_key =
@@ -8206,6 +8223,7 @@ impl Engine {
                 && (s.status == RunStatus::Closed
                     || (params.include_finished && s.status == RunStatus::Finished));
             if candidate {
+                projects.insert(s.run.clone(), project);
                 candidates.push(s.run.clone());
             } else {
                 keep_runs.insert(s.run.to_string());
@@ -8401,8 +8419,14 @@ impl Engine {
         });
         let (deleted_runs, _) = self
             .store
-            .delete_runs_records_with_public_event(&candidates, event_meta)
+            .delete_runs_records_with_public_event(&candidates, false, event_meta)
             .map_err(store_err)?;
+        // Notify at the commit boundary, even if filesystem cleanup fails.
+        for rid in &deleted_runs {
+            if let Some(project) = projects.remove(rid) {
+                on_deleted(rid, project);
+            }
+        }
         let deleted_set: BTreeSet<&RunId> = deleted_runs.iter().collect();
 
         for plan in repo_plans.values() {
@@ -8464,19 +8488,10 @@ impl Engine {
         removed_trees.sort();
         removed_branches.sort();
 
-        let live_referenced: BTreeSet<Digest> = self
-            .store
-            .referenced_objects()
-            .map_err(store_err)?
-            .into_iter()
-            .collect();
         let mut removed_blobs = 0usize;
         let mut reclaimed_bytes = 0u64;
         for (digest, size) in candidate_blobs {
-            if live_referenced.contains(&digest) {
-                continue;
-            }
-            if self.blobs.delete(&digest).map_err(store_err)? {
+            if self.reclaim_unreferenced_blob(&digest, grace)? {
                 removed_blobs = removed_blobs.saturating_add(1);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(size);
             }
@@ -8785,21 +8800,7 @@ impl Engine {
                 {
                     continue;
                 }
-                // Revalidate in-flight pins and indexed durable reference existence before
-                // conditional unlink under the blob store's write lock.
-                if self.is_blob_pinned_in_flight(&digest)
-                    || self
-                        .store
-                        .is_object_referenced(&digest)
-                        .map_err(store_err)?
-                {
-                    continue;
-                }
-                if self
-                    .blobs
-                    .delete_if_older_than(&digest, grace)
-                    .map_err(store_err)?
-                {
+                if self.reclaim_unreferenced_blob(&digest, grace)? {
                     removed_blobs.push(digest);
                 }
             }
@@ -14576,6 +14577,14 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
 
     tracing::error!(error = %err, "storage operation failed");
     match err {
+        StoreError::RunActive { run } => ProtocolError::refused(
+            "run_active",
+            format!("run `{run}` is no longer eligible for deletion"),
+        ),
+        StoreError::ParallelRuns => ProtocolError::refused(
+            "parallel_runs",
+            "wait for an active run to pause or finish, or raise `limits.parallel_runs`",
+        ),
         StoreError::SchemaDrift { .. } => ProtocolError::new(
             ErrorCode::Unavailable,
             Some("store_schema_drift"),

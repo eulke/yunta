@@ -36,6 +36,7 @@ To prevent silent no-ops, Yunta rejects unwired configuration and workflow decla
 - `kind: call` nodes fail static checking and run start until sub-workflow execution is enabled.
 - `hooks:`, `mcp:`, YAML `knowledge.sources` objects, and unimplemented top-level keys (`packs`, `client`, `daemon`, `retention`, `learning`, `flaky`, `project.attributes`, and non-routing `server.*`) fail configuration parsing with explicit diagnostics.
 - Configuration layers merge across `machine`, `organization` (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`), `person`, and `project` scopes, auto-discovering skills on disk into `available_skills`, honoring `pricing:` from trusted non-project layers, and enforcing `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, and `disk`) alongside `permissions.commands` on `yunta doctor --box`.
+- Starts, resumes, and new incidents share `limits.parallel_runs` across pods. Waiting runs use no slot. Duplicate incidents still update the occurrence count when every slot is in use.
 
 ## Runner configuration (`model` and `effort`)
 

@@ -580,20 +580,12 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically removes all database records belonging to `run_ids` in one PostgreSQL
-    /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
-    /// then refreshes lock-free [`RunStatusCounts`].
-    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        self.delete_runs_records_with_public_event(run_ids, None)
-            .map(|(deleted, _)| deleted)
-    }
-
-    /// Atomically removes all database records belonging to `run_ids` AND (when `event_meta`
-    /// is provided) appends the corresponding `public_events` + `outbox` rows inside the exact
-    /// same PostgreSQL transaction so run deletions can never commit without their audit event.
+    /// Rechecks eligibility in the deletion transaction, before deleting any
+    /// lease or history. A concurrent resume cancels deletion.
     pub fn delete_runs_records_with_public_event(
         &self,
         run_ids: &[RunId],
+        allow_stopped: bool,
         event_meta: Option<(i64, &str, serde_json::Value)>,
     ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
         if run_ids.is_empty() && event_meta.is_none() {
@@ -612,22 +604,14 @@ impl PostgresStore {
             for run_id in &ids {
                 let rid = run_id.as_str();
                 lock_run_xact(&tx, rid).await?;
-                let exists_run = tx
-                    .query_opt("SELECT 1 FROM runs WHERE run_id = $1 LIMIT 1", &[&rid])
+                let Some(row) = tx
+                    .query_opt("SELECT status FROM runs WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?
-                    .is_some();
-                let exists = if exists_run {
-                    true
-                } else {
-                    tx.query_opt("SELECT 1 FROM events WHERE run_id = $1 LIMIT 1", &[&rid])
-                        .await
-                        .map_err(pg_err)?
-                        .is_some()
-                };
-                if !exists {
+                else {
                     continue;
-                }
+                };
+                crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
                 tx.execute("DELETE FROM events WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
@@ -927,7 +911,7 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items, None)
+        self.append_batch_internal(run, None, at, items, None, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -939,7 +923,7 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items, None)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None)
     }
 
     /// Atomically verifies `expected_last_seq`, appends `items`, and enqueues `enqueue_row`
@@ -953,7 +937,14 @@ impl PostgresStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_row: crate::traits::WorkerQueueRow,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items, Some(enqueue_row))
+        self.append_batch_internal(
+            run,
+            Some(expected_last_seq),
+            at,
+            items,
+            Some(enqueue_row),
+            None,
+        )
     }
 
     /// Atomically releases a stale active worker lease (fenced by `lease_epoch` and
@@ -1510,13 +1501,14 @@ impl PostgresStore {
         })
     }
 
-    fn append_batch_internal(
+    pub(crate) fn append_batch_internal(
         &self,
         run: &RunId,
         expected_last_seq: Option<u64>,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
+        parallel_runs: Option<u32>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
@@ -1527,6 +1519,9 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            if parallel_runs.is_some() {
+                lock_run_admission(&tx).await?;
+            }
             if enqueue_worker.is_some() {
                 tx.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
@@ -1543,11 +1538,13 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            let Some(row) = existing else {
-                return Ok(None);
+            let (status_s, last_seq_i): (String, i64) = match existing {
+                Some(row) => (row.get(0), row.get(1)),
+                None if parallel_runs.is_some() && expected_last_seq == Some(0) => {
+                    (String::new(), 0)
+                }
+                None => return Ok(None),
             };
-            let status_s: String = row.get(0);
-            let last_seq_i: i64 = row.get(1);
             if status_s == "finished" || status_s == "closed" {
                 return Err(StoreError::RunFinalized { run: run_clone });
             }
@@ -1560,6 +1557,12 @@ impl PostgresStore {
                         got: expected_seq.saturating_add(1),
                     });
                 }
+            }
+            if let Some(limit) = parallel_runs {
+                crate::traits::check_run_admission(
+                    count_live_and_waiting_on_tx(&tx).await?.0,
+                    limit,
+                )?;
             }
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
@@ -1806,6 +1809,7 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let mut tx = client.transaction().await.map_err(pg_err)?;
+            lock_run_admission(&tx).await?;
             // A savepoint retains its locks on success. Reserve every fingerprint
             // before any item takes the public-event lock, in the same order on all pods.
             let fingerprints: Vec<_> = items
@@ -3164,6 +3168,18 @@ async fn notify_run_event_in_tx(
     Ok(())
 }
 
+// Take the admission lock before fingerprint, run and public-event locks. The
+// count uses a separate statement so it sees the preceding holder's commit.
+async fn lock_run_admission(tx: &deadpool_postgres::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('yunta_run_admission'), 0)",
+        &[],
+    )
+    .await
+    .map_err(pg_err)?;
+    Ok(())
+}
+
 async fn apply_prepared_ingest_pg(
     tx: &deadpool_postgres::Transaction<'_>,
     item: PreparedIngestItem,
@@ -3192,6 +3208,12 @@ async fn apply_prepared_ingest_pg(
                 .map_err(pg_err)?;
         }
         return Ok((check, Vec::new()));
+    }
+    if let EventBody::RunCreated { config, .. } = &item.created.body {
+        crate::traits::check_run_admission(
+            count_live_and_waiting_on_tx(tx).await?.0,
+            config.limits.parallel_runs,
+        )?;
     }
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;

@@ -7,9 +7,32 @@ use thiserror::Error;
 use yunta_domain::event::{DecisionKind, Event, PublicEvent, RunOutcome, RunStatus};
 use yunta_domain::id::{DecisionId, Digest, NodePath, ProjectId, RunId, Timestamp, WorkflowName};
 
+pub(crate) fn check_deletable(
+    run: &RunId,
+    status: &str,
+    allow_stopped: bool,
+) -> Result<(), StoreError> {
+    if matches!(status, "closed" | "finished") || (allow_stopped && status == "stopped") {
+        Ok(())
+    } else {
+        Err(StoreError::RunActive { run: run.clone() })
+    }
+}
+
+pub(crate) fn check_run_admission(active: usize, limit: u32) -> Result<(), StoreError> {
+    if active >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Err(StoreError::ParallelRuns);
+    }
+    Ok(())
+}
+
 /// Error returned by storage and blob operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("parallel running limit reached")]
+    ParallelRuns,
+    #[error("run {run} is no longer eligible for deletion")]
+    RunActive { run: RunId },
     #[error("database schema version {found} is newer than this binary (supports up to {supported}); upgrade yunta")]
     NewerDatabase { found: u32, supported: u32 },
     #[error("database schema drift detected: {detail}")]

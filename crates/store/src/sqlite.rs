@@ -412,20 +412,12 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Atomically removes all database records belonging to `run_ids` in one immediate
-    /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
-    /// then refreshes lock-free [`RunStatusCounts`].
-    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        self.delete_runs_records_with_public_event(run_ids, None)
-            .map(|(deleted, _)| deleted)
-    }
-
-    /// Atomically removes all database records belonging to `run_ids` AND (when `event_meta`
-    /// is provided) appends the corresponding `public_events` + `outbox` rows inside the exact
-    /// same immediate transaction so run deletions can never commit without their audit event.
+    /// Rechecks eligibility in the deletion transaction, before deleting any
+    /// lease or history. A concurrent resume cancels deletion.
     pub fn delete_runs_records_with_public_event(
         &self,
         run_ids: &[RunId],
+        allow_stopped: bool,
         event_meta: Option<(i64, &str, serde_json::Value)>,
     ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
         if run_ids.is_empty() && event_meta.is_none() {
@@ -436,20 +428,14 @@ impl SqliteStore {
         let mut deleted = Vec::new();
         for run_id in run_ids {
             let rid = run_id.as_str();
-            let exists_run: Option<i64> = tx
-                .prepare_cached("SELECT 1 FROM runs WHERE run_id = ?1 LIMIT 1")?
+            let status: Option<String> = tx
+                .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
                 .query_row([rid], |r| r.get(0))
                 .optional()?;
-            let exists_ev: Option<i64> = if exists_run.is_some() {
-                exists_run
-            } else {
-                tx.prepare_cached("SELECT 1 FROM events WHERE run_id = ?1 LIMIT 1")?
-                    .query_row([rid], |r| r.get(0))
-                    .optional()?
-            };
-            if exists_ev.is_none() {
+            let Some(status) = status else {
                 continue;
-            }
+            };
+            crate::traits::check_deletable(run_id, &status, allow_stopped)?;
             tx.prepare_cached("DELETE FROM events WHERE run_id = ?1")?
                 .execute([rid])?;
             tx.prepare_cached("DELETE FROM runs WHERE run_id = ?1")?
@@ -683,7 +669,7 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items, None)
+        self.append_batch_internal(run, None, at, items, None, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -696,7 +682,7 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items, None)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None)
     }
 
     /// Atomically verifies `expected_last_seq`, appends `items`, and enqueues `enqueue_row`
@@ -710,16 +696,24 @@ impl SqliteStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_row: crate::traits::WorkerQueueRow,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items, Some(enqueue_row))
+        self.append_batch_internal(
+            run,
+            Some(expected_last_seq),
+            at,
+            items,
+            Some(enqueue_row),
+            None,
+        )
     }
 
-    fn append_batch_internal(
+    pub(crate) fn append_batch_internal(
         &self,
         run: &RunId,
         expected_last_seq: Option<u64>,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
+        parallel_runs: Option<u32>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
@@ -730,8 +724,10 @@ impl SqliteStore {
             .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
             .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        let Some((status_s, last_seq_i)) = existing else {
-            return Ok(None);
+        let (status_s, last_seq_i) = match existing {
+            Some(existing) => existing,
+            None if parallel_runs.is_some() && expected_last_seq == Some(0) => (String::new(), 0),
+            None => return Ok(None),
         };
         if status_s == "finished" || status_s == "closed" {
             return Err(StoreError::RunFinalized { run: run.clone() });
@@ -745,6 +741,9 @@ impl SqliteStore {
                     got: expected_seq.saturating_add(1),
                 });
             }
+        }
+        if let Some(limit) = parallel_runs {
+            crate::traits::check_run_admission(count_live_and_waiting_on_conn(&tx)?.0, limit)?;
         }
         let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
@@ -4277,6 +4276,12 @@ fn apply_prepared_ingest_in_tx(
         item.cooldown_ms,
     )?;
     if res == IncidentCheck::Accepted {
+        if let EventBody::RunCreated { config, .. } = &item.created.body {
+            crate::traits::check_run_admission(
+                count_live_and_waiting_on_conn(tx)?.0,
+                config.limits.parallel_runs,
+            )?;
+        }
         append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
         for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
             append_preserialized_in_tx(tx, ev, ser)?;

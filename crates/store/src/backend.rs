@@ -163,18 +163,17 @@ impl ControlStore {
         dispatch_store!(self, referenced_objects_excluding_runs(excluded_runs))
     }
 
-    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        dispatch_store!(self, delete_runs_records(run_ids))
-    }
-
+    /// Rechecks eligibility in the deletion transaction, before deleting any
+    /// lease or history. A concurrent resume cancels deletion.
     pub fn delete_runs_records_with_public_event(
         &self,
         run_ids: &[RunId],
+        allow_stopped: bool,
         event_meta: Option<(i64, &str, serde_json::Value)>,
     ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
         dispatch_store!(
             self,
-            delete_runs_records_with_public_event(run_ids, event_meta)
+            delete_runs_records_with_public_event(run_ids, allow_stopped, event_meta)
         )
     }
 
@@ -232,6 +231,23 @@ impl ControlStore {
         items: Vec<PreparedIngestItem>,
     ) -> Result<Vec<IngestItemOutcome>, StoreError> {
         dispatch_store!(self, ingest_incident_and_create_run_batch(items))
+    }
+
+    /// Serializes admission with starts, resumes and each accepted incident.
+    /// A failed resume leaves its optional token grant unapplied.
+    pub fn append_admitted_batch(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        parallel_runs: u32,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        let expected =
+            matches!(items.first(), Some((_, EventBody::RunCreated { .. }))).then_some(0);
+        dispatch_store!(
+            self,
+            append_batch_internal(run, expected, at, items, None, Some(parallel_runs))
+        )
     }
 
     pub fn append_next_batch(

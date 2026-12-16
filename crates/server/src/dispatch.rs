@@ -2712,9 +2712,10 @@ impl Dispatcher {
                 // subscribers still receive `RunDeleted` without losing tenant filtering.
                 let deleted_project = self.resolve_run_spend_project(&p.run_id);
                 let res = eng
-                    .delete_run_with_repo_available(&p, repo_available)
+                    .delete_run_with_repo_available(&p, repo_available, |rid| {
+                        self.publish_run_deleted(rid, deleted_project)
+                    })
                     .await?;
-                self.publish_run_deleted(&p.run_id, deleted_project);
                 to_val(res)
             }
             "run.prune" => {
@@ -2723,7 +2724,6 @@ impl Dispatcher {
                 let atomic_outbox = !p.dry_run && self.outbox.is_persistent();
                 // Capture the owner while filtering the exact candidates held under
                 // the prune lock. Missing ownership never implies default access.
-                let mut owners = BTreeMap::new();
                 let res = self.engine.prune_runs_with_resolver(
                     &p,
                     auth.project.as_deref(),
@@ -2732,15 +2732,12 @@ impl Dispatcher {
                             .resolve_run_spend_project(rid)
                             .ok_or_else(|| ProtocolError::not_found("run", rid.as_str()))?;
                         let owner = self.prune_owner_for_project(&project);
-                        owners.insert(rid.clone(), project.clone());
                         Ok((project, owner))
                     },
                     atomic_outbox.then_some("RunsPruned"),
+                    |rid, project| self.publish_run_deleted(rid, Some(project)),
                 )?;
                 if !p.dry_run {
-                    for rid in &res.deleted_runs {
-                        self.publish_run_deleted(rid, owners.remove(rid));
-                    }
                     if atomic_outbox {
                         self.outbox.notify_deliveries();
                     } else {
