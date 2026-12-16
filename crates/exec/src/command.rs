@@ -63,10 +63,15 @@ pub async fn run_confined_command(
     let stdout_pipe = child.child.stdout.take();
     let stderr_pipe = child.child.stderr.take();
 
-    // A descendant can outlive the shell and keep either pipe open. The same
-    // deadline owns the wait and both drains, including their cancellation.
-    let capture =
-        async { tokio::try_join!(child.child.wait(), drain(stdout_pipe), drain(stderr_pipe)) };
+    // Close stdin as wait would, then keep the shell unreaped while a
+    // descendant can still hold a pipe. Its PID reserves the group ID until
+    // both drains finish or the deadline triggers group termination.
+    drop(child.child.stdin.take());
+    let capture = async {
+        let (stdout, stderr) = tokio::try_join!(drain(stdout_pipe), drain(stderr_pipe))?;
+        let status = child.wait_status().await?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    };
     let (status, stdout, stderr) = match tokio::time::timeout(timeout, capture).await {
         Ok(result) => result?,
         Err(_) => {

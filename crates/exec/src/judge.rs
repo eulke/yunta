@@ -428,7 +428,7 @@ mod tests {
         let spec = CheckSpec {
             id: "proof".into(),
             command:
-                r#"echo '<testsuite/>' > "$YUNTA_REPORT"; mkfifo pipe && { cat pipe & exit 0; }"#
+                r#"echo '<testsuite/>' > "$YUNTA_REPORT"; mkfifo pipe && { trap '' TERM; cat pipe & echo $! > holder.pid; exit 0; }"#
                     .into(),
             report_junit: true,
             has_proof_files: true,
@@ -460,6 +460,30 @@ mod tests {
         assert!(verdict.report_xml.is_none());
         assert_eq!(verdict.cause.as_deref(), Some(timeout_message(1).as_str()));
         assert_eq!(report.total_command_ms, 1000);
+        // Seatbelt shares the host PID namespace. Check the actual pipe
+        // holder independently of the session marker scan.
+        #[cfg(target_os = "macos")]
+        {
+            let holder = std::fs::read_to_string(conf.tree.join("holder.pid"))
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while tokio::process::Command::new("/bin/kill")
+                    .args(["-0", &holder.to_string()])
+                    .output()
+                    .await
+                    .unwrap()
+                    .status
+                    .success()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the descendant must exit even when it ignores TERM");
+        }
     }
 
     #[cfg(unix)]

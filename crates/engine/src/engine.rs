@@ -7767,7 +7767,7 @@ impl Engine {
                     .get(digest)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .ok_or_else(|| format!("Cannot read the parent {kind:?} document"))
+                    .ok_or_else(|| format!("Cannot read parent document {digest}"))
             })
             .transpose()
     }
@@ -11189,7 +11189,7 @@ nodes:
 
     /// A queue item with no checks still needs a real commit, even when the
     /// forge supplies a full object ID that Git accepts without a lookup.
-    /// Reached by: crates/workspace/src/git.rs
+    /// Reached by: `crates/workspace/src/git.rs`
     #[tokio::test]
     async fn queue_requires_the_exact_synced_commit_even_without_checks() {
         let (dir, engine, _) = open_test_engine();
