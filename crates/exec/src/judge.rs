@@ -422,14 +422,14 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn proof_deadline_includes_pipes_and_never_counts_as_red_or_retries() {
-        let mark = "judge-proof-pipe";
+    async fn proof_deadline_discards_partial_reports_without_red_or_retries() {
+        let mark = "judge-proof-deadline";
         let (_dir, conf) = test_confinement(mark);
         let spec = CheckSpec {
             id: "proof".into(),
-            command:
-                r#"echo '<testsuite/>' > "$YUNTA_REPORT"; mkfifo pipe && { trap '' TERM; cat pipe & echo $! > holder.pid; exit 0; }"#
-                    .into(),
+            // Keep the foreground command alive inside the PID namespace.
+            command: r#"echo '<testsuite/>' > "$YUNTA_REPORT" && mkfifo pipe && exec cat pipe"#
+                .into(),
             report_junit: true,
             has_proof_files: true,
             repeatable: true,
@@ -460,6 +460,32 @@ mod tests {
         assert!(verdict.report_xml.is_none());
         assert_eq!(verdict.cause.as_deref(), Some(timeout_message(1).as_str()));
         assert_eq!(report.total_command_ms, 1000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_deadline_includes_pipes_held_after_shell_exit() {
+        let mark = "judge-inherited-pipe";
+        let (_dir, mut conf) = test_confinement(mark);
+        // Bubblewrap tears down the PID namespace when its foreground shell
+        // exits. Exercise the shared command runner with an inherited pipe
+        // outside that namespace, retaining Seatbelt on macOS.
+        conf.external = cfg!(target_os = "linux");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_confined_command(
+                &conf,
+                "mkfifo pipe && { trap '' TERM; cat pipe & echo $! > holder.pid; exit 0; }",
+                mark,
+                Duration::from_secs(1),
+                4096,
+                &SecretRedactor::default(),
+            ),
+        )
+        .await
+        .expect("an inherited pipe must not hang the command runner");
+        assert!(matches!(outcome, Err(ExecError::TimedOut { secs: 1 })));
+        assert!(conf.tree.join("holder.pid").is_file());
         #[cfg(target_os = "macos")]
         assert_holder_exited(&conf).await;
     }
