@@ -212,6 +212,10 @@ struct PersistedSlackThreadEntry {
     /// multiple inbound thread roots persisted in `thread_to_run`.
     #[serde(default)]
     primary_outbound: bool,
+    /// True when the run was tracked as live at flush time so restart restoration preserves
+    /// live primary and secondary roots ahead of historical finished entries.
+    #[serde(default)]
+    live: bool,
 }
 
 async fn load_slack_thread_store_async(path: Option<PathBuf>) -> Vec<PersistedSlackThreadEntry> {
@@ -265,6 +269,7 @@ async fn persist_slack_thread_store(
     flush_lock: &Mutex<()>,
     run_to_thread: &Mutex<BTreeMap<RunId, RunThreadEntry>>,
     thread_to_run: &Mutex<BTreeMap<(String, String), RunId>>,
+    channel_state: &Mutex<ChannelRunState>,
 ) {
     let Some(path) = path.map(Path::to_path_buf) else {
         return;
@@ -273,6 +278,7 @@ async fn persist_slack_thread_store(
     let entries: Vec<PersistedSlackThreadEntry> = {
         let r2t = run_to_thread.lock().await;
         let t2r = thread_to_run.lock().await;
+        let cstate = channel_state.lock().await;
         let mut out: Vec<PersistedSlackThreadEntry> = t2r
             .iter()
             .map(|((channel, thread_ts), run_id)| {
@@ -286,22 +292,32 @@ async fn persist_slack_thread_store(
                         entry.channel == *channel
                             && entry.thread_ts.as_deref() == Some(thread_ts.as_str())
                     }),
+                    live: cstate.live_runs.contains(run_id),
                 }
             })
             .collect();
-        // Also persist any established primary outbound root still in `run_to_thread` if its
-        // inbound slot was ever displaced from `thread_to_run`, so restart never silently
-        // promotes a secondary root.
+        // Also persist any established LIVE primary outbound root still in `run_to_thread` if its
+        // inbound slot was displaced from `thread_to_run`, dropping a non-live entry at capacity
+        // so persistence never exceeds `MAX_SLACK_CACHE_ENTRIES` or re-adds evicted finished runs.
         for (run_id, entry) in r2t.iter() {
+            if !cstate.live_runs.contains(run_id) {
+                continue;
+            }
             if let Some(ref ts) = entry.thread_ts {
                 if !ts.trim().is_empty() && !t2r.contains_key(&(entry.channel.clone(), ts.clone()))
                 {
+                    if out.len() >= MAX_SLACK_CACHE_ENTRIES {
+                        if let Some(pos) = out.iter().position(|e| !e.live) {
+                            out.remove(pos);
+                        }
+                    }
                     out.push(PersistedSlackThreadEntry {
                         channel: entry.channel.clone(),
                         thread_ts: ts.clone(),
                         run_id: run_id.clone(),
                         slack_origin: entry.slack_origin,
                         primary_outbound: true,
+                        live: true,
                     });
                 }
             }
@@ -321,6 +337,16 @@ fn restore_persisted_slack_entries(
     thread_to_run: &mut BTreeMap<(String, String), RunId>,
     run_to_thread: &mut BTreeMap<RunId, RunThreadEntry>,
 ) {
+    let live_keys: BTreeSet<(String, String)> = entries
+        .iter()
+        .filter(|e| e.live)
+        .map(|e| (e.channel.clone(), e.thread_ts.clone()))
+        .collect();
+    let live_runs: BTreeSet<RunId> = entries
+        .iter()
+        .filter(|e| e.live)
+        .map(|e| e.run_id.clone())
+        .collect();
     let primary_keys: BTreeSet<(String, String)> = entries
         .iter()
         .filter(|e| e.primary_outbound)
@@ -328,16 +354,32 @@ fn restore_persisted_slack_entries(
         .collect();
     let mut primary_restored: BTreeSet<RunId> = BTreeSet::new();
     for entry in entries {
-        insert_bounded_preserving(
-            thread_to_run,
-            (entry.channel.clone(), entry.thread_ts.clone()),
-            entry.run_id.clone(),
-            MAX_SLACK_CACHE_ENTRIES,
-            &primary_keys,
-        );
+        let key = (entry.channel.clone(), entry.thread_ts.clone());
+        if !thread_to_run.contains_key(&key) && thread_to_run.len() >= MAX_SLACK_CACHE_ENTRIES {
+            let victim = thread_to_run
+                .iter()
+                .find(|(k, rid)| {
+                    !live_keys.contains(*k)
+                        && !live_runs.contains(*rid)
+                        && !primary_keys.contains(*k)
+                })
+                .or_else(|| {
+                    thread_to_run
+                        .iter()
+                        .find(|(k, rid)| !live_keys.contains(*k) && !live_runs.contains(*rid))
+                })
+                .or_else(|| thread_to_run.iter().find(|(k, _)| !live_keys.contains(*k)))
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = victim {
+                thread_to_run.remove(&evict_key);
+            } else {
+                thread_to_run.pop_first();
+            }
+        }
+        thread_to_run.insert(key, entry.run_id.clone());
         if entry.primary_outbound {
             primary_restored.insert(entry.run_id.clone());
-            insert_bounded(
+            insert_bounded_preserving(
                 run_to_thread,
                 entry.run_id,
                 RunThreadEntry {
@@ -346,12 +388,13 @@ fn restore_persisted_slack_entries(
                     slack_origin: entry.slack_origin,
                 },
                 MAX_SLACK_CACHE_ENTRIES,
+                &live_runs,
             );
         } else if !primary_restored.contains(&entry.run_id) {
             if let Some(existing) = run_to_thread.get_mut(&entry.run_id) {
                 existing.slack_origin |= entry.slack_origin;
             } else {
-                insert_bounded(
+                insert_bounded_preserving(
                     run_to_thread,
                     entry.run_id,
                     RunThreadEntry {
@@ -360,6 +403,7 @@ fn restore_persisted_slack_entries(
                         slack_origin: entry.slack_origin,
                     },
                     MAX_SLACK_CACHE_ENTRIES,
+                    &live_runs,
                 );
             }
         }
@@ -460,6 +504,7 @@ fn upsert_run_to_thread(
     thread_ts: Option<String>,
     slack_origin: bool,
     protected_runs: Option<&BTreeSet<RunId>>,
+    live_and_terminal: Option<(&BTreeSet<RunId>, &BTreeSet<RunId>)>,
 ) -> RunThreadEntry {
     let incoming_ts = thread_ts.filter(|ts| !ts.trim().is_empty());
     if let Some(existing) = r2t.get_mut(&run_id) {
@@ -479,17 +524,27 @@ fn upsert_run_to_thread(
         thread_ts: incoming_ts,
         slack_origin,
     };
-    if let Some(protected) = protected_runs {
-        insert_bounded_preserving(
-            r2t,
-            run_id,
-            entry.clone(),
-            MAX_SLACK_CACHE_ENTRIES,
-            protected,
-        );
-    } else {
-        insert_bounded(r2t, run_id, entry.clone(), MAX_SLACK_CACHE_ENTRIES);
+    if !r2t.contains_key(&run_id) && r2t.len() >= MAX_SLACK_CACHE_ENTRIES {
+        let is_protected = |k: &RunId| protected_runs.is_some_and(|p| p.contains(k));
+        let victim = if let Some((live_runs, terminal_runs)) = live_and_terminal {
+            r2t.keys()
+                .find(|k| !is_protected(k) && terminal_runs.contains(*k))
+                .or_else(|| {
+                    r2t.keys()
+                        .find(|k| !is_protected(k) && !live_runs.contains(*k))
+                })
+                .or_else(|| r2t.keys().find(|k| !is_protected(k)))
+                .cloned()
+        } else {
+            r2t.keys().find(|k| !is_protected(k)).cloned()
+        };
+        if let Some(evict_key) = victim {
+            r2t.remove(&evict_key);
+        } else {
+            r2t.pop_first();
+        }
     }
+    r2t.insert(run_id, entry.clone());
     entry
 }
 
@@ -540,6 +595,7 @@ async fn prepare_slack_public_event(
     ev: &PublicEventRecord,
     default_channel: &str,
     run_to_thread: &Mutex<BTreeMap<RunId, RunThreadEntry>>,
+    channel_state: Option<&Mutex<ChannelRunState>>,
     public_url: Option<&str>,
 ) -> Result<Option<PreparedSlackPost>, ProtocolError> {
     let mut target = run_to_thread.lock().await.get(&ev.run_id).cloned();
@@ -559,14 +615,31 @@ async fn prepare_slack_public_event(
                     .as_deref()
                     .and_then(parse_slack_fingerprint)
                 {
-                    let merged = upsert_run_to_thread(
-                        &mut *run_to_thread.lock().await,
-                        ev.run_id.clone(),
-                        ch,
-                        ts,
-                        true,
-                        None,
-                    );
+                    let merged = {
+                        let mut r2t = run_to_thread.lock().await;
+                        if let Some(cstate) = channel_state {
+                            let st = cstate.lock().await;
+                            upsert_run_to_thread(
+                                &mut r2t,
+                                ev.run_id.clone(),
+                                ch,
+                                ts,
+                                true,
+                                None,
+                                Some((&st.live_runs, &st.terminal_runs)),
+                            )
+                        } else {
+                            upsert_run_to_thread(
+                                &mut r2t,
+                                ev.run_id.clone(),
+                                ch,
+                                ts,
+                                true,
+                                None,
+                                None,
+                            )
+                        }
+                    };
                     target = Some(merged);
                 }
             }
@@ -833,28 +906,28 @@ impl SlackServerState {
     ) {
         if !channel.trim().is_empty() {
             let incoming_ts = thread_ts.filter(|ts| !ts.trim().is_empty());
-            self.channel_state
-                .lock()
-                .await
-                .record_active(channel.clone(), run_id.clone());
-            // Preserve any concurrently established matching-channel root timestamp (e.g. from
-            // a poller decision card) when a slash-command introduction post fails (`None`).
-            let merged = upsert_run_to_thread(
-                &mut *self.run_to_thread.lock().await,
-                run_id.clone(),
-                channel.clone(),
-                incoming_ts.clone(),
-                true,
-                None,
-            );
-            let primary_key = incoming_ts.map(|ts| (channel, ts));
-            let secondary_key = merged
-                .thread_ts
-                .filter(|ts| !ts.trim().is_empty())
-                .map(|ts| (merged.channel, ts));
             let recorded_thread = {
+                let mut r2t = self.run_to_thread.lock().await;
                 let mut t2r = self.thread_to_run.lock().await;
-                let st = self.channel_state.lock().await;
+                let mut st = self.channel_state.lock().await;
+                st.record_active(channel.clone(), run_id.clone());
+                // Preserve any concurrently established matching-channel root timestamp (e.g. from
+                // a poller decision card) when a slash-command introduction post fails (`None`),
+                // and evict finished runs ahead of live runs at capacity.
+                let merged = upsert_run_to_thread(
+                    &mut r2t,
+                    run_id.clone(),
+                    channel.clone(),
+                    incoming_ts.clone(),
+                    true,
+                    None,
+                    Some((&st.live_runs, &st.terminal_runs)),
+                );
+                let primary_key = incoming_ts.map(|ts| (channel, ts));
+                let secondary_key = merged
+                    .thread_ts
+                    .filter(|ts| !ts.trim().is_empty())
+                    .map(|ts| (merged.channel, ts));
                 insert_inbound_thread_roots(
                     &mut t2r,
                     &run_id,
@@ -870,6 +943,7 @@ impl SlackServerState {
                     &self.thread_store_flush_lock,
                     &self.run_to_thread,
                     &self.thread_to_run,
+                    &self.channel_state,
                 )
                 .await;
             }
@@ -1048,6 +1122,7 @@ async fn recover_slack_mappings(
             ts,
             true,
             Some(&protected_runs),
+            Some((&cstate.live_runs, &cstate.terminal_runs)),
         );
         if let Some(ref thread_ts) = merged.thread_ts {
             let key = (ch.clone(), thread_ts.clone());
@@ -1161,14 +1236,19 @@ async fn apply_slack_poller_lifecycle_event(
         if let Some((ch, ts)) = resolved_origin {
             let run_is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
             let run_is_final = run.status.is_final();
-            let merged = upsert_run_to_thread(
-                &mut *run_to_thread.lock().await,
-                ev.run_id.clone(),
-                ch.clone(),
-                ts,
-                true,
-                None,
-            );
+            let merged = {
+                let mut r2t = run_to_thread.lock().await;
+                let st = channel_state.lock().await;
+                upsert_run_to_thread(
+                    &mut r2t,
+                    ev.run_id.clone(),
+                    ch.clone(),
+                    ts,
+                    true,
+                    None,
+                    Some((&st.live_runs, &st.terminal_runs)),
+                )
+            };
             let effective_ts = merged.thread_ts;
             // Revalidate any colliding cached thread target outside locks so lifecycle replays
             // enforce the same priority rules (`Active > Stopped > Terminal`, tie-broken by newer
@@ -1277,13 +1357,17 @@ async fn record_poller_posted_root(
     posted_ts: String,
     slack_origin: bool,
 ) {
+    let mut r2t = run_to_thread.lock().await;
+    let mut t2r = thread_to_run.lock().await;
+    let st = channel_state.lock().await;
     let merged = upsert_run_to_thread(
-        &mut *run_to_thread.lock().await,
+        &mut r2t,
         run_id.clone(),
         channel.clone(),
         Some(posted_ts.clone()),
         slack_origin,
         None,
+        Some((&st.live_runs, &st.terminal_runs)),
     );
     // Always register each successfully posted visible root for inbound routing while
     // protecting both the posted root and the established outbound root (and preferring to evict
@@ -1292,8 +1376,6 @@ async fn record_poller_posted_root(
         .thread_ts
         .filter(|ts| !ts.trim().is_empty())
         .map(|ts| (merged.channel, ts));
-    let mut t2r = thread_to_run.lock().await;
-    let st = channel_state.lock().await;
     insert_inbound_thread_roots(
         &mut t2r,
         &run_id,
@@ -1462,6 +1544,7 @@ impl SlackBridgeServer {
                             &ev,
                             &cfg.default_channel,
                             &r2t,
+                            Some(&cstate),
                             cfg.public_url.as_deref(),
                         )
                         .await?;
@@ -1496,6 +1579,7 @@ impl SlackBridgeServer {
                                     &flush_lock,
                                     &r2t,
                                     &t2r,
+                                    &cstate,
                                 )
                                 .await;
                             }
@@ -2980,7 +3064,7 @@ mod tests {
             payload: json!({}),
         };
         let run_to_thread = Mutex::new(BTreeMap::new());
-        let err = prepare_slack_public_event(&client, &ev, "C-DEFAULT", &run_to_thread, None)
+        let err = prepare_slack_public_event(&client, &ev, "C-DEFAULT", &run_to_thread, None, None)
             .await
             .expect_err(
                 "transient run.get failure must propagate instead of falling back to default_channel",
@@ -3554,6 +3638,7 @@ mod tests {
             &state.thread_store_flush_lock,
             &state.run_to_thread,
             &state.thread_to_run,
+            &state.channel_state,
         )
         .await;
         let loaded = load_slack_thread_store_async(Some(store_path)).await;
@@ -3590,22 +3675,19 @@ mod tests {
             Some(&run_later_first)
         );
 
-        // 6. Full-cache dual-root insertion on lexicographically first channel `C-AAA` must keep
-        // BOTH the established root and the newly posted concurrent root instead of evicting either.
+        // 6. Full-cache dual-root insertion with 4,095 DISTINCT finished RunIds filling BOTH
+        // `thread_to_run` AND `run_to_thread` alongside the oldest live run `active_first`:
+        // inserting `active_first`'s secondary root plus an unrelated live run `active_other`
+        // must evict finished runs from BOTH maps rather than `active_first`, keep persisted
+        // entries `<= MAX_SLACK_CACHE_ENTRIES`, and restore both `C-AAA` roots + primary outbound.
+        const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
         let mut full_dual_t2r = BTreeMap::new();
+        let mut full_dual_r2t = BTreeMap::new();
+        let mut initial_dual_cstate = ChannelRunState::default();
         full_dual_t2r.insert(
             ("C-AAA".to_string(), "1700000000.000001".to_string()),
             active_first.clone(),
         );
-        for idx in 1..MAX_SLACK_CACHE_ENTRIES {
-            full_dual_t2r.insert(
-                ("C-MMM".to_string(), format!("1700000000.{idx:06}")),
-                finished_first.clone(),
-            );
-        }
-        assert_eq!(full_dual_t2r.len(), MAX_SLACK_CACHE_ENTRIES);
-        let full_dual_t2r = Mutex::new(full_dual_t2r);
-        let mut full_dual_r2t = BTreeMap::new();
         full_dual_r2t.insert(
             active_first.clone(),
             RunThreadEntry {
@@ -3614,14 +3696,30 @@ mod tests {
                 slack_origin: true,
             },
         );
-        let full_dual_r2t = Mutex::new(full_dual_r2t);
-        let full_dual_cstate = Mutex::new(ChannelRunState::default());
-        {
-            let mut st = full_dual_cstate.lock().await;
-            st.record_active("C-AAA".into(), active_first.clone());
-            st.record_active("C-ZZZ".into(), active_other.clone());
-            st.mark_terminal(finished_first.clone());
+        initial_dual_cstate.record_active("C-AAA".into(), active_first.clone());
+        initial_dual_cstate.record_active("C-ZZZ".into(), active_other.clone());
+        for idx in 1..MAX_SLACK_CACHE_ENTRIES {
+            let d2 = CROCKFORD[(idx >> 10) & 31] as char;
+            let d1 = CROCKFORD[(idx >> 5) & 31] as char;
+            let d0 = CROCKFORD[idx & 31] as char;
+            let fin_id = RunId::parse(format!("01ARZ3NDEKTSV4RRFFQ69G6{d2}{d1}{d0}")).unwrap();
+            let fin_ts = format!("1700000000.{idx:06}");
+            full_dual_t2r.insert(("C-MMM".to_string(), fin_ts.clone()), fin_id.clone());
+            full_dual_r2t.insert(
+                fin_id.clone(),
+                RunThreadEntry {
+                    channel: "C-MMM".into(),
+                    thread_ts: Some(fin_ts),
+                    slack_origin: true,
+                },
+            );
+            initial_dual_cstate.mark_terminal(fin_id);
         }
+        assert_eq!(full_dual_t2r.len(), MAX_SLACK_CACHE_ENTRIES);
+        assert_eq!(full_dual_r2t.len(), MAX_SLACK_CACHE_ENTRIES);
+        let full_dual_t2r = Mutex::new(full_dual_t2r);
+        let full_dual_r2t = Mutex::new(full_dual_r2t);
+        let full_dual_cstate = Mutex::new(initial_dual_cstate);
         record_poller_posted_root(
             &full_dual_r2t,
             &full_dual_t2r,
@@ -3633,8 +3731,9 @@ mod tests {
         )
         .await;
         // A subsequent unrelated live root insertion at full capacity must evict a finished
-        // `C-MMM` entry rather than live `C-AAA`, and persistence + restoration must preserve
-        // both `C-AAA` roots and its primary outbound selection.
+        // `C-MMM` entry from BOTH `run_to_thread` and `thread_to_run` rather than live
+        // `active_first`, and persistence + restoration must preserve both `C-AAA` roots and its
+        // primary outbound selection without exceeding `MAX_SLACK_CACHE_ENTRIES`.
         record_poller_posted_root(
             &full_dual_r2t,
             &full_dual_t2r,
@@ -3646,6 +3745,22 @@ mod tests {
         )
         .await;
         {
+            let dual_r2t_guard = full_dual_r2t.lock().await;
+            assert_eq!(dual_r2t_guard.len(), MAX_SLACK_CACHE_ENTRIES);
+            assert_eq!(
+                dual_r2t_guard
+                    .get(&active_first)
+                    .and_then(|e| e.thread_ts.as_deref()),
+                Some("1700000000.000001"),
+                "full-cache outbound insert must evict finished runs rather than oldest live run active_first"
+            );
+            assert_eq!(
+                dual_r2t_guard
+                    .get(&active_other)
+                    .and_then(|e| e.thread_ts.as_deref()),
+                Some("1700000000.999999"),
+                "full-cache outbound insert must retain new live run active_other"
+            );
             let dual_guard = full_dual_t2r.lock().await;
             assert_eq!(dual_guard.len(), MAX_SLACK_CACHE_ENTRIES);
             assert_eq!(
@@ -3671,9 +3786,15 @@ mod tests {
             &dual_flush_lock,
             &full_dual_r2t,
             &full_dual_t2r,
+            &full_dual_cstate,
         )
         .await;
         let dual_loaded = load_slack_thread_store_async(Some(dual_store_path)).await;
+        assert_eq!(
+            dual_loaded.len(),
+            MAX_SLACK_CACHE_ENTRIES,
+            "persistence must not re-add evicted finished runs or exceed MAX_SLACK_CACHE_ENTRIES"
+        );
         let mut dual_restored_t2r = BTreeMap::new();
         let mut dual_restored_r2t = BTreeMap::new();
         restore_persisted_slack_entries(
@@ -3694,7 +3815,8 @@ mod tests {
         );
         assert_eq!(
             dual_restored_t2r.get(&("C-AAA".to_string(), "1700000000.000002".to_string())),
-            Some(&active_first)
+            Some(&active_first),
+            "restart with both maps at capacity must not evict live secondary C-AAA root"
         );
         assert_eq!(
             dual_restored_t2r.get(&("C-ZZZ".to_string(), "1700000000.999999".to_string())),
@@ -4120,10 +4242,11 @@ mod tests {
             run_id: jira_run_b.clone(),
             payload: json!({ "decision_id": dec_id }),
         };
-        let first_post = prepare_slack_public_event(&client, &dec_ev, "C-DEFAULT", &r2t, None)
-            .await
-            .unwrap()
-            .expect("default_channel broadcast post");
+        let first_post =
+            prepare_slack_public_event(&client, &dec_ev, "C-DEFAULT", &r2t, Some(&cstate), None)
+                .await
+                .unwrap()
+                .expect("default_channel broadcast post");
         assert!(!first_post.has_slack_correlation);
         // Simulate caching + persisting the broadcast root timestamp (as the poller does).
         r2t.lock().await.insert(
@@ -4141,7 +4264,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store_path = tmp.path().join("threads.json");
         let flush_lock = Mutex::new(());
-        persist_slack_thread_store(Some(&store_path), &flush_lock, &r2t, &t2r).await;
+        persist_slack_thread_store(Some(&store_path), &flush_lock, &r2t, &t2r, &cstate).await;
         let reloaded = load_slack_thread_store_async(Some(store_path)).await;
         assert_eq!(reloaded.len(), 1);
         assert!(
@@ -4151,10 +4274,11 @@ mod tests {
 
         // Follow-up `decision_opened` and `run_resumed` hit cached `r2t` and STILL must not
         // promote Jira run B to Slack-owned or displace active Slack run A on `C-DEFAULT`.
-        let second_post = prepare_slack_public_event(&client, &dec_ev, "C-DEFAULT", &r2t, None)
-            .await
-            .unwrap()
-            .expect("follow-up post in broadcast thread");
+        let second_post =
+            prepare_slack_public_event(&client, &dec_ev, "C-DEFAULT", &r2t, Some(&cstate), None)
+                .await
+                .unwrap()
+                .expect("follow-up post in broadcast thread");
         assert_eq!(second_post.thread_ts.as_deref(), Some("1700000001.000500"));
         assert!(
             !second_post.has_slack_correlation,
