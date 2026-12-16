@@ -774,22 +774,7 @@ async fn recover_jira_issue_mappings(
     if !discovered.is_empty() {
         let mut r2i = run_to_issue.lock().await;
         let mut i2r = issue_to_run.lock().await;
-        let mut selected_active = BTreeSet::new();
-        for (issue_key, run_id, is_active) in discovered {
-            if !r2i.contains_key(&run_id) {
-                insert_bounded(
-                    &mut r2i,
-                    run_id.clone(),
-                    issue_key.clone(),
-                    MAX_JIRA_CACHE_ENTRIES,
-                );
-            }
-            if (is_active && selected_active.insert(issue_key.clone()))
-                || !i2r.contains_key(&issue_key)
-            {
-                insert_bounded(&mut i2r, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
-            }
-        }
+        merge_recovered_jira_mappings(discovered, &mut r2i, &mut i2r);
     }
     if !exhausted {
         tracing::warn!(
@@ -799,6 +784,42 @@ async fn recover_jira_issue_mappings(
         );
     }
     exhausted
+}
+
+fn merge_recovered_jira_mappings(
+    discovered: Vec<(String, RunId, bool)>,
+    run_to_issue: &mut BTreeMap<RunId, String>,
+    issue_to_run: &mut BTreeMap<String, RunId>,
+) {
+    let inactive_runs: BTreeSet<RunId> = discovered
+        .iter()
+        .filter(|(_, _, is_active)| !*is_active)
+        .map(|(_, rid, _)| rid.clone())
+        .collect();
+    let mut selected_active = BTreeSet::new();
+    for (issue_key, run_id, is_active) in discovered {
+        if !run_to_issue.contains_key(&run_id) {
+            insert_bounded(
+                run_to_issue,
+                run_id.clone(),
+                issue_key.clone(),
+                MAX_JIRA_CACHE_ENTRIES,
+            );
+        }
+        if is_active && selected_active.insert(issue_key.clone()) {
+            // Preserve a newer run created concurrently during paginated recovery unless
+            // the scan explicitly observed that existing run as inactive.
+            let should_update = match issue_to_run.get(&issue_key) {
+                None => true,
+                Some(existing) => existing < &run_id || inactive_runs.contains(existing),
+            };
+            if should_update {
+                insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
+            }
+        } else if !issue_to_run.contains_key(&issue_key) {
+            insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
+        }
+    }
 }
 
 fn record_outbound_recovered_mapping(
@@ -820,14 +841,18 @@ fn record_outbound_recovered_mapping(
         issue_key.clone(),
         MAX_JIRA_CACHE_ENTRIES,
     );
-    // Outbound replay may revisit historical finished runs that fell outside startup recovery.
-    // Preserve any existing `issue_to_run` mapping (which tracks the active or newest run) and
-    // only seed an absent entry when the recovered run is still active.
+    // Outbound replay may revisit historical finished runs or discover a newer active run whose
+    // ingestion HTTP response was lost. Never let an inactive or older run overwrite a newer
+    // `issue_to_run` entry, while allowing a newer active run (monotonic ULID) to supersede it.
     let is_active = matches!(
         run.status,
         yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting
     );
-    if is_active && !issue_to_run.contains_key(&issue_key) {
+    if is_active
+        && issue_to_run
+            .get(&issue_key)
+            .is_none_or(|existing| existing < &run.id)
+    {
         insert_bounded(
             issue_to_run,
             issue_key.clone(),
@@ -888,11 +913,66 @@ async fn dispatch_jira_event(
             live_cmd => {
                 let mut resolved_run = ev.run_id.clone();
                 if resolved_run.is_none() {
-                    resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                }
-                if resolved_run.is_none() {
-                    recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue).await;
-                    resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
+                    if let Some(cached) = issue_to_run.lock().await.get(&ev.issue_key).cloned() {
+                        // Revalidate cached mappings against daemon state so a finished run does
+                        // not mask a newer active run created after a lost HTTP response.
+                        match client
+                            .call::<_, RunView>(
+                                "run.get",
+                                &RunIdParams {
+                                    run_id: cached.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(run)
+                                if matches!(
+                                    run.status,
+                                    yunta_domain::event::RunStatus::Running
+                                        | yunta_domain::event::RunStatus::Waiting
+                                ) =>
+                            {
+                                resolved_run = Some(cached);
+                            }
+                            Ok(_) => {
+                                recover_jira_issue_mappings(
+                                    client,
+                                    config,
+                                    issue_to_run,
+                                    run_to_issue,
+                                )
+                                .await;
+                                resolved_run = issue_to_run
+                                    .lock()
+                                    .await
+                                    .get(&ev.issue_key)
+                                    .cloned()
+                                    .or(Some(cached));
+                            }
+                            Err(err) if err.code == ErrorCode::NotFound => {
+                                {
+                                    let mut i2r = issue_to_run.lock().await;
+                                    if i2r.get(&ev.issue_key) == Some(&cached) {
+                                        i2r.remove(&ev.issue_key);
+                                    }
+                                }
+                                recover_jira_issue_mappings(
+                                    client,
+                                    config,
+                                    issue_to_run,
+                                    run_to_issue,
+                                )
+                                .await;
+                                resolved_run =
+                                    issue_to_run.lock().await.get(&ev.issue_key).cloned();
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue)
+                            .await;
+                        resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
+                    }
                 }
                 let run_id = resolved_run.ok_or_else(|| {
                     ProtocolError::invalid(
@@ -1937,6 +2017,53 @@ mod tests {
         assert!(
             !empty_i2r.contains_key("PAY-10"),
             "finished historical run replay must not seed issue_to_run"
+        );
+
+        // Conversely, when `issue_to_run` holds older finished run A and outbound recovery discovers
+        // newer active run B (e.g. after a lost ingestion HTTP response), B supersedes A.
+        let mut stale_i2r = BTreeMap::new();
+        let mut stale_r2i = BTreeMap::new();
+        stale_i2r.insert("PAY-10".to_string(), old_run_id.clone());
+        let mut newer_active_run = old_finished_run.clone();
+        newer_active_run.id = active_run_id.clone();
+        newer_active_run.status = yunta_domain::event::RunStatus::Running;
+        let _ = record_outbound_recovered_mapping(
+            &newer_active_run,
+            "acme",
+            &mut stale_r2i,
+            &mut stale_i2r,
+        );
+        assert_eq!(
+            stale_i2r.get("PAY-10"),
+            Some(&active_run_id),
+            "newer active run discovered during outbound recovery must supersede older stale mapping"
+        );
+
+        // Paginated recovery must not overwrite a brand-new run C created concurrently during the scan,
+        // while still replacing a confirmed-inactive run A with an active run B.
+        let newest_concurrent_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap();
+        let mut scan_r2i = BTreeMap::new();
+        let mut scan_i2r = BTreeMap::new();
+        scan_i2r.insert("PAY-10".to_string(), newest_concurrent_id.clone());
+        scan_i2r.insert("PAY-11".to_string(), old_run_id.clone());
+        merge_recovered_jira_mappings(
+            vec![
+                ("PAY-10".to_string(), active_run_id.clone(), true),
+                ("PAY-11".to_string(), active_run_id.clone(), true),
+                ("PAY-11".to_string(), old_run_id.clone(), false),
+            ],
+            &mut scan_r2i,
+            &mut scan_i2r,
+        );
+        assert_eq!(
+            scan_i2r.get("PAY-10"),
+            Some(&newest_concurrent_id),
+            "paginated recovery must preserve a newer run established concurrently during the scan"
+        );
+        assert_eq!(
+            scan_i2r.get("PAY-11"),
+            Some(&active_run_id),
+            "paginated recovery must replace a confirmed-inactive mapping with an active run"
         );
     }
 }

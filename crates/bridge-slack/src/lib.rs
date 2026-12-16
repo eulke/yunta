@@ -487,14 +487,24 @@ struct ChannelRunState {
 
 impl ChannelRunState {
     fn record_active(&mut self, channel: String, run_id: RunId) {
-        if !self.terminal_runs.contains(&run_id) {
-            insert_bounded(
-                &mut self.latest_active,
-                channel,
-                run_id,
-                MAX_SLACK_CACHE_ENTRIES,
-            );
+        if self.terminal_runs.contains(&run_id) {
+            return;
         }
+        // RunId is a monotonic ULID: never let replay of an older active run overwrite a newer
+        // active run already selected as the channel's latest.
+        if self
+            .latest_active
+            .get(&channel)
+            .is_some_and(|existing| existing > &run_id)
+        {
+            return;
+        }
+        insert_bounded(
+            &mut self.latest_active,
+            channel,
+            run_id,
+            MAX_SLACK_CACHE_ENTRIES,
+        );
     }
 
     fn mark_terminal(&mut self, run_id: RunId) {
@@ -2313,6 +2323,22 @@ mod tests {
         st.mark_terminal(run2.clone());
         st.record_active("C2".into(), run2);
         assert_eq!(st.get_latest("C2"), None);
+
+        // Two-active-run recency guard: replaying an event for older active run A must not
+        // overwrite newer active run B as the channel's latest target.
+        let run_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB1").unwrap();
+        let run_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB2").unwrap();
+        st.record_active("C-MULTI".into(), run_b.clone());
+        st.record_active("C-MULTI".into(), run_a.clone());
+        assert_eq!(
+            st.get_latest("C-MULTI"),
+            Some(run_b.clone()),
+            "replaying older active run A must not displace newer active run B"
+        );
+        // Once B finishes, older active run A can take over cleanly.
+        st.mark_terminal(run_b);
+        st.record_active("C-MULTI".into(), run_a.clone());
+        assert_eq!(st.get_latest("C-MULTI"), Some(run_a));
     }
 
     #[tokio::test]
