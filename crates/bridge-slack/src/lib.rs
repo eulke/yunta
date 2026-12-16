@@ -282,6 +282,16 @@ impl SlackCorrelationTable {
             .is_some_and(|&seq| seq > started_seq)
     }
 
+    fn clear_stopped_at_or_before(&mut self, run_id: &RunId, started_seq: u64) {
+        if self
+            .stopped_seq
+            .get(run_id)
+            .is_some_and(|&seq| seq <= started_seq)
+        {
+            self.stopped_seq.remove(run_id);
+        }
+    }
+
     fn set_live(&mut self, run_id: &RunId, live: bool) {
         let seq = self.next_seq();
         if live {
@@ -452,7 +462,9 @@ impl SlackCorrelationTable {
         bump_lifecycle_seq: bool,
     ) -> SlackRunRecord {
         let incoming_ts = incoming_ts.filter(|ts| !ts.trim().is_empty());
-        let seq = if bump_lifecycle_seq {
+        // Only advance `write_seq` / `updated_seq` when `live` is explicitly asserted by an
+        // authoritative lifecycle write (`live.is_some()`), never on metadata-only root writes.
+        let seq = if bump_lifecycle_seq && live.is_some() {
             Some(self.next_seq())
         } else {
             None
@@ -526,14 +538,17 @@ impl SlackCorrelationTable {
         let mut recorded_thread = false;
         if let Some(ts) = incoming_clean {
             if merged.owns_thread(&channel, &ts) {
-                let existing_is_other_live = !merged.live
-                    && self
-                        .thread_index
-                        .get(&(channel.clone(), ts.clone()))
-                        .is_some_and(|existing| {
-                            existing != &run_id && self.runs.get(existing).is_some_and(|r| r.live)
-                        });
-                if !existing_is_other_live {
+                let existing_outranks = self
+                    .thread_index
+                    .get(&(channel.clone(), ts.clone()))
+                    .is_some_and(|existing| {
+                        existing != &run_id
+                            && self
+                                .runs
+                                .get(existing)
+                                .is_some_and(|r| r.live && (!merged.live || existing > &run_id))
+                    });
+                if !existing_outranks {
                     self.bind_thread(channel, ts, run_id.clone());
                     recorded_thread = true;
                 }
@@ -1331,6 +1346,7 @@ async fn recover_slack_mappings(
             }
         }
         if is_active {
+            table.clear_stopped_at_or_before(&run_id, started_seq);
             cstate.record_active(ch, run_id);
         }
     }
@@ -5259,7 +5275,7 @@ mod tests {
         let resolved = resolve_task.await.unwrap().unwrap();
         assert_eq!(
             resolved,
-            Some(active_a),
+            Some(active_a.clone()),
             "delayed slash introduction for already-stopped B must not resurrect B over active A"
         );
         assert!(
@@ -5272,6 +5288,207 @@ mod tests {
             "delayed slash introduction must keep stopped B inactive"
         );
         r37_server.abort();
+
+        // 7. Reverse scenario (B resumes after `run.get` observed it stopped, so `run.list`
+        // reports B `Running` while the delayed metadata-only `record_thread_mapping` for B
+        // runs mid-recovery): metadata-only write must NOT advance `updated_seq` or suppress B's
+        // fresh `Running` result, AND an older active A's delayed introduction must NOT displace
+        // newer active B on their shared thread.
+        let r38_list_entered = Arc::new(tokio::sync::Notify::new());
+        let r38_list_release = Arc::new(tokio::sync::Notify::new());
+        let r38_a_json = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-RES:1700000000.000600",
+        );
+        let r38_b_stopped_json = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Stopped,
+            "slack:C-RES:1700000000.000600",
+        );
+        let r38_b_running_json = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Running,
+            "slack:C-RES:1700000000.000600",
+        );
+        let r38_b_str = stopped_mid_scan_b.to_string();
+        let r38_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r38_addr = r38_listener.local_addr().unwrap();
+        let r38_app = Router::new().route(
+            "/rpc",
+            post({
+                let r38_list_entered = Arc::clone(&r38_list_entered);
+                let r38_list_release = Arc::clone(&r38_list_release);
+                move |Json(body): Json<Value>| {
+                    let r38_list_entered = Arc::clone(&r38_list_entered);
+                    let r38_list_release = Arc::clone(&r38_list_release);
+                    let r38_a_json = r38_a_json.clone();
+                    let r38_b_stopped_json = r38_b_stopped_json.clone();
+                    let r38_b_running_json = r38_b_running_json.clone();
+                    let r38_b_str = r38_b_str.clone();
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => {
+                                r38_list_entered.notify_one();
+                                r38_list_release.notified().await;
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [r38_a_json, r38_b_running_json],
+                                            "next_cursor": null
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                            "run.get" => {
+                                let req_id = body
+                                    .get("params")
+                                    .and_then(|p| p.get("run_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if req_id == r38_b_str {
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": r38_b_stopped_json
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        format!("unexpected run.get {req_id}"),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let r38_server = tokio::spawn(async move {
+            let _ = axum::serve(r38_listener, r38_app).await;
+        });
+        let r38_client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{r38_addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut r38_init = SlackCorrelationTable::default();
+        r38_init.record_posted_root(
+            active_a.clone(),
+            "C-RES".into(),
+            Some("1700000000.000600".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        r38_init.record_posted_root(
+            stopped_mid_scan_b.clone(),
+            "C-RES".into(),
+            Some("1700000000.000600".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        let r38_state = Arc::new(SlackServerState {
+            config: SlackBridgeConfig::default(),
+            client: Arc::clone(&r38_client),
+            api: None,
+            now_ms: Arc::new(|| 0),
+            wall_now_secs: Arc::new(|| 0),
+            correlations: Arc::new(Mutex::new(r38_init)),
+            channel_state: Arc::new(Mutex::new(ChannelRunState {
+                recovery_complete: true,
+                ..Default::default()
+            })),
+            thread_store_flush_lock: Arc::new(Mutex::new(())),
+            recovery_lock: Arc::new(Mutex::new(())),
+            opened_places: Arc::new(Mutex::new(BTreeMap::new())),
+            last_action_ms: Mutex::new(BTreeMap::new()),
+            in_flight_opens: Mutex::new(BTreeSet::new()),
+            pending_confirms: Mutex::new(BTreeMap::new()),
+            confirm_seq: AtomicU64::new(1),
+        });
+        let r38_resolve = tokio::spawn({
+            let r38_state = Arc::clone(&r38_state);
+            async move {
+                resolve_slack_target_run(&r38_state, None, "C-RES", Some("1700000000.000600")).await
+            }
+        });
+        r38_list_entered.notified().await;
+        // Delayed slash introduction for B completes mid-recovery while B is already marked
+        // stopped from `run.get`: must NOT advance `updated_seq` or override `run.list`'s Running B.
+        r38_state
+            .record_thread_mapping(
+                "C-RES".into(),
+                Some("1700000000.000600".into()),
+                stopped_mid_scan_b.clone(),
+            )
+            .await;
+        r38_list_release.notify_one();
+        let r38_resolved = r38_resolve.await.unwrap().unwrap();
+        assert_eq!(
+            r38_resolved,
+            Some(stopped_mid_scan_b.clone()),
+            "metadata-only delayed intro must not suppress B's fresh Running status from run.list"
+        );
+        assert!(
+            r38_state
+                .correlations
+                .lock()
+                .await
+                .get_run(&stopped_mid_scan_b)
+                .is_some_and(|r| r.live),
+            "resumed B from run.list must be live"
+        );
+        // Older active A's delayed introduction arriving after newer active B owns their shared
+        // thread must NOT displace newer active B.
+        r38_state
+            .record_thread_mapping("C-RES".into(), Some("1700000000.000600".into()), active_a)
+            .await;
+        assert_eq!(
+            r38_state
+                .correlations
+                .lock()
+                .await
+                .get_thread("C-RES", "1700000000.000600"),
+            Some(&stopped_mid_scan_b),
+            "older active A's delayed introduction must not displace newer active B on their shared thread"
+        );
+        r38_server.abort();
         server.abort();
     }
 
