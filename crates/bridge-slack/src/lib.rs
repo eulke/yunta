@@ -293,6 +293,23 @@ fn insert_bounded<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: us
     map.insert(key, value);
 }
 
+fn insert_bounded_preserving<K: Ord + Clone, V>(
+    map: &mut BTreeMap<K, V>,
+    key: K,
+    value: V,
+    max: usize,
+    protected: &BTreeSet<K>,
+) {
+    if !map.contains_key(&key) && map.len() >= max {
+        if let Some(evict_key) = map.keys().find(|k| !protected.contains(*k)).cloned() {
+            map.remove(&evict_key);
+        } else {
+            map.pop_first();
+        }
+    }
+    map.insert(key, value);
+}
+
 fn is_slack_thread_ts(raw: &str) -> bool {
     let Some((secs, frac)) = raw.split_once('.') else {
         return false;
@@ -780,6 +797,17 @@ async fn recover_slack_mappings(
     // `run.list` orders by `updated_at_ms DESC, run_id DESC`, so an older recently-updated active
     // run A can appear before newer active run B. Feed every active candidate through monotonic
     // ULID selection so the newest active run B always wins.
+    // Protect every live snapshot run and thread key (`<= MAX_SLACK_NONTERMINAL_SNAPSHOT`,
+    // strictly smaller than `MAX_SLACK_CACHE_ENTRIES`) so inserting another live thread at a
+    // full cache evicts a non-live entry instead of an earlier live replacement.
+    let protected_runs: BTreeSet<RunId> = discovered
+        .iter()
+        .map(|(_, _, rid, _)| rid.clone())
+        .collect();
+    let protected_threads: BTreeSet<(String, String)> = discovered
+        .iter()
+        .filter_map(|(ch, ts, _, _)| ts.as_ref().map(|t| (ch.clone(), t.clone())))
+        .collect();
     let mut inactive_runs: BTreeSet<RunId> = discovered
         .iter()
         .filter(|(_, _, _, is_active)| !*is_active)
@@ -793,7 +821,7 @@ async fn recover_slack_mappings(
                 existing.thread_ts = ts.clone();
             }
         } else {
-            insert_bounded(
+            insert_bounded_preserving(
                 &mut r2t,
                 run_id.clone(),
                 RunThreadEntry {
@@ -802,6 +830,7 @@ async fn recover_slack_mappings(
                     slack_origin: true,
                 },
                 MAX_SLACK_CACHE_ENTRIES,
+                &protected_runs,
             );
         }
         if let Some(ref thread_ts) = ts {
@@ -812,7 +841,13 @@ async fn recover_slack_mappings(
                     Some(existing) => existing < &run_id || inactive_runs.contains(existing),
                 };
                 if should_update {
-                    insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+                    insert_bounded_preserving(
+                        &mut t2r,
+                        key,
+                        run_id.clone(),
+                        MAX_SLACK_CACHE_ENTRIES,
+                        &protected_threads,
+                    );
                 }
             } else {
                 let should_update = match t2r.get(&key) {
@@ -823,7 +858,13 @@ async fn recover_slack_mappings(
                     }
                 };
                 if should_update {
-                    insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+                    insert_bounded_preserving(
+                        &mut t2r,
+                        key,
+                        run_id.clone(),
+                        MAX_SLACK_CACHE_ENTRIES,
+                        &protected_threads,
+                    );
                 }
             }
         }
@@ -877,36 +918,66 @@ async fn apply_slack_poller_lifecycle_event(
                 return Err(err);
             }
         };
-        let resolved_origin = run
+        let resolved_origin = match run
             .work_item_fingerprint
             .as_deref()
             .and_then(parse_slack_fingerprint)
-            .or_else(|| {
-                cached_entry
-                    .filter(|e| e.slack_origin)
-                    .map(|e| (e.channel, e.thread_ts))
-            });
+        {
+            Some((fp_ch, fp_ts)) => {
+                // Channel-level `/yunta run` uses a trigger-based fingerprint whose `thread_ts`
+                // is `None`, while the posted root message timestamp is recorded in `run_to_thread`.
+                // Preserve that established thread timestamp when the channel matches.
+                let merged_ts = fp_ts.or_else(|| {
+                    cached_entry
+                        .as_ref()
+                        .filter(|e| e.slack_origin && e.channel == fp_ch)
+                        .and_then(|e| e.thread_ts.clone())
+                });
+                Some((fp_ch, merged_ts))
+            }
+            None => cached_entry
+                .as_ref()
+                .filter(|e| e.slack_origin)
+                .map(|e| (e.channel.clone(), e.thread_ts.clone())),
+        };
         // Only runs with an established Slack correlation update implicit Slack command
         // routing; non-Slack CLI/Jira/GitHub runs must never hijack `default_channel`.
         if let Some((ch, ts)) = resolved_origin {
             let run_is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
             let run_is_final = run.status.is_final();
-            insert_bounded(
-                &mut *run_to_thread.lock().await,
-                ev.run_id.clone(),
-                RunThreadEntry {
-                    channel: ch.clone(),
-                    thread_ts: ts.clone(),
-                    slack_origin: true,
-                },
-                MAX_SLACK_CACHE_ENTRIES,
-            );
+            let effective_ts = {
+                let mut r2t = run_to_thread.lock().await;
+                if let Some(existing) = r2t.get_mut(&ev.run_id) {
+                    existing.slack_origin = true;
+                    if existing.channel == ch {
+                        if existing.thread_ts.is_none() {
+                            existing.thread_ts = ts.clone();
+                        }
+                    } else {
+                        existing.channel = ch.clone();
+                        existing.thread_ts = ts.clone();
+                    }
+                    existing.thread_ts.clone()
+                } else {
+                    insert_bounded(
+                        &mut r2t,
+                        ev.run_id.clone(),
+                        RunThreadEntry {
+                            channel: ch.clone(),
+                            thread_ts: ts.clone(),
+                            slack_origin: true,
+                        },
+                        MAX_SLACK_CACHE_ENTRIES,
+                    );
+                    ts
+                }
+            };
             // Revalidate any colliding cached thread target outside locks so lifecycle replays
             // enforce the same priority rules (`Active > Stopped > Terminal`, tie-broken by newer
             // `RunId`) as startup recovery and never let a finished replay overwrite an active run.
             let mut confirmed_inactive_id: Option<RunId> = None;
             let mut confirmed_terminal_id: Option<RunId> = None;
-            if let Some(ref thread_ts) = ts {
+            if let Some(ref thread_ts) = effective_ts {
                 let key = (ch.clone(), thread_ts.clone());
                 let existing = thread_to_run.lock().await.get(&key).cloned();
                 if let Some(existing_id) = existing {
@@ -965,7 +1036,7 @@ async fn apply_slack_poller_lifecycle_event(
             } else {
                 st.mark_inactive(&ev.run_id);
             }
-            if let Some(thread_ts) = ts {
+            if let Some(thread_ts) = effective_ts {
                 let key = (ch, thread_ts);
                 let should_update = match t2r.get(&key) {
                     None => true,
@@ -2853,6 +2924,234 @@ mod tests {
             cstate.lock().await.get_latest("C-REC"),
             Some(newer_b),
             "replayed run_started for newer finished run C must not overwrite active channel target B"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slack_lifecycle_preserves_root_thread_ts_and_full_cache_recovery_protects_live_keys() {
+        let active_first = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG2").unwrap();
+        let active_other = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG3").unwrap();
+        let finished_first = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG4").unwrap();
+        let channel_run = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG5").unwrap();
+        let make_run_json = |id: &RunId, status: RunStatus, fp: &str| {
+            serde_json::to_value(RunView {
+                id: id.clone(),
+                revision: 2,
+                workflow: "fix".into(),
+                status,
+                stop_reason: None,
+                outcome: None,
+                request: None,
+                base_sha: "abc1234".into(),
+                head_commit: "def5678".into(),
+                branch: None,
+                route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+                tasks: Vec::new(),
+                decisions: Vec::new(),
+                findings: Vec::new(),
+                sessions: Vec::new(),
+                usage: yunta_protocol::views::UsageView {
+                    tokens: Default::default(),
+                    weighted_tokens: 0,
+                    cap: 0,
+                    cache_hit_rate: 0.0,
+                },
+                trees: Vec::new(),
+                delivery: Vec::new(),
+                pull_request: None,
+                receipt: None,
+                worker_recovery: None,
+                work_item_fingerprint: Some(fp.into()),
+                project: None,
+            })
+            .unwrap()
+        };
+        let active_first_json = make_run_json(
+            &active_first,
+            RunStatus::Running,
+            "slack:C-AAA:1700000000.000001",
+        );
+        let active_other_json = make_run_json(
+            &active_other,
+            RunStatus::Running,
+            "slack:C-ZZZ:1700000000.999999",
+        );
+        let finished_first_json = make_run_json(
+            &finished_first,
+            RunStatus::Finished,
+            "slack:C-AAA:1700000000.000001",
+        );
+        // Channel-level `/yunta run` produces a trigger-based fingerprint whose `thread_ts` is `None`.
+        let channel_run_json =
+            make_run_json(&channel_run, RunStatus::Running, "slack:C-CHAN:trigger-99");
+        let finished_first_str = finished_first.to_string();
+        let channel_run_str = channel_run.to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post(move |Json(body): Json<Value>| {
+                let active_first_json = active_first_json.clone();
+                let active_other_json = active_other_json.clone();
+                let finished_first_json = finished_first_json.clone();
+                let channel_run_json = channel_run_json.clone();
+                let finished_first_str = finished_first_str.clone();
+                let channel_run_str = channel_run_str.clone();
+                async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0",
+                                    "capabilities": [],
+                                    "actor_id": "slack-test",
+                                    "role": "admin"
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.list" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "items": [active_first_json, active_other_json],
+                                    "next_cursor": null
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.get" => {
+                            let req_id = body
+                                .get("params")
+                                .and_then(|p| p.get("run_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let result = if req_id == finished_first_str {
+                                finished_first_json
+                            } else if req_id == channel_run_str {
+                                channel_run_json
+                            } else {
+                                return (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": "not_found", "message": "not found" }
+                                    })),
+                                )
+                                    .into_response();
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                            )
+                                .into_response()
+                        }
+                        other => {
+                            (StatusCode::BAD_REQUEST, format!("unexpected {other}")).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpClient::connect(
+            &format!("http://{addr}"),
+            "test-token",
+            "slack-test",
+            "0.1.0",
+            yunta_domain::event::Surface::Bridge,
+        )
+        .await
+        .unwrap();
+
+        // 1. Channel-level `/yunta run` stores its Slack root message timestamp in `run_to_thread`;
+        // processing `run_started` / `run_resumed` with a trigger-based fingerprint `(channel, None)`
+        // must preserve that established `thread_ts` instead of overwriting it with `None`.
+        let r2t = Mutex::new(BTreeMap::new());
+        r2t.lock().await.insert(
+            channel_run.clone(),
+            RunThreadEntry {
+                channel: "C-CHAN".into(),
+                thread_ts: Some("1700000000.777777".into()),
+                slack_origin: true,
+            },
+        );
+        let t2r = Mutex::new(BTreeMap::new());
+        let cstate = Mutex::new(ChannelRunState::default());
+        let start_ev = PublicEventRecord {
+            position: 10,
+            kind: "run_started".into(),
+            run_id: channel_run.clone(),
+            payload: json!({}),
+        };
+        apply_slack_poller_lifecycle_event(&client, &start_ev, &r2t, &t2r, &cstate)
+            .await
+            .unwrap();
+        assert_eq!(
+            r2t.lock()
+                .await
+                .get(&channel_run)
+                .and_then(|e| e.thread_ts.as_deref()),
+            Some("1700000000.777777"),
+            "run_started with a channel-only trigger fingerprint must preserve cached root thread_ts"
+        );
+        assert_eq!(
+            t2r.lock()
+                .await
+                .get(&("C-CHAN".to_string(), "1700000000.777777".to_string())),
+            Some(&channel_run),
+            "run_started must keep thread_to_run linked to the preserved root thread_ts"
+        );
+
+        // 2. Full-cache recovery (`MAX_SLACK_CACHE_ENTRIES`): replacing the lexicographically first
+        // finished thread `("C-AAA", "1700000000.000001")` with active `active_first` and then
+        // inserting a brand-new live thread `("C-ZZZ", "1700000000.999999")` must evict a non-live
+        // cached thread instead of `("C-AAA", "1700000000.000001")`.
+        let mut full_t2r = BTreeMap::new();
+        full_t2r.insert(
+            ("C-AAA".to_string(), "1700000000.000001".to_string()),
+            finished_first.clone(),
+        );
+        for idx in 1..MAX_SLACK_CACHE_ENTRIES {
+            full_t2r.insert(
+                ("C-MMM".to_string(), format!("1700000000.{idx:06}")),
+                finished_first.clone(),
+            );
+        }
+        assert_eq!(full_t2r.len(), MAX_SLACK_CACHE_ENTRIES);
+        let full_t2r = Mutex::new(full_t2r);
+        let full_r2t = Mutex::new(BTreeMap::new());
+        let full_cstate = Mutex::new(ChannelRunState::default());
+
+        recover_slack_mappings(&client, &full_t2r, &full_r2t, &full_cstate)
+            .await
+            .unwrap();
+
+        let guard = full_t2r.lock().await;
+        assert_eq!(guard.len(), MAX_SLACK_CACHE_ENTRIES);
+        assert_eq!(
+            guard.get(&("C-AAA".to_string(), "1700000000.000001".to_string())),
+            Some(&active_first),
+            "full-cache Slack recovery must protect its live replacement for C-AAA from eviction"
+        );
+        assert_eq!(
+            guard.get(&("C-ZZZ".to_string(), "1700000000.999999".to_string())),
+            Some(&active_other),
+            "full-cache Slack recovery must install additional live threads by evicting non-live entries"
         );
         server.abort();
     }
