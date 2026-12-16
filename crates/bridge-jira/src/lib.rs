@@ -732,13 +732,13 @@ async fn recover_jira_issue_mappings(
     config: &JiraBridgeConfig,
     issue_to_run: &Mutex<BTreeMap<String, RunId>>,
     run_to_issue: &Mutex<BTreeMap<RunId, String>>,
-) -> bool {
+) -> Result<(), ProtocolError> {
     let prefix = format!("jira:{}:", config.site_id);
     let mut cursor: Option<String> = None;
     let mut exhausted = false;
     let mut discovered: Vec<(String, RunId, bool)> = Vec::new();
     for _ in 0..MAX_JIRA_RECOVERY_PAGES {
-        let Ok(page) = client
+        let page = client
             .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
                 "run.list",
                 &json!({
@@ -747,10 +747,7 @@ async fn recover_jira_issue_mappings(
                     "all": true,
                 }),
             )
-            .await
-        else {
-            break;
-        };
+            .await?;
         for run in page.items {
             if let Some(fp) = run.work_item_fingerprint.as_deref() {
                 if let Some(issue_key) = fp.strip_prefix(&prefix) {
@@ -771,19 +768,21 @@ async fn recover_jira_issue_mappings(
         }
         cursor = page.next_cursor;
     }
+    if !exhausted {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("jira_recovery_truncated"),
+            format!(
+                "Jira issue mapping recovery exceeded {MAX_JIRA_RECOVERY_PAGES} pages before scanning all runs"
+            ),
+        ));
+    }
     if !discovered.is_empty() {
         let mut r2i = run_to_issue.lock().await;
         let mut i2r = issue_to_run.lock().await;
         merge_recovered_jira_mappings(discovered, &mut r2i, &mut i2r);
     }
-    if !exhausted {
-        tracing::warn!(
-            site_id = %config.site_id,
-            max_pages = MAX_JIRA_RECOVERY_PAGES,
-            "Jira issue mapping recovery reached page limit before scanning all runs"
-        );
-    }
-    exhausted
+    Ok(())
 }
 
 fn merge_recovered_jira_mappings(
@@ -944,7 +943,7 @@ async fn dispatch_jira_event(
                                     issue_to_run,
                                     run_to_issue,
                                 )
-                                .await;
+                                .await?;
                                 resolved_run = issue_to_run
                                     .lock()
                                     .await
@@ -965,7 +964,7 @@ async fn dispatch_jira_event(
                                     issue_to_run,
                                     run_to_issue,
                                 )
-                                .await;
+                                .await?;
                                 resolved_run =
                                     issue_to_run.lock().await.get(&ev.issue_key).cloned();
                             }
@@ -973,7 +972,7 @@ async fn dispatch_jira_event(
                         }
                     } else {
                         recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue)
-                            .await;
+                            .await?;
                         resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
                     }
                 }
@@ -1583,8 +1582,12 @@ impl JiraBridgeServer {
         let poll_client = Arc::clone(&client_arc);
         let poll_cfg = config.clone();
         // Recover persisted Jira issue <-> run mappings once at startup before polling events.
-        recover_jira_issue_mappings(&poll_client, &poll_cfg, &issue_to_run_poll, &run_to_issue)
-            .await;
+        if let Err(err) =
+            recover_jira_issue_mappings(&poll_client, &poll_cfg, &issue_to_run_poll, &run_to_issue)
+                .await
+        {
+            tracing::warn!(error = %err, "initial Jira issue mapping recovery failed; will retry on command");
+        }
         let non_jira_runs = Arc::new(Mutex::new(BTreeSet::<RunId>::new()));
         let posted_comments = Arc::new(Mutex::new(BTreeSet::<(RunId, u64)>::new()));
         let poll_task = tokio::spawn(async move {

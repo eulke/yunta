@@ -483,6 +483,8 @@ struct SlackConfirmMetadata {
 struct ChannelRunState {
     latest_active: BTreeMap<String, RunId>,
     terminal_runs: BTreeSet<RunId>,
+    /// True once a full paginated `recover_slack_mappings` scan completed without errors.
+    recovery_complete: bool,
 }
 
 impl ChannelRunState {
@@ -610,14 +612,14 @@ impl SlackServerState {
         }
     }
 
-    async fn recover_mappings(&self) {
+    async fn recover_mappings(&self) -> Result<(), ProtocolError> {
         recover_slack_mappings(
             &self.client,
             &self.thread_to_run,
             &self.run_to_thread,
             &self.channel_state,
         )
-        .await;
+        .await
     }
 }
 
@@ -626,11 +628,12 @@ async fn recover_slack_mappings(
     thread_to_run: &Mutex<BTreeMap<(String, String), RunId>>,
     run_to_thread: &Mutex<BTreeMap<RunId, (String, Option<String>)>>,
     channel_state: &Mutex<ChannelRunState>,
-) {
+) -> Result<(), ProtocolError> {
     let mut cursor: Option<String> = None;
     let mut discovered: Vec<(String, Option<String>, RunId, bool)> = Vec::new();
+    let mut exhausted = false;
     for _ in 0..MAX_SLACK_RECOVERY_PAGES {
-        let Ok(page) = client
+        let page = client
             .call::<_, Page<RunView>>(
                 "run.list",
                 &json!({
@@ -639,10 +642,7 @@ async fn recover_slack_mappings(
                     "all": true,
                 }),
             )
-            .await
-        else {
-            break;
-        };
+            .await?;
         for run in page.items {
             if let Some((ch, ts)) = run
                 .work_item_fingerprint
@@ -654,12 +654,19 @@ async fn recover_slack_mappings(
             }
         }
         if page.next_cursor.is_none() {
+            exhausted = true;
             break;
         }
         cursor = page.next_cursor;
     }
-    if discovered.is_empty() {
-        return;
+    if !exhausted {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("slack_recovery_truncated"),
+            format!(
+                "Slack run recovery exceeded {MAX_SLACK_RECOVERY_PAGES} pages before scanning all runs"
+            ),
+        ));
     }
     let mut r2t = run_to_thread.lock().await;
     let mut t2r = thread_to_run.lock().await;
@@ -699,6 +706,76 @@ async fn recover_slack_mappings(
             cstate.record_active(ch, run_id);
         }
     }
+    cstate.recovery_complete = true;
+    Ok(())
+}
+
+async fn apply_slack_poller_lifecycle_event(
+    client: &HttpClient,
+    ev: &PublicEventRecord,
+    default_channel: &str,
+    run_to_thread: &Mutex<BTreeMap<RunId, (String, Option<String>)>>,
+    thread_to_run: &Mutex<BTreeMap<(String, String), RunId>>,
+    channel_state: &Mutex<ChannelRunState>,
+) -> Result<(bool, bool), ProtocolError> {
+    let is_final = matches!(ev.kind.as_str(), "run_finished" | "run_closed");
+    let is_stopped = ev.kind == "run_stopped";
+    if is_final {
+        // Irreversible final states permanently exclude the run from implicit
+        // channel selection, independent of outbound Slack API delivery.
+        channel_state.lock().await.mark_terminal(ev.run_id.clone());
+    } else if is_stopped {
+        // Stopped runs can be resumed later, so evict from `latest_active`
+        // without permanently blacklisting in `terminal_runs`.
+        channel_state.lock().await.mark_inactive(&ev.run_id);
+    } else if matches!(ev.kind.as_str(), "run_started" | "run_resumed") {
+        let mut active_ch = run_to_thread
+            .lock()
+            .await
+            .get(&ev.run_id)
+            .map(|(ch, _)| ch.clone());
+        if active_ch.is_none() {
+            let run: RunView = client
+                .call(
+                    "run.get",
+                    &RunIdParams {
+                        run_id: ev.run_id.clone(),
+                    },
+                )
+                .await?;
+            if let Some((ch, ts)) = run
+                .work_item_fingerprint
+                .as_deref()
+                .and_then(parse_slack_fingerprint)
+            {
+                insert_bounded(
+                    &mut *run_to_thread.lock().await,
+                    ev.run_id.clone(),
+                    (ch.clone(), ts.clone()),
+                    MAX_SLACK_CACHE_ENTRIES,
+                );
+                if let Some(thread_ts) = ts {
+                    let key = (ch.clone(), thread_ts);
+                    let mut t2r = thread_to_run.lock().await;
+                    if t2r.get(&key).is_none_or(|existing| existing < &ev.run_id) {
+                        insert_bounded(&mut t2r, key, ev.run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+                    }
+                }
+                active_ch = Some(ch);
+            }
+        }
+        if active_ch.is_none() && !default_channel.trim().is_empty() {
+            active_ch = Some(default_channel.to_string());
+        }
+        let mut st = channel_state.lock().await;
+        if ev.kind == "run_resumed" {
+            st.clear_terminal(&ev.run_id);
+        }
+        if let Some(ch) = active_ch {
+            st.record_active(ch, ev.run_id.clone());
+        }
+    }
+    Ok((is_final, is_stopped))
 }
 
 /// Running Slack bridge daemon (`axum` HTTP endpoints + background `events.since` poller).
@@ -789,8 +866,14 @@ impl SlackBridgeServer {
             );
         }
 
-        // Recover durable Slack channel/thread correlations once at startup.
-        recover_slack_mappings(&client_arc, &thread_to_run, &run_to_thread, &channel_state).await;
+        // Recover durable Slack channel/thread correlations once at startup. If startup recovery
+        // fails, `recovery_complete` remains false so the first implicit command retries cleanly.
+        if let Err(err) =
+            recover_slack_mappings(&client_arc, &thread_to_run, &run_to_thread, &channel_state)
+                .await
+        {
+            tracing::warn!(error = %err, "initial Slack run mapping recovery failed; will retry on command");
+        }
 
         let state = Arc::new(SlackServerState {
             config: config.clone(),
@@ -850,66 +933,15 @@ impl SlackBridgeServer {
                     let cstate = Arc::clone(&channel_state);
                     let flush_lock = Arc::clone(&thread_store_flush_lock);
                     async move {
-                        let is_final = matches!(ev.kind.as_str(), "run_finished" | "run_closed");
-                        let is_stopped = ev.kind == "run_stopped";
-                        if is_final {
-                            // Irreversible final states permanently exclude the run from implicit
-                            // channel selection, independent of outbound Slack API delivery.
-                            cstate.lock().await.mark_terminal(ev.run_id.clone());
-                        } else if is_stopped {
-                            // Stopped runs can be resumed later, so evict from `latest_active`
-                            // without permanently blacklisting in `terminal_runs`.
-                            cstate.lock().await.mark_inactive(&ev.run_id);
-                        } else if ev.kind == "run_resumed" {
-                            let mut resumed_ch =
-                                r2t.lock().await.get(&ev.run_id).map(|(ch, _)| ch.clone());
-                            if resumed_ch.is_none() {
-                                match c
-                                    .call::<_, RunView>(
-                                        "run.get",
-                                        &RunIdParams {
-                                            run_id: ev.run_id.clone(),
-                                        },
-                                    )
-                                    .await
-                                {
-                                    Ok(run) => {
-                                        if let Some((ch, ts)) = run
-                                            .work_item_fingerprint
-                                            .as_deref()
-                                            .and_then(parse_slack_fingerprint)
-                                        {
-                                            insert_bounded(
-                                                &mut *r2t.lock().await,
-                                                ev.run_id.clone(),
-                                                (ch.clone(), ts.clone()),
-                                                MAX_SLACK_CACHE_ENTRIES,
-                                            );
-                                            if let Some(thread_ts) = ts {
-                                                insert_bounded(
-                                                    &mut *t2r.lock().await,
-                                                    (ch.clone(), thread_ts),
-                                                    ev.run_id.clone(),
-                                                    MAX_SLACK_CACHE_ENTRIES,
-                                                );
-                                            }
-                                            resumed_ch = Some(ch);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                            if resumed_ch.is_none() && !cfg.default_channel.trim().is_empty() {
-                                resumed_ch = Some(cfg.default_channel.clone());
-                            }
-                            let mut st = cstate.lock().await;
-                            st.clear_terminal(&ev.run_id);
-                            if let Some(ch) = resumed_ch {
-                                st.record_active(ch, ev.run_id.clone());
-                            }
-                        }
+                        let (is_final, is_stopped) = apply_slack_poller_lifecycle_event(
+                            &c,
+                            &ev,
+                            &cfg.default_channel,
+                            &r2t,
+                            &t2r,
+                            &cstate,
+                        )
+                        .await?;
                         let Some(api_client) = api_c.as_ref() else {
                             return Ok(());
                         };
@@ -1142,7 +1174,7 @@ async fn resolve_slack_target_run(
         {
             return Ok(Some(rid));
         }
-        state.recover_mappings().await;
+        state.recover_mappings().await?;
         return Ok(state
             .thread_to_run
             .lock()
@@ -1151,13 +1183,17 @@ async fn resolve_slack_target_run(
             .cloned());
     }
     if !channel_id.trim().is_empty() {
+        let recovery_complete = { state.channel_state.lock().await.recovery_complete };
+        if !recovery_complete {
+            state.recover_mappings().await?;
+        }
         let cached = { state.channel_state.lock().await.get_latest(channel_id) };
         if let Some(rid) = cached {
             if let Some(active_id) = validate_active_channel_run(state, channel_id, &rid).await? {
                 return Ok(Some(active_id));
             }
         }
-        state.recover_mappings().await;
+        state.recover_mappings().await?;
         let recovered = { state.channel_state.lock().await.get_latest(channel_id) };
         if let Some(rid) = recovered {
             return validate_active_channel_run(state, channel_id, &rid).await;
@@ -1304,7 +1340,9 @@ async fn handle_slack_events(
         .get(&(channel.clone(), thread_ts.clone()))
         .cloned();
     if maybe_run.is_none() {
-        state.recover_mappings().await;
+        if let Err(err) = state.recover_mappings().await {
+            return map_err_response(err);
+        }
         maybe_run = state
             .thread_to_run
             .lock()
@@ -2517,8 +2555,11 @@ mod tests {
         let t2r = Mutex::new(BTreeMap::new());
         let cstate = Mutex::new(ChannelRunState::default());
 
-        recover_slack_mappings(&client, &t2r, &r2t, &cstate).await;
+        recover_slack_mappings(&client, &t2r, &r2t, &cstate)
+            .await
+            .unwrap();
 
+        assert!(cstate.lock().await.recovery_complete);
         assert_eq!(
             cstate.lock().await.get_latest("C-REC"),
             Some(newer_b.clone()),
@@ -2530,6 +2571,155 @@ mod tests {
                 .get(&("C-REC".to_string(), "1700000000.000100".to_string())),
             Some(&newer_b),
             "thread recovery must also prefer newer active run B"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_slack_recovery_errors_without_installing_page_one_and_run_started_updates_channel(
+    ) {
+        let older_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FF1").unwrap();
+        let newer_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FF2").unwrap();
+        let make_run_json = |id: &RunId| {
+            serde_json::to_value(RunView {
+                id: id.clone(),
+                revision: 1,
+                workflow: "fix".into(),
+                status: RunStatus::Running,
+                stop_reason: None,
+                outcome: None,
+                request: None,
+                base_sha: "abc1234".into(),
+                head_commit: "def5678".into(),
+                branch: None,
+                route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+                tasks: Vec::new(),
+                decisions: Vec::new(),
+                findings: Vec::new(),
+                sessions: Vec::new(),
+                usage: yunta_protocol::views::UsageView {
+                    tokens: Default::default(),
+                    weighted_tokens: 0,
+                    cap: 0,
+                    cache_hit_rate: 0.0,
+                },
+                trees: Vec::new(),
+                delivery: Vec::new(),
+                pull_request: None,
+                receipt: None,
+                worker_recovery: None,
+                work_item_fingerprint: Some("slack:C-PARTIAL:1700000000.000200".into()),
+                project: None,
+            })
+            .unwrap()
+        };
+        let run_a_json = make_run_json(&older_a);
+        let run_b_json = make_run_json(&newer_b);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post(move |Json(body): Json<Value>| {
+                let run_a_json = run_a_json.clone();
+                let run_b_json = run_b_json.clone();
+                async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0",
+                                    "capabilities": [],
+                                    "actor_id": "slack-test",
+                                    "role": "admin"
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.list" => {
+                            let cursor = body.pointer("/params/cursor").and_then(Value::as_str);
+                            if cursor.is_none() {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [run_a_json],
+                                            "next_cursor": "page-2"
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            } else {
+                                (StatusCode::SERVICE_UNAVAILABLE, "page 2 failed").into_response()
+                            }
+                        }
+                        "run.get" => (
+                            StatusCode::OK,
+                            Json(json!({ "jsonrpc": "2.0", "id": id, "result": run_b_json })),
+                        )
+                            .into_response(),
+                        other => {
+                            (StatusCode::BAD_REQUEST, format!("unexpected {other}")).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpClient::connect(
+            &format!("http://{addr}"),
+            "test-token",
+            "slack-test",
+            "0.1.0",
+            yunta_domain::event::Surface::Bridge,
+        )
+        .await
+        .unwrap();
+        let r2t = Mutex::new(BTreeMap::new());
+        let t2r = Mutex::new(BTreeMap::new());
+        let cstate = Mutex::new(ChannelRunState::default());
+
+        // 1. Page 2 error must fail closed without installing partial page-1 run A.
+        let err = recover_slack_mappings(&client, &t2r, &r2t, &cstate)
+            .await
+            .expect_err("partial pagination failure must propagate");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(!cstate.lock().await.recovery_complete);
+        assert_eq!(
+            cstate.lock().await.get_latest("C-PARTIAL"),
+            None,
+            "partial page-1 run A must not be installed when page 2 fails"
+        );
+
+        // 2. Processing `run_started` for newer active B supersedes cached active A independent of Slack API delivery.
+        cstate
+            .lock()
+            .await
+            .record_active("C-PARTIAL".into(), older_a.clone());
+        let start_ev = PublicEventRecord {
+            position: 42,
+            kind: "run_started".into(),
+            run_id: newer_b.clone(),
+            payload: json!({}),
+        };
+        apply_slack_poller_lifecycle_event(&client, &start_ev, "", &r2t, &t2r, &cstate)
+            .await
+            .unwrap();
+        assert_eq!(
+            cstate.lock().await.get_latest("C-PARTIAL"),
+            Some(newer_b),
+            "run_started must recover B's Slack fingerprint and supersede older active run A"
         );
         server.abort();
     }
