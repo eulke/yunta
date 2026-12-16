@@ -14,6 +14,7 @@ import {
   setDomainWasmEngineForTest,
   type WasmWorkflowCheckResult,
 } from "../../lib/domainWasm";
+import { ActiveProjectProvider } from "../../lib/project";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type { Config, DaemonStatusView, InitializeResult } from "../../protocol/generated";
@@ -40,6 +41,7 @@ afterAll(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.removeItem("yunta.web.activeProject");
   setDomainWasmEngineForTest(null);
   vi.restoreAllMocks();
 });
@@ -73,7 +75,17 @@ const SAMPLE_CONFIG = {
   limits: { weighted_tokens_per_run: 0 },
 } as unknown as Config;
 
-function renderStudio(workflowName: string, search: EditorSearchParams, queryClient: QueryClient) {
+function renderStudio(
+  workflowName: string,
+  search: EditorSearchParams,
+  queryClient: QueryClient,
+  activeProject?: string | null,
+) {
+  if (activeProject) {
+    window.localStorage.setItem("yunta.web.activeProject", activeProject);
+  } else {
+    window.localStorage.removeItem("yunta.web.activeProject");
+  }
   const rootRoute = createRootRoute({});
   const editorRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -105,9 +117,11 @@ function renderStudio(workflowName: string, search: EditorSearchParams, queryCli
   return {
     ...render(
       <ThemeProvider>
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>
+        <ActiveProjectProvider>
+          <QueryClientProvider client={queryClient}>
+            <RouterProvider router={router} />
+          </QueryClientProvider>
+        </ActiveProjectProvider>
       </ThemeProvider>,
     ),
     router,
@@ -2322,9 +2336,9 @@ describe("WorkflowStudioPage", () => {
       return {} as never;
     });
 
-    // 1. Edited other:beta -> missing unqualified URL must NOT mark beta absent or evict beta cache.
+    // 1. With activeProject = "beta", edited other:beta -> missing unqualified URL must NOT mark beta absent or evict beta cache.
     const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v1 = renderStudio("fragua", { place: "other:beta" }, qc1);
+    const v1 = renderStudio("fragua", { place: "other:beta" }, qc1, "beta");
     await waitFor(() => {
       expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
         "other:beta",
@@ -2345,7 +2359,7 @@ describe("WorkflowStudioPage", () => {
     await waitFor(() => {
       expect(screen.getByText(/rev absent/i)).toBeTruthy();
     });
-    // Beta cache remains intact and destination is default project (NOT other:beta).
+    // Beta cache remains intact and conflict/save destination is default project (NOT other:beta).
     expect(
       qc1.getQueryData(["workflowSource", "fragua", { kind: "other_project", project: "beta" }]),
     ).toBeDefined();
@@ -2376,7 +2390,28 @@ describe("WorkflowStudioPage", () => {
     );
     v2.unmount();
 
-    // 3. Clean deletion on explicit ?place=project evicts the matching unqualified cache entry immediately.
+    // 3. Clean project-to-person fallback evicts the cached explicit project entry immediately.
+    const qc2b = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fallbackToPersonal = false;
+    const v2b = renderStudio("fragua", { place: "project" }, qc2b);
+    await waitFor(() => {
+      expect(qc2b.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+    });
+    fallbackToPersonal = true;
+    await act(async () => {
+      await v2b.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: {},
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(qc2b.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeUndefined();
+    });
+    v2b.unmount();
+
+    // 4. Clean deletion on explicit ?place=project evicts the matching unqualified cache entry immediately.
     scenario = "clean_delete_evict";
     const qc3 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const v3 = renderStudio("fragua", {}, qc3);
@@ -2395,6 +2430,50 @@ describe("WorkflowStudioPage", () => {
     await waitFor(() => {
       expect(qc3.getQueryData(["workflowSource", "fragua", null])).toBeUndefined();
     });
+    v3.unmount();
+
+    // 5. Clean unqualified personal deletion keeps Save destination on `person` across re-renders.
+    let personalMissing = false;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (personalMissing) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "person" },
+          revision: "rev-person-1",
+          source: "version: 1\ndescription: Personal\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+    const qc4 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", {}, qc4);
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    });
+    personalMissing = true;
+    await act(async () => {
+      await qc4.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
   });
 
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {

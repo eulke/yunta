@@ -420,32 +420,33 @@ export function WorkflowStudioPage({
           requestedPlace ??
           resolvedOrigin ??
           (activeProject ? { kind: "other_project", project: activeProject } : { kind: "project" });
+        const conflictTargetPlace: WorkflowPlace = requestedPlace ??
+          resolvedOrigin ?? { kind: "project" };
         const targetPrefix = `${workflowName}:${encodeSavePlace(defaultPlace)}:`;
         const targetNewKey = `${targetPrefix}new`;
         const switchedToMissingPlace =
           (requestedPlace !== undefined || externalPlaceSwitchRef.current) &&
           loadedKey !== null &&
           !loadedKey.startsWith(targetPrefix);
-        const loadedDisappeared = authoritativeNotFound && loadedKey !== targetNewKey;
+        const loadedDisappeared =
+          authoritativeNotFound && loadedKey !== null && !loadedKey.endsWith(":new");
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
           externalPlaceSwitchRef.current = false;
-          const lookupCoversDefaultPlace =
-            requestedPlace !== undefined ||
-            defaultPlace.kind === "project" ||
-            defaultPlace.kind === "person";
-          if (
-            lookupCoversDefaultPlace &&
-            isWorkflowNotFoundError(sourceQuery.error, workflowName)
-          ) {
-            confirmedAbsentPlaceRef.current = defaultPlace;
-            evictDeletedWorkflowCaches(defaultPlace, false);
-          }
           const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+          const evictPlace = hasLocalEdits ? conflictTargetPlace : defaultPlace;
+          const lookupCoversEvictPlace =
+            requestedPlace !== undefined ||
+            evictPlace.kind === "project" ||
+            evictPlace.kind === "person";
+          if (lookupCoversEvictPlace && isWorkflowNotFoundError(sourceQuery.error, workflowName)) {
+            confirmedAbsentPlaceRef.current = evictPlace;
+            evictDeletedWorkflowCaches(evictPlace, false);
+          }
           if (hasLocalEdits) {
             setConflictActive(true);
             setConflictSha(null);
-            setConflictPlace(defaultPlace);
-            setSavePlace(defaultPlace);
+            setConflictPlace(conflictTargetPlace);
+            setSavePlace(conflictTargetPlace);
             conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
             conflictBaselineUpdateCountRef.current = sourceUpdateCount;
             conflictBaselineErrorCountRef.current = sourceErrorCount;
@@ -469,6 +470,11 @@ export function WorkflowStudioPage({
     }
 
     if (sourceQuery.data) {
+      if (!requestedPlace && sourceQuery.data.place.kind === "person") {
+        // Unqualified resolution checks the project layer before the personal layer;
+        // resolving to personal proves any cached default project copy is absent.
+        evictDeletedWorkflowCaches({ kind: "project" }, false);
+      }
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
       if (loadedKey === key) {
