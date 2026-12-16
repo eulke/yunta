@@ -11278,65 +11278,26 @@ impl Engine {
                         ));
                     }
                     Ok(events) => {
-                        let accepted_contested =
-                            crate::exec_loop::collect_accepted_contested_criteria(&events);
-                        let state = events.iter().fold(RunState::default(), fold);
-                        let contracts = if let Some(checked) = parent_workflow {
-                            match crate::exec_loop::tasks::delivery_contracts(
-                                self, &state, &events, &checked,
+                        if let Some(checked) = parent_workflow {
+                            let state = events.iter().fold(RunState::default(), fold);
+                            match crate::exec_loop::tasks::delivery_tasks(
+                                self, &state, &events, &checked, &cfg,
                             ) {
-                                Ok(contracts) => contracts,
-                                Err(error) => {
-                                    evidence_errors.push(error);
-                                    Vec::new()
+                                Ok(tasks) => {
+                                    specs.extend(
+                                        tasks
+                                            .specs
+                                            .into_iter()
+                                            .filter(|spec| !tasks.waived.contains(&spec.id)),
+                                    );
+                                    gone_checks.extend(
+                                        tasks
+                                            .gone
+                                            .into_iter()
+                                            .filter(|(id, _, _)| !tasks.waived.contains(id)),
+                                    );
                                 }
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        for (tasks_doc, spec) in contracts {
-                            for task in &tasks_doc.tasks {
-                                for (idx, crit) in task.criteria.iter().enumerate() {
-                                    if let yunta_domain::document::TaskCriterion::Run {
-                                        run,
-                                        guard,
-                                        ..
-                                    } = crit
-                                    {
-                                        let crit_id = format!("task:{}:c{}", task.id, idx + 1);
-                                        let contested_ok =
-                                            !crate::exec_loop::is_non_contestable_criterion(
-                                                &crit_id, *guard,
-                                            ) && accepted_contested.contains(&crit_id);
-                                        if !contested_ok && !cfg.commands.contains_key(run) {
-                                            evidence_errors.push(format!(
-                                                "task criterion `{crit_id}` references missing command `{run}`"
-                                            ));
-                                        }
-                                    }
-                                }
-                                for spec_item in crate::exec_loop::closing::task_check_specs(
-                                    task,
-                                    &cfg,
-                                    spec.as_ref(),
-                                ) {
-                                    if !crate::exec_loop::is_non_contestable_criterion(
-                                        &spec_item.id,
-                                        spec_item.is_guard,
-                                    ) && accepted_contested.contains(&spec_item.id)
-                                    {
-                                        continue;
-                                    }
-                                    specs.push(spec_item);
-                                }
-                                for (id, needle, in_glob, _) in
-                                    crate::exec_loop::closing::task_gone_specs(task)
-                                {
-                                    if accepted_contested.contains(&id) {
-                                        continue;
-                                    }
-                                    gone_checks.push((id, needle, in_glob));
-                                }
+                                Err(error) => evidence_errors.push(error),
                             }
                         }
                     }

@@ -565,6 +565,7 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
     task_id: Option<&TaskId>,
     declared_outputs: &BTreeMap<yunta_domain::id::OutputName, OutputType>,
     plan_self: bool,
+    contested: BTreeSet<String>,
 ) -> crate::tools::session_handler::SessionToolState {
     use serde_json::json;
     use yunta_domain::document::{
@@ -572,7 +573,7 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
     };
 
     let mut state = crate::tools::session_handler::SessionToolState {
-        contested: crate::exec_loop::accepted_deviations(events, true),
+        contested,
         ..Default::default()
     };
     let mut start_idx = 0usize;
@@ -2739,8 +2740,15 @@ nodes:
             (out_txt.clone(), OutputType::Document(DocumentKind::Text)),
         ]);
 
-        let hydrated =
-            hydrate_parked_tool_state(&blobs, &events, &node_b, None, &declared_outputs, false);
+        let hydrated = hydrate_parked_tool_state(
+            &blobs,
+            &events,
+            &node_b,
+            None,
+            &declared_outputs,
+            false,
+            BTreeSet::new(),
+        );
         assert_eq!(
             hydrated.accepted_outputs.get(&out_rec),
             Some(&serde_json::json!({

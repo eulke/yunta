@@ -35,7 +35,6 @@ use yunta_store::traits::BlobStore;
 use yunta_workspace::lease::LeaseKind;
 
 use crate::engine::Engine;
-use crate::exec_loop::closing::{task_check_specs, task_gone_specs};
 use crate::exec_loop::confinement::{
     bind_session_proxy_with_policy, build_command_confinement,
     resolve_declared_secrets_with_patterns, unconditional_protected_patterns,
@@ -43,9 +42,8 @@ use crate::exec_loop::confinement::{
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
-    collect_accepted_contested_criteria, compute_run_changed_paths_with_git,
-    effective_inline_limit, is_non_contestable_criterion, next_temp_nonce, short_run_id,
-    DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
+    compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
+    next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::parse_unified_diff_lines;
 use crate::tools::validate::path_in_scope_list;
@@ -854,10 +852,15 @@ pub async fn execute_delivery_judge(
     } = req;
     let DeliveryChecks {
         specs,
-        gone: gone_criteria,
+        tasks:
+            super::tasks::DeliveryTasks {
+                gone: gone_criteria,
+                waived: accepted_contested,
+                red_on_base: prior_red_on_base,
+                specs: task_specs,
+            },
         missing,
     } = collect_delivery_checks(engine, state, events, checked);
-    let accepted_contested = collect_accepted_contested_criteria(events);
 
     let nonce = next_temp_nonce();
     // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
@@ -896,33 +899,8 @@ pub async fn execute_delivery_judge(
         });
     }
 
-    let mut prior_red_on_base = BTreeSet::new();
-    for event in events {
-        match &event.body {
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Tasks,
-                ..
-            } => prior_red_on_base.clear(),
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Spec,
-                ..
-            } => prior_red_on_base.retain(|key: &String| !key.starts_with("spec:")),
-            EventBody::CriteriaJudged { results, .. } => {
-                for result in results.iter().filter(|r| r.phase == CriterionPhase::Proof) {
-                    if result.red_on_base && matches!(result.verdict, CriterionVerdict::Red { .. })
-                    {
-                        prior_red_on_base.insert(result.name.clone());
-                    } else {
-                        prior_red_on_base.remove(&result.name);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     let mut runnable_specs = Vec::new();
-    for spec in specs {
+    for spec in specs.into_iter().chain(task_specs) {
         if !is_non_contestable_criterion(&spec.id, spec.is_guard)
             && accepted_contested.contains(&spec.id)
         {
@@ -2476,7 +2454,7 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
 
 struct DeliveryChecks {
     specs: Vec<CheckSpec>,
-    gone: Vec<(String, String, String)>,
+    tasks: super::tasks::DeliveryTasks,
     missing: Option<String>,
 }
 
@@ -2487,7 +2465,6 @@ fn collect_delivery_checks(
     checked: &CheckedWorkflow,
 ) -> DeliveryChecks {
     let mut specs = Vec::new();
-    let mut gone = Vec::new();
 
     // 1. Workflow invariants (`command` nodes with `invariant: true`).
     for inv_id in &checked.invariants {
@@ -2555,28 +2532,17 @@ fn collect_delivery_checks(
         }
     }
 
-    let contracts = match super::tasks::delivery_contracts(engine, state, events, checked) {
-        Ok(contracts) => contracts,
-        Err(cause) => {
-            return DeliveryChecks {
-                specs,
-                gone,
-                missing: Some(cause),
-            }
-        }
-    };
-    for (plan, spec) in contracts {
-        for task in &plan.tasks {
-            specs.extend(task_check_specs(task, &state.config, spec.as_ref()));
-            for (id, needle, glob, _) in task_gone_specs(task) {
-                gone.push((id, needle, glob));
-            }
-        }
-    }
-    DeliveryChecks {
-        specs,
-        gone,
-        missing: None,
+    match super::tasks::delivery_tasks(engine, state, events, checked, &state.config) {
+        Ok(tasks) => DeliveryChecks {
+            specs,
+            tasks,
+            missing: None,
+        },
+        Err(cause) => DeliveryChecks {
+            specs,
+            tasks: Default::default(),
+            missing: Some(cause),
+        },
     }
 }
 

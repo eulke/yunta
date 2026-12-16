@@ -38,8 +38,8 @@ use crate::exec_loop::judge::evaluate_gone_criterion;
 use crate::exec_loop::prompt::collect_note_answers_from_log;
 use crate::exec_loop::session::SessionInvocation;
 use crate::exec_loop::{
-    collect_accepted_contested_criteria, effective_inline_limit, is_non_contestable_criterion,
-    next_temp_nonce, short_run_id, EngineRuntimeHandle, MAX_STORED_OUTPUT_BYTES,
+    criterion_evidence, effective_inline_limit, is_non_contestable_criterion, next_temp_nonce,
+    short_run_id, EngineRuntimeHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::unanswered_notes_for_session;
 use crate::tools::session_handler::{CommandEvalOutcome, CommandEvalTarget, SessionToolState};
@@ -456,8 +456,9 @@ pub(crate) async fn evaluate_closing_judgment(
     //    previously closed tasks as guards, and project guards), respecting accepted contested
     //    deviations (`ContestResolved { accepted_criterion: Some(..) }`).
     let events = engine.events_for_run(&inv.run_id)?;
-    let accepted_contested = collect_accepted_contested_criteria(&events);
-    let waived_proofs = super::accepted_deviations(&events, true);
+    let evidence = criterion_evidence(&events, &inv.checked, &inv.node);
+    let accepted_contested = evidence.waived;
+    let waived_proofs = evidence.waived_proofs;
     let mut proven_on_base = BTreeSet::new();
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
@@ -1466,7 +1467,7 @@ pub(crate) async fn run_live_check(
     filter: Option<&str>,
 ) -> Result<Value, String> {
     let run_events = engine.events_for_run(run_id).unwrap_or_default();
-    let accepted_contested = collect_accepted_contested_criteria(&run_events);
+    let accepted_contested = criterion_evidence(&run_events, checked, node).waived;
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
     let mut expect_checks = Vec::new();

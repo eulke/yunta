@@ -2307,6 +2307,7 @@ async fn run_assigned_session(
                     inv.current_task.as_ref().map(|t| &t.id),
                     &inv.declared_outputs,
                     inv.plan_self,
+                    super::criterion_evidence(&run_events, &inv.checked, &inv.node).waived_proofs,
                 )
             } else {
                 SessionToolState::default()

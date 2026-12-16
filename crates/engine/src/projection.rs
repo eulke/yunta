@@ -39,15 +39,18 @@ pub fn project_run_view(
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
     let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
-    let mut tasks_map: BTreeMap<String, TaskView> = BTreeMap::new();
+    let mut tasks_map: BTreeMap<(String, NodePath), TaskView> = BTreeMap::new();
     // Only a referenced task document queues work. A self-planned node closes
     // its own assignments before NodeFinished and must not queue them again.
     let mut assignments = BTreeMap::new();
     if let Some(wf) = workflow {
-        for n in wf.nodes.values() {
+        for (id, n) in &wf.nodes {
             if let NodeKind::Tasks(t) = &n.kind {
                 if let yunta_domain::workflow::TaskPlanSource::Ref(source) = &t.plan {
-                    assignments.insert(source.trim().trim_end_matches('?'), Vec::<String>::new());
+                    assignments
+                        .entry(source.trim().trim_end_matches('?'))
+                        .or_insert_with(Vec::new)
+                        .push(NodePath::from_node(id));
                 }
             }
         }
@@ -236,33 +239,32 @@ pub fn project_run_view(
             EventBody::NodeFinished { node, outputs, .. } => {
                 for (key, value) in outputs {
                     let source = format!("nodes.{node}.{key}");
-                    let Some(previous) = assignments.get_mut(source.as_str()) else {
+                    let Some(owners) = assignments.get(source.as_str()) else {
                         continue;
                     };
                     let Some(ids) = value.get("tasks").and_then(|v| v.as_array()) else {
                         continue;
                     };
-                    for id in previous.drain(..) {
-                        tasks_map.remove(&id);
-                    }
-                    for id in ids.iter().filter_map(|v| v.as_str()) {
-                        previous.push(id.to_string());
-                        tasks_map.insert(
-                            id.to_string(),
-                            TaskView {
-                                id: id.into(),
-                                title: id.into(),
-                                status: "pending".into(),
-                                commit: None,
-                                carried_notes: Vec::new(),
-                            },
-                        );
+                    for owner in owners {
+                        tasks_map.retain(|(_, path), _| path != owner);
+                        for id in ids.iter().filter_map(|v| v.as_str()) {
+                            tasks_map.insert(
+                                (id.to_owned(), owner.clone()),
+                                TaskView {
+                                    id: id.into(),
+                                    title: id.into(),
+                                    status: "pending".into(),
+                                    commit: None,
+                                    carried_notes: Vec::new(),
+                                },
+                            );
+                        }
                     }
                 }
             }
-            EventBody::TaskStarted { task, .. } => {
+            EventBody::TaskStarted { node, task, .. } => {
                 tasks_map.insert(
-                    task.to_string(),
+                    (task.to_string(), node.clone()),
                     TaskView {
                         id: task.to_string(),
                         title: task.to_string(),
@@ -273,13 +275,14 @@ pub fn project_run_view(
                 );
             }
             EventBody::TaskClosed {
+                node,
                 task,
                 passed,
                 commit,
                 ..
             } => {
                 let entry = tasks_map
-                    .entry(task.to_string())
+                    .entry((task.to_string(), node.clone()))
                     .or_insert_with(|| TaskView {
                         id: task.to_string(),
                         title: task.to_string(),
@@ -391,11 +394,21 @@ pub fn project_run_view(
         session.active = state.active_sessions.contains_key(&session.id);
         session.parked = state.parked_sessions.contains_key(&session.id);
     }
-    for task in tasks_map
-        .values_mut()
-        .filter(|task| task.status == "running")
-    {
-        let linked = |s: &&SessionView| session_tasks.get(&s.id) == Some(&task.id);
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    for (id, _) in tasks_map.keys() {
+        if !seen.insert(id) {
+            shared.insert(id.clone());
+        }
+    }
+    for ((id, owner), task) in &mut tasks_map {
+        if shared.contains(id) {
+            task.id = format!("{owner}/{id}");
+        }
+        if task.status != "running" {
+            continue;
+        }
+        let linked = |s: &&SessionView| &s.node == owner && session_tasks.get(&s.id) == Some(id);
         if sessions_map.values().filter(linked).any(|s| s.parked) {
             task.status = "waiting".into();
         } else if !state.open_decisions.is_empty()

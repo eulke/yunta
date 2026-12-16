@@ -34,8 +34,8 @@ use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
 };
 use crate::exec_loop::{
-    collect_accepted_contested_criteria, collect_approved_judge_paths,
-    is_non_contestable_criterion, next_temp_nonce, session_approved_judge_paths, short_run_id,
+    collect_approved_judge_paths, criterion_evidence, is_non_contestable_criterion,
+    next_temp_nonce, session_approved_judge_paths, short_run_id,
 };
 use crate::tools::session_handler::CommandEvalTarget;
 use crate::tools::validate::is_safe_tree_relative_path;
@@ -756,7 +756,8 @@ pub async fn execute_run_tasks(
                                             let fresh_events =
                                                 engine.events_for_run(run_id).unwrap_or_default();
                                             let accepted_contested =
-                                                collect_accepted_contested_criteria(&fresh_events);
+                                                criterion_evidence(&fresh_events, checked, &node)
+                                                    .waived;
                                             let mut tasks_to_verify = closed_tasks.clone();
                                             tasks_to_verify.push(task.clone());
                                             match verify_integrated_tasks_hold(
@@ -1306,9 +1307,8 @@ enum TaskRunResult {
 /// Recheck the original criterion numbers even when an earlier proof is waived.
 pub(super) fn task_base_criteria<'a>(
     task: &'a TaskItem,
-    events: &[Event],
+    waived: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = (String, &'a TaskCriterion)> {
-    let waived = super::accepted_deviations(events, true);
     task.criteria
         .iter()
         .enumerate()
@@ -1398,7 +1398,8 @@ async fn run_single_plan_task(
         });
     if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
-        for (crit_id, crit) in task_base_criteria(task, &fresh_events) {
+        let proof_waivers = criterion_evidence(&fresh_events, checked, node).waived_proofs;
+        for (crit_id, crit) in task_base_criteria(task, &proof_waivers) {
             let cmd = match crit {
                 TaskCriterion::Cmd { cmd, guard, .. } if !*guard => Some((cmd.clone(), None)),
                 TaskCriterion::Run { run, guard, .. } if !*guard => state
@@ -1659,6 +1660,43 @@ struct TaskContract {
     spec_sequence: u64,
 }
 
+/// Only a replacement from the bound source can invalidate a task's evidence.
+pub(super) fn uses_document(
+    definition: &yunta_domain::workflow::Node,
+    owner: &NodePath,
+    producer: &NodePath,
+    output: &OutputName,
+    kind: DocumentKind,
+) -> bool {
+    use yunta_domain::workflow::ReadKind;
+    let NodeKind::Tasks(tasks) = &definition.kind else {
+        return false;
+    };
+    match kind {
+        DocumentKind::Tasks => match &tasks.plan {
+            TaskPlanSource::SelfPlan => owner == producer,
+            TaskPlanSource::Ref(source) => {
+                source.trim().trim_end_matches('?') == format!("nodes.{producer}.{output}")
+            }
+        },
+        DocumentKind::Spec => match &tasks.spec {
+            Some((
+                _,
+                ReadKind::NodeOutput {
+                    node, output: name, ..
+                },
+            )) => node.as_str() == producer.as_str() && name == output,
+            None => definition
+                .common
+                .after
+                .iter()
+                .any(|(_, id)| id.as_str() == producer.as_str()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn task_contract(
     engine: &Engine,
     state: &RunState,
@@ -1705,14 +1743,10 @@ fn task_contract(
             else {
                 return None;
             };
-            let selected = match &tasks.plan {
-                TaskPlanSource::Ref(source) => {
-                    source.trim().trim_end_matches('?') == format!("nodes.{node}.{output}")
-                        && published(node, output, digest)
-                        && selected_documents.contains(&event.seq.get())
-                }
-                TaskPlanSource::SelfPlan => node == path,
-            };
+            let selected = uses_document(wf_node, path, node, output, DocumentKind::Tasks)
+                && (matches!(tasks.plan, TaskPlanSource::SelfPlan)
+                    || (published(node, output, digest)
+                        && selected_documents.contains(&event.seq.get())));
             selected.then_some((event.seq.get(), digest))
         })
         .ok_or_else(|| format!("Missing published plan for {path}"))?;
@@ -1766,29 +1800,13 @@ fn task_contract(
                 .as_ref()
                 .is_some_and(|s| event.seq.get() > s.last_seq)
                 && selected_documents.contains(&event.seq.get());
-            let selected = match &tasks.spec {
-                Some((
-                    _,
-                    ReadKind::NodeOutput {
-                        node: producer,
-                        output: name,
-                        ..
-                    },
-                )) => {
-                    (required_spec || published_later)
-                        && producer.as_str() == node.as_str()
-                        && name == output
-                }
-                None => {
-                    (published_later || !excluded.contains_key(node))
-                        && wf_node
-                            .common
-                            .after
-                            .iter()
-                            .any(|(_, id)| id.as_str() == node.as_str())
-                }
-                _ => false,
-            };
+            let selected = uses_document(wf_node, path, node, output, DocumentKind::Spec)
+                && (published_later
+                    || if tasks.spec.is_some() {
+                        required_spec
+                    } else {
+                        !excluded.contains_key(node)
+                    });
             if !selected {
                 continue;
             }
@@ -1817,12 +1835,12 @@ fn task_contract(
 
 /// Delivery and queue rejudgment enforce each applied source, including when
 /// later agents publish other plans with the same output or assignment names.
-pub(crate) fn delivery_contracts(
+fn delivery_contracts(
     engine: &Engine,
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
-) -> Result<Vec<(TasksDocument, Option<SpecDocument>)>, String> {
+) -> Result<Vec<(NodePath, TaskContract)>, String> {
     // A gate can approve a plan even when a command performs the work. Its
     // supporting documents remain required independently of task execution.
     let published = super::published_documents(events);
@@ -1852,7 +1870,6 @@ pub(crate) fn delivery_contracts(
         })
         .collect();
     let mut contracts = Vec::new();
-    let mut owners = BTreeSet::new();
     for path in nodes {
         let contract = task_contract(engine, state, events, checked, path)?;
         let closed: BTreeSet<_> = events
@@ -1875,16 +1892,79 @@ pub(crate) fn delivery_contracts(
                     task.id
                 ));
             }
-            if !owners.insert(task.id.clone()) {
-                return Err(format!(
-                    "Ambiguous delivery criterion owner for task {}",
-                    task.id
-                ));
-            }
         }
-        contracts.push((contract.plan, contract.spec));
+        contracts.push((path.clone(), contract));
     }
     Ok(contracts)
+}
+
+/// Delivery and queue checks have a flat name space. Qualify collisions only
+/// after matching each local check to its own proof and authorization.
+#[derive(Default)]
+pub(crate) struct DeliveryTasks {
+    pub(crate) specs: Vec<CheckSpec>,
+    pub(crate) gone: Vec<(String, String, String)>,
+    pub(crate) waived: BTreeSet<String>,
+    pub(crate) red_on_base: BTreeSet<String>,
+}
+
+pub(crate) fn delivery_tasks(
+    engine: &Engine,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+    config: &yunta_domain::config::Config,
+) -> Result<DeliveryTasks, String> {
+    let contracts = delivery_contracts(engine, state, events, checked)?;
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    for (_, contract) in &contracts {
+        for task in &contract.plan.tasks {
+            if !seen.insert(&task.id) {
+                shared.insert(&task.id);
+            }
+        }
+    }
+    let mut checks = DeliveryTasks::default();
+    for (owner, contract) in &contracts {
+        let evidence = criterion_evidence(events, checked, owner);
+        for task in &contract.plan.tasks {
+            for (index, criterion) in task.criteria.iter().enumerate() {
+                if let TaskCriterion::Run { run, guard, .. } = criterion {
+                    let id = format!("task:{}:c{}", task.id, index + 1);
+                    if !config.commands.contains_key(run)
+                        && (*guard || !evidence.waived.contains(&id))
+                    {
+                        return Err(format!(
+                            "task criterion `{id}` on `{owner}` references missing command `{run}`"
+                        ));
+                    }
+                }
+            }
+            let mut bind = |id: String, guard: bool| {
+                let name = if shared.contains(&task.id) {
+                    format!("{owner}/{id}")
+                } else {
+                    id.clone()
+                };
+                if !is_non_contestable_criterion(&id, guard) && evidence.waived.contains(&id) {
+                    checks.waived.insert(name.clone());
+                }
+                if evidence.red_on_base.contains(&id) {
+                    checks.red_on_base.insert(name.clone());
+                }
+                name
+            };
+            for mut spec in task_check_specs(task, config, contract.spec.as_ref()) {
+                spec.id = bind(spec.id, spec.is_guard);
+                checks.specs.push(spec);
+            }
+            for (id, needle, glob, _) in task_gone_specs(task) {
+                checks.gone.push((bind(id, false), needle, glob));
+            }
+        }
+    }
+    Ok(checks)
 }
 
 /// A patch can inherit material only from the immediately preceding
@@ -2107,6 +2187,176 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
 mod tests {
     use super::*;
 
+    /// Reached by: `crates/engine/src/exec_loop/mod.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/projection.rs`
+    #[test]
+    fn delivery_keeps_distinct_checks_when_two_nodes_use_the_same_task_id() {
+        use std::sync::Arc;
+        use yunta_domain::check::{check_workflow, CheckContext};
+        use yunta_domain::event::{
+            CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind,
+            DecisionResolutionHow,
+        };
+        use yunta_domain::id::{DecisionId, OptionId, Seq, Timestamp};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let engine = Engine::open(
+            root.to_owned(),
+            root.join("person"),
+            root.join("data"),
+            Arc::new(yunta_forge::port::InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        let cfg = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners: {worker: {provider: claude}}\n",
+        )
+        .unwrap();
+        let wf = yunta_domain::workflow::parse_workflow(
+            r#"
+version: 1
+defaults: {runner: worker, on_failure: {"*": ask}}
+nodes:
+  first: {kind: tasks, plan: self, prompt: First}
+  second: {kind: tasks, plan: self, after: [first], prompt: Second}
+"#,
+        )
+        .unwrap();
+        let checked = check_workflow(wf, &cfg, &CheckContext::default()).unwrap();
+        let mut events = Vec::new();
+        let mut append = |body| {
+            events.push(Event {
+                run: RunId::example(),
+                actor: Actor::engine(),
+                body,
+                seq: Seq::new(u64::try_from(events.len()).unwrap() + 1).unwrap(),
+                at: Timestamp::from_millis(1),
+            });
+        };
+        let task = TaskId::parse("edit").unwrap();
+        for name in ["first", "second"] {
+            let node = NodePath::parse(name).unwrap();
+            let mut plan = TasksDocument::example();
+            plan.tasks[0].id = task.clone();
+            let TaskCriterion::Cmd { cmd, .. } = &mut plan.tasks[0].criteria[0] else {
+                panic!("command")
+            };
+            *cmd = format!("test -s {name}");
+            let digest = engine
+                .blobs()
+                .put(&serde_json::to_vec(&plan).unwrap(), 1_000_000)
+                .unwrap();
+            append(EventBody::NodeStarted {
+                node: node.clone(),
+                visit: 1,
+                base_commit: "base".into(),
+                reads: Vec::new(),
+                owed_by_route: None,
+                run_changed_digest: None,
+            });
+            let output = OutputName::parse("tasks").unwrap();
+            append(EventBody::DocumentAccepted {
+                node: node.clone(),
+                visit: 1,
+                output: output.clone(),
+                doc_kind: DocumentKind::Tasks,
+                digest: digest.clone(),
+                session: None,
+            });
+            if name == "first" {
+                let decision = DecisionId::example();
+                append(EventBody::DecisionOpened {
+                    decision: decision.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: node.clone(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                });
+                append(EventBody::DecisionResolved {
+                    decision: decision.clone(),
+                    option: OptionId::parse("approve").unwrap(),
+                    text: None,
+                    checked_revision: None,
+                    how: DecisionResolutionHow::Person,
+                });
+                append(EventBody::ContestResolved {
+                    decision,
+                    accepted_criterion: Some("task:edit:c1".into()),
+                });
+            } else {
+                append(EventBody::CriteriaJudged {
+                    step: StepId::derive(&node, 1, Some(&task), StepKind::Turn, 1),
+                    node: node.clone(),
+                    task: Some(task.clone()),
+                    results: vec![CriterionJudgment {
+                        name: "task:edit:c1".into(),
+                        verdict: CriterionVerdict::Red { exit_code: 1 },
+                        output: None,
+                        duration_ms: 0,
+                        reused: false,
+                        phase: CriterionPhase::Proof,
+                        red_on_base: true,
+                    }],
+                });
+            }
+            append(EventBody::TaskClosed {
+                node: node.clone(),
+                task: task.clone(),
+                passed: true,
+                commit: Some(name.into()),
+            });
+            append(EventBody::NodeFinished {
+                node,
+                visit: 1,
+                outputs: BTreeMap::from([(output, serde_json::json!({"digest":digest}))]),
+            });
+        }
+        let state = events
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        let checks = delivery_tasks(&engine, &state, &events, &checked, &cfg).unwrap();
+        let names: Vec<_> = checks
+            .specs
+            .iter()
+            .map(|s| (s.id.as_str(), s.command.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("first/task:edit:c1", "test -s first"),
+                ("second/task:edit:c1", "test -s second")
+            ]
+        );
+        assert_eq!(checks.waived, BTreeSet::from(["first/task:edit:c1".into()]));
+        assert_eq!(
+            checks.red_on_base,
+            BTreeSet::from(["second/task:edit:c1".into()])
+        );
+        let run = crate::projection::project_run_view(
+            &RunId::example(),
+            &events,
+            Some(&checked.workflow),
+            None,
+        );
+        let tasks: Vec<_> = run
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task.commit.as_deref()))
+            .collect();
+        assert_eq!(
+            tasks,
+            [
+                ("first/edit", Some("first")),
+                ("second/edit", Some("second"))
+            ]
+        );
+    }
+
     #[test]
     fn delivery_keeps_the_applied_proof_after_the_work_changes_its_condition() {
         use std::sync::Arc;
@@ -2233,7 +2483,10 @@ nodes:
             .collect();
         assert_eq!(origins, vec![1; plan.tasks.len()]);
         let contracts = delivery_contracts(&engine, &state, &events, &checked).unwrap();
-        assert_eq!(contracts, vec![(plan.clone(), Some(spec))]);
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts[0].0, worker);
+        assert_eq!(contracts[0].1.plan, plan);
+        assert_eq!(contracts[0].1.spec.as_ref(), Some(&spec));
         let next = state.last_seq + 1;
         let inherited = |bound| {
             unchanged_assignments(
