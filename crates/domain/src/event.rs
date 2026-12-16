@@ -766,6 +766,9 @@ pub enum EventBody {
         /// Set only for a task that edits its own worktree instead of the run branch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolated: bool,
+        /// Sequence number binding this task's isolated worktree label to its `(plan, spec)` pair.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_seq: Option<u64>,
         node: NodePath,
         task: TaskId,
         attempt: u32,

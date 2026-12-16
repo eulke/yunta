@@ -180,14 +180,6 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
         Option<yunta_domain::id::NodePath>,
         yunta_domain::id::Digest,
     > = BTreeMap::new();
-    let mut call_input_plans: BTreeMap<
-        yunta_domain::id::NodePath,
-        BTreeSet<yunta_domain::id::Digest>,
-    > = BTreeMap::new();
-    let mut call_input_specs: BTreeMap<
-        yunta_domain::id::NodePath,
-        BTreeSet<yunta_domain::id::Digest>,
-    > = BTreeMap::new();
 
     for ev in events {
         match &ev.body {
@@ -200,10 +192,6 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
                 specs_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
-                call_input_plans
-                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
-                call_input_specs
-                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
                 latest_plan_by_scope.retain(|scope, _| {
                     scope
                         .as_ref()
@@ -217,33 +205,25 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 for doc_ref in input_documents.values() {
                     match doc_ref.doc_kind {
                         yunta_domain::document::DocumentKind::Tasks => {
-                            call_input_plans
-                                .entry(call_node.clone())
-                                .or_default()
-                                .insert(doc_ref.digest.clone());
                             latest_plan_by_scope
                                 .insert(Some(call_node.clone()), doc_ref.digest.clone());
                         }
                         yunta_domain::document::DocumentKind::Spec => {
-                            call_input_specs
-                                .entry(call_node.clone())
-                                .or_default()
-                                .insert(doc_ref.digest.clone());
                             latest_spec_by_scope
                                 .insert(Some(call_node.clone()), doc_ref.digest.clone());
                         }
                         _ => {}
                     }
                 }
+                // Every verified `CallInputDocument` originates from an ancestor `DocumentAccepted`,
+                // so producer maps are the single canonical source of truth for document liveness.
                 let plan_alive = |d: &yunta_domain::id::Digest| -> bool {
                     tasks_by_producer.values().any(|ad| ad == d)
-                        || call_input_plans.values().any(|set| set.contains(d))
                 };
                 let spec_alive = |d: &yunta_domain::id::Digest| -> bool {
                     specs_by_producer.values().any(|ad| ad == d)
-                        || call_input_specs.values().any(|set| set.contains(d))
                 };
-                // Also drop dangling parent-scope latest entries whose exported producer was evicted.
+                // Drop dangling parent-scope latest entries whose exported producer was evicted.
                 latest_plan_by_scope.retain(|_, d| plan_alive(d));
                 latest_spec_by_scope.retain(|_, d| spec_alive(d));
                 open.retain(|_, (scope, pd, sd, crit)| {

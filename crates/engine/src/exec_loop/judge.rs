@@ -2907,8 +2907,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
 ) -> ActivePlansSummary {
     let mut plans_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
     let mut specs_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
-    let mut call_input_plans: BTreeMap<NodePath, BTreeSet<Digest>> = BTreeMap::new();
-    let mut call_input_specs: BTreeMap<NodePath, BTreeSet<Digest>> = BTreeMap::new();
     let mut plan_order: Vec<(Option<NodePath>, Digest)> = Vec::new();
     let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
     let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
@@ -2929,15 +2927,11 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 ..
             } => {
                 // Re-entering a call evicts prior plans/specs produced inside or exported on
-                // `call_node` and prunes any bindings whose digest has no surviving source.
+                // `call_node` and prunes any bindings whose digest has no surviving producer.
                 plans_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
                 specs_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
-                call_input_plans
-                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
-                call_input_specs
-                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
                 latest_plan_by_scope.retain(|scope, _| {
                     scope
                         .as_ref()
@@ -2951,10 +2945,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 for doc_ref in input_documents.values() {
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
-                            call_input_plans
-                                .entry(call_node.clone())
-                                .or_default()
-                                .insert(doc_ref.digest.clone());
                             if plan_docs.contains_key(&doc_ref.digest) {
                                 latest_plan_by_scope
                                     .insert(Some(call_node.clone()), doc_ref.digest.clone());
@@ -2967,10 +2957,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             }
                         }
                         DocumentKind::Spec => {
-                            call_input_specs
-                                .entry(call_node.clone())
-                                .or_default()
-                                .insert(doc_ref.digest.clone());
                             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
                                     spec_docs.insert(doc_ref.digest.clone(), doc.clone());
@@ -2984,14 +2970,12 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         _ => {}
                     }
                 }
-                let plan_alive = |d: &Digest| -> bool {
-                    plans_by_producer.values().any(|ad| ad == d)
-                        || call_input_plans.values().any(|set| set.contains(d))
-                };
-                let spec_alive = |d: &Digest| -> bool {
-                    specs_by_producer.values().any(|ad| ad == d)
-                        || call_input_specs.values().any(|set| set.contains(d))
-                };
+                // Producer maps are the single canonical source of truth for document liveness
+                // across `CallEntered`, replacement, and final `active_digests` selection.
+                let plan_alive =
+                    |d: &Digest| -> bool { plans_by_producer.values().any(|ad| ad == d) };
+                let spec_alive =
+                    |d: &Digest| -> bool { specs_by_producer.values().any(|ad| ad == d) };
                 // Drop dangling parent-scope latest entries whose exported producer was evicted.
                 latest_plan_by_scope.retain(|_, d| plan_alive(d));
                 latest_spec_by_scope.retain(|_, (d, _)| spec_alive(d));

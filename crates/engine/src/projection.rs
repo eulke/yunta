@@ -504,6 +504,7 @@ pub fn project_decision_view<B: BlobStore>(
                 input_documents,
                 ..
             } => {
+                node_diff_digests.retain(|p, _| p != node && p.strip_prefix(node).is_none());
                 call_entries.push((
                     ev.seq.get(),
                     node.clone(),
@@ -584,6 +585,8 @@ pub fn project_decision_view<B: BlobStore>(
                 infrastructure.remove(node);
                 if let Some(d) = run_changed_digest {
                     node_diff_digests.insert(node.clone(), d.clone());
+                } else {
+                    node_diff_digests.remove(node);
                 }
             }
             EventBody::DocumentAccepted {
@@ -1506,11 +1509,6 @@ pub fn project_decision_view<B: BlobStore>(
                 }
             }
             let prev_diff_files = decision_diff_files(&prev_id, events, blobs);
-            let effective_prev_diff = if prev_diff_files.is_empty() {
-                &diff_files
-            } else {
-                &prev_diff_files
-            };
             let prev_raw = notes_by_decision.get(&prev_id).cloned().unwrap_or_default();
             let prev_notes: Vec<NoteView> = prev_raw
                 .iter()
@@ -1526,7 +1524,7 @@ pub fn project_decision_view<B: BlobStore>(
                         k.passage,
                         effective_prev_plan.as_ref(),
                         &prev_proof_files,
-                        effective_prev_diff,
+                        &prev_diff_files,
                     )
                     .unwrap_or_default();
                     let part_res = part_lines(&k.part, plan.as_ref(), &proof_files, &diff_files);
@@ -1662,12 +1660,19 @@ pub fn decision_diff_files<B: BlobStore>(
     let mut target_digest: Option<Digest> = None;
     for ev in events {
         match &ev.body {
+            EventBody::CallEntered { node, .. } => {
+                node_diff_digests.retain(|p, _| p != node && p.strip_prefix(node).is_none());
+            }
             EventBody::NodeStarted {
                 node,
-                run_changed_digest: Some(d),
+                run_changed_digest,
                 ..
             } => {
-                node_diff_digests.insert(node.clone(), d.clone());
+                if let Some(d) = run_changed_digest {
+                    node_diff_digests.insert(node.clone(), d.clone());
+                } else {
+                    node_diff_digests.remove(node);
+                }
             }
             EventBody::DecisionOpened { decision, node, .. } if decision == decision_id => {
                 target_digest = node_diff_digests.get(node).cloned();

@@ -387,6 +387,7 @@ pub async fn execute_run_tasks(
             // Seed already-closed tasks from the exact `(plan, spec)` binding boundary so retries
             // continue from the first unclosed task while re-running tasks whenever a plan or spec
             // (explicit or implicit) is replaced or invalidated.
+            let plan_seq = resolved_docs.plan_seq;
             let binding_seq = resolved_docs.binding_seq;
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
@@ -443,10 +444,10 @@ pub async fn execute_run_tasks(
                     .position(|e| e.seq.get() > binding_seq)
                     .and_then(|start| events.get(start..))
                     .unwrap_or_default();
-                let label = |task: &TaskItem| task_tree_label(binding_seq, &node, &task.id);
                 // Tree ownership survives a provider restart, independently of a native handle.
                 // A run without isolation metadata may have a manually restored checkout.
-                // Validate it against the recorded base just like a parked task.
+                // Older `TaskStarted` events without `binding_seq` recover using `plan_seq` so
+                // suspended parallel worktrees survive upgrades seamlessly.
                 let mut saved = BTreeMap::new();
                 for event in plan_events {
                     match &event.body {
@@ -456,9 +457,14 @@ pub async fn execute_run_tasks(
                             base_commit,
                             isolated,
                             repair,
+                            binding_seq: ev_binding_seq,
                             ..
                         } if *n == node => {
-                            let label = task_tree_label(binding_seq, &node, task);
+                            if ev_binding_seq.is_some_and(|bs| bs != binding_seq) {
+                                continue;
+                            }
+                            let tree_seq = ev_binding_seq.unwrap_or(plan_seq);
+                            let label = task_tree_label(tree_seq, &node, task);
                             if *isolated
                                 || engine
                                     .workspace()
@@ -466,7 +472,10 @@ pub async fn execute_run_tasks(
                                     .symlink_metadata()
                                     .is_ok()
                             {
-                                saved.insert(task, (base_commit.as_str(), repair.as_ref()));
+                                saved.insert(
+                                    task,
+                                    (base_commit.as_str(), repair.as_ref(), tree_seq),
+                                );
                             }
                         }
                         EventBody::TaskClosed {
@@ -481,7 +490,7 @@ pub async fn execute_run_tasks(
                         _ => {}
                     }
                 }
-                let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _)| *base);
+                let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _, _)| *base);
                 for chunk in pending_wave.chunks(max_parallel) {
                     if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
@@ -504,6 +513,7 @@ pub async fn execute_run_tasks(
                                 &current_head,
                                 false,
                                 false,
+                                Some(binding_seq),
                                 &runners,
                                 load_person_config,
                                 tasks_node,
@@ -554,9 +564,10 @@ pub async fn execute_run_tasks(
                         let mut prepared_trees: Vec<(TaskItem, PathBuf)> =
                             Vec::with_capacity(chunk.len());
                         for task in chunk {
-                            let task_label = label(task);
+                            let tree_seq = saved.get(&task.id).map_or(binding_seq, |(_, _, s)| *s);
+                            let task_label = task_tree_label(tree_seq, &node, &task.id);
                             let prepared = match saved.get(&task.id).copied() {
-                                Some((base, Some(repair))) => {
+                                Some((base, Some(repair), _)) => {
                                     engine.workspace().resume_task_repair(
                                         run_id.as_str(),
                                         &task_label,
@@ -565,7 +576,7 @@ pub async fn execute_run_tasks(
                                         base,
                                     )
                                 }
-                                Some((base, None)) => engine.workspace().resume_task_tree(
+                                Some((base, None, _)) => engine.workspace().resume_task_tree(
                                     run_id.as_str(),
                                     &task_label,
                                     base,
@@ -613,6 +624,7 @@ pub async fn execute_run_tasks(
                                     &current_head,
                                     true,
                                     saved_base(task).is_some(),
+                                    Some(saved.get(&task.id).map_or(binding_seq, |(_, _, s)| *s)),
                                     &runners,
                                     load_person_config,
                                     tasks_node,
@@ -1206,6 +1218,7 @@ fn restart_for_repair(
             Actor::engine(),
             EventBody::TaskStarted {
                 isolated: true,
+                binding_seq: None,
                 repair: Some(yunta_domain::event::TaskRepair {
                     previous_base: session.base_commit.clone(),
                     task_commit: commit.to_owned(),
@@ -1270,6 +1283,7 @@ async fn run_single_plan_task(
     integration_head: &str,
     isolated_tree: bool,
     restored_tree: bool,
+    tree_binding_seq: Option<u64>,
     runners: &[ResolvedRunner],
     load_person_config: bool,
     tasks_node: &yunta_domain::workflow::TasksNode,
@@ -1283,6 +1297,7 @@ async fn run_single_plan_task(
         Actor::engine(),
         EventBody::TaskStarted {
             isolated: isolated_tree,
+            binding_seq: tree_binding_seq,
             repair: None,
             node: node.clone(),
             task: task.id.clone(),

@@ -8105,11 +8105,15 @@ impl Engine {
                         node,
                         task,
                         isolated: true,
+                        binding_seq,
                         ..
                     } => {
                         let scope = node.parent();
                         let mut plan_seqs = BTreeSet::new();
                         plan_seqs.insert(global_plan_seq);
+                        if let Some(bs) = binding_seq {
+                            plan_seqs.insert(bs);
+                        }
                         if let Some(seqs) = doc_plan_seqs_by_scope.get(&scope) {
                             plan_seqs.extend(seqs.iter().copied());
                         }
@@ -11864,13 +11868,18 @@ impl Engine {
                         let accepted_contested =
                             crate::exec_loop::collect_accepted_contested_criteria(&events);
                         let multi_plan = active_plans.plans.len() > 1;
+                        let run_has_any_task_closed = events
+                            .iter()
+                            .any(|ev| matches!(ev.body, EventBody::TaskClosed { .. }));
                         for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
                             let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
                             for task in &entry.plan.tasks {
-                                // Enforce criteria for every closed task (or all tasks if a
-                                // synthetic historical parent event log had no `TaskClosed`).
+                                // Enforce criteria for every closed task (falling back to all tasks
+                                // only for synthetic historical parent logs with zero `TaskClosed`).
                                 let bindings: Vec<crate::exec_loop::judge::ClosedTaskSpecBinding> =
-                                    if entry.closed_task_bindings.is_empty() {
+                                    if !run_has_any_task_closed
+                                        && entry.closed_task_bindings.is_empty()
+                                    {
                                         vec![
                                             crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback,
                                         ]
@@ -14952,11 +14961,20 @@ impl Engine {
                     );
                 }
                 EventBody::NodeFailed { node, .. } => {
-                    if let Some(rec) = records.get_mut(node) {
-                        rec.completed = false;
+                    for (p, rec) in &mut records {
+                        if p == node || p.strip_prefix(node).is_some() {
+                            rec.completed = false;
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        // Synchronize live `ActiveCallFrame`s (including resolved gates) for still-active
+        // enclosing calls so nested child PR delivery evaluates walk membership accurately.
+        for (cp, live_frame) in &replay_state.active_calls {
+            if let Some(rec) = records.get_mut(cp) {
+                rec.frame = Some(live_frame.clone());
             }
         }
 
@@ -15038,6 +15056,10 @@ impl Engine {
                         included = false;
                         break;
                     };
+                    if !parent_rec.completed && !replay_state.active_calls.contains_key(prefix) {
+                        included = false;
+                        break;
+                    }
                     let is_standby = parent_wf.nodes.get(&nid).is_some_and(|n| n.common.standby);
                     if !is_standby {
                         let parent_active =

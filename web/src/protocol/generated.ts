@@ -676,6 +676,7 @@ export type EventBody = {
 } | {
   attempt: number;
   base_commit: string;
+  binding_seq?: number | null | undefined;
   isolated?: boolean | undefined;
   kind: "task_started";
   node: NodePath;

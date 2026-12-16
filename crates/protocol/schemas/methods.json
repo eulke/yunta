@@ -13345,6 +13345,15 @@
                   "base_commit": {
                     "type": "string"
                   },
+                  "binding_seq": {
+                    "description": "Sequence number binding this task's isolated worktree label to its `(plan, spec)` pair.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "isolated": {
                     "description": "Set only for a task that edits its own worktree instead of the run branch.",
                     "type": "boolean"
@@ -34878,6 +34887,15 @@
                   },
                   "base_commit": {
                     "type": "string"
+                  },
+                  "binding_seq": {
+                    "description": "Sequence number binding this task's isolated worktree label to its `(plan, spec)` pair.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
                   },
                   "isolated": {
                     "description": "Set only for a task that edits its own worktree instead of the run branch.",

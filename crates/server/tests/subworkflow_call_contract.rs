@@ -2405,3 +2405,139 @@ nodes:
         events_page.items
     );
 }
+
+#[tokio::test]
+async fn nested_pr_in_active_parent_enforces_gate_selected_completed_child_invariant() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let leaf_wf = r#"version: 1
+description: Leaf writes flag and enforces invariant
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  create-flag:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: |
+      printf "leaf-ok\n" > leaf.flag
+  check-leaf:
+    kind: command
+    invariant: true
+    script: "test -f leaf.flag"
+"#;
+    let outer_wf = r#"version: 1
+description: Active enclosing workflow with gate-selected inner call followed by edit and PR
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  pick:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Run inner }
+      - { id: skip, label: Skip inner }
+  inner:
+    kind: call
+    workflow: leaf-inv
+    when: "gates.pick == 'go'"
+  break-leaf:
+    kind: command
+    permissions: edit
+    scope: tree
+    after: [inner]
+    script: |
+      rm -f leaf.flag
+      printf "outer-edit\n" > outer.txt
+  open-pr:
+    kind: pull_request
+    after: [break-leaf]
+    title: "Outer PR"
+"#;
+    let root_wf = r#"version: 1
+description: Root calls outer
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  outer:
+    kind: call
+    workflow: outer-pr
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("leaf-inv", leaf_wf),
+            ("outer-pr", outer_wf),
+            ("root-pr", root_wf),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-pr".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let gate_dec = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "outer/pick")
+        .expect("expected open gate `outer/pick`")
+        .id
+        .clone();
+
+    let after: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: gate_dec,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        after.status,
+        RunStatus::Waiting,
+        "PR delivery inside active `outer` must block when `outer/inner` invariant fails"
+    );
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let inner_inv_red = events_page.items.iter().any(|e| match &e.body {
+        EventBody::DeliveryJudged { results, .. } => results.iter().any(|r| {
+            r.name == "invariant:outer/inner/check-leaf"
+                && matches!(r.verdict, yunta_domain::event::CriterionVerdict::Red { .. })
+        }),
+        _ => false,
+    });
+    assert!(
+        inner_inv_red,
+        "expected DeliveryJudged RED for `invariant:outer/inner/check-leaf`, events: {:#?}",
+        events_page.items
+    );
+    let pr_opened = events_page
+        .items
+        .iter()
+        .any(|e| matches!(e.body, EventBody::PullRequestOpened { .. }));
+    assert!(
+        !pr_opened,
+        "PR must never open when a completed gate-selected child invariant is RED"
+    );
+}

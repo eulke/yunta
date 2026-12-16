@@ -952,32 +952,8 @@ pub(crate) struct ResolvedPlanAndSpec {
         Option<yunta_domain::id::SessionId>,
         SpecDocument,
     )>,
+    pub(crate) plan_seq: u64,
     pub(crate) binding_seq: u64,
-}
-
-/// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
-/// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] (matching `spec_ref`
-/// when supplied) from `events`.
-pub(crate) fn latest_plan_and_spec_for_refs(
-    engine: &Engine,
-    events: &[Event],
-    call_prefix: Option<&NodePath>,
-    active_nodes: Option<&BTreeSet<yunta_domain::id::NodeId>>,
-    plan_ref: Option<&str>,
-    spec_ref: Option<&ReadKind>,
-) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    let resolved = latest_plan_and_spec_with_digests(
-        engine,
-        events,
-        call_prefix,
-        active_nodes,
-        plan_ref,
-        spec_ref,
-    );
-    (
-        resolved.plan.map(|(_, _, p)| p),
-        resolved.spec.map(|(_, _, s)| s),
-    )
 }
 
 /// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests,
@@ -1261,6 +1237,7 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     ResolvedPlanAndSpec {
         plan: resolved_plan.map(|(_, d, s, doc)| (d, s, doc)),
         spec: resolved_spec.map(|(_, d, s, doc)| (d, s, doc)),
+        plan_seq,
         binding_seq,
     }
 }
@@ -2099,7 +2076,7 @@ pub(crate) fn collect_carried_notes(
     let full_events = events;
     let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
     let events = events_for_active_invocation(full_events, node);
-    let (plan, spec) = latest_plan_and_spec_for_refs(
+    let resolved_docs = latest_plan_and_spec_with_digests(
         engine,
         events,
         node.parent().as_ref(),
@@ -2107,6 +2084,9 @@ pub(crate) fn collect_carried_notes(
         None,
         None,
     );
+    let current_plan_digest = resolved_docs.plan.as_ref().map(|(d, _, _)| d.clone());
+    let plan = resolved_docs.plan.map(|(_, _, p)| p);
+    let spec = resolved_docs.spec.map(|(_, _, s)| s);
     let mut proof_files = BTreeMap::new();
     if let Some(s) = &spec {
         for ts in s.tasks.values() {
@@ -2131,7 +2111,8 @@ pub(crate) fn collect_carried_notes(
     // Determine the active-invocation start sequence for this node and for every ancestor call
     // so parent review notes routed `to: <call>` carry cleanly into the re-entered child session.
     let invocation_start_seq = events.first().map_or(0, |e| e.seq.get());
-    let mut ancestor_windows: Vec<(NodePath, u64, u64)> = Vec::new();
+    let mut ancestor_windows: Vec<(NodePath, u64, u64, BTreeSet<yunta_domain::id::Digest>)> =
+        Vec::new();
     let mut cur_anc = node.parent();
     while let Some(anc) = cur_anc {
         let entered_idx = full_events.iter().enumerate().rev().find_map(|(i, ev)| {
@@ -2139,6 +2120,17 @@ pub(crate) fn collect_carried_notes(
         });
         if let Some(eidx) = entered_idx {
             let entered_seq = full_events[eidx].seq.get();
+            let input_plan_digests: BTreeSet<yunta_domain::id::Digest> =
+                match &full_events[eidx].body {
+                    EventBody::CallEntered {
+                        input_documents, ..
+                    } => input_documents
+                        .values()
+                        .filter(|d| d.doc_kind == DocumentKind::Tasks)
+                        .map(|d| d.digest.clone())
+                        .collect(),
+                    _ => BTreeSet::new(),
+                };
             let parent_start_seq = match anc.parent() {
                 Some(gp) => full_events[..eidx]
                     .iter()
@@ -2150,14 +2142,51 @@ pub(crate) fn collect_carried_notes(
                     .unwrap_or(0),
                 None => 0,
             };
-            ancestor_windows.push((anc.clone(), parent_start_seq, entered_seq));
+            ancestor_windows.push((
+                anc.clone(),
+                parent_start_seq,
+                entered_seq,
+                input_plan_digests,
+            ));
         }
         cur_anc = anc.parent();
     }
 
+    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, yunta_domain::id::Digest> =
+        BTreeMap::new();
+    let mut dec_plan_digest: BTreeMap<
+        yunta_domain::id::DecisionId,
+        Option<yunta_domain::id::Digest>,
+    > = BTreeMap::new();
+
     for ev in full_events {
         let ev_seq = ev.seq.get();
         match &ev.body {
+            EventBody::CallEntered {
+                node: call_node,
+                input_documents,
+                ..
+            } => {
+                latest_plan_by_scope.retain(|scope, _| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
+                });
+                if let Some(d) = input_documents
+                    .values()
+                    .find(|doc| doc.doc_kind == DocumentKind::Tasks)
+                {
+                    latest_plan_by_scope.insert(Some(call_node.clone()), d.digest.clone());
+                }
+            }
+            EventBody::DocumentAccepted {
+                node: doc_node,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => {
+                latest_plan_by_scope.insert(doc_node.parent(), digest.clone());
+            }
             EventBody::DecisionOpened {
                 decision,
                 node: dec_node,
@@ -2166,6 +2195,10 @@ pub(crate) fn collect_carried_notes(
             } => {
                 dec_menus.insert(decision.clone(), menu.clone());
                 dec_nodes.insert(decision.clone(), dec_node.clone());
+                dec_plan_digest.insert(
+                    decision.clone(),
+                    latest_plan_by_scope.get(&dec_node.parent()).cloned(),
+                );
             }
             EventBody::DecisionNoted {
                 decision,
@@ -2199,13 +2232,30 @@ pub(crate) fn collect_carried_notes(
                     && (to_node == Some(node) || (to_node.is_none() && task_id.is_some()))
                 {
                     routed_decisions.push((decision.clone(), false));
-                } else if ancestor_windows.iter().any(|(anc, start_seq, end_seq)| {
+                } else if ancestor_windows.iter().any(|(anc, start_seq, end_seq, _)| {
                     ev_seq >= *start_seq
                         && ev_seq < *end_seq
                         && dec_parent == anc.parent()
                         && to_node == Some(anc)
                 }) {
                     routed_decisions.push((decision.clone(), true));
+                } else if task_id.is_some() && to_node.is_none() {
+                    // Continuing-option approval notes on a parent plan carry into a child task
+                    // session when that exact accepted plan digest was forwarded via call inputs.
+                    let matches_plan_lineage = current_plan_digest.as_ref().is_some_and(|cpd| {
+                        dec_plan_digest.get(decision).and_then(|opt| opt.as_ref()) == Some(cpd)
+                            && ancestor_windows.iter().any(
+                                |(anc, start_seq, end_seq, input_plans)| {
+                                    ev_seq >= *start_seq
+                                        && ev_seq < *end_seq
+                                        && dec_parent == anc.parent()
+                                        && input_plans.contains(cpd)
+                                },
+                            )
+                    });
+                    if matches_plan_lineage {
+                        routed_decisions.push((decision.clone(), false));
+                    }
                 }
             }
             EventBody::NoteAnswered { note, .. } => {
@@ -2229,20 +2279,22 @@ pub(crate) fn collect_carried_notes(
         )
     });
     let wf_has_tasks_producer = checked.workflow.nodes.keys().any(|nid| {
-        checked.declared_outputs_for(nid).values().any(|t| {
-            matches!(
-                t,
-                yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks)
-            )
-        })
+        active_nodes.contains(nid)
+            && checked.declared_outputs_for(nid).values().any(|t| {
+                matches!(
+                    t,
+                    yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks)
+                )
+            })
     });
     let wf_has_spec_producer = checked.workflow.nodes.keys().any(|nid| {
-        checked.declared_outputs_for(nid).values().any(|t| {
-            matches!(
-                t,
-                yunta_domain::workflow::OutputType::Document(DocumentKind::Spec)
-            )
-        })
+        active_nodes.contains(nid)
+            && checked.declared_outputs_for(nid).values().any(|t| {
+                matches!(
+                    t,
+                    yunta_domain::workflow::OutputType::Document(DocumentKind::Spec)
+                )
+            })
     });
 
     let wf_has_non_ref_session = checked.workflow.nodes.iter().any(|(nid, n)| {
@@ -2497,6 +2549,7 @@ nodes:
                 base_commit: "base".into(),
                 repair: None,
                 isolated: false,
+                binding_seq: None,
             },
             EventBody::SessionOpened {
                 session: session.clone(),
@@ -2707,6 +2760,7 @@ nodes:
                 EventBody::TaskStarted {
                     repair: None,
                     isolated: false,
+                    binding_seq: None,
                     node: node.clone(),
                     task: t1.clone(),
                     attempt: 1,
@@ -2740,6 +2794,7 @@ nodes:
                 EventBody::TaskStarted {
                     repair: None,
                     isolated: false,
+                    binding_seq: None,
                     node: node.clone(),
                     task: t2.clone(),
                     attempt: 2,
