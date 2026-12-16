@@ -212,6 +212,10 @@ pub trait DesktopTransport: Send + Sync {
 
     /// Invokes a protocol RPC strictly against `expected_gen`, failing immediately with
     /// `daemon_switched` if a target switch occurred before selecting the transport target.
+    ///
+    /// The default implementation is intended ONLY for fixed-target or single-target test
+    /// transports; any switchable transport (such as [`TargetDesktopTransport`]) MUST override
+    /// this method to validate `expected_gen` atomically with target selection.
     fn invoke_for_generation<'a>(
         &'a self,
         expected_gen: u64,
@@ -2028,13 +2032,15 @@ impl DaemonConnection {
         let transport = Arc::clone(&self.transport);
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         self.runtime.spawn(async move {
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
             }
             // best-effort: opened-place persistence is advisory; local state already recorded it.
             let _ = transport
-                .invoke(
+                .invoke_for_generation(
+                    expected_gen,
                     Method::DecisionMarkOpened,
                     json!(DecisionMarkOpenedParams {
                         run_id,
@@ -2253,6 +2259,7 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         let run_id_for_rollback = run_id.clone();
         let msg_for_rollback = message.clone();
@@ -2260,7 +2267,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     let val = transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::SessionSteer,
                             json!(SessionMessageParams {
                                 run_id,
@@ -2351,12 +2359,14 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::SessionInterrupt,
                             json!(SessionMessageParams {
                                 run_id,
@@ -2857,6 +2867,7 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         let name_clone = name.clone();
         let path_clone = path_str.clone();
@@ -2864,7 +2875,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::ProjectAdd,
                             json!(ProjectParams {
                                 name: Some(name_clone),
@@ -3693,12 +3705,14 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     let val = transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::RunStart,
                             json!(RunRequest {
                                 workflow,
@@ -4368,6 +4382,7 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         let wf_key = name.clone();
         let saved_copy = source.clone();
@@ -4375,7 +4390,8 @@ impl DaemonConnection {
             let res = runtime
                 .spawn(async move {
                     let val = transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::WorkflowSave,
                             json!(WorkflowSaveParams {
                                 name,
@@ -4977,12 +4993,14 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::KnowledgeSync,
                             json!(KnowledgeSyncParams { source_id }),
                         )
@@ -5044,13 +5062,15 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         let pid_clone = proposal_id.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(
+                        .invoke_for_generation(
+                            expected_gen,
                             Method::LearningDismiss,
                             json!(LearningDismissParams {
                                 proposal_id,
