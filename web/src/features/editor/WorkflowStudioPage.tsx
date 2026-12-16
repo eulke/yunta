@@ -26,7 +26,12 @@ import {
 } from "../../lib/domainWasm";
 import { shortRunId } from "../../lib/format";
 import { parseProjectEntry, useActiveProject, useProjectSwitchGuard } from "../../lib/project";
-import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../protocol/client";
+import {
+  extractConflictFoundSha,
+  hasMinimumRole,
+  isConflictError,
+  yuntaClient,
+} from "../../protocol/client";
 import type {
   Config,
   ConfigSourceView,
@@ -218,6 +223,8 @@ export function WorkflowStudioPage({
   const [conflictActive, setConflictActive] = useState(false);
   const [reloadingConflict, setReloadingConflict] = useState(false);
   const [reloadError, setReloadError] = useState<unknown>(null);
+  const editEpochRef = useRef<number>(0);
+  const pendingPlaceNavRef = useRef<string | null>(null);
   const conflictFloorSeqRef = useRef<number>(0);
   const conflictBaselineUpdateCountRef = useRef<number>(0);
   const conflictBaselineErrorCountRef = useRef<number>(0);
@@ -261,11 +268,18 @@ export function WorkflowStudioPage({
     };
   }, [wasmRetryNonce]);
 
-  // Hydrate YAML when workflow loads from daemon; never overwrite pending saves, unsaved local edits,
-  // or a newly saved workflow, and reconcile authoritative post-conflict refreshes.
+  // Hydrate YAML when workflow loads from daemon; never overwrite pending saves, reloads,
+  // unsaved local edits, or a newly saved workflow, and reconcile authoritative post-conflict refreshes.
   useEffect(() => {
-    if (mutations.saveWorkflow.isPending) {
+    if (mutations.saveWorkflow.isPending || reloadingConflict) {
       return;
+    }
+    if (pendingPlaceNavRef.current !== null) {
+      if (search.place === pendingPlaceNavRef.current) {
+        pendingPlaceNavRef.current = null;
+      } else {
+        return;
+      }
     }
     if (conflictActive) {
       const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
@@ -318,8 +332,18 @@ export function WorkflowStudioPage({
       const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
       if (hasLocalEdits) {
         setConflictActive(true);
-        setConflictSha(sourceQuery.data.revision);
-        setConflictPlace(sourceQuery.data.place);
+        if (
+          !requestedPlace &&
+          originPlace?.kind === "project" &&
+          sourceQuery.data.place.kind === "person"
+        ) {
+          // Unqualified resolution fell through from project to person, proving the project copy is absent.
+          setConflictSha(null);
+          setConflictPlace(originPlace);
+        } else {
+          setConflictSha(sourceQuery.data.revision);
+          setConflictPlace(sourceQuery.data.place);
+        }
         conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
         conflictBaselineUpdateCountRef.current = sourceUpdateCount;
         conflictBaselineErrorCountRef.current = sourceErrorCount;
@@ -355,6 +379,8 @@ export function WorkflowStudioPage({
     }
   }, [
     mutations.saveWorkflow.isPending,
+    reloadingConflict,
+    search.place,
     sourceQueryKey,
     sourceQuery.data,
     sourceUpdateCount,
@@ -513,14 +539,17 @@ export function WorkflowStudioPage({
     return { fromLine: selectedNode.start_line, toLine: selectedNode.end_line };
   }, [selectedNode]);
 
+  const editingLocked = !canEdit || reloadingConflict;
+
   const applyEditOp = useCallback(
     (op: WorkflowEditOp) => {
-      if (!wasmEngine || !canEdit) return;
+      if (!wasmEngine || editingLocked) return;
       setEditError(null);
       setSaveNotice(null);
       const res = wasmEngine.applyWorkflowEdit(yamlText, op);
       if (res.ok && typeof res.source === "string") {
         const nextSource = res.source;
+        editEpochRef.current += 1;
         lastEditSourceRef.current = "structural";
         setHistory((prev) => ({
           yaml: nextSource,
@@ -539,54 +568,63 @@ export function WorkflowStudioPage({
         setEditError(res.error ?? "Unable to apply workflow edit.");
       }
     },
-    [wasmEngine, canEdit, yamlText, selectedNodeId, requestFocus],
+    [wasmEngine, editingLocked, yamlText, selectedNodeId, requestFocus],
   );
 
-  const handleYamlChange = useCallback((next: string) => {
-    const now = Date.now();
-    const shouldPushSnapshot =
-      lastEditSourceRef.current !== "yaml" ||
-      now - lastYamlEditAtRef.current > YAML_UNDO_COALESCE_MS;
-    lastEditSourceRef.current = "yaml";
-    lastYamlEditAtRef.current = now;
-    setHistory((prev) => {
-      if (prev.yaml === next) {
-        return prev;
-      }
-      return {
-        yaml: next,
-        undo: shouldPushSnapshot ? [...prev.undo.slice(-49), prev.yaml] : prev.undo,
-        redo: [],
-      };
-    });
-    setSaveNotice(null);
-  }, []);
+  const handleYamlChange = useCallback(
+    (next: string) => {
+      if (editingLocked) return;
+      const now = Date.now();
+      const shouldPushSnapshot =
+        lastEditSourceRef.current !== "yaml" ||
+        now - lastYamlEditAtRef.current > YAML_UNDO_COALESCE_MS;
+      lastEditSourceRef.current = "yaml";
+      lastYamlEditAtRef.current = now;
+      setHistory((prev) => {
+        if (prev.yaml === next) {
+          return prev;
+        }
+        editEpochRef.current += 1;
+        return {
+          yaml: next,
+          undo: shouldPushSnapshot ? [...prev.undo.slice(-49), prev.yaml] : prev.undo,
+          redo: [],
+        };
+      });
+      setSaveNotice(null);
+    },
+    [editingLocked],
+  );
 
   const handleUndo = useCallback(() => {
+    if (editingLocked) return;
     lastEditSourceRef.current = null;
     setHistory((prev) => {
       const last = prev.undo.at(-1);
       if (last === undefined) return prev;
+      editEpochRef.current += 1;
       return {
         yaml: last,
         undo: prev.undo.slice(0, -1),
         redo: [...prev.redo, prev.yaml],
       };
     });
-  }, []);
+  }, [editingLocked]);
 
   const handleRedo = useCallback(() => {
+    if (editingLocked) return;
     lastEditSourceRef.current = null;
     setHistory((prev) => {
       const last = prev.redo.at(-1);
       if (last === undefined) return prev;
+      editEpochRef.current += 1;
       return {
         yaml: last,
         undo: [...prev.undo, prev.yaml],
         redo: prev.redo.slice(0, -1),
       };
     });
-  }, []);
+  }, [editingLocked]);
 
   // Keyboard shortcuts: Cmd/Ctrl+Z undo, Cmd/Ctrl+Shift+Z or Ctrl+Y redo.
   useEffect(() => {
@@ -683,6 +721,7 @@ export function WorkflowStudioPage({
               : `Saved ${res.name} (${res.revision.slice(0, 10)}).`,
           );
           if (search.place !== placeTag) {
+            pendingPlaceNavRef.current = placeTag;
             void navigate({
               to: "/editor/$workflow",
               params: { workflow: workflowName },
@@ -713,26 +752,85 @@ export function WorkflowStudioPage({
   };
 
   const handleConflictReload = async () => {
+    const editEpochAtStart = editEpochRef.current;
+    const targetPlace = conflictPlace ?? requestedPlace ?? null;
+    setAddPopoverOpen(false);
     setReloadingConflict(true);
     setReloadError(null);
     try {
-      const res = await sourceQuery.refetch();
-      if (res.isSuccess && res.data) {
-        const nextPlace = res.data.place;
-        const placeTag = encodeSavePlace(nextPlace);
-        setHistory({ yaml: res.data.source, undo: [], redo: [] });
-        lastEditSourceRef.current = null;
-        setLoadedSource(res.data.source);
-        setRevision(res.data.revision);
-        setOriginPlace(nextPlace);
-        setSavePlace(nextPlace);
-        setLoadedKey(`${workflowName}:${placeTag}:${res.data.revision}`);
-        setConflictActive(false);
-        setConflictSha(null);
-        setConflictPlace(null);
-        setOverwriteConfirmOpen(false);
-      } else if (res.error) {
-        setReloadError(res.error);
+      const sameAsRoute =
+        (!targetPlace && !requestedPlace) ||
+        (targetPlace !== null &&
+          requestedPlace !== undefined &&
+          encodeSavePlace(targetPlace) === encodeSavePlace(requestedPlace));
+      let freshData: WorkflowSourceView | undefined;
+      let fetchError: unknown = null;
+
+      if (sameAsRoute) {
+        const res = await sourceQuery.refetch();
+        if (res.isSuccess && res.data) {
+          freshData = res.data;
+        } else {
+          fetchError = res.error ?? new Error("Failed to reload workflow.");
+        }
+      } else if (targetPlace) {
+        try {
+          const fetched = await yuntaClient.call("workflow.get", {
+            name: workflowName,
+            place: targetPlace,
+          });
+          qc.setQueryData<WorkflowSourceView>(
+            queryKeys.workflowSource(workflowName, fetched.place),
+            fetched,
+          );
+          freshData = fetched;
+        } catch (err) {
+          fetchError = err;
+          if (isWorkflowNotFoundError(err, workflowName)) {
+            setConflictSha(null);
+          }
+        }
+      }
+
+      if (fetchError) {
+        setReloadError(fetchError);
+        return;
+      }
+      if (!freshData) {
+        return;
+      }
+      // Preserve edits made concurrently if any local mutation occurred before lock took effect.
+      if (editEpochRef.current !== editEpochAtStart) {
+        setConflictSha(freshData.revision);
+        setConflictPlace(freshData.place);
+        return;
+      }
+
+      const nextPlace = freshData.place;
+      const placeTag = encodeSavePlace(nextPlace);
+      setHistory({ yaml: freshData.source, undo: [], redo: [] });
+      lastEditSourceRef.current = null;
+      setLoadedSource(freshData.source);
+      setRevision(freshData.revision);
+      setOriginPlace(nextPlace);
+      setSavePlace(nextPlace);
+      setLoadedKey(`${workflowName}:${placeTag}:${freshData.revision}`);
+      setConflictActive(false);
+      setConflictSha(null);
+      setConflictPlace(null);
+      setOverwriteConfirmOpen(false);
+      mutations.saveWorkflow.reset();
+      if (search.place !== placeTag) {
+        pendingPlaceNavRef.current = placeTag;
+        await navigate({
+          to: "/editor/$workflow",
+          params: { workflow: workflowName },
+          search: {
+            ...(search.run ? { run: search.run } : {}),
+            place: placeTag,
+          },
+          replace: true,
+        });
       }
     } finally {
       setReloadingConflict(false);
@@ -879,7 +977,7 @@ export function WorkflowStudioPage({
             <>
               <Popover.Root open={addPopoverOpen} onOpenChange={setAddPopoverOpen}>
                 <Popover.Trigger asChild>
-                  <Button variant="secondary" size="sm">
+                  <Button variant="secondary" size="sm" disabled={reloadingConflict}>
                     <Plus className="h-3.5 w-3.5" />
                     <span>Add node</span>
                   </Button>
@@ -952,7 +1050,7 @@ export function WorkflowStudioPage({
                 variant="ghost"
                 size="sm"
                 aria-label="Undo"
-                disabled={history.undo.length === 0}
+                disabled={reloadingConflict || history.undo.length === 0}
                 onClick={handleUndo}
               >
                 <Undo2 className="h-3.5 w-3.5" />
@@ -961,7 +1059,7 @@ export function WorkflowStudioPage({
                 variant="ghost"
                 size="sm"
                 aria-label="Redo"
-                disabled={history.redo.length === 0}
+                disabled={reloadingConflict || history.redo.length === 0}
                 onClick={handleRedo}
               >
                 <Redo2 className="h-3.5 w-3.5" />
@@ -1001,7 +1099,7 @@ export function WorkflowStudioPage({
               <select
                 aria-label="Save destination"
                 value={encodeSavePlace(savePlace)}
-                disabled={mutations.saveWorkflow.isPending}
+                disabled={mutations.saveWorkflow.isPending || reloadingConflict}
                 onChange={(e) => setSavePlace(decodeSavePlace(e.target.value))}
                 className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"
               >
@@ -1147,7 +1245,7 @@ export function WorkflowStudioPage({
             nodes={flow.nodes}
             edges={flow.edges}
             focusRequest={focusRequest}
-            readOnly={!canEdit}
+            readOnly={editingLocked}
             onSelectNode={(id) => {
               setSelectedNodeId(id);
               const hit = checkResult?.graph?.nodes.find((n) => n.id === id);
@@ -1214,7 +1312,7 @@ export function WorkflowStudioPage({
                 node={selectedNode}
                 allNodeIds={allNodeIds}
                 faults={diagnostics.filter((d) => d.node === selectedNode?.id)}
-                readOnly={!canEdit}
+                readOnly={editingLocked}
                 onApplyEdit={applyEditOp}
               />
             ) : null}
@@ -1222,7 +1320,7 @@ export function WorkflowStudioPage({
             <div className={inspectorTab === "yaml" ? "h-full" : "hidden"}>
               <YamlCodeEditor
                 value={yamlText}
-                readOnly={!canEdit}
+                readOnly={editingLocked}
                 visible={inspectorTab === "yaml"}
                 selectedRange={selectedNodeRange}
                 scrollRequest={yamlScrollRequest}

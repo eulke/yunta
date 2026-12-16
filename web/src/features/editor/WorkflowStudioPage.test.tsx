@@ -1219,6 +1219,183 @@ describe("WorkflowStudioPage", () => {
     );
   });
 
+  it("locks editing during Reload, fetches the conflicting destination explicitly, and clears save errors on success", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let resolvePersonalReload!: (val: unknown) => void;
+    const personalReloadPromise = new Promise((res) => {
+      resolvePersonalReload = res;
+    });
+    const getPlaces: Array<unknown> = [];
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        getPlaces.push(place);
+        if (place?.kind === "person") {
+          return (await personalReloadPromise) as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-person-99" },
+          fix: "Personal workflow already exists.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+
+    // Switch destination to Personal and trigger a conflict on Personal.
+    fireEvent.change(screen.getByLabelText("Save destination"), { target: { value: "person" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-person/i)).toBeTruthy();
+    });
+
+    // Click Reload -> must fetch `person` explicitly and lock editing while Reload is in flight.
+    fireEvent.click(screen.getByRole("button", { name: /^reload$/i }));
+    await waitFor(() => {
+      expect(getPlaces.some((p) => (p as { kind?: string } | undefined)?.kind === "person")).toBe(
+        true,
+      );
+    });
+    expect((screen.getByRole("button", { name: /add node/i }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).disabled).toBe(true);
+
+    // Resolve the Personal reload -> clears conflict AND previous save error, keeps destination on Personal.
+    await act(async () => {
+      resolvePersonalReload({
+        name: "fragua",
+        place: { kind: "person" },
+        revision: "rev-person-99",
+        source: "version: 1\ndescription: Personal latest\nnodes:\n  plan:\n    kind: gate\n",
+        gates: {},
+        inputs: [],
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/workflow changed on disk/i)).toBeNull();
+    });
+    expect(screen.queryByText(/personal workflow already exists/i)).toBeNull();
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    expect((screen.getByRole("button", { name: /add node/i }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
+  it("records project absence on first background fallback to personal so Overwrite submits absent immediately", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let projectDeleted = false;
+    const savedExpected: Array<{ place?: unknown; expected?: unknown }> = [];
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (projectDeleted) {
+          return {
+            name: "fragua",
+            place: { kind: "person" },
+            revision: "rev-person-fallback",
+            source: "version: 1\ndescription: Personal fallback\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Project copy\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        const p = (params ?? {}) as { place?: unknown; expected?: unknown };
+        savedExpected.push({ place: p.place, expected: p.expected });
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-restored",
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Unqualified route resolving initially to project.
+    renderStudio("fragua", {}, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
+    });
+
+    // Make a local edit (no prior conflict yet).
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "edited" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+
+    // Project copy is deleted externally and background refresh falls through to personal copy.
+    projectDeleted = true;
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+
+    // Overwrite immediately targets project with expected: { kind: "absent" } on first submit.
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByText(/target destination: project · disk revision: absent/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /overwrite file/i }));
+    await waitFor(() => {
+      expect(savedExpected).toHaveLength(1);
+    });
+    expect(savedExpected[0]?.place).toEqual({ kind: "project" });
+    expect(savedExpected[0]?.expected).toEqual({ kind: "absent" });
+  });
+
   it("reads live query update count on deferred deletion conflict so pre-conflict refetches do not overwrite absent", async () => {
     setDomainWasmEngineForTest(makeFakeEngine());
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
