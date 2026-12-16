@@ -189,6 +189,33 @@ fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
     })
 }
 
+/// Every entry to a delivery point checks the same obligations, including
+/// a route directly from an intermediate diff to a standby publisher.
+fn judgment_before(
+    id: &NodeId,
+    kind: &NodeKind,
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> Option<Step> {
+    let delivery = matches!(kind, NodeKind::PullRequest(_))
+        || matches!(kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
+    if !delivery || !needs_delivery_judgment(state, plan) {
+        return None;
+    }
+    let path = NodePath::from_node(id);
+    Some(Step::DeliveryJudge {
+        step: StepId::derive(
+            &path,
+            state.nodes.get(&path).map_or(1, |s| s.visits + 1),
+            None,
+            StepKind::DeliveryJudge,
+            1,
+        ),
+        commit: state.head_commit.clone(),
+        delivery_point: id.as_str().to_string(),
+    })
+}
+
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     if state.status.is_final() || state.status == RunStatus::Stopped || state.has_unknown_event {
@@ -401,6 +428,9 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
         if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
+            if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
+                return vec![step];
+            }
             if !matches!(node.kind, NodeKind::Gate(_)) {
                 let visits_cap = state.effective_visits_cap();
                 if state.total_node_visits >= visits_cap {
@@ -464,21 +494,8 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             continue;
         }
 
-        // Check both the candidate and the obligations in force at this point.
-        let is_delivery_point = matches!(&node.kind, NodeKind::PullRequest(_))
-            || matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-        if is_delivery_point && needs_delivery_judgment(state, plan) {
-            return vec![Step::DeliveryJudge {
-                step: StepId::derive(
-                    &path,
-                    state.nodes.get(&path).map_or(1, |s| s.visits + 1),
-                    None,
-                    StepKind::DeliveryJudge,
-                    1,
-                ),
-                commit: state.head_commit.clone(),
-                delivery_point: nid.as_str().to_string(),
-            }];
+        if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
+            return vec![step];
         }
 
         if node.writes_tree() {

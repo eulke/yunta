@@ -1981,7 +1981,13 @@ fn include_approved_plans<'a>(
             && current_document(state, node, output, digest)
     };
     for (gate, opened) in approvals {
-        if excluded.contains_key(gate) {
+        // Standby limits scheduling. A resolved forward answer still binds
+        // the documents it approves after the route returns to its sender.
+        let standby = NodeId::parse(gate.as_str())
+            .ok()
+            .and_then(|id| checked.workflow.nodes.get(&id))
+            .is_some_and(|node| node.common.standby);
+        if !standby && excluded.contains_key(gate) {
             continue;
         }
         let history = events.get(..opened).unwrap_or_default();

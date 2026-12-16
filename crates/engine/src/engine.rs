@@ -15590,6 +15590,52 @@ nodes:
 
     /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
     #[tokio::test]
+    async fn routed_delivery_preserves_approved_checks() {
+        let start = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+"#;
+        for (path, choices) in [
+            (
+                r#"  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  confirm:
+    kind: gate
+    after: [approve]
+    shows: [changes]
+    ask: always
+    options: [{id: now, label: Publish, to: publish, max: 1}, {id: ok, label: Continue}]
+  implement: {kind: command, after: [confirm], permissions: edit, scope: tree, script: "true"}
+  publish: {kind: pull_request, standby: true}
+"#,
+                &["ok", "now"][..],
+            ),
+            (
+                r#"  confirm:
+    kind: gate
+    after: [seed]
+    ask: always
+    options: [{id: check, label: Check, to: approve, max: 1}, {id: ok, label: Continue}]
+  approve: {kind: gate, standby: true, shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  publish: {kind: pull_request, after: [confirm]}
+"#,
+                &["check", "ok", "ok"][..],
+            ),
+        ] {
+            let (_tmp, engine, mut run) = open_approval_case(&format!("{start}{path}")).await;
+            for choice in choices {
+                run = answer_open(&engine, &run, choice).await;
+            }
+            assert!(run.pull_request.is_none(), "{path}");
+            assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+                EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                    matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{path}");
+        }
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
     async fn an_intermediate_diff_cannot_demand_or_certify_future_work() {
         let source = r#"version: 1
 defaults: {runner: builder, on_failure: {"*": ask}}
