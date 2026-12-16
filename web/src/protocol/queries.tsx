@@ -920,8 +920,11 @@ export function getWorkflowSourceSettledSeq(queryKey: readonly unknown[]): {
 }
 
 /** Records a newer data sequence when Studio writes fresh authoritative data directly into cache. */
-export function recordWorkflowSourceCacheWrite(queryKey: readonly unknown[]): number {
-  const seq = ++workflowSourceFetchSeq;
+export function recordWorkflowSourceCacheWrite(
+  queryKey: readonly unknown[],
+  exactSeq?: number,
+): number {
+  const seq = exactSeq ?? ++workflowSourceFetchSeq;
   const keyId = JSON.stringify(queryKey);
   const prev = workflowSourceSettledSeq.get(keyId);
   workflowSourceSettledSeq.set(keyId, {
