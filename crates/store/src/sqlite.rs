@@ -3121,7 +3121,7 @@ impl SqliteStore {
         at: Timestamp,
         actor: Actor,
         reason: yunta_domain::event::StopReason,
-        fence: Option<crate::traits::WorkerStopFence>,
+        fence: crate::traits::WorkerStopFence,
     ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3142,11 +3142,7 @@ impl SqliteStore {
             )?
             .query_row([run.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        if !crate::traits::WorkerStopFence::matches(
-            fence.as_ref(),
-            active_lease.as_ref().map(|row| row.1),
-            last_seq_i,
-        ) {
+        if !fence.matches(active_lease.as_ref().map(|row| row.1), last_seq_i) {
             return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
         }
         tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
@@ -3169,19 +3165,17 @@ impl SqliteStore {
             };
             append_event_unchecked_in_tx(&tx, &rel_ev)?;
             next_seq = next_seq.saturating_add(1);
-            if let Some(fence) = fence {
-                for (actor, body) in fence.interruption {
-                    let event = Event {
-                        run: run.clone(),
-                        seq: Seq::new(next_seq)?,
-                        at,
-                        actor,
-                        body,
-                    };
-                    append_event_unchecked_in_tx(&tx, &event)?;
-                    next_seq = next_seq.saturating_add(1);
-                }
-            }
+        }
+        for (actor, body) in fence.events {
+            let event = Event {
+                run: run.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor,
+                body,
+            };
+            append_event_unchecked_in_tx(&tx, &event)?;
+            next_seq = next_seq.saturating_add(1);
         }
         let mut status_changed = false;
         if status_s != "stopped" {

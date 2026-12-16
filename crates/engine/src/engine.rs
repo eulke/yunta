@@ -5755,27 +5755,32 @@ impl Engine {
                 outputs: BTreeMap::new(),
             },
         )];
-        if let Some(target) = open
-            .menu
-            .iter()
-            .find(|o| o.id == *option)
-            .and_then(|o| o.to.as_ref())
-        {
-            let round = state
-                .nodes
-                .get(target)
-                .map_or(1, |n| n.route_rounds.saturating_add(1));
-            batch.push((
-                Actor::engine(),
-                EventBody::NodeRouted {
-                    from: open.node.clone(),
-                    to: target.clone(),
-                    round,
-                    rule: format!("{rule}:{option}"),
-                },
-            ));
+        if let Some(route) = Self::decision_route(state, open, option, rule) {
+            batch.push(route);
         }
         batch
+    }
+
+    fn decision_route(
+        state: &RunState,
+        open: &yunta_domain::fold::OpenDecision,
+        option: &OptionId,
+        rule: &str,
+    ) -> Option<(Actor, EventBody)> {
+        let target = open.menu.iter().find(|o| o.id == *option)?.to.as_ref()?;
+        let round = state
+            .nodes
+            .get(target)
+            .map_or(1, |n| n.route_rounds.saturating_add(1));
+        Some((
+            Actor::engine(),
+            EventBody::NodeRouted {
+                from: open.node.clone(),
+                to: target.clone(),
+                round,
+                rule: format!("{rule}:{option}"),
+            },
+        ))
     }
 
     fn decision_admission(&self, state: &RunState, batch: &[(Actor, EventBody)]) -> Option<u32> {
@@ -7033,6 +7038,69 @@ impl Engine {
                 digest,
             ));
         }
+        if will_stop_run {
+            let reason = if open_dec.kind == DecisionKind::Cap {
+                let cap = events
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match &ev.body {
+                        EventBody::NodeFailed {
+                            node,
+                            failure: yunta_domain::event::Failure::Cap { cap, .. },
+                            ..
+                        } if node == &open_dec.node => Some(*cap),
+                        _ => None,
+                    })
+                    .unwrap_or(CapKind::Tokens);
+                StopReason::Cap { cap }
+            } else {
+                StopReason::Person
+            };
+            if !state.active_leases.is_empty() {
+                let tree = self
+                    .run_worktree_path(&params.run_id)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("run-{}", params.run_id));
+                for lease_id in &state.active_leases {
+                    batch.push((
+                        Actor::engine(),
+                        EventBody::TreeReleased {
+                            lease_id: lease_id.clone(),
+                            tree: tree.clone(),
+                        },
+                    ));
+                }
+            }
+            if self.try_stop_and_fence(&params.run_id, actor, reason, &events, batch)? {
+                self.release_all_leases_for_run(&params.run_id);
+            } else if !self.already_resolved(
+                params,
+                expected_revision,
+                &self.events_for_run(&params.run_id)?,
+            )? {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("stale_review_revision"),
+                    "review changed concurrently before stop",
+                ));
+            }
+            return self.get_run(&params.run_id);
+        }
+        if let Some((cap, amount)) = cap_grant_spec {
+            batch.push((actor.clone(), EventBody::GrantRecorded { cap, amount }));
+        }
+        if open_dec.kind == DecisionKind::Failure
+            || (open_dec.kind == DecisionKind::Reopen && params.option.as_str() != "keep")
+        {
+            let rule = if open_dec.kind == DecisionKind::Failure {
+                "failure"
+            } else {
+                "reopen"
+            };
+            if let Some(route) = Self::decision_route(&state, &open_dec, &params.option, rule) {
+                batch.push(route);
+            }
+        }
         {
             let expected_rev = state.last_seq;
             let at = (self.clock)();
@@ -7076,11 +7144,7 @@ impl Engine {
             } else {
                 None
             };
-            let admission = if will_stop_run {
-                None
-            } else {
-                self.decision_admission(&state, &batch)
-            };
+            let admission = self.decision_admission(&state, &batch);
             let appended = self.store.append_decision_batch(
                 &params.run_id,
                 expected_rev,
@@ -7118,116 +7182,35 @@ impl Engine {
             }
         }
 
-        match open_dec.kind {
-            DecisionKind::Gate => {
-                if open_dec.node.as_str() == "approve-repair" && params.option.as_str() == "approve"
-                {
-                    if let Some(item_id) = state.merge_repair_item_id.as_deref() {
-                        let run_project_id = self
-                            .store
-                            .get_run_project(params.run_id.as_str())
-                            .ok()
-                            .flatten()
-                            .or_else(|| state.spend_project.clone())
-                            .unwrap_or_else(|| "default".to_string());
-                        if let Ok(Some(item)) = self.store.get_merge_queue_item(item_id) {
-                            let authentic_repair = item.project_id == run_project_id
-                                && item.repair_run_id.as_deref() == Some(params.run_id.as_str())
-                                && item.state
-                                    == yunta_domain::merge_queue::MergeQueueItemState::Repairing
-                                && !state.head_commit.is_empty()
-                                && state.head_commit != state.base_sha;
-                            if authentic_repair {
-                                // best-effort: record fresh human approval for the engine-bound repair commit.
-                                let _ = self.merge_queue_record_human_approval(
-                                    item_id,
-                                    &state.head_commit,
-                                    &actor.id,
-                                );
-                            }
-                        }
+        if open_dec.kind == DecisionKind::Gate
+            && open_dec.node.as_str() == "approve-repair"
+            && params.option.as_str() == "approve"
+        {
+            if let Some(item_id) = state.merge_repair_item_id.as_deref() {
+                let run_project_id = self
+                    .store
+                    .get_run_project(params.run_id.as_str())
+                    .ok()
+                    .flatten()
+                    .or_else(|| state.spend_project.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                if let Ok(Some(item)) = self.store.get_merge_queue_item(item_id) {
+                    let authentic_repair = item.project_id == run_project_id
+                        && item.repair_run_id.as_deref() == Some(params.run_id.as_str())
+                        && item.state == yunta_domain::merge_queue::MergeQueueItemState::Repairing
+                        && !state.head_commit.is_empty()
+                        && state.head_commit != state.base_sha;
+                    if authentic_repair {
+                        // best-effort: record fresh human approval for the engine-bound repair commit.
+                        let _ = self.merge_queue_record_human_approval(
+                            item_id,
+                            &state.head_commit,
+                            &actor.id,
+                        );
                     }
                 }
             }
-            DecisionKind::Failure => {
-                if params.option.as_str() == "stop" {
-                    crate::exec_loop::judge::execute_release_tree(self, &params.run_id, &state)?;
-                    self.release_all_leases_for_run(&params.run_id);
-                    self.stop_and_fence_workers(&params.run_id, actor, StopReason::Person)?;
-                    return self.get_run(&params.run_id);
-                }
-                if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
-                    if let Some(target) = &opt.to {
-                        let round = state
-                            .nodes
-                            .get(target)
-                            .map_or(1, |n| n.route_rounds.saturating_add(1));
-                        self.append_next(
-                            &params.run_id,
-                            Actor::engine(),
-                            EventBody::NodeRouted {
-                                from: open_dec.node.clone(),
-                                to: target.clone(),
-                                round,
-                                rule: format!("failure:{}", params.option),
-                            },
-                        )?;
-                    }
-                }
-            }
-            DecisionKind::Scope | DecisionKind::Contest => {}
-            DecisionKind::Reopen => {
-                if params.option.as_str() != "keep" {
-                    if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
-                        if let Some(target) = &opt.to {
-                            let round = state
-                                .nodes
-                                .get(target)
-                                .map_or(1, |n| n.route_rounds.saturating_add(1));
-                            self.append_next(
-                                &params.run_id,
-                                Actor::engine(),
-                                EventBody::NodeRouted {
-                                    from: open_dec.node.clone(),
-                                    to: target.clone(),
-                                    round,
-                                    rule: format!("reopen:{}", params.option),
-                                },
-                            )?;
-                        }
-                    }
-                }
-            }
-            DecisionKind::Cap => {
-                if params.option.as_str() == "stop" {
-                    let cap = events
-                        .iter()
-                        .rev()
-                        .find_map(|ev| match &ev.body {
-                            EventBody::NodeFailed {
-                                node,
-                                failure: yunta_domain::event::Failure::Cap { cap, .. },
-                                ..
-                            } if node == &open_dec.node => Some(*cap),
-                            _ => None,
-                        })
-                        .unwrap_or(CapKind::Tokens);
-                    crate::exec_loop::judge::execute_release_tree(self, &params.run_id, &state)?;
-                    self.release_all_leases_for_run(&params.run_id);
-                    self.stop_and_fence_workers(&params.run_id, actor, StopReason::Cap { cap })?;
-                    return self.get_run(&params.run_id);
-                }
-                if let Some((cap, amount)) = cap_grant_spec {
-                    self.append_next(
-                        &params.run_id,
-                        actor.clone(),
-                        EventBody::GrantRecorded { cap, amount },
-                    )?;
-                }
-            }
-            DecisionKind::Questions | DecisionKind::JudgeChange => {}
         }
-
         self.drive_run(&params.run_id, actor).await?;
         self.get_run(&params.run_id)
     }
@@ -7286,6 +7269,7 @@ impl Engine {
                         Some((d, &chosen.id))
                     });
                     if let Some((dec, option)) = matching_gate {
+                        self.validate_run_continuation_policy(run_id, &state)?;
                         let mut batch = vec![
                             (
                                 Actor::engine(),
@@ -7727,56 +7711,16 @@ impl Engine {
         actor: Actor,
         reason: StopReason,
     ) -> Result<(), ProtocolError> {
-        use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
-            let fence = if let Some(lease) = self
-                .store
-                .get_worker_lease_with_meta(run_id.as_str())
-                .map_err(store_err)?
-            {
-                let events = self.events_for_run(run_id)?;
-                let step = yunta_domain::cluster::worker_step_history(&events);
-                let (spec, review) =
-                    self.classify_worker_interruption(&lease, step.unsettled_checkpoint())?;
-                let interruption = if review {
-                    self.build_interrupted_non_repeatable_events(
-                        spec.as_ref(),
-                        lease.lease_epoch,
-                        step.checkpoint.cloned(),
-                    )?
-                } else {
-                    Vec::new()
-                };
-                Some(WorkerStopFence {
-                    lease_epoch: lease.lease_epoch,
-                    last_seq: events.last().map_or(0, |ev| ev.seq.get()),
-                    interruption,
-                })
-            } else {
-                None
-            };
-            match self.store.stop_run_and_fence_workers_atomic(
+            let events = self.events_for_run(run_id)?;
+            if self.try_stop_and_fence(
                 run_id,
-                (self.clock)(),
                 actor.clone(),
                 reason.clone(),
-                fence,
-            ) {
-                Ok(AtomicLeaseTransition::Applied) => {
-                    self.emit_run_event(run_id);
-                    return Ok(());
-                }
-                Ok(AtomicLeaseTransition::NotMatched) => {
-                    return Err(ProtocolError::not_found("run", run_id.as_str()))
-                }
-                Ok(AtomicLeaseTransition::SequenceChanged) => continue,
-                Err(StoreError::RunFinalized { .. }) => {
-                    return Err(ProtocolError::refused(
-                        "run_already_final",
-                        format!("run `{run_id}` is already finalized and cannot be stopped"),
-                    ))
-                }
-                Err(err) => return Err(store_err(err)),
+                &events,
+                Vec::new(),
+            )? {
+                return Ok(());
             }
         }
         Err(ProtocolError::new(
@@ -7784,6 +7728,59 @@ impl Engine {
             Some("concurrent_run_event"),
             "worker changed while stopping the run, retry",
         ))
+    }
+
+    fn try_stop_and_fence(
+        &self,
+        run_id: &RunId,
+        actor: Actor,
+        reason: StopReason,
+        events: &[Event],
+        mut batch: Vec<(Actor, EventBody)>,
+    ) -> Result<bool, ProtocolError> {
+        use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
+        let lease = self
+            .store
+            .get_worker_lease_with_meta(run_id.as_str())
+            .map_err(store_err)?;
+        if let Some(active) = &lease {
+            let step = yunta_domain::cluster::worker_step_history(events);
+            let (spec, review) =
+                self.classify_worker_interruption(active, step.unsettled_checkpoint())?;
+            if review {
+                batch.extend(self.build_interrupted_non_repeatable_events(
+                    spec.as_ref(),
+                    active.lease_epoch,
+                    step.checkpoint.cloned(),
+                )?);
+            }
+        }
+        let fence = WorkerStopFence {
+            lease_epoch: lease.map(|l| l.lease_epoch),
+            last_seq: events.last().map_or(0, |ev| ev.seq.get()),
+            events: batch,
+        };
+        match self.store.stop_run_and_fence_workers_atomic(
+            run_id,
+            (self.clock)(),
+            actor,
+            reason,
+            fence,
+        ) {
+            Ok(AtomicLeaseTransition::Applied) => {
+                self.emit_run_event(run_id);
+                Ok(true)
+            }
+            Ok(AtomicLeaseTransition::NotMatched) => {
+                Err(ProtocolError::not_found("run", run_id.as_str()))
+            }
+            Ok(AtomicLeaseTransition::SequenceChanged) => Ok(false),
+            Err(StoreError::RunFinalized { .. }) => Err(ProtocolError::refused(
+                "run_already_final",
+                format!("run `{run_id}` is already finalized and cannot be stopped"),
+            )),
+            Err(err) => Err(store_err(err)),
+        }
     }
 
     /// Stops an active run cleanly (terminating live sessions, releasing worker leases
@@ -7853,15 +7850,21 @@ impl Engine {
                 continue;
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
-            if self.commit_expiry(&row.run, &state, open, option)? {
-                if option.is_some() {
-                    touched_runs.insert(row.run);
+            match self.commit_expiry(&row.run, &state, open, option) {
+                Ok(true) => {
+                    if option.is_some() {
+                        touched_runs.insert(row.run);
+                    }
+                    processed = processed.saturating_add(1);
                 }
-                processed = processed.saturating_add(1);
+                Ok(false) => {}
+                Err(err) => tracing::warn!(run=%row.run,error=%err,"cannot apply gate expiry"),
             }
         }
         for run_id in touched_runs {
-            self.drive_run(&run_id, Actor::engine()).await?;
+            if let Err(err) = self.drive_run(&run_id, Actor::engine()).await {
+                tracing::warn!(run=%run_id,error=%err,"cannot advance run after gate expiry");
+            }
         }
         Ok(processed)
     }
@@ -8876,21 +8879,35 @@ impl Engine {
         run_id: &RunId,
         actor: Actor,
     ) -> Result<(), ProtocolError> {
-        let state = self.fold_run_state(run_id)?;
-        if state.status != RunStatus::Running {
-            return Ok(());
-        }
-        self.validate_run_continuation_policy(run_id, &state)?;
-        if state.nodes.values().any(|ns| ns.in_flight) {
-            self.append_next(
-                run_id,
-                actor.clone(),
-                EventBody::RunResumed {
+        for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
+            let state = self.fold_run_state(run_id)?;
+            if state.status != RunStatus::Running {
+                return Ok(());
+            }
+            self.validate_run_continuation_policy(run_id, &state)?;
+            if state.nodes.values().any(|ns| ns.in_flight) {
+                let resumed = EventBody::RunResumed {
                     runner_override: None,
-                },
-            )?;
+                };
+                match self.store.append_checked_batch(
+                    run_id,
+                    state.last_seq,
+                    (self.clock)(),
+                    vec![(actor.clone(), resumed)],
+                ) {
+                    Ok(Some(_)) => self.emit_run_event(run_id),
+                    Err(StoreError::SequenceMismatch { .. }) => continue,
+                    Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(()),
+                    Err(err) => return Err(store_err(err)),
+                }
+            }
+            return self.drive_run(run_id, actor).await;
         }
-        self.drive_run(run_id, actor).await
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("concurrent_run_event"),
+            "run changed during recovery",
+        ))
     }
 
     /// Rebuilds all derived projections from the append-only event log.

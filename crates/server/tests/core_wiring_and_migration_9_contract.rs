@@ -2148,6 +2148,24 @@ nodes:
       - { id: reject, label: Reject }
 "#;
 
+    let restricted_expiry = format!(
+        "{approver_expiry_wf}  build:
+    kind: agent
+    after: [approval]
+    runner: builder
+    permissions: read
+    prompt: Check deployment.
+    on_failure: {{ \"*\": ask }}
+  review:
+    kind: gate
+    after: [build]
+    shows: [findings]
+    ask: always
+    options:
+      - {{ id: done, label: Done }}
+"
+    );
+
     let two_node_wf = r#"version: 1
 description: Gate loop workflow to test runtime limits.visits enforcement
 defaults:
@@ -2192,6 +2210,7 @@ nodes:
         &[
             ("typed-wf", typed_inputs_wf),
             ("approver-wf", approver_expiry_wf),
+            ("restricted-expiry", restricted_expiry.as_str()),
             ("two-node", two_node_wf),
             ("skill-wf", skill_wf),
         ],
@@ -2734,6 +2753,22 @@ nodes:
     .expect_err("decision note exceeding limits.object_size must fail");
     assert_eq!(oversized_err.code, ErrorCode::Invalid);
 
+    // A policy change can block one due gate without blocking its peers.
+    let restricted = engine
+        .start_run(
+            &RunRequest {
+                workflow: "restricted-expiry".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    engine.set_active_policy(Some(OrgPolicy {
+        providers_allow: vec!["codex".into()],
+        ..Default::default()
+    }));
+
     // Advance past `expires_at` via `tick_expired_decisions_at` -> appends `DeadlineReached`
     // for both `given_bypass_run` (unbypassed `approver-wf` gate) and `gate_run`.
     let expired_count = disp
@@ -2767,6 +2802,16 @@ nodes:
         0
     );
 
+    assert_eq!(
+        engine.get_run(&restricted.id).unwrap().status,
+        RunStatus::Waiting
+    );
+    assert!(!engine
+        .events_for_run(&restricted.id)
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event.body, EventBody::DeadlineReached { .. })));
+    engine.set_active_policy(None);
     // 7. `permissions.commands.deny` blocks `box.run`.
     let box_err = rpc_call(
         &disp,
@@ -11868,21 +11913,30 @@ nodes:
             .unwrap();
         assert!(runner.claim_run_full(&parked_run.id).await.is_err());
         // Choosing stop defers the question until resume. It never grants a retry.
-        let _: Value = rpc_ok(
-            &disp,
-            &admin,
-            "decision.resolve",
-            json!(DecisionResolveParams {
-                run_id: parked_run.id.clone(),
-                decision_id: stopped_decision.clone(),
-                option: OptionId::parse("stop").unwrap(),
-                text: None,
-                answers: BTreeMap::new(),
-                delegated_actor: None,
-                expected_revision: None,
-            }),
-        )
-        .await;
+        let stop_args = json!(DecisionResolveParams {
+            run_id: parked_run.id.clone(),
+            decision_id: stopped_decision.clone(),
+            option: OptionId::parse("stop").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        });
+        let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        let before_stop = engine.events_for_run(&parked_run.id).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_stop BEFORE INSERT ON events WHEN NEW.kind='run_stopped' BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+        assert!(
+            rpc_call(&disp, &admin, "decision.resolve", stop_args.clone())
+                .await
+                .is_err()
+        );
+        db.execute_batch("DROP TRIGGER fail_stop").unwrap();
+        assert_eq!(
+            engine.events_for_run(&parked_run.id).unwrap(),
+            before_stop,
+            "a failed stop must not consume its decision"
+        );
+        let _: Value = rpc_ok(&disp, &admin, "decision.resolve", stop_args).await;
         engine
             .resume_run(
                 &yunta_protocol::methods::RunResumeParams {

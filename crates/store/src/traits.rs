@@ -248,24 +248,18 @@ pub enum EnqueueMergeQueueOutcome {
     ParentPrMismatch(u64),
 }
 
-/// Evidence for a stop that revokes an active worker. Both stores compare the
-/// observed epoch and log position before committing the interruption and stop.
+/// The observed lease (including absence) and log position bind the decision,
+/// any interruption and the stop to the same transaction.
 pub struct WorkerStopFence {
-    pub lease_epoch: u64,
+    pub lease_epoch: Option<u64>,
     pub last_seq: u64,
-    pub interruption: Vec<(yunta_domain::event::Actor, yunta_domain::event::EventBody)>,
+    pub events: Vec<(yunta_domain::event::Actor, yunta_domain::event::EventBody)>,
 }
 
 impl WorkerStopFence {
-    pub(crate) fn matches(expected: Option<&Self>, active: Option<i64>, seq: i64) -> bool {
-        match (expected, active) {
-            (None, None) => true,
-            (Some(fence), Some(epoch)) => {
-                u64::try_from(epoch) == Ok(fence.lease_epoch)
-                    && u64::try_from(seq) == Ok(fence.last_seq)
-            }
-            _ => false,
-        }
+    pub(crate) fn matches(&self, active: Option<i64>, seq: i64) -> bool {
+        active.map(u64::try_from).transpose() == Ok(self.lease_epoch)
+            && u64::try_from(seq) == Ok(self.last_seq)
     }
 }
 

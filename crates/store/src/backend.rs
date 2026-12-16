@@ -380,7 +380,7 @@ impl ControlStore {
         at: Timestamp,
         actor: Actor,
         reason: yunta_domain::event::StopReason,
-        fence: Option<crate::traits::WorkerStopFence>,
+        fence: crate::traits::WorkerStopFence,
     ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         dispatch_store!(
             self,

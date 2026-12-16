@@ -1286,7 +1286,7 @@ impl PostgresStore {
         at: Timestamp,
         actor: Actor,
         reason: yunta_domain::event::StopReason,
-        fence: Option<crate::traits::WorkerStopFence>,
+        fence: crate::traits::WorkerStopFence,
     ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
@@ -1324,11 +1324,7 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            if !crate::traits::WorkerStopFence::matches(
-                fence.as_ref(),
-                active_lease.as_ref().map(|row| row.get(1)),
-                last_seq_i,
-            ) {
+            if !fence.matches(active_lease.as_ref().map(|row| row.get(1)), last_seq_i) {
                 return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
             }
             tx.execute(
@@ -1359,20 +1355,18 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &rel_ev).await?;
                 last_appended = Some(rel_ev);
                 next_seq = next_seq.saturating_add(1);
-                if let Some(fence) = fence {
-                    for (actor, body) in fence.interruption {
-                        let event = Event {
-                            run: run_clone.clone(),
-                            seq: Seq::new(next_seq)?,
-                            at,
-                            actor,
-                            body,
-                        };
-                        insert_event_and_projections_in_tx(&tx, &event).await?;
-                        last_appended = Some(event);
-                        next_seq = next_seq.saturating_add(1);
-                    }
-                }
+            }
+            for (actor, body) in fence.events {
+                let event = Event {
+                    run: run_clone.clone(),
+                    seq: Seq::new(next_seq)?,
+                    at,
+                    actor,
+                    body,
+                };
+                insert_event_and_projections_in_tx(&tx, &event).await?;
+                last_appended = Some(event);
+                next_seq = next_seq.saturating_add(1);
             }
             if status_s != "stopped" {
                 let stop_ev = Event {
