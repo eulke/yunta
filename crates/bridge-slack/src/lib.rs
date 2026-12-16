@@ -854,69 +854,138 @@ async fn apply_slack_poller_lifecycle_event(
         channel_state.lock().await.mark_inactive(&ev.run_id);
     } else if matches!(ev.kind.as_str(), "run_started" | "run_resumed") {
         let cached_entry = run_to_thread.lock().await.get(&ev.run_id).cloned();
-        let active_ch = match cached_entry {
-            Some(entry) if entry.slack_origin => Some(entry.channel),
-            // Known `default_channel` broadcast for a non-Slack run: never treat as Slack-owned.
-            Some(_) => None,
-            None => {
-                let run: RunView = match client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(run) => run,
-                    Err(err) => {
-                        // Bump the recovery invalidation epoch so neither cached state nor an
-                        // already in-flight `recover_slack_mappings` scan can mask a missed run.
-                        channel_state.lock().await.invalidate_recovery();
-                        return Err(err);
-                    }
-                };
-                // Only runs with an established Slack correlation update implicit Slack command
-                // routing; non-Slack CLI/Jira/GitHub runs must never hijack `default_channel`.
-                if let Some((ch, ts)) = run
-                    .work_item_fingerprint
-                    .as_deref()
-                    .and_then(parse_slack_fingerprint)
-                {
-                    insert_bounded(
-                        &mut *run_to_thread.lock().await,
-                        ev.run_id.clone(),
-                        RunThreadEntry {
-                            channel: ch.clone(),
-                            thread_ts: ts.clone(),
-                            slack_origin: true,
-                        },
-                        MAX_SLACK_CACHE_ENTRIES,
-                    );
-                    if let Some(thread_ts) = ts {
-                        let key = (ch.clone(), thread_ts);
-                        let mut t2r = thread_to_run.lock().await;
-                        if t2r.get(&key).is_none_or(|existing| existing < &ev.run_id) {
-                            insert_bounded(
-                                &mut t2r,
-                                key,
-                                ev.run_id.clone(),
-                                MAX_SLACK_CACHE_ENTRIES,
-                            );
-                        }
-                    }
-                    Some(ch)
-                } else {
-                    None
-                }
+        if let Some(ref entry) = cached_entry {
+            if !entry.slack_origin {
+                // Known `default_channel` broadcast for a non-Slack run: never treat as Slack-owned.
+                return Ok((is_final, is_stopped));
+            }
+        }
+        let run: RunView = match client
+            .call(
+                "run.get",
+                &RunIdParams {
+                    run_id: ev.run_id.clone(),
+                },
+            )
+            .await
+        {
+            Ok(run) => run,
+            Err(err) => {
+                // Bump the recovery invalidation epoch so neither cached state nor an
+                // already in-flight `recover_slack_mappings` scan can mask a missed run.
+                channel_state.lock().await.invalidate_recovery();
+                return Err(err);
             }
         };
-        let mut st = channel_state.lock().await;
-        if ev.kind == "run_resumed" {
-            st.clear_terminal(&ev.run_id);
-        }
-        if let Some(ch) = active_ch {
-            st.record_active(ch, ev.run_id.clone());
+        let resolved_origin = run
+            .work_item_fingerprint
+            .as_deref()
+            .and_then(parse_slack_fingerprint)
+            .or_else(|| {
+                cached_entry
+                    .filter(|e| e.slack_origin)
+                    .map(|e| (e.channel, e.thread_ts))
+            });
+        // Only runs with an established Slack correlation update implicit Slack command
+        // routing; non-Slack CLI/Jira/GitHub runs must never hijack `default_channel`.
+        if let Some((ch, ts)) = resolved_origin {
+            let run_is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+            let run_is_final = run.status.is_final();
+            insert_bounded(
+                &mut *run_to_thread.lock().await,
+                ev.run_id.clone(),
+                RunThreadEntry {
+                    channel: ch.clone(),
+                    thread_ts: ts.clone(),
+                    slack_origin: true,
+                },
+                MAX_SLACK_CACHE_ENTRIES,
+            );
+            // Revalidate any colliding cached thread target outside locks so lifecycle replays
+            // enforce the same priority rules (`Active > Stopped > Terminal`, tie-broken by newer
+            // `RunId`) as startup recovery and never let a finished replay overwrite an active run.
+            let mut confirmed_inactive_id: Option<RunId> = None;
+            let mut confirmed_terminal_id: Option<RunId> = None;
+            if let Some(ref thread_ts) = ts {
+                let key = (ch.clone(), thread_ts.clone());
+                let existing = thread_to_run.lock().await.get(&key).cloned();
+                if let Some(existing_id) = existing {
+                    let needs_check = if run_is_active {
+                        existing_id > ev.run_id
+                    } else if !run_is_final {
+                        existing_id != ev.run_id
+                    } else {
+                        false
+                    };
+                    if needs_check {
+                        match client
+                            .call::<_, RunView>(
+                                "run.get",
+                                &RunIdParams {
+                                    run_id: existing_id.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(view)
+                                if matches!(
+                                    view.status,
+                                    RunStatus::Running | RunStatus::Waiting
+                                ) => {}
+                            Ok(view) => {
+                                confirmed_inactive_id = Some(existing_id.clone());
+                                if view.status.is_final() {
+                                    confirmed_terminal_id = Some(existing_id);
+                                }
+                            }
+                            Err(err) if err.code == ErrorCode::NotFound => {
+                                confirmed_inactive_id = Some(existing_id.clone());
+                                confirmed_terminal_id = Some(existing_id);
+                            }
+                            Err(err) => {
+                                channel_state.lock().await.invalidate_recovery();
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut t2r = thread_to_run.lock().await;
+            let mut st = channel_state.lock().await;
+            if let Some(ref term_id) = confirmed_terminal_id {
+                st.mark_terminal(term_id.clone());
+            }
+            if run_is_final {
+                st.mark_terminal(ev.run_id.clone());
+            } else if run_is_active {
+                if ev.kind == "run_resumed" {
+                    st.clear_terminal(&ev.run_id);
+                }
+                st.record_active(ch.clone(), ev.run_id.clone());
+            } else {
+                st.mark_inactive(&ev.run_id);
+            }
+            if let Some(thread_ts) = ts {
+                let key = (ch, thread_ts);
+                let should_update = match t2r.get(&key) {
+                    None => true,
+                    Some(existing) if run_is_active => {
+                        existing < &ev.run_id
+                            || confirmed_inactive_id.as_ref() == Some(existing)
+                            || st.terminal_runs.contains(existing)
+                    }
+                    Some(existing) if !run_is_final => {
+                        confirmed_terminal_id.as_ref() == Some(existing)
+                            || st.terminal_runs.contains(existing)
+                            || (confirmed_inactive_id.as_ref() == Some(existing)
+                                && existing < &ev.run_id)
+                    }
+                    Some(_) => false,
+                };
+                if should_update {
+                    insert_bounded(&mut t2r, key, ev.run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
+                }
+            }
         }
     }
     Ok((is_final, is_stopped))
@@ -1312,26 +1381,7 @@ async fn resolve_slack_target_run(
         return Ok(Some(view.id));
     }
     if let Some(ts) = thread_ts.map(str::trim).filter(|s| !s.is_empty()) {
-        let recovery_complete = { state.channel_state.lock().await.recovery_complete };
-        if !recovery_complete {
-            state.recover_mappings().await?;
-        }
-        if let Some(rid) = state
-            .thread_to_run
-            .lock()
-            .await
-            .get(&(channel_id.to_string(), ts.to_string()))
-            .cloned()
-        {
-            return Ok(Some(rid));
-        }
-        state.recover_mappings().await?;
-        return Ok(state
-            .thread_to_run
-            .lock()
-            .await
-            .get(&(channel_id.to_string(), ts.to_string()))
-            .cloned());
+        return resolve_slack_thread_run(state, channel_id, ts).await;
     }
     if !channel_id.trim().is_empty() {
         let recovery_complete = { state.channel_state.lock().await.recovery_complete };
@@ -1351,6 +1401,61 @@ async fn resolve_slack_target_run(
         }
     }
     Ok(None)
+}
+
+async fn resolve_slack_thread_run(
+    state: &SlackServerState,
+    channel_id: &str,
+    thread_ts: &str,
+) -> Result<Option<RunId>, ProtocolError> {
+    let key = (channel_id.to_string(), thread_ts.to_string());
+    let recovery_complete = { state.channel_state.lock().await.recovery_complete };
+    if !recovery_complete {
+        state.recover_mappings().await?;
+    }
+    let cached = state.thread_to_run.lock().await.get(&key).cloned();
+    if let Some(rid) = cached {
+        match state
+            .client
+            .call::<_, RunView>(
+                "run.get",
+                &RunIdParams {
+                    run_id: rid.clone(),
+                },
+            )
+            .await
+        {
+            Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {
+                return Ok(Some(rid));
+            }
+            Ok(view) => {
+                if view.status.is_final() {
+                    state.channel_state.lock().await.mark_terminal(rid.clone());
+                }
+                state.recover_mappings().await?;
+                return Ok(state
+                    .thread_to_run
+                    .lock()
+                    .await
+                    .get(&key)
+                    .cloned()
+                    .or(Some(rid)));
+            }
+            Err(err) if err.code == ErrorCode::NotFound => {
+                {
+                    let mut t2r = state.thread_to_run.lock().await;
+                    if t2r.get(&key) == Some(&rid) {
+                        t2r.remove(&key);
+                    }
+                }
+                state.recover_mappings().await?;
+                return Ok(state.thread_to_run.lock().await.get(&key).cloned());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    state.recover_mappings().await?;
+    Ok(state.thread_to_run.lock().await.get(&key).cloned())
 }
 
 async fn validate_active_channel_run(
@@ -1484,29 +1589,10 @@ async fn handle_slack_events(
         )
             .into_response();
     };
-    let recovery_complete = { state.channel_state.lock().await.recovery_complete };
-    if !recovery_complete {
-        if let Err(err) = state.recover_mappings().await {
-            return map_err_response(err);
-        }
-    }
-    let mut maybe_run = state
-        .thread_to_run
-        .lock()
-        .await
-        .get(&(channel.clone(), thread_ts.clone()))
-        .cloned();
-    if maybe_run.is_none() {
-        if let Err(err) = state.recover_mappings().await {
-            return map_err_response(err);
-        }
-        maybe_run = state
-            .thread_to_run
-            .lock()
-            .await
-            .get(&(channel.clone(), thread_ts.clone()))
-            .cloned();
-    }
+    let maybe_run = match resolve_slack_thread_run(&state, &channel, &thread_ts).await {
+        Ok(rid) => rid,
+        Err(err) => return map_err_response(err),
+    };
     let Some(run_id) = maybe_run else {
         return (
             StatusCode::OK,
@@ -2722,7 +2808,7 @@ mod tests {
         let mut initial_t2r = BTreeMap::new();
         initial_t2r.insert(
             ("C-REC".to_string(), "1700000000.000100".to_string()),
-            persisted_finished_c,
+            persisted_finished_c.clone(),
         );
         let t2r = Mutex::new(initial_t2r);
         let cstate = Mutex::new(ChannelRunState::default());
@@ -2743,6 +2829,30 @@ mod tests {
                 .get(&("C-REC".to_string(), "1700000000.000100".to_string())),
             Some(&newer_b),
             "thread recovery must replace persisted newer finished run C with active run B"
+        );
+
+        // Replaying `run_started` for newer finished run C (absent from `r2t`) must not undo
+        // recovery or displace active run B in either `thread_to_run` or `channel_state`.
+        let replay_start_c = PublicEventRecord {
+            position: 99,
+            kind: "run_started".into(),
+            run_id: persisted_finished_c.clone(),
+            payload: json!({}),
+        };
+        apply_slack_poller_lifecycle_event(&client, &replay_start_c, &r2t, &t2r, &cstate)
+            .await
+            .unwrap();
+        assert_eq!(
+            t2r.lock()
+                .await
+                .get(&("C-REC".to_string(), "1700000000.000100".to_string())),
+            Some(&newer_b),
+            "replayed run_started for newer finished run C must not overwrite active thread target B"
+        );
+        assert_eq!(
+            cstate.lock().await.get_latest("C-REC"),
+            Some(newer_b),
+            "replayed run_started for newer finished run C must not overwrite active channel target B"
         );
         server.abort();
     }

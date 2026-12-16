@@ -726,8 +726,10 @@ fn insert_bounded<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: us
     map.insert(key, value);
 }
 
-/// Rebuilds `issue_to_run` / `run_to_issue` correlation maps after a bridge restart by paginating
-/// `run.list` (`all: true`) for runs whose durable `work_item_fingerprint` starts with `jira:<site_id>:`.
+/// Rebuilds `issue_to_run` / `run_to_issue` correlation maps after a bridge restart by querying
+/// live non-terminal runs (`all: false`) first, followed by a bounded best-effort historical
+/// terminal backfill (`all: true`) for runs whose durable `work_item_fingerprint` starts with
+/// `jira:<site_id>:`.
 /// Populates `run_to_issue` for all matching runs (including finished/closed runs so terminal outbound
 /// events still post comments and transitions) while preferring active runs for `issue_to_run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -872,6 +874,23 @@ async fn recover_jira_issue_mappings_with_known(
     Ok(())
 }
 
+fn insert_bounded_preserving<K: Ord + Clone, V>(
+    map: &mut BTreeMap<K, V>,
+    key: K,
+    value: V,
+    max: usize,
+    protected: &BTreeSet<K>,
+) {
+    if !map.contains_key(&key) && map.len() >= max {
+        if let Some(evict_key) = map.keys().find(|k| !protected.contains(*k)).cloned() {
+            map.remove(&evict_key);
+        } else {
+            map.pop_first();
+        }
+    }
+    map.insert(key, value);
+}
+
 fn insert_if_room<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: usize) {
     if map.contains_key(&key) || map.len() < max {
         map.insert(key, value);
@@ -892,14 +911,28 @@ fn merge_recovered_jira_mappings(
     for (rid, prio) in known_priorities {
         observed_priorities.entry(rid.clone()).or_insert(*prio);
     }
+    // Protect every key in the live non-terminal snapshot (`<= MAX_JIRA_NONTERMINAL_SNAPSHOT`,
+    // strictly smaller than `MAX_JIRA_CACHE_ENTRIES`) so inserting another live issue at a full
+    // cache never evicts an earlier live key from the same snapshot.
+    let protected_issues: BTreeSet<String> = if allow_eviction {
+        discovered.iter().map(|(k, _, _)| k.clone()).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let protected_runs: BTreeSet<RunId> = if allow_eviction {
+        discovered.iter().map(|(_, rid, _)| rid.clone()).collect()
+    } else {
+        BTreeSet::new()
+    };
     for (issue_key, run_id, prio) in discovered {
         if !run_to_issue.contains_key(&run_id) {
             if allow_eviction {
-                insert_bounded(
+                insert_bounded_preserving(
                     run_to_issue,
                     run_id.clone(),
                     issue_key.clone(),
                     MAX_JIRA_CACHE_ENTRIES,
+                    &protected_runs,
                 );
             } else {
                 insert_if_room(
@@ -922,7 +955,13 @@ fn merge_recovered_jira_mappings(
         };
         if should_update {
             if allow_eviction {
-                insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
+                insert_bounded_preserving(
+                    issue_to_run,
+                    issue_key,
+                    run_id,
+                    MAX_JIRA_CACHE_ENTRIES,
+                    &protected_issues,
+                );
             } else {
                 insert_if_room(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
             }
@@ -2235,6 +2274,47 @@ mod tests {
             Some(&stopped_run_d),
             "confirmed terminal cached run absent from scan must be superseded by newer stopped run"
         );
+
+        // Live recovery (`allow_eviction = true`) at a full cache must protect every live
+        // snapshot key from eviction: replacing terminal `AAA-1` with its stopped successor and
+        // inserting a brand-new live issue `ZZZ-LIVE` must evict a non-live cached key instead of
+        // `AAA-1`.
+        let mut live_full_r2i = BTreeMap::new();
+        let mut live_full_i2r = BTreeMap::new();
+        live_full_i2r.insert("AAA-1".to_string(), old_run_id.clone());
+        for idx in 1..MAX_JIRA_CACHE_ENTRIES {
+            live_full_i2r.insert(format!("MMM-{idx:05}"), old_run_id.clone());
+        }
+        assert_eq!(live_full_i2r.len(), MAX_JIRA_CACHE_ENTRIES);
+        merge_recovered_jira_mappings(
+            vec![
+                (
+                    "AAA-1".to_string(),
+                    stopped_run_d.clone(),
+                    JiraRunPriority::Stopped,
+                ),
+                (
+                    "ZZZ-LIVE".to_string(),
+                    active_run_id.clone(),
+                    JiraRunPriority::Active,
+                ),
+            ],
+            &[(old_run_id.clone(), JiraRunPriority::Terminal)],
+            true,
+            &mut live_full_r2i,
+            &mut live_full_i2r,
+        );
+        assert_eq!(
+            live_full_i2r.get("AAA-1"),
+            Some(&stopped_run_d),
+            "live snapshot recovery must not evict its own selected live key AAA-1"
+        );
+        assert_eq!(
+            live_full_i2r.get("ZZZ-LIVE"),
+            Some(&active_run_id),
+            "live snapshot recovery must install additional live keys by evicting non-live entries"
+        );
+        assert_eq!(live_full_i2r.len(), MAX_JIRA_CACHE_ENTRIES);
 
         // Historical terminal backfill (`allow_eviction = false`) must never evict a live mapping
         // like `AAA-1` when `issue_to_run` is already at `MAX_JIRA_CACHE_ENTRIES`.
