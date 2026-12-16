@@ -2111,6 +2111,28 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         },
     );
 
+    // Thread-scoped slash command carrying `thread_ts` must reject explicit `--run` override.
+    let bad_thread_form = format!(
+        "user_id=U_BOB&channel_id=C_PAR&thread_ts=1700000001.000100&text=--run+{}+stop",
+        run_b.id.as_str()
+    );
+    let ts_reject = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let sig_reject = sign_slack_request(signing_secret, ts_reject, bad_thread_form.as_bytes());
+    let reject_resp = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("x-slack-request-timestamp", ts_reject.to_string())
+        .header("x-slack-signature", sig_reject)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(bad_thread_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        reject_resp.status().as_u16(),
+        400,
+        "thread-scoped slash commands must reject --run overrides"
+    );
+
     bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;

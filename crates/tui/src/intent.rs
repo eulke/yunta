@@ -744,7 +744,10 @@ impl Effect {
                     report,
                 })
             }
-            Self::SaveConfig { scope, .. } => News::ConfigSaved { scope: *scope },
+            Self::SaveConfig { scope, source, .. } => News::ConfigSaved {
+                scope: *scope,
+                saved_source: source.clone(),
+            },
             Self::CheckWorkflow {
                 name,
                 place,
@@ -936,6 +939,7 @@ pub enum News {
     },
     ConfigSaved {
         scope: SettingsScope,
+        saved_source: String,
     },
     ConfigSaveConflict {
         scope: SettingsScope,

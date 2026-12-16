@@ -514,7 +514,8 @@ fn emit_connected_role_if_changed(
     }
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn resync_after_lag(
     tx: &dyn TuiTransport,
     watched_run: &Arc<Mutex<Option<String>>>,
@@ -2205,5 +2206,142 @@ mod tests {
         }
         assert!(saw_mig_fail);
         assert_eq!(fail_conn, Some((true, true)));
+    }
+
+    #[tokio::test]
+    async fn resync_after_lag_refreshes_watched_second_decision_instead_of_first() {
+        use yunta_domain::event::DecisionKind;
+        use yunta_domain::id::{DecisionId, NodePath, RunId};
+        use yunta_protocol::views::{DaemonStatusView, DecisionSummaryView};
+
+        let run_id = RunId::example();
+        let dec1 = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
+        let dec2 = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
+
+        struct TwoDecisionTransport {
+            run_id: RunId,
+            dec1: DecisionId,
+            dec2: DecisionId,
+            requested_decisions: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl TuiTransport for TwoDecisionTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    match method {
+                        Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                            version: "0.1.0".into(),
+                            uptime_secs: 1,
+                            sandbox_backend: "stub".into(),
+                            live_runs: 1,
+                            waiting_runs: 1,
+                            socket_path: "/tmp/test.sock".into(),
+                            build_id: None,
+                            exe_path: None,
+                            exe_fingerprint: None,
+                            instance_id: None,
+                            active_clients: 1,
+                            failed_deliveries: 0,
+                            maintenance_reason: None,
+                        })
+                        .unwrap()),
+                        Method::RunList | Method::WorkflowList | Method::InitiativeList => {
+                            Ok(json!({ "items": [], "next": null }))
+                        }
+                        Method::RunGet => {
+                            let mut run = crate::state::seeded_app().runs[0].clone();
+                            run.id = self.run_id.clone();
+                            run.revision = 4;
+                            run.decisions = vec![
+                                DecisionSummaryView {
+                                    id: self.dec1.clone(),
+                                    kind: DecisionKind::Gate,
+                                    node: NodePath::parse("first").unwrap(),
+                                    open: true,
+                                    note_count: 0,
+                                    expires_at: None,
+                                    resolved_option: None,
+                                },
+                                DecisionSummaryView {
+                                    id: self.dec2.clone(),
+                                    kind: DecisionKind::Gate,
+                                    node: NodePath::parse("second").unwrap(),
+                                    open: true,
+                                    note_count: 0,
+                                    expires_at: None,
+                                    resolved_option: None,
+                                },
+                            ];
+                            Ok(serde_json::to_value(run).unwrap())
+                        }
+                        Method::DecisionGet => {
+                            let id_str = params
+                                .get("decision_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            self.requested_decisions
+                                .lock()
+                                .unwrap()
+                                .push(id_str.clone());
+                            let mut dec = yunta_render::stories::sample_plan_review_decision();
+                            dec.id = DecisionId::parse(&id_str).unwrap();
+                            dec.run = self.run_id.clone();
+                            Ok(serde_json::to_value(dec).unwrap())
+                        }
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let tx = TwoDecisionTransport {
+            run_id: run_id.clone(),
+            dec1: dec1.clone(),
+            dec2: dec2.clone(),
+            requested_decisions: Arc::clone(&requested),
+        };
+        let watched_run = Arc::new(Mutex::new(Some(run_id.as_str().to_string())));
+        let watched_decision: WatchedDecision = Arc::new(Mutex::new(Some((
+            run_id.as_str().to_string(),
+            dec2.as_str().to_string(),
+        ))));
+        let resync_needed = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_role = Arc::new(Mutex::new(None));
+        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
+
+        resync_after_lag_inner(
+            &tx,
+            &watched_run,
+            Some(&watched_decision),
+            &resync_needed,
+            &epoch,
+            &resync_lock,
+            &last_role,
+            true,
+            false,
+            &mail_tx,
+        )
+        .await;
+
+        assert_eq!(
+            requested.lock().unwrap().as_slice(),
+            &[dec2.as_str().to_string()],
+            "lag recovery must refresh the watched second decision rather than replacing it with the first"
+        );
+        let mut loaded_dec = None;
+        while let Ok(news) = mail_rx.try_recv() {
+            if let News::DecisionLoaded { decision, .. } = news {
+                loaded_dec = Some(decision.id);
+            }
+        }
+        assert_eq!(loaded_dec, Some(dec2));
     }
 }

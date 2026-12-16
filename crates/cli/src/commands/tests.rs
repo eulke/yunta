@@ -1880,4 +1880,19 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
             ]
         );
     }
+
+    // Exercise the generic TSV array formatter with sparse objects that carry different optional keys.
+    let sparse = json!({
+        "items": [
+            { "id": "a", "name": "alpha" },
+            { "id": "b", "extra": "only-on-b", "name": "beta" }
+        ]
+    });
+    let sparse_tsv = format_generic_tsv(&sparse);
+    let sparse_lines: Vec<&str> = sparse_tsv.lines().collect();
+    assert_eq!(
+        sparse_lines,
+        vec!["a\talpha\t", "b\tbeta\tonly-on-b"],
+        "generic TSV arrays must emit a consistent column union across sparse objects"
+    );
 }

@@ -383,13 +383,21 @@ pub(crate) async fn prepare_github_public_event(
             else {
                 return Ok(None);
             };
+            // Only cache the originating issue from `work_item_fingerprint` in `run_to_issue`,
+            // never a PR number, so `pull_request_opened` still notifies the source issue.
             if cached_issue.is_none() {
-                insert_bounded(
-                    &mut *run_to_issue.lock().await,
-                    ev.run_id.clone(),
-                    number,
-                    MAX_GITHUB_CORRELATION_ENTRIES,
-                );
+                if let Some((_, fp_issue)) = run
+                    .work_item_fingerprint
+                    .as_deref()
+                    .and_then(parse_github_fingerprint)
+                {
+                    insert_bounded(
+                        &mut *run_to_issue.lock().await,
+                        ev.run_id.clone(),
+                        fp_issue,
+                        MAX_GITHUB_CORRELATION_ENTRIES,
+                    );
+                }
             }
             let dec: DecisionView = client
                 .call(
@@ -431,13 +439,21 @@ pub(crate) async fn prepare_github_public_event(
             else {
                 return Ok(None);
             };
+            // Only cache the originating issue from `work_item_fingerprint` in `run_to_issue`,
+            // never a PR number, so `pull_request_opened` still notifies the source issue.
             if cached_issue.is_none() {
-                insert_bounded(
-                    &mut *run_to_issue.lock().await,
-                    ev.run_id.clone(),
-                    number,
-                    MAX_GITHUB_CORRELATION_ENTRIES,
-                );
+                if let Some((_, fp_issue)) = run
+                    .work_item_fingerprint
+                    .as_deref()
+                    .and_then(parse_github_fingerprint)
+                {
+                    insert_bounded(
+                        &mut *run_to_issue.lock().await,
+                        ev.run_id.clone(),
+                        fp_issue,
+                        MAX_GITHUB_CORRELATION_ENTRIES,
+                    );
+                }
             }
             let raw = match client
                 .call::<_, Receipt>(
@@ -493,6 +509,12 @@ pub(crate) async fn prepare_github_public_event(
                     if expected_repo.is_some_and(|exp| !fp_repo.eq_ignore_ascii_case(exp)) {
                         return Ok(None);
                     }
+                    insert_bounded(
+                        &mut *run_to_issue.lock().await,
+                        ev.run_id.clone(),
+                        fp_num,
+                        MAX_GITHUB_CORRELATION_ENTRIES,
+                    );
                     source_issue = Some(fp_num);
                 } else if expected_repo.is_some()
                     && github_repo_from_pr_url(pr_url)
@@ -511,13 +533,6 @@ pub(crate) async fn prepare_github_public_event(
                     let comment = decorate_github_comment(&msg, None, GITHUB_COMMENT_LIMIT);
                     return Ok(Some((issue_num, comment)));
                 }
-            } else {
-                insert_bounded(
-                    &mut *run_to_issue.lock().await,
-                    ev.run_id.clone(),
-                    pr_number,
-                    MAX_GITHUB_CORRELATION_ENTRIES,
-                );
             }
             Ok(None)
         }

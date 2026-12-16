@@ -309,10 +309,19 @@ pub fn parse_bridge_command_args_with_run(
             err.render().to_string().trim().to_string(),
         )
     })?;
-    let explicit_run = parsed
-        .run
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty());
+    let explicit_run = match parsed.run {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ProtocolError::invalid(
+                    "invalid_run_ref",
+                    "`--run` requires a non-empty run reference",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
 
     let cmd = match parsed.cmd {
         RawBridgeSubcommand::Run {

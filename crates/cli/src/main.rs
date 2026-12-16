@@ -708,9 +708,8 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| env_non_empty("GITHUB_API_URL"));
 
-            let forge: Arc<dyn yunta_forge::port::ForgePort> = match (repo_val.as_deref(), gh_token)
-            {
-                (Some(repo_spec), Some(tok)) => {
+            let normalized_repo = match repo_val.as_deref() {
+                Some(repo_spec) => {
                     let Some((owner, name)) =
                         yunta_forge::github::parse_github_owner_repo(repo_spec)
                     else {
@@ -719,6 +718,16 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                         );
                         return ExitCode::from(2);
                     };
+                    Some((owner, name))
+                }
+                None => None,
+            };
+            let configured_repo = normalized_repo
+                .as_ref()
+                .map(|(owner, name)| format!("{owner}/{name}"));
+
+            let forge: Arc<dyn yunta_forge::port::ForgePort> = match (normalized_repo, gh_token) {
+                (Some((owner, name)), Some(tok)) => {
                     let mut cfg = yunta_forge::github::GitHubForgeConfig::new(owner, name, tok);
                     if let Some(base) = api_url {
                         cfg = cfg.with_api_base_url(base);
@@ -772,7 +781,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
                 replay_store_path: Some(default_data_dir().join("github-bridge-deliveries.log")),
-                configured_repo: repo_val,
+                configured_repo,
             };
             match yunta_bridge_github::run_github_bridge_server(cfg, client, forge, shutdown_rx)
                 .await

@@ -227,12 +227,14 @@ fn flush_slack_thread_store_blocking(
     entries: &[PersistedSlackThreadEntry],
 ) -> Result<(), ProtocolError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ProtocolError::internal(format!(
-                "failed to create Slack thread store directory {}: {e}",
-                parent.display()
-            ))
-        })?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to create Slack thread store directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
     }
     let tmp = path.with_extension("tmp");
     let data = serde_json::to_vec(entries).map_err(|e| {
@@ -622,7 +624,7 @@ async fn recover_slack_mappings(
                 insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
             }
         }
-        if (is_active && selected_active_channels.insert(ch.clone())) || !c2r.contains_key(&ch) {
+        if is_active && selected_active_channels.insert(ch.clone()) {
             insert_bounded(&mut c2r, ch, run_id, MAX_SLACK_CACHE_ENTRIES);
         }
     }
@@ -783,6 +785,16 @@ impl SlackBridgeServer {
                     let c2r = Arc::clone(&channel_latest_run);
                     let flush_lock = Arc::clone(&thread_store_flush_lock);
                     async move {
+                        let is_terminal = matches!(
+                            ev.kind.as_str(),
+                            "run_finished" | "run_stopped" | "run_closed"
+                        );
+                        if is_terminal {
+                            // Always invalidate terminal runs from implicit channel selection,
+                            // independent of outbound Slack API token configuration or post success.
+                            let mut latest = c2r.lock().await;
+                            latest.retain(|_, rid| rid != &ev.run_id);
+                        }
                         let Some(api_client) = api_c.as_ref() else {
                             return Ok(());
                         };
@@ -803,16 +815,7 @@ impl SlackBridgeServer {
                                     &post.blocks,
                                 )
                                 .await?;
-                            let is_terminal = matches!(
-                                ev.kind.as_str(),
-                                "run_finished" | "run_stopped" | "run_closed"
-                            );
-                            if is_terminal {
-                                let mut latest = c2r.lock().await;
-                                if latest.get(&post.channel) == Some(&ev.run_id) {
-                                    latest.remove(&post.channel);
-                                }
-                            } else {
+                            if !is_terminal {
                                 insert_bounded(
                                     &mut *c2r.lock().await,
                                     post.channel.clone(),
@@ -1271,9 +1274,20 @@ async fn handle_slack_commands(
     if let Err(err) = check_allowed_slack_user(&state.config, &form.user_id) {
         return map_err_response(err);
     }
-    let (explicit_run, cmd) = match parse_bridge_command_args_with_run(&form.text) {
-        Ok(parsed) => parsed,
-        Err(err) => return map_err_response(err),
+    let has_thread_ts = form
+        .thread_ts
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let (explicit_run, cmd) = if has_thread_ts {
+        match yunta_client::bridge::parse_bridge_command_args(&form.text) {
+            Ok(cmd) => (None, cmd),
+            Err(err) => return map_err_response(err),
+        }
+    } else {
+        match parse_bridge_command_args_with_run(&form.text) {
+            Ok(parsed) => parsed,
+            Err(err) => return map_err_response(err),
+        }
     };
 
     match cmd {

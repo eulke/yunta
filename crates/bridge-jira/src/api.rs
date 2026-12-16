@@ -24,8 +24,11 @@ const JIRA_API_RETRY_MAX_SECS: u64 = 4;
 /// Maximum `Retry-After` wait respected on Jira 429 / 503 responses (`60` seconds).
 const JIRA_API_MAX_RETRY_AFTER_SECS: u64 = 60;
 
-/// Maximum number of recent comments fetched when reconciling ambiguous Jira comment deliveries.
+/// Page size requested per Jira comment-reconciliation GET (`50` comments per page).
 const JIRA_COMMENT_RECONCILE_LIMIT: usize = 50;
+
+/// Maximum pages scanned when reconciling ambiguous Jira comment deliveries (`10` pages = `500` recent comments).
+const MAX_JIRA_COMMENT_RECONCILE_PAGES: usize = 10;
 
 /// Hidden Jira comment property key marking comments written by this bridge for anti-loop immunity.
 pub const JIRA_BRIDGE_PROPERTY_KEY: &str = "yunta.bridge";
@@ -94,73 +97,93 @@ impl JiraApiClient {
     }
 
     /// Checks whether a comment carrying `yunta.bridge` metadata for `(run_id, event_position)`
-    /// already exists on `issue_key` so retries after ambiguous POST failures or restarts do not
-    /// post duplicate comments.
+    /// already exists on `issue_key` (scanning up to `500` newest comments across paginated
+    /// responses) so retries after ambiguous POST failures or restarts do not duplicate comments.
     pub async fn has_delivery_comment(
         &self,
         issue_key: &str,
         run_id: &str,
         event_position: u64,
     ) -> Result<bool, ProtocolError> {
-        let mut url = self.issue_endpoint(issue_key, "comment")?;
-        url.query_pairs_mut()
-            .append_pair("expand", "properties")
-            .append_pair("orderBy", "-created")
-            .append_pair("maxResults", &JIRA_COMMENT_RECONCILE_LIMIT.to_string());
+        let mut start_at = 0usize;
+        for _ in 0..MAX_JIRA_COMMENT_RECONCILE_PAGES {
+            let mut url = self.issue_endpoint(issue_key, "comment")?;
+            url.query_pairs_mut()
+                .append_pair("expand", "properties")
+                .append_pair("orderBy", "-created")
+                .append_pair("startAt", &start_at.to_string())
+                .append_pair("maxResults", &JIRA_COMMENT_RECONCILE_LIMIT.to_string());
 
-        let mut req = self.http.get(url.clone());
-        if let Some(ref email) = self.email {
-            req = req.basic_auth(email, Some(&self.api_token));
-        } else if !self.api_token.is_empty() {
-            req = req.bearer_auth(&self.api_token);
-        }
+            let mut req = self.http.get(url.clone());
+            if let Some(ref email) = self.email {
+                req = req.basic_auth(email, Some(&self.api_token));
+            } else if !self.api_token.is_empty() {
+                req = req.bearer_auth(&self.api_token);
+            }
 
-        let resp = req.send().await.map_err(|err| {
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("jira_api_network"),
-                format!("Jira comment lookup error on {url}: {err}"),
-            )
-        })?;
-        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED
-        {
-            return Ok(false);
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("jira_api_unavailable"),
-                format!("Jira comment lookup on {url} failed ({status}): {body}"),
-            ));
-        }
-        let body: Value = resp.json().await.map_err(|err| {
-            ProtocolError::internal(format!("failed to decode Jira comments response: {err}"))
-        })?;
-        let Some(comments) = body.get("comments").and_then(Value::as_array) else {
-            return Ok(false);
-        };
-        Ok(comments.iter().any(|comment| {
-            comment
-                .get("properties")
-                .and_then(Value::as_array)
-                .is_some_and(|props| {
-                    props.iter().any(|prop| {
-                        prop.get("key").and_then(Value::as_str) == Some(JIRA_BRIDGE_PROPERTY_KEY)
-                            && prop
-                                .get("value")
-                                .and_then(|v| v.get("run_id"))
-                                .and_then(Value::as_str)
-                                == Some(run_id)
-                            && prop
-                                .get("value")
-                                .and_then(|v| v.get("event_position"))
-                                .and_then(Value::as_u64)
-                                == Some(event_position)
+            let resp = req.send().await.map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("jira_api_network"),
+                    format!("Jira comment lookup error on {url}: {err}"),
+                )
+            })?;
+            if resp.status() == StatusCode::NOT_FOUND
+                || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+            {
+                return Ok(false);
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("jira_api_unavailable"),
+                    format!("Jira comment lookup on {url} failed ({status}): {body}"),
+                ));
+            }
+            let body: Value = resp.json().await.map_err(|err| {
+                ProtocolError::internal(format!("failed to decode Jira comments response: {err}"))
+            })?;
+            let Some(comments) = body.get("comments").and_then(Value::as_array) else {
+                return Ok(false);
+            };
+            if comments.iter().any(|comment| {
+                comment
+                    .get("properties")
+                    .and_then(Value::as_array)
+                    .is_some_and(|props| {
+                        props.iter().any(|prop| {
+                            prop.get("key").and_then(Value::as_str)
+                                == Some(JIRA_BRIDGE_PROPERTY_KEY)
+                                && prop
+                                    .get("value")
+                                    .and_then(|v| v.get("run_id"))
+                                    .and_then(Value::as_str)
+                                    == Some(run_id)
+                                && prop
+                                    .get("value")
+                                    .and_then(|v| v.get("event_position"))
+                                    .and_then(Value::as_u64)
+                                    == Some(event_position)
+                        })
                     })
-                })
-        }))
+            }) {
+                return Ok(true);
+            }
+            start_at = start_at.saturating_add(comments.len());
+            let total = body
+                .get("total")
+                .and_then(Value::as_u64)
+                .and_then(|t| usize::try_from(t).ok());
+            if comments.is_empty()
+                || comments.len() < JIRA_COMMENT_RECONCILE_LIMIT
+                || total.is_some_and(|t| start_at >= t)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(false)
     }
 
     /// Posts an Atlassian Document Format (ADF) comment with hidden anti-loop metadata property.
@@ -273,11 +296,10 @@ impl JiraApiClient {
                     let status = resp.status();
                     if status.is_server_error() {
                         if let Some((issue_key, run_id, pos)) = reconcile_comment {
-                            if matches!(
-                                self.has_delivery_comment(issue_key, run_id, pos).await,
-                                Ok(true)
-                            ) {
-                                return Ok(());
+                            match self.has_delivery_comment(issue_key, run_id, pos).await {
+                                Ok(true) => return Ok(()),
+                                Ok(false) => {}
+                                Err(lookup_err) => return Err(lookup_err),
                             }
                         }
                     }
@@ -321,11 +343,10 @@ impl JiraApiClient {
                 }
                 Err(err) => {
                     if let Some((issue_key, run_id, pos)) = reconcile_comment {
-                        if matches!(
-                            self.has_delivery_comment(issue_key, run_id, pos).await,
-                            Ok(true)
-                        ) {
-                            return Ok(());
+                        match self.has_delivery_comment(issue_key, run_id, pos).await {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(lookup_err) => return Err(lookup_err),
                         }
                     }
                     if let Some(delay) = backoff.next() {
@@ -442,6 +463,51 @@ mod tests {
             "committed comment must not be posted a second time after reconciliation"
         );
         assert_eq!(comments.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_comment_does_not_repost_when_reconciliation_lookup_fails() {
+        use axum::{extract::State, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/rest/api/3/issue/{key}/comment",
+                post(|State(attempts): State<Arc<AtomicUsize>>| async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "ambiguous error")
+                })
+                .get(|| async move { (StatusCode::SERVICE_UNAVAILABLE, "lookup unavailable") }),
+            )
+            .with_state(Arc::clone(&post_attempts));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = JiraApiClient::new(JiraApiConfig {
+            base_url: format!("http://{addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "tok".into(),
+        })
+        .unwrap();
+        let err = client
+            .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", Some(9))
+            .await
+            .expect_err("failed reconciliation lookup must abort retry rather than double-posting");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(
+            post_attempts.load(Ordering::SeqCst),
+            1,
+            "must not issue a second POST while reconciliation state is unknown"
+        );
         server.abort();
     }
 }

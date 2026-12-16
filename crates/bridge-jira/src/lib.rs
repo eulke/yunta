@@ -627,7 +627,7 @@ fn bind_verified_jwt_actor(
 }
 
 fn validate_jira_timestamp_value(raw_ts: i64, now_ms: i64) -> Result<(), ProtocolError> {
-    let ts_secs = if raw_ts.abs() >= EPOCH_MILLIS_THRESHOLD {
+    let ts_secs = if raw_ts.unsigned_abs() >= EPOCH_MILLIS_THRESHOLD.unsigned_abs() {
         raw_ts / MILLIS_PER_SECOND
     } else {
         raw_ts
@@ -1116,15 +1116,13 @@ async fn deliver_jira_action(
     let comment_key = (action.run_id.clone(), action.event_position);
     let mut already_posted = posted_comments.lock().await.contains(&comment_key);
     if !already_posted
-        && matches!(
-            api.has_delivery_comment(
+        && api
+            .has_delivery_comment(
                 &action.issue_key,
                 action.run_id.as_str(),
-                action.event_position
+                action.event_position,
             )
-            .await,
-            Ok(true)
-        )
+            .await?
     {
         already_posted = true;
         let mut posted = posted_comments.lock().await;

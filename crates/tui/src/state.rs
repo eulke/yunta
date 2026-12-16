@@ -371,6 +371,9 @@ pub struct TuiApp {
     pub pending_workflow_edit: Option<String>,
     pub pending_config_edit: Option<SettingsScope>,
     pub editor_recovery: Option<EditorRecoveryState>,
+    /// Set only when the operator explicitly presses `r` in conflict recovery so an
+    /// unsolicited background `ConfigLoaded` cannot silently clear a 409 conflict.
+    pub awaiting_conflict_reload_scope: Option<SettingsScope>,
     pub previous_screen_before_editor: ScreenId,
 
     pub settings_scope: SettingsScope,
@@ -485,6 +488,7 @@ impl TuiApp {
             pending_workflow_edit: None,
             pending_config_edit: None,
             editor_recovery: None,
+            awaiting_conflict_reload_scope: None,
             previous_screen_before_editor: ScreenId::Runs,
             settings_scope: SettingsScope::Project,
             person_config: ScopeConfigState::default(),
@@ -3874,7 +3878,9 @@ impl TuiApp {
                 if let Some(recovery) = &mut self.editor_recovery {
                     if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
                         && recovery.conflict_notice.is_some()
+                        && self.awaiting_conflict_reload_scope == Some(target_scope)
                     {
+                        self.awaiting_conflict_reload_scope = None;
                         recovery.expected_revision = revision.clone();
                         recovery.conflict_notice = None;
                         recovery.editor_error = None;
@@ -3927,13 +3933,20 @@ impl TuiApp {
                 self.org_config.revision = policy_status.key_id.clone();
                 self.org_config.source = summary;
             }
-            News::ConfigSaved { scope } => {
+            News::ConfigSaved {
+                scope,
+                saved_source,
+            } => {
                 self.last_error = None;
-                let cfg = self.config_state_mut(scope);
-                cfg.dirty = false;
-                if self.screen == ScreenId::EditorDiagnostics {
+                self.awaiting_conflict_reload_scope = None;
+                let from_editor_diagnostics = self.screen == ScreenId::EditorDiagnostics;
+                if from_editor_diagnostics {
                     self.editor_recovery = None;
                     self.screen = self.previous_screen_before_editor;
+                }
+                let cfg = self.config_state_mut(scope);
+                if from_editor_diagnostics || cfg.source == saved_source {
+                    cfg.dirty = false;
                 }
                 self.notice = Some(format!("Saved {} configuration.", scope.as_str()));
                 effects.push(Effect::GetConfig {
@@ -3989,6 +4002,7 @@ impl TuiApp {
                         let cfg = self.config_state(scope);
                         (cfg.source.clone(), cfg.revision.clone())
                     });
+                self.awaiting_conflict_reload_scope = None;
                 self.editor_recovery = Some(EditorRecoveryState {
                     target: EditorTarget::Config { scope },
                     label: format!("{}.config.yaml", scope.as_str()),
@@ -5914,6 +5928,7 @@ impl TuiApp {
                         return UpdateOutcome::handled(Vec::new());
                     }
                     let discarded_target = self.editor_recovery.take().map(|r| r.target);
+                    self.awaiting_conflict_reload_scope = None;
                     self.screen = self.previous_screen_before_editor;
                     self.notice = Some("Discarded unsaved edits.".to_string());
                     let mut effects = Vec::new();
@@ -5972,6 +5987,7 @@ impl TuiApp {
                     UpdateOutcome::handled(vec![Effect::GetWorkflow { name }])
                 }
                 EditorTarget::Config { scope } => {
+                    self.awaiting_conflict_reload_scope = Some(scope);
                     self.notice = Some(format!(
                         "Reloading latest revision for {} config (unsaved edits preserved)...",
                         scope.as_str()
@@ -6393,5 +6409,68 @@ mod voice_tests {
         assert!(!app.voice_tailing);
         app.handle_live_session_key(KeyEvent::plain(KeyCode::Down));
         assert!(app.voice_tailing);
+    }
+
+    #[test]
+    fn settings_preserves_mid_save_edits_and_ignores_unsolicited_reload_during_409_conflict() {
+        let mut app = TuiApp::new();
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n".into(),
+            revision: Some("rev-a".into()),
+        });
+
+        // Draft A submitted, then operator edits draft B before ConfigSaved arrives.
+        app.project_config.source = "version: 1\n# draft A\n# draft B\n".into();
+        app.project_config.dirty = true;
+        app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n# draft A\n".into(),
+        });
+        assert!(
+            app.project_config.dirty,
+            "mid-save edits (draft B) must remain dirty when draft A save acks"
+        );
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# draft A\n".into(),
+            revision: Some("rev-b".into()),
+        });
+        assert!(
+            app.project_config.source.contains("# draft B"),
+            "subsequent reload must not overwrite draft B"
+        );
+
+        // Enter 409 Conflict recovery; an unsolicited ConfigLoaded must NOT clear the conflict.
+        app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Project,
+            message: "stale revision".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-c".into()),
+        });
+        let rec = app.editor_recovery.as_ref().unwrap();
+        assert!(
+            rec.conflict_notice.is_some() && !rec.ready_to_save,
+            "unsolicited ConfigLoaded must not clear 409 conflict before operator presses r"
+        );
+
+        // Explicit `r` arms reload, then ConfigLoaded updates expected_revision and enables save.
+        let reload_step = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        assert!(!reload_step.effects.is_empty());
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-c".into()),
+        });
+        let rec = app.editor_recovery.as_ref().unwrap();
+        assert!(rec.conflict_notice.is_none());
+        assert!(rec.ready_to_save);
+        assert_eq!(rec.expected_revision.as_deref(), Some("rev-c"));
     }
 }
