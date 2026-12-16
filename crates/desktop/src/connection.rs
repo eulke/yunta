@@ -23,19 +23,19 @@ use tokio::sync::broadcast;
 use yunta_client::core::ClientCore;
 use yunta_client::http::HttpClient;
 use yunta_client::ws::WssClient;
-use yunta_domain::event::Surface;
+use yunta_domain::event::{RunStatus, Surface};
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionNoteParams,
-    DecisionResolveParams, InitiativeIdParams, InitiativeListResult, KnowledgeSearchParams,
-    KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
-    LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    MergeQueueStatusView, Method, PolicyStatusView, ProjectInitParams, ProjectParams, Role,
-    RunActionParams, RunDeleteParams, RunIdParams, RunListParams, RunRequest, RunResumeParams,
-    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams,
-    WorkflowSaveResult,
+    AckResult, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
+    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
+    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
+    LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams,
+    MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams, PolicyStatusView,
+    ProjectInitParams, ProjectParams, Role, RunActionParams, RunDeleteParams, RunDeleteResult,
+    RunIdParams, RunListParams, RunRequest, RunResumeParams, SessionMessageParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -48,7 +48,8 @@ use yunta_protocol::views::{
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WorkflowEditorState,
+    DesktopStore, FactorySection, FocusedPane, OperationalState, StatusNotice, TabKind,
+    TerminalLaunchRequest, WorkflowEditorState,
 };
 
 /// Capacity of the epoch-tagged broadcast bus carrying daemon push notifications.
@@ -64,6 +65,8 @@ const UNCHECKED_HANDOFF_GEN: u64 = u64::MAX;
 /// Target daemon endpoint selectable at launch or at runtime in the titlebar switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonTarget {
+    /// No daemon or remote server configured yet (default on Windows without `--server` or `--preview`).
+    Unconfigured,
     /// Offline preview backed by seeded sample data when `--preview` is passed explicitly.
     OfflinePreview,
     /// Local Unix domain socket daemon (macOS and Linux) with optional auto-start.
@@ -86,6 +89,7 @@ impl DaemonTarget {
     #[must_use]
     pub fn id(&self) -> String {
         match self {
+            Self::Unconfigured => DaemonOption::UNCONFIGURED_ID.to_string(),
             Self::OfflinePreview => "preview".to_string(),
             #[cfg(unix)]
             Self::LocalSocket { path, .. } => format!("local:{}", path.display()),
@@ -97,6 +101,7 @@ impl DaemonTarget {
     #[must_use]
     pub fn label(&self) -> &str {
         match self {
+            Self::Unconfigured => "not connected",
             Self::OfflinePreview => "preview",
             #[cfg(unix)]
             Self::LocalSocket { label, .. } => label.as_str(),
@@ -186,6 +191,24 @@ pub trait DesktopTransport: Send + Sync {
         })
     }
 
+    /// Registers a runtime target (such as a remote server entered in the connect prompt
+    /// or explicit offline preview) and switches to it immediately.
+    fn register_and_switch_target<'a>(
+        &'a self,
+        target: DaemonTarget,
+    ) -> BoxFuture<'a, Result<(u64, DaemonOption), ProtocolError>> {
+        let id = target.id();
+        Box::pin(async move {
+            Err(ProtocolError::not_found(
+                "daemon_target",
+                &format!("daemon target `{id}` cannot be registered on this transport"),
+            ))
+        })
+    }
+
+    /// Updates the preferred local `project_root` advertised during Unix daemon handshakes.
+    fn set_project_root(&self, _root: Option<PathBuf>) {}
+
     /// Opens an existing local file in `$VISUAL` / `$EDITOR` (or the OS opener) on Unix.
     #[cfg_attr(not(unix), allow(unused_variables))]
     fn open_local_file(
@@ -223,6 +246,7 @@ pub struct TargetDesktopTransport {
     yunta_bin: Option<PathBuf>,
     #[cfg(unix)]
     auto_spawn_idle_exit: String,
+    project_root: RwLock<Option<PathBuf>>,
     #[cfg(unix)]
     unix_client: tokio::sync::Mutex<UnixSlot>,
     #[cfg(unix)]
@@ -268,6 +292,7 @@ impl TargetDesktopTransport {
             yunta_bin,
             #[cfg(unix)]
             auto_spawn_idle_exit: yunta_client::default_auto_spawn_idle_exit(),
+            project_root: RwLock::new(None),
             #[cfg(unix)]
             unix_client: tokio::sync::Mutex::new(None),
             #[cfg(unix)]
@@ -285,6 +310,24 @@ impl TargetDesktopTransport {
             generation: Arc::new(AtomicU64::new(0)),
             gen_tx,
         }
+    }
+
+    /// Attaches an initial local `project_root` (used when macOS Finder/Dock launches with `cwd = /`).
+    #[must_use]
+    pub fn with_project_root(self, root: Option<PathBuf>) -> Self {
+        let sanitized = root.filter(|p| p != Path::new("/") && p.is_dir());
+        if let Ok(mut guard) = self.project_root.write() {
+            *guard = sanitized;
+        }
+        self
+    }
+
+    fn effective_project_root(&self) -> Option<PathBuf> {
+        self.project_root
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|p| p != Path::new("/") && p.is_dir())
     }
 
     fn active_snapshot(&self) -> (u64, DaemonTarget) {
@@ -326,6 +369,16 @@ impl TargetDesktopTransport {
                         if gen_ref.load(Ordering::Acquire) != expected_gen {
                             break;
                         }
+                        let resync = SubscriptionEvent::ResyncRequired {
+                            topic: "desktop".to_string(),
+                            reason: "notification_buffer_lagged".to_string(),
+                        }
+                        .into_notification();
+                        // best-effort: zero subscribers is valid before pump attaches.
+                        let _ = tx.send(EpochNotification {
+                            generation: expected_gen,
+                            notification: resync,
+                        });
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -386,7 +439,7 @@ impl TargetDesktopTransport {
             expected_exe_fingerprint: None,
             skip_upgrade_check: self.upgrade_checked_gen.load(Ordering::Acquire) == expected_gen,
             allow_any_exe: false,
-            project_root: None,
+            project_root: self.effective_project_root(),
         };
         let (client, outcome) =
             match yunta_client::socket::connect_local_daemon_with_handoff(&opts, || {
@@ -677,6 +730,11 @@ impl DesktopTransport for TargetDesktopTransport {
         Box::pin(async move {
             let (expected_gen, target) = self.active_snapshot();
             match target {
+                DaemonTarget::Unconfigured => Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("server_not_configured"),
+                    "No remote Yunta server configured; enter a server URL or launch with --server <url> or --preview.",
+                )),
                 DaemonTarget::OfflinePreview => Ok(json!({ "items": [], "next_cursor": null })),
                 #[cfg(unix)]
                 DaemonTarget::LocalSocket {
@@ -768,7 +826,7 @@ impl DesktopTransport for TargetDesktopTransport {
                 }
             }
             match target {
-                DaemonTarget::OfflinePreview => Ok(()),
+                DaemonTarget::Unconfigured | DaemonTarget::OfflinePreview => Ok(()),
                 #[cfg(unix)]
                 DaemonTarget::LocalSocket {
                     path, auto_start, ..
@@ -894,6 +952,30 @@ impl DesktopTransport for TargetDesktopTransport {
             Ok((next_gen, opt))
         })
     }
+
+    fn register_and_switch_target<'a>(
+        &'a self,
+        target: DaemonTarget,
+    ) -> BoxFuture<'a, Result<(u64, DaemonOption), ProtocolError>> {
+        Box::pin(async move {
+            let target_id = target.id();
+            if let Ok(mut list) = self.targets.write() {
+                if let Some(existing) = list.iter_mut().find(|t| t.id() == target_id) {
+                    *existing = target;
+                } else {
+                    list.push(target);
+                }
+            }
+            self.switch_target(&target_id).await
+        })
+    }
+
+    fn set_project_root(&self, root: Option<PathBuf>) {
+        let sanitized = root.filter(|p| p != Path::new("/") && p.is_dir());
+        if let Ok(mut guard) = self.project_root.write() {
+            *guard = sanitized;
+        }
+    }
 }
 
 /// Shared GPUI entity managing one multiplexed daemon connection and subscription pump
@@ -938,7 +1020,11 @@ impl DaemonConnection {
             _maintenance_poll_task: None,
         };
         conn.start_subscription_pump(cx);
-        if !conn.store.read(cx).active_daemon.is_preview {
+        let skip_initial_refresh = {
+            let s = conn.store.read(cx);
+            s.active_daemon.is_preview || s.active_daemon.is_unconfigured()
+        };
+        if !skip_initial_refresh {
             conn.refresh_all(cx);
         }
         conn
@@ -1060,21 +1146,30 @@ impl DaemonConnection {
                     let mut refresh_mq = false;
                     let mut refresh_init = false;
                     let mut resync_all = false;
+                    let mut closed_tearoffs: Vec<gpui::AnyWindowHandle> = Vec::new();
                     store.update(cx, |s, cx| {
                         match update {
                             PumpUpdate::Event { epoch, event } if epoch == active_epoch => {
-                                if matches!(*event, SubscriptionEvent::MergeQueueChanged { .. }) {
-                                    refresh_mq = true;
-                                } else if matches!(
-                                    *event,
-                                    SubscriptionEvent::InitiativesChanged { .. }
-                                ) {
-                                    refresh_init = true;
-                                } else if matches!(*event, SubscriptionEvent::ResyncRequired { .. })
-                                {
-                                    resync_all = true;
+                                match *event {
+                                    SubscriptionEvent::MergeQueueChanged { .. } => {
+                                        refresh_mq = true;
+                                        s.apply_subscription_event(*event);
+                                    }
+                                    SubscriptionEvent::InitiativesChanged { .. } => {
+                                        refresh_init = true;
+                                        s.apply_subscription_event(*event);
+                                    }
+                                    SubscriptionEvent::ResyncRequired { .. } => {
+                                        resync_all = true;
+                                        s.apply_subscription_event(*event);
+                                    }
+                                    SubscriptionEvent::RunDeleted { run_id, .. } => {
+                                        closed_tearoffs = s.apply_run_deleted(&run_id);
+                                    }
+                                    other => {
+                                        s.apply_subscription_event(other);
+                                    }
                                 }
-                                s.apply_subscription_event(*event);
                             }
                             PumpUpdate::RunRefreshed { epoch, run } if epoch == active_epoch => {
                                 s.apply_run_update(*run);
@@ -1087,6 +1182,10 @@ impl DaemonConnection {
                         applied = true;
                         cx.notify();
                     });
+                    for handle in closed_tearoffs {
+                        // best-effort: torn-off window may already have closed.
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
                     if applied {
                         // best-effort: sync active run watches and review docs without clobbering open control-plane tabs.
                         let _ = entity.update(cx, |conn, cx| {
@@ -1120,8 +1219,11 @@ impl DaemonConnection {
         preserved_notice: Option<StatusNotice>,
         cx: &mut Context<Self>,
     ) {
-        if self.store.read(cx).active_daemon.is_preview {
-            return;
+        {
+            let s = self.store.read(cx);
+            if s.active_daemon.is_preview || s.active_daemon.is_unconfigured() {
+                return;
+            }
         }
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -1490,7 +1592,10 @@ impl DaemonConnection {
                         });
                     }
                     Ok(Err(err))
-                        if matches!(err.code, ErrorCode::Unauthenticated | ErrorCode::Forbidden) =>
+                        if matches!(
+                            err.code,
+                            ErrorCode::Unauthenticated | ErrorCode::Forbidden
+                        ) =>
                     {
                         let msg = err.to_string();
                         store.update(cx, |s, cx| {
@@ -1674,6 +1779,83 @@ impl DaemonConnection {
         if let Some(section) = factory_section {
             self.hydrate_factory_section(section, cx);
         }
+        self.refresh_worktree_files(cx);
+    }
+
+    /// Scans the active local worktree files asynchronously on tokio's blocking pool so
+    /// switching sessions or receiving snapshots never blocks the GPUI UI thread on `read_dir`.
+    pub fn refresh_worktree_files(&self, cx: &mut Context<Self>) {
+        let (session_id, root) = {
+            let s = self.store.read(cx);
+            if s.active_daemon.is_preview
+                || s.active_daemon.is_remote
+                || s.active_daemon.is_unconfigured()
+            {
+                return;
+            }
+            let Some(root) = s.active_local_worktree() else {
+                return;
+            };
+            (s.active_session_id.clone(), root)
+        };
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let store = self.store.clone();
+        cx.spawn(async move |_entity, cx| {
+            let res = runtime
+                .spawn_blocking(move || crate::workspace::scan_worktree_files(&root))
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            if let Ok(files) = res {
+                cx.update(|cx: &mut App| {
+                    store.update(cx, |s, cx| {
+                        s.apply_scanned_worktree_files(session_id, files);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Records that the operator inspected `place` on `(run_id, decision_id)` via
+    /// `Method::DecisionMarkOpened` so opened-place tracking persists across restarts and surfaces.
+    pub fn mark_decision_place_opened(
+        &self,
+        run_id: RunId,
+        decision_id: DecisionId,
+        place: String,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let s = self.store.read(cx);
+            if s.active_daemon.is_preview || s.active_daemon.is_unconfigured() {
+                return;
+            }
+        }
+        let transport = Arc::clone(&self.transport);
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        self.runtime.spawn(async move {
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            // best-effort: opened-place persistence is advisory; local state already recorded it.
+            let _ = transport
+                .invoke(
+                    Method::DecisionMarkOpened,
+                    json!(DecisionMarkOpenedParams {
+                        run_id,
+                        decision_id,
+                        place,
+                        delegated_actor: None,
+                    }),
+                )
+                .await;
+        });
     }
 
     /// Subscribes to a specific run's live snapshot and ephemeral voice stream, releasing
@@ -1822,7 +2004,7 @@ impl DaemonConnection {
                 run_id.clone(),
                 crate::workspace::VoiceEntry::steer(next_seq, message.clone()),
             );
-            s.set_steer_draft(String::new());
+            s.set_steer_draft_for_run(&run_id, String::new());
             cx.notify();
         });
         if self.store.read(cx).active_daemon.is_preview {
@@ -1833,10 +2015,12 @@ impl DaemonConnection {
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
+        let run_id_for_rollback = run_id.clone();
+        let msg_for_rollback = message.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
-                    transport
+                    let val = transport
                         .invoke(
                             Method::SessionSteer,
                             json!(SessionMessageParams {
@@ -1846,7 +2030,10 @@ impl DaemonConnection {
                                 delegated_actor: None,
                             }),
                         )
-                        .await
+                        .await?;
+                    serde_json::from_value::<AckResult>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -1855,20 +2042,49 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
                     match res {
-                        Ok(Ok(val)) => {
-                            if let Ok(updated_dec) = serde_json::from_value::<DecisionView>(val) {
-                                s.apply_decision_loaded(updated_dec);
-                            } else {
-                                s.invalidate_review_arm();
+                        Ok(Ok(ack)) if ack.ok => {
+                            if let Some(detail) = ack.detail.filter(|d| !d.trim().is_empty()) {
+                                s.status_notice = Some(StatusNotice {
+                                    message: detail,
+                                    is_error: false,
+                                });
                             }
                         }
+                        Ok(Ok(ack)) => {
+                            s.rollback_optimistic_steer(
+                                &run_id_for_rollback,
+                                next_seq,
+                                &msg_for_rollback,
+                            );
+                            s.status_notice = Some(StatusNotice {
+                                message: ack
+                                    .detail
+                                    .unwrap_or_else(|| "Session steer was rejected".to_string()),
+                                is_error: true,
+                            });
+                        }
                         Ok(Err(err)) => {
+                            s.rollback_optimistic_steer(
+                                &run_id_for_rollback,
+                                next_seq,
+                                &msg_for_rollback,
+                            );
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
+                        Err(join_err) => {
+                            s.rollback_optimistic_steer(
+                                &run_id_for_rollback,
+                                next_seq,
+                                &msg_for_rollback,
+                            );
+                            s.status_notice = Some(StatusNotice {
+                                message: format!("session steer failed: {join_err}"),
+                                is_error: true,
+                            });
+                        }
                     }
                     cx.notify();
                 });
@@ -1945,7 +2161,12 @@ impl DaemonConnection {
             return;
         }
         if self.store.read(cx).active_daemon.is_preview {
-            self.store.update(cx, |s, cx| {
+            let closed_handles = self.store.update(cx, |s, cx| {
+                let handles = if method == Method::RunDelete {
+                    s.apply_run_deleted(&run_id)
+                } else {
+                    Vec::new()
+                };
                 s.status_notice = Some(StatusNotice {
                     message: format!(
                         "Preview action `{}` on r/{}",
@@ -1955,9 +2176,22 @@ impl DaemonConnection {
                     is_error: false,
                 });
                 cx.notify();
+                handles
             });
+            for handle in closed_handles {
+                // best-effort: torn-off window may already have closed.
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
             return;
         }
+        let force_delete = method == Method::RunDelete
+            && self
+                .store
+                .read(cx)
+                .runs
+                .iter()
+                .any(|r| r.id == run_id && r.status == RunStatus::Stopped);
+        let run_id_for_result = run_id.clone();
         let params = match method {
             Method::RunResume => json!(RunResumeParams {
                 run_id,
@@ -1967,7 +2201,7 @@ impl DaemonConnection {
             }),
             Method::RunDelete => json!(RunDeleteParams {
                 run_id,
-                force: false,
+                force: force_delete,
             }),
             _ => json!(RunActionParams {
                 run_id,
@@ -1987,16 +2221,47 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
+                let mut closed_handles: Vec<gpui::AnyWindowHandle> = Vec::new();
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(val)) => {
-                            if let Ok(updated) = serde_json::from_value::<RunView>(val) {
-                                s.apply_run_update(updated);
+                            if method == Method::RunDelete {
+                                match serde_json::from_value::<RunDeleteResult>(val) {
+                                    Ok(del) if del.deleted => {
+                                        closed_handles = s.apply_run_deleted(&del.run_id);
+                                        s.status_notice = Some(StatusNotice {
+                                            message: format!(
+                                                "Deleted run r/{}",
+                                                del.run_id.short_id()
+                                            ),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Ok(_) => {
+                                        s.status_notice = Some(StatusNotice {
+                                            message: format!(
+                                                "Run r/{} was not deleted",
+                                                run_id_for_result.short_id()
+                                            ),
+                                            is_error: true,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        s.status_notice = Some(StatusNotice {
+                                            message: format!("failed decoding run.delete: {err}"),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            } else {
+                                if let Ok(updated) = serde_json::from_value::<RunView>(val) {
+                                    s.apply_run_update(updated);
+                                }
+                                s.status_notice = Some(StatusNotice {
+                                    message: format!("Completed {}", method.name()),
+                                    is_error: false,
+                                });
                             }
-                            s.status_notice = Some(StatusNotice {
-                                message: format!("Completed {}", method.name()),
-                                is_error: false,
-                            });
                         }
                         Ok(Err(err)) => {
                             s.status_notice = Some(StatusNotice {
@@ -2004,10 +2269,19 @@ impl DaemonConnection {
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
+                        Err(join_err) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: format!("{} failed: {join_err}", method.name()),
+                                is_error: true,
+                            });
+                        }
                     }
                     cx.notify();
                 });
+                for handle in closed_handles {
+                    // best-effort: torn-off window may already have closed.
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
             });
         })
         .detach();
@@ -2123,8 +2397,13 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Attaches a note to a decision via `decision.note`.
-    pub fn add_decision_note(&self, params: DecisionNoteParams, cx: &mut Context<Self>) {
+    /// Attaches a note to a decision via `decision.note`, clearing `draft_key` strictly on RPC success.
+    pub fn add_decision_note(
+        &self,
+        params: DecisionNoteParams,
+        draft_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.reject_if_read_only("decision.note", cx) {
             return;
         }
@@ -2144,6 +2423,16 @@ impl DaemonConnection {
                         passage_status: None,
                     });
                 }
+                if let Some(ref key) = draft_key {
+                    s.remove_note_draft_for_run(&params.run_id, key);
+                    s.committed_note_seq = s.committed_note_seq.saturating_add(1);
+                    s.last_committed_note = Some((
+                        params.run_id.clone(),
+                        params.decision_id.clone(),
+                        key.clone(),
+                        s.committed_note_seq,
+                    ));
+                }
                 s.invalidate_review_arm();
                 cx.notify();
             });
@@ -2154,6 +2443,8 @@ impl DaemonConnection {
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
+        let run_id_for_draft = params.run_id.clone();
+        let dec_id_for_draft = params.decision_id.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move { transport.invoke(Method::DecisionNote, json!(params)).await })
@@ -2170,6 +2461,16 @@ impl DaemonConnection {
                             } else {
                                 s.invalidate_review_arm();
                             }
+                            if let Some(ref key) = draft_key {
+                                s.remove_note_draft_for_run(&run_id_for_draft, key);
+                                s.committed_note_seq = s.committed_note_seq.saturating_add(1);
+                                s.last_committed_note = Some((
+                                    run_id_for_draft.clone(),
+                                    dec_id_for_draft.clone(),
+                                    key.clone(),
+                                    s.committed_note_seq,
+                                ));
+                            }
                         }
                         Ok(Err(err)) => {
                             s.status_notice = Some(StatusNotice {
@@ -2177,7 +2478,12 @@ impl DaemonConnection {
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
+                        Err(join_err) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: format!("decision.note failed: {join_err}"),
+                                is_error: true,
+                            });
+                        }
                     }
                     cx.notify();
                 });
@@ -2214,6 +2520,7 @@ impl DaemonConnection {
             return;
         }
         let transport = Arc::clone(&self.transport);
+        let transport_for_root = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
@@ -2248,6 +2555,9 @@ impl DaemonConnection {
                                     path: path_str.clone(),
                                 });
                             }
+                            let added_root = PathBuf::from(&path_str);
+                            s.record_last_project_root(&added_root);
+                            transport_for_root.set_project_root(Some(added_root));
                             s.status_notice = Some(StatusNotice {
                                 message: format!("Added project `{name}`"),
                                 is_error: false,
@@ -2609,9 +2919,10 @@ impl DaemonConnection {
                             }),
                         )
                         .await?;
-                    let init_view = serde_json::from_value::<ProjectInitView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })?;
+                    let init_view =
+                        serde_json::from_value::<ProjectInitView>(val).map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                        })?;
 
                     let workflows = transport
                         .invoke(Method::WorkflowList, json!({}))
@@ -2703,10 +3014,9 @@ impl DaemonConnection {
                             s.start_run_workflow = next_wf.clone();
                             s.start_run_error = None;
                             s.status_notice = Some(StatusNotice {
-                                message: init_view
-                                    .detail
-                                    .clone()
-                                    .unwrap_or_else(|| "Initialized .yunta/config.yaml".to_string()),
+                                message: init_view.detail.clone().unwrap_or_else(|| {
+                                    "Initialized .yunta/config.yaml".to_string()
+                                }),
                                 is_error: false,
                             });
                             s.init_preview = Some(init_view);
@@ -3193,7 +3503,7 @@ impl DaemonConnection {
                             // best-effort: torn-off window may already have closed.
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
                         }
-                        if !opt.is_preview {
+                        if !opt.is_preview && !opt.is_unconfigured() {
                             // best-effort: refresh newly selected daemon state.
                             let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
                         }
@@ -3248,7 +3558,143 @@ impl DaemonConnection {
         .detach();
     }
 
+    /// Registers a remote HTTPS/WSS server entered in the connect prompt and switches to it.
+    pub fn connect_remote(&mut self, endpoint: String, token: String, cx: &mut Context<Self>) {
+        let endpoint = endpoint.trim().to_string();
+        let token = token.trim().to_string();
+        if endpoint.is_empty() {
+            self.store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message: "Enter a remote server URL (for example, https://yunta.example.com)."
+                        .to_string(),
+                    is_error: true,
+                });
+                cx.notify();
+            });
+            return;
+        }
+        let label = endpoint
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        let target = DaemonTarget::RemoteHttp {
+            endpoint,
+            token,
+            label: if label.is_empty() {
+                "remote".to_string()
+            } else {
+                label
+            },
+        };
+        self.register_and_switch_daemon(target, cx);
+    }
+
+    /// Explicitly switches into offline preview mode with seeded sample data.
+    pub fn switch_to_preview(&mut self, cx: &mut Context<Self>) {
+        self.register_and_switch_daemon(DaemonTarget::OfflinePreview, cx);
+    }
+
+    fn register_and_switch_daemon(&mut self, target: DaemonTarget, cx: &mut Context<Self>) {
+        self._maintenance_poll_task = None;
+        self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+        self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
+        self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        self.store.update(cx, |s, cx| {
+            s.invalidate_review_arm();
+            s.disarm_migration_confirmation();
+            s.daemon_popover_open = false;
+            cx.notify();
+        });
+        let transport = Arc::clone(&self.transport);
+        let transport_check = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let refresh_seq_ref = Arc::clone(&self.refresh_seq);
+        let watched = Arc::clone(&self.watched_run);
+        let loading_ref = Arc::clone(&self.loading_decisions);
+        let loading_wf_ref = Arc::clone(&self.loading_workflows);
+        let store = self.store.clone();
+
+        cx.spawn(async move |entity, cx| {
+            let res = runtime
+                .spawn(async move { transport.register_and_switch_target(target).await })
+                .await;
+
+            match res {
+                Ok(Ok((new_gen, opt))) => {
+                    if new_gen != transport_check.current_generation() {
+                        return;
+                    }
+                    let prev = epoch_ref.fetch_max(new_gen, Ordering::AcqRel);
+                    if prev > new_gen {
+                        return;
+                    }
+                    refresh_seq_ref.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(mut g) = watched.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = loading_ref.lock() {
+                        g.clear();
+                    }
+                    if let Ok(mut g) = loading_wf_ref.lock() {
+                        g.clear();
+                    }
+                    cx.update(|cx: &mut App| {
+                        let handles = store.update(cx, |s, cx| {
+                            s.available_daemons
+                                .retain(|d| d.id != DaemonOption::UNCONFIGURED_ID);
+                            if !s.available_daemons.iter().any(|d| d.id == opt.id) {
+                                s.available_daemons.push(opt.clone());
+                            }
+                            let h = s.apply_daemon_switched(opt.clone());
+                            cx.notify();
+                            h
+                        });
+                        for handle in handles {
+                            // best-effort: torn-off window may already have closed.
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        if !opt.is_preview && !opt.is_unconfigured() {
+                            // best-effort: refresh newly connected daemon state.
+                            let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    cx.update(|cx: &mut App| {
+                        store.update(cx, |s, cx| {
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: true,
+                            });
+                            cx.notify();
+                        });
+                    });
+                }
+                Err(join_err) => {
+                    let msg = format!("daemon connect failed: {join_err}");
+                    cx.update(|cx: &mut App| {
+                        store.update(cx, |s, cx| {
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: true,
+                            });
+                            cx.notify();
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Opens a local worktree file in `$VISUAL` / `$EDITOR` (reusing `yunta-client`) off the UI thread.
+    ///
+    /// On Unix, terminal editors (`vim`, `nvim`, `nano`, `hx`, `emacs -nw`, etc.) are intercepted
+    /// before calling `open_in_local_editor` and routed directly into the embedded PTY dock so they
+    /// receive an interactive terminal instead of exiting immediately with `Stdio::null()`.
     pub fn open_local_file(&self, path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) {
         if self.store.read(cx).active_daemon.is_remote {
             self.store.update(cx, |s, cx| {
@@ -3260,6 +3706,13 @@ impl DaemonConnection {
             });
             return;
         }
+        enum OpenLocalOutcome {
+            External(String),
+            #[cfg(unix)]
+            Terminal(TerminalLaunchRequest, String),
+        }
+        #[cfg(unix)]
+        let worktree_cwd = self.store.read(cx).active_local_worktree();
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -3267,27 +3720,86 @@ impl DaemonConnection {
         let store = self.store.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
-                .spawn_blocking(move || transport.open_local_file(&path, line))
+                .spawn_blocking(move || {
+                    #[cfg(unix)]
+                    {
+                        if !path.exists() {
+                            return Err(Box::new(ProtocolError::not_found(
+                                "path",
+                                &format!("path does not exist: {}", path.display()),
+                            )));
+                        }
+                        let canonical =
+                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if let Some((program, args)) =
+                            crate::terminal::detect_env_terminal_editor(&canonical, line)
+                        {
+                            let cwd = worktree_cwd.filter(|d| d.is_dir()).unwrap_or_else(|| {
+                                if canonical.is_dir() {
+                                    canonical.clone()
+                                } else {
+                                    canonical
+                                        .parent()
+                                        .map(Path::to_path_buf)
+                                        .unwrap_or_else(|| canonical.clone())
+                                }
+                            });
+                            let msg = format!(
+                                "Opened {} in embedded terminal ({program})",
+                                canonical.display()
+                            );
+                            return Ok(OpenLocalOutcome::Terminal(
+                                TerminalLaunchRequest { program, args, cwd },
+                                msg,
+                            ));
+                        }
+                        transport
+                            .open_local_file(&canonical, line)
+                            .map(OpenLocalOutcome::External)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        transport
+                            .open_local_file(&path, line)
+                            .map(OpenLocalOutcome::External)
+                    }
+                })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
             }
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
-                    s.status_notice = Some(match res {
-                        Ok(Ok(msg)) => StatusNotice {
-                            message: msg,
-                            is_error: false,
-                        },
-                        Ok(Err(err)) => StatusNotice {
-                            message: err.to_string(),
-                            is_error: true,
-                        },
-                        Err(err) => StatusNotice {
-                            message: format!("editor handoff failed: {err}"),
-                            is_error: true,
-                        },
-                    });
+                    match res {
+                        #[cfg(unix)]
+                        Ok(Ok(OpenLocalOutcome::Terminal(req, msg))) => {
+                            s.pending_terminal_launch = Some(req);
+                            s.bottom_dock_open = true;
+                            s.focused_pane = FocusedPane::Terminal;
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: false,
+                            });
+                        }
+                        Ok(Ok(OpenLocalOutcome::External(msg))) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: false,
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
+                        }
+                        Err(err) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: format!("editor handoff failed: {err}"),
+                                is_error: true,
+                            });
+                        }
+                    }
                     cx.notify();
                 });
             });
@@ -3372,6 +3884,7 @@ impl DaemonConnection {
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
         let wf_key = name.clone();
+        let checked_source = source.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
@@ -3399,7 +3912,7 @@ impl DaemonConnection {
                     match res {
                         Ok(Ok(check)) => {
                             if let Some(ed) = s.workflow_editors.get_mut(&wf_key) {
-                                ed.check_view = Some(check);
+                                ed.apply_server_check(checked_source, check);
                             }
                         }
                         Ok(Err(err)) => {
@@ -3887,33 +4400,76 @@ impl DaemonConnection {
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
-                    let src_val = transport.invoke(Method::KnowledgeSources, json!({})).await;
-                    let prop_val = transport.invoke(Method::LearningProposals, json!({})).await;
-                    let sources = src_val
-                        .ok()
-                        .and_then(|v| serde_json::from_value::<KnowledgeSourcesResult>(v).ok())
-                        .map(|r| r.sources)
-                        .unwrap_or_default();
-                    let proposals = prop_val
-                        .ok()
-                        .and_then(|v| serde_json::from_value::<LearningProposalsResult>(v).ok())
-                        .map(|r| r.proposals)
-                        .unwrap_or_default();
-                    (sources, proposals)
+                    let sources_res = transport
+                        .invoke(Method::KnowledgeSources, json!({}))
+                        .await
+                        .and_then(|v| {
+                            serde_json::from_value::<KnowledgeSourcesResult>(v).map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("decode"),
+                                    e.to_string(),
+                                )
+                            })
+                        });
+                    let proposals_res = transport
+                        .invoke(Method::LearningProposals, json!({}))
+                        .await
+                        .and_then(|v| {
+                            serde_json::from_value::<LearningProposalsResult>(v).map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("decode"),
+                                    e.to_string(),
+                                )
+                            })
+                        });
+                    (sources_res, proposals_res)
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
             }
-            if let Ok((sources, proposals)) = res {
-                cx.update(|cx: &mut App| {
-                    store.update(cx, |s, cx| {
-                        s.knowledge_sources = sources;
-                        s.learning_proposals = proposals;
-                        cx.notify();
-                    });
+            cx.update(|cx: &mut App| {
+                store.update(cx, |s, cx| {
+                    match res {
+                        Ok((sources_res, proposals_res)) => {
+                            let mut errors: Vec<String> = Vec::new();
+                            match sources_res {
+                                Ok(r) => s.knowledge_sources = r.sources,
+                                Err(err) => {
+                                    errors.push(format!("knowledge.sources: {err}"));
+                                }
+                            }
+                            match proposals_res {
+                                Ok(r) => s.learning_proposals = r.proposals,
+                                Err(err) => {
+                                    errors.push(format!("learning.proposals: {err}"));
+                                }
+                            }
+                            if errors.is_empty() {
+                                s.knowledge_error = None;
+                            } else {
+                                let msg = errors.join("; ");
+                                s.knowledge_error = Some(msg.clone());
+                                s.status_notice = Some(StatusNotice {
+                                    message: msg,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                        Err(join_err) => {
+                            let msg = format!("knowledge refresh failed: {join_err}");
+                            s.knowledge_error = Some(msg.clone());
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: true,
+                            });
+                        }
+                    }
+                    cx.notify();
                 });
-            }
+            });
         })
         .detach();
     }
@@ -4334,8 +4890,9 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads installed workflow packs via `pack.list`.
+    /// Loads installed project and (on local daemons) global workflow packs via `pack.list`.
     pub fn load_packs(&self, cx: &mut Context<Self>) {
+        let is_remote = self.store.read(cx).active_daemon.is_remote;
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -4344,10 +4901,49 @@ impl DaemonConnection {
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
-                    let val = transport.invoke(Method::PackList, json!({})).await?;
-                    serde_json::from_value::<Page<PackSummary>>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    let project_res = transport
+                        .invoke(
+                            Method::PackList,
+                            json!(PackParams {
+                                global: false,
+                                ..PackParams::default()
+                            }),
+                        )
+                        .await
+                        .and_then(|val| {
+                            serde_json::from_value::<Page<PackSummary>>(val).map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("decode"),
+                                    e.to_string(),
+                                )
+                            })
+                        });
+                    let global_res = if is_remote {
+                        None
+                    } else {
+                        Some(
+                            transport
+                                .invoke(
+                                    Method::PackList,
+                                    json!(PackParams {
+                                        global: true,
+                                        ..PackParams::default()
+                                    }),
+                                )
+                                .await
+                                .and_then(|val| {
+                                    serde_json::from_value::<Page<PackSummary>>(val).map_err(|e| {
+                                        ProtocolError::new(
+                                            ErrorCode::Internal,
+                                            Some("decode"),
+                                            e.to_string(),
+                                        )
+                                    })
+                                }),
+                        )
+                    };
+                    (project_res, global_res)
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -4355,15 +4951,26 @@ impl DaemonConnection {
             }
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
-                    match res {
-                        Ok(Ok(page)) => s.packs = page.items,
-                        Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                    if let Ok((project_res, global_res)) = res {
+                        match project_res {
+                            Ok(page) => s.packs = page.items,
+                            Err(err) => {
+                                s.status_notice = Some(StatusNotice {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                });
+                            }
                         }
-                        Err(_) => {}
+                        match global_res {
+                            Some(Ok(page)) => s.global_packs = page.items,
+                            Some(Err(err)) => {
+                                s.status_notice = Some(StatusNotice {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                            None => s.global_packs.clear(),
+                        }
                     }
                     cx.notify();
                 });

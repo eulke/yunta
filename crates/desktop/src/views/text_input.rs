@@ -8,8 +8,8 @@ use std::ops::Range;
 
 use gpui::{
     canvas, div, prelude::*, px, Bounds, ClipboardItem, Context, ElementInputHandler,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels,
-    Point, Render, SharedString, UTF16Selection, Window,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, SharedString, TextRun, UTF16Selection, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -45,6 +45,7 @@ pub struct TextInput {
     cursor: usize,
     anchor: usize,
     marked_range: Option<Range<usize>>,
+    preferred_col: Option<usize>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -77,6 +78,7 @@ impl TextInput {
             cursor: 0,
             anchor: 0,
             marked_range: None,
+            preferred_col: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_bounds: None,
@@ -111,7 +113,22 @@ impl TextInput {
         &self.text
     }
 
+    /// Returns the current byte cursor offset within [`Self::text`].
+    #[must_use]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Returns the ordered byte selection range within [`Self::text`].
+    #[must_use]
+    pub fn selection(&self) -> Range<usize> {
+        self.selected_range()
+    }
+
     /// Replaces the text programmatically without clobbering focus when unchanged.
+    ///
+    /// Clears undo/redo history whenever the buffer changes so programmatic tab or
+    /// scope switches never leak prior entries into `Cmd+Z`.
     pub fn set_text(&mut self, value: String, cx: &mut Context<Self>) {
         if self.text == value {
             return;
@@ -121,12 +138,29 @@ impl TextInput {
         self.cursor = end;
         self.anchor = end;
         self.marked_range = None;
+        self.preferred_col = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         cx.notify();
     }
 
-    /// Clears the buffer and resets cursor/selection.
+    /// Replaces the text and unconditionally resets undo/redo history even when the
+    /// new buffer equals the previous text (for explicit tab or scope switches).
+    pub fn reset_text(&mut self, value: String, cx: &mut Context<Self>) {
+        self.text = value;
+        let end = self.text.len();
+        self.cursor = end;
+        self.anchor = end;
+        self.marked_range = None;
+        self.preferred_col = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        cx.notify();
+    }
+
+    /// Clears the buffer, cursor/selection, and undo/redo history.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.set_text(String::new(), cx);
+        self.reset_text(String::new(), cx);
     }
 
     fn selected_range(&self) -> Range<usize> {
@@ -159,6 +193,7 @@ impl TextInput {
         self.cursor = next_pos;
         self.anchor = next_pos;
         self.marked_range = None;
+        self.preferred_col = None;
         cx.emit(TextInputEvent::Changed(self.text.clone()));
         cx.notify();
     }
@@ -199,6 +234,7 @@ impl TextInput {
 
     /// Moves cursor left by one grapheme (or word when `by_word` is set).
     pub fn move_left(&mut self, extend: bool, by_word: bool, cx: &mut Context<Self>) {
+        self.preferred_col = None;
         if !extend && self.cursor != self.anchor {
             let start = self.selected_range().start;
             self.cursor = start;
@@ -219,6 +255,7 @@ impl TextInput {
 
     /// Moves cursor right by one grapheme (or word when `by_word` is set).
     pub fn move_right(&mut self, extend: bool, by_word: bool, cx: &mut Context<Self>) {
+        self.preferred_col = None;
         if !extend && self.cursor != self.anchor {
             let end = self.selected_range().end;
             self.cursor = end;
@@ -237,8 +274,103 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Moves cursor up one logical line in multiline mode while preserving the preferred column.
+    pub fn move_up(&mut self, extend: bool, cx: &mut Context<Self>) {
+        let cursor = clamp_char_boundary(&self.text, self.cursor);
+        let prefix = self.text.get(..cursor).unwrap_or("");
+        let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        let col = self
+            .text
+            .get(line_start..cursor)
+            .unwrap_or("")
+            .graphemes(true)
+            .count();
+        let target_col = self.preferred_col.unwrap_or(col);
+        self.preferred_col = Some(target_col);
+
+        self.cursor = if line_start == 0 {
+            0
+        } else {
+            let prev_end = line_start - 1;
+            let prev_start = self
+                .text
+                .get(..prev_end)
+                .and_then(|s| s.rfind('\n'))
+                .map_or(0, |idx| idx + 1);
+            let prev_line = self.text.get(prev_start..prev_end).unwrap_or("");
+            prev_start + byte_offset_for_grapheme_col(prev_line, target_col)
+        };
+        if !extend {
+            self.anchor = self.cursor;
+        }
+        cx.notify();
+    }
+
+    /// Moves cursor down one logical line in multiline mode while preserving the preferred column.
+    pub fn move_down(&mut self, extend: bool, cx: &mut Context<Self>) {
+        let cursor = clamp_char_boundary(&self.text, self.cursor);
+        let prefix = self.text.get(..cursor).unwrap_or("");
+        let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        let col = self
+            .text
+            .get(line_start..cursor)
+            .unwrap_or("")
+            .graphemes(true)
+            .count();
+        let target_col = self.preferred_col.unwrap_or(col);
+        self.preferred_col = Some(target_col);
+
+        let suffix = self.text.get(cursor..).unwrap_or("");
+        let line_end = suffix
+            .find('\n')
+            .map_or(self.text.len(), |rel| cursor + rel);
+        self.cursor = if line_end >= self.text.len() {
+            self.text.len()
+        } else {
+            let next_start = line_end + 1;
+            let next_end = self
+                .text
+                .get(next_start..)
+                .and_then(|s| s.find('\n'))
+                .map_or(self.text.len(), |rel| next_start + rel);
+            let next_line = self.text.get(next_start..next_end).unwrap_or("");
+            next_start + byte_offset_for_grapheme_col(next_line, target_col)
+        };
+        if !extend {
+            self.anchor = self.cursor;
+        }
+        cx.notify();
+    }
+
+    /// Indents (`Tab`) or outdents (`Shift+Tab`) by two spaces in multiline editors.
+    pub fn handle_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
+        if !shift {
+            let sel = self.selected_range();
+            self.apply_edit(sel, "  ", cx);
+            return;
+        }
+        let cursor = clamp_char_boundary(&self.text, self.cursor);
+        let prefix = self.text.get(..cursor).unwrap_or("");
+        let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        let rest = self.text.get(line_start..).unwrap_or("");
+        let remove_len = if rest.starts_with("  ") {
+            2
+        } else if rest.starts_with(' ') || rest.starts_with('\t') {
+            1
+        } else {
+            0
+        };
+        if remove_len > 0 {
+            self.apply_edit(line_start..line_start + remove_len, "", cx);
+        }
+    }
+
     /// Moves cursor to line start (`Home` / `Cmd+Left`).
     pub fn move_line_start(&mut self, extend: bool, cx: &mut Context<Self>) {
+        self.preferred_col = None;
         let prefix = self.text.get(..self.cursor).unwrap_or("");
         self.cursor = prefix.rfind('\n').map_or(0, |idx| idx + 1);
         if !extend {
@@ -249,6 +381,7 @@ impl TextInput {
 
     /// Moves cursor to line end (`End` / `Cmd+Right`).
     pub fn move_line_end(&mut self, extend: bool, cx: &mut Context<Self>) {
+        self.preferred_col = None;
         let suffix = self.text.get(self.cursor..).unwrap_or("");
         self.cursor = suffix
             .find('\n')
@@ -327,6 +460,7 @@ impl TextInput {
         self.cursor = prev.cursor.min(self.text.len());
         self.anchor = prev.anchor.min(self.text.len());
         self.marked_range = None;
+        self.preferred_col = None;
         cx.emit(TextInputEvent::Changed(self.text.clone()));
         cx.notify();
     }
@@ -348,6 +482,7 @@ impl TextInput {
         self.cursor = next.cursor.min(self.text.len());
         self.anchor = next.anchor.min(self.text.len());
         self.marked_range = None;
+        self.preferred_col = None;
         cx.emit(TextInputEvent::Changed(self.text.clone()));
         cx.notify();
     }
@@ -409,6 +544,18 @@ impl TextInput {
                 self.move_right(ks.modifiers.shift, word_mod, cx);
                 cx.stop_propagation();
             }
+            "up" if self.multiline => {
+                self.move_up(ks.modifiers.shift, cx);
+                cx.stop_propagation();
+            }
+            "down" if self.multiline => {
+                self.move_down(ks.modifiers.shift, cx);
+                cx.stop_propagation();
+            }
+            "tab" if self.multiline && !self.disabled => {
+                self.handle_tab(ks.modifiers.shift, cx);
+                cx.stop_propagation();
+            }
             "home" => {
                 self.move_line_start(ks.modifiers.shift, cx);
                 cx.stop_propagation();
@@ -434,6 +581,59 @@ impl TextInput {
             // so Windows never double-types and macOS IME/dead keys work natively.
             _ => {}
         }
+    }
+    fn byte_index_for_point(&self, point: Point<Pixels>, window: &mut Window) -> usize {
+        if self.text.is_empty() {
+            return 0;
+        }
+        let Some(bounds) = self.last_bounds else {
+            return self.cursor;
+        };
+        let pad = self.theme.space(surco_tokens::Space::Sm);
+        let rel_x = (point.x - bounds.origin.x - pad).max(px(0.0));
+        let rel_y = (point.y - bounds.origin.y - pad).max(px(0.0));
+
+        let mut lines: Vec<(usize, &str)> = Vec::new();
+        if self.multiline && self.text.contains('\n') {
+            let mut offset = 0usize;
+            for raw in self.text.split('\n') {
+                lines.push((offset, raw));
+                offset = offset.saturating_add(raw.len() + 1);
+            }
+        } else {
+            lines.push((0, self.text.as_str()));
+        }
+
+        let line_stride =
+            f32::from(self.theme.scaled(16.0) + self.theme.space(surco_tokens::Space::Xxs))
+                .max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let raw_idx = (f32::from(rel_y) / line_stride).floor().max(0.0) as usize;
+        let line_idx = raw_idx.min(lines.len().saturating_sub(1));
+        let Some(&(line_offset, line_text)) = lines.get(line_idx) else {
+            return self.cursor;
+        };
+        if line_text.is_empty() {
+            return clamp_char_boundary(&self.text, line_offset);
+        }
+
+        let font_size = self.theme.scaled(13.0);
+        let run = TextRun {
+            len: line_text.len(),
+            font: window.text_style().font(),
+            color: self.theme.ink_primary(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(line_text.to_string()),
+            font_size,
+            &[run],
+            None,
+        );
+        let local_byte = shaped.closest_index_for_x(rel_x).min(line_text.len());
+        clamp_char_boundary(&self.text, line_offset.saturating_add(local_byte))
     }
 }
 
@@ -545,11 +745,12 @@ impl EntityInputHandler for TextInput {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
+        point: Point<Pixels>,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(utf8_to_utf16(&self.text, self.cursor))
+        let byte_idx = self.byte_index_for_point(point, window);
+        Some(utf8_to_utf16(&self.text, byte_idx))
     }
 
     fn set_selected_text_range(
@@ -755,8 +956,14 @@ impl Render for TextInput {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
+                    let idx = this.byte_index_for_point(event.position, window);
+                    this.cursor = idx;
+                    if !event.modifiers.shift {
+                        this.anchor = idx;
+                    }
+                    this.preferred_col = None;
                     cx.notify();
                 }),
             )
@@ -778,6 +985,18 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+fn byte_offset_for_grapheme_col(line: &str, target_col: usize) -> usize {
+    if target_col == 0 {
+        return 0;
+    }
+    for (col, (byte_idx, _)) in line.grapheme_indices(true).enumerate() {
+        if col == target_col {
+            return byte_idx;
+        }
+    }
+    line.len()
 }
 
 fn prev_grapheme_boundary(s: &str, cursor: usize) -> usize {

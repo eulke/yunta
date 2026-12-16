@@ -1124,7 +1124,9 @@ impl Render for ConfirmationSheet {
                             .children(unopened_rows)
                             .children(unanswered_row)
                             .children(block_notice)
-                            .when(arm.option.as_str() == "adjust", |col| {
+                            .when(
+                                arm.option.as_str() == "adjust" || arm.next_round.is_some(),
+                                |col| {
                                 col.child(
                                     div()
                                         .flex()

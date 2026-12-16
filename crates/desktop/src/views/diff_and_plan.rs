@@ -6,7 +6,9 @@
 //! Decision foot actions strictly arm the Layer 2 [`ConfirmationSheet`] and never
 //! approve in a single click.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -127,7 +129,7 @@ pub struct PlanReviewView {
     focus: FocusHandle,
     diff_scroll: UniformListScrollHandle,
     note_input: Entity<TextInput>,
-    question_inputs: BTreeMap<(DecisionId, String), Entity<TextInput>>,
+    question_inputs: BTreeMap<(RunId, DecisionId, String), Entity<TextInput>>,
     active_place: PlanPlace,
     last_store_place: PlanPlace,
     active_diff_file: Option<String>,
@@ -135,9 +137,10 @@ pub struct PlanReviewView {
     selected_line_end: Option<usize>,
     note_composer_open: bool,
     note_composer_text: String,
+    last_seen_committed_note_seq: u64,
     rail_window_offset: usize,
     last_diff_mode: DiffViewMode,
-    cached_diff_sig: Option<(String, usize)>,
+    cached_diff_sig: Option<(DecisionId, String, u64)>,
     cached_unified: Vec<DiffRow>,
     cached_split: Vec<SplitDiffRow>,
 }
@@ -171,9 +174,10 @@ impl PlanReviewView {
         cx.subscribe(&note_input, move |this, _, event, cx| match event {
             TextInputEvent::Changed(text) => {
                 this.note_composer_text = text.clone();
-                if let Some(key) = this.current_passage_key() {
+                if let (Some(run_id), Some(key)) = (&this.run_id, this.current_passage_key()) {
+                    let run_id = run_id.clone();
                     store_for_note.update(cx, |s, _| {
-                        s.set_note_draft(key, text.clone());
+                        s.set_note_draft_for_run(&run_id, key, text.clone());
                     });
                 }
             }
@@ -188,10 +192,24 @@ impl PlanReviewView {
         .detach();
 
         cx.observe(&store, |this, store, cx| {
-            let (theme, is_readonly) = {
+            let (theme, is_readonly, committed) = {
                 let s = store.read(cx);
-                (s.theme, s.is_read_only())
+                (s.theme, s.is_read_only(), s.last_committed_note.clone())
             };
+            if let Some((rid, did, committed_key, seq)) = committed {
+                if seq > this.last_seen_committed_note_seq {
+                    this.last_seen_committed_note_seq = seq;
+                    let matches_target = this.run_id.as_ref() == Some(&rid)
+                        && this.decision_id.as_ref() == Some(&did);
+                    let matches_key = committed_key.is_empty()
+                        || this.current_passage_key().as_deref() == Some(committed_key.as_str());
+                    if matches_target && matches_key {
+                        this.note_composer_text.clear();
+                        this.note_composer_open = false;
+                        this.note_input.update(cx, |inp, cx| inp.clear(cx));
+                    }
+                }
+            }
             let dec_closed = this
                 .decision_id
                 .as_ref()
@@ -212,8 +230,16 @@ impl PlanReviewView {
         })
         .detach();
 
-        let initial_place = store.read(cx).plan_review_ui.active_place;
-        let initial_mode = store.read(cx).plan_review_ui.diff_mode;
+        let (initial_place, initial_mode, initial_committed_seq) = {
+            let s = store.read(cx);
+            (
+                s.plan_review_ui.active_place,
+                s.plan_review_ui.diff_mode,
+                s.last_committed_note
+                    .as_ref()
+                    .map_or(0, |(_, _, _, seq)| *seq),
+            )
+        };
 
         Self {
             store,
@@ -233,6 +259,7 @@ impl PlanReviewView {
             selected_line_end: None,
             note_composer_open: false,
             note_composer_text: String::new(),
+            last_seen_committed_note_seq: initial_committed_seq,
             rail_window_offset: 0,
             last_diff_mode: initial_mode,
             cached_diff_sig: None,
@@ -392,19 +419,30 @@ impl PlanReviewView {
             text,
             delegated_actor: None,
         };
+        let draft_key = self.current_passage_key();
+        // Draft and inline composer stay intact until `decision.note` succeeds.
         self.connection
-            .update(cx, |conn, cx| conn.add_decision_note(params, cx));
+            .update(cx, |conn, cx| conn.add_decision_note(params, draft_key, cx));
+        cx.notify();
+    }
 
-        if let Some(key) = self.current_passage_key() {
-            self.store.update(cx, |s, cx| {
-                s.active_session_mut().note_drafts.remove(&key);
+    fn mark_and_emit_place_opened(&self, place: String, cx: &mut Context<Self>) {
+        let (Some(run_id), Some(decision_id)) = (self.run_id.clone(), self.decision_id.clone())
+        else {
+            return;
+        };
+        let newly_opened = self.store.update(cx, |s, cx| {
+            let added = s.mark_place_opened_for_decision(&run_id, &decision_id, place.clone());
+            if added {
                 cx.notify();
+            }
+            added
+        });
+        if newly_opened {
+            self.connection.update(cx, |conn, cx| {
+                conn.mark_decision_place_opened(run_id, decision_id, place, cx);
             });
         }
-        self.note_composer_text.clear();
-        self.note_composer_open = false;
-        self.note_input.update(cx, |inp, cx| inp.clear(cx));
-        cx.notify();
     }
 
     fn ensure_diff_cache(&mut self, file: &str, dec: &DecisionView, store: &DesktopStore) {
@@ -426,7 +464,9 @@ impl PlanReviewView {
             Vec::new()
         };
 
-        let sig = (file.to_string(), raw_entries.len());
+        let mut hasher = DefaultHasher::new();
+        raw_entries.hash(&mut hasher);
+        let sig = (dec.id.clone(), file.to_string(), hasher.finish());
         if self.cached_diff_sig.as_ref() == Some(&sig) {
             return;
         }
@@ -443,6 +483,9 @@ impl PlanReviewView {
         let Some(ref qdoc) = dec.questions else {
             return;
         };
+        let Some(run_id) = self.run_id.clone() else {
+            return;
+        };
         let (theme, is_readonly) = {
             let s = self.store.read(cx);
             (s.theme, s.is_read_only())
@@ -454,19 +497,15 @@ impl PlanReviewView {
                 continue;
             }
             let qid = q.id.to_string();
-            let map_key = (dec.id.clone(), qid.clone());
+            let map_key = (run_id.clone(), dec.id.clone(), qid.clone());
             if self.question_inputs.contains_key(&map_key) {
                 continue;
             }
             let initial = self
-                .run_id
-                .as_ref()
-                .and_then(|rid| {
-                    self.store
-                        .read(cx)
-                        .question_answer(rid, &dec.id, &qid)
-                        .map(str::to_string)
-                })
+                .store
+                .read(cx)
+                .question_answer(&run_id, &dec.id, &qid)
+                .map(str::to_string)
                 .unwrap_or_default();
             let inp = cx.new(|cx| {
                 let mut t = TextInput::new("Type answer...", false, theme, cx);
@@ -477,12 +516,18 @@ impl PlanReviewView {
                 t
             });
             let store_for_q = self.store.clone();
+            let run_id_cb = run_id.clone();
             let dec_id_cb = dec.id.clone();
             let qid_for_cb = qid.clone();
             cx.subscribe(&inp, move |_, _, ev, cx| {
                 if let TextInputEvent::Changed(val) = ev {
                     store_for_q.update(cx, |s, cx| {
-                        s.set_question_answer_for_decision(&dec_id_cb, &qid_for_cb, val.clone());
+                        s.set_question_answer_for_run_decision(
+                            &run_id_cb,
+                            &dec_id_cb,
+                            &qid_for_cb,
+                            val.clone(),
+                        );
                         cx.notify();
                     });
                 }
@@ -574,11 +619,7 @@ impl Render for PlanReviewView {
         ) = {
             let s = self.store.read(cx);
             let dec = s.loaded_decisions.get(&decision_id).cloned();
-            let opened = s
-                .sessions
-                .get(run_id.as_str())
-                .map(|se| se.opened_places.clone())
-                .unwrap_or_default();
+            let opened = s.opened_places_for_decision(&run_id, &decision_id);
             let unanswered = s.unanswered_required_questions(&run_id, &decision_id);
             (
                 s.theme,
@@ -589,7 +630,7 @@ impl Render for PlanReviewView {
                 s.operational_state.clone(),
                 s.is_read_only(),
                 s.active_daemon.is_remote,
-                s.active_local_worktree(),
+                s.local_worktree_for_run(&run_id),
                 opened,
                 unanswered,
             )
@@ -662,14 +703,29 @@ impl Render for PlanReviewView {
             }
         }
         if !to_mark.is_empty() {
-            let rid_key = run_id.as_str().to_string();
-            self.store.update(cx, |s, _| {
-                if let Some(sess) = s.sessions.get_mut(&rid_key) {
-                    for key in to_mark {
-                        sess.opened_places.insert(key);
+            let newly_marked = self.store.update(cx, |s, _| {
+                let mut added = Vec::new();
+                for key in to_mark {
+                    if s.mark_place_opened_for_decision(&run_id, &decision_id, key.clone()) {
+                        added.push(key);
                     }
                 }
+                added
             });
+            if !newly_marked.is_empty() {
+                let rid_emit = run_id.clone();
+                let did_emit = decision_id.clone();
+                self.connection.update(cx, |conn, cx| {
+                    for place in newly_marked {
+                        conn.mark_decision_place_opened(
+                            rid_emit.clone(),
+                            did_emit.clone(),
+                            place,
+                            cx,
+                        );
+                    }
+                });
+            }
         }
 
         if let Some(ref f) = active_file {
@@ -780,10 +836,7 @@ impl Render for PlanReviewView {
                     .hover(|st| st.bg(theme.control_highlight()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_place = place;
-                        this.store.update(cx, |s, cx| {
-                            s.mark_place_opened(place.place_key());
-                            cx.notify();
-                        });
+                        this.mark_and_emit_place_opened(place.place_key().to_string(), cx);
                         window.focus(&this.focus, cx);
                         cx.notify();
                     }))
@@ -1115,10 +1168,7 @@ impl PlanReviewView {
                         this.note_composer_open = false;
                         this.diff_scroll
                             .scroll_to_item(0, gpui::ScrollStrategy::Top);
-                        this.store.update(cx, |s, cx| {
-                            s.mark_place_opened(f_click.clone());
-                            cx.notify();
-                        });
+                        this.mark_and_emit_place_opened(f_click.clone(), cx);
                         cx.notify();
                     })),
             );
@@ -1351,7 +1401,7 @@ impl PlanReviewView {
         dec: &DecisionView,
         show_proof: bool,
         theme: &DesktopTheme,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let store_fold = self.store.clone();
         let mut col = div()
@@ -1447,7 +1497,6 @@ impl PlanReviewView {
         if show_proof {
             for (path, body) in &dec.proof_files {
                 let highlighted = highlight_lines(path, body);
-                let store_open = self.store.clone();
                 let path_open = path.clone();
                 let mut block = div()
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
@@ -1467,14 +1516,12 @@ impl PlanReviewView {
                             .bg(theme.surface_subtle())
                             .border_b_1()
                             .border_color(theme.border_subtle())
-                            .on_click(move |_, _, cx| {
-                                store_open.update(cx, |s, cx| {
-                                    s.mark_place_opened(path_open.clone());
-                                    s.plan_review_ui.active_diff_file = Some(path_open.clone());
-                                    s.plan_review_ui.active_place = PlanPlace::Diff;
-                                    cx.notify();
-                                });
-                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_diff_file = Some(path_open.clone());
+                                this.active_place = PlanPlace::Diff;
+                                this.mark_and_emit_place_opened(path_open.clone(), cx);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .font_family(mono_font_family())
@@ -1646,6 +1693,7 @@ impl PlanReviewView {
                         let selected =
                             current.as_deref().or(q.assumes.as_deref()) == Some(val.as_str());
                         let qid_c = qid.clone();
+                        let run_id_c = run_id.clone();
                         let dec_id_c = dec.id.clone();
                         let val_c = val.clone();
                         let store_c = self.store.clone();
@@ -1679,7 +1727,8 @@ impl PlanReviewView {
                                         return;
                                     }
                                     store_c.update(cx, |s, cx| {
-                                        s.set_question_answer_for_decision(
+                                        s.set_question_answer_for_run_decision(
+                                            &run_id_c,
                                             &dec_id_c,
                                             &qid_c,
                                             val_c.clone(),
@@ -1700,6 +1749,7 @@ impl PlanReviewView {
                     for (label, raw) in [("Yes", "true"), ("No", "false")] {
                         let active = effective.is_some_and(|v| v.eq_ignore_ascii_case(raw));
                         let qid_c = qid.clone();
+                        let run_id_c = run_id.clone();
                         let dec_id_c = dec.id.clone();
                         let store_c = self.store.clone();
                         row = row.child(
@@ -1732,7 +1782,8 @@ impl PlanReviewView {
                                         return;
                                     }
                                     store_c.update(cx, |s, cx| {
-                                        s.set_question_answer_for_decision(
+                                        s.set_question_answer_for_run_decision(
+                                            &run_id_c,
                                             &dec_id_c,
                                             &qid_c,
                                             raw.to_string(),
@@ -1745,7 +1796,10 @@ impl PlanReviewView {
                     card = card.child(row);
                 }
                 QuestionType::Text => {
-                    if let Some(inp) = self.question_inputs.get(&(dec.id.clone(), qid.clone())) {
+                    if let Some(inp) =
+                        self.question_inputs
+                            .get(&(run_id.clone(), dec.id.clone(), qid.clone()))
+                    {
                         card = card.child(inp.clone());
                     }
                 }
@@ -1862,10 +1916,7 @@ impl PlanReviewView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.active_diff_file = Some(file_path.clone());
                                             this.active_place = PlanPlace::Diff;
-                                            this.store.update(cx, |s, cx| {
-                                                s.mark_place_opened(file_path.clone());
-                                                cx.notify();
-                                            });
+                                            this.mark_and_emit_place_opened(file_path.clone(), cx);
                                             cx.notify();
                                         })),
                                 )
@@ -2433,84 +2484,174 @@ pub fn render_syntax_spans(spans: &[SyntaxSpan], theme: &DesktopTheme) -> gpui::
     row
 }
 
-/// Renders a virtualized `tree-sitter`-highlighted local or preview file buffer with click-to-line
-/// continuity tracking.
-pub fn render_highlighted_file_pane(
-    path: &str,
-    focus_line: Option<u32>,
-    store: &Entity<DesktopStore>,
-    theme: &DesktopTheme,
-    cx: &App,
-) -> gpui::AnyElement {
-    let s = store.read(cx);
-    let content = s
-        .cached_file_contents
-        .get(path)
-        .cloned()
-        .unwrap_or_else(|| format!("// File preview unavailable for {path}\n"));
-    let persisted_cursor = s
-        .active_session()
-        .filter(|sess| sess.open_file.as_deref() == Some(path))
-        .map(|sess| sess.cursor_line);
-    let active_line = persisted_cursor
-        .or_else(|| focus_line.map(|n| n as usize))
-        .unwrap_or(1);
+/// Stateful virtualized `tree-sitter`-highlighted file inspector view that caches syntax
+/// highlighting, scrolls to requested `focus_line` anchors, and tracks cursor continuity
+/// strictly against its bound `session_id` (safe across torn-off windows).
+pub struct FileInspectorView {
+    store: Entity<DesktopStore>,
+    session_id: String,
+    path: String,
+    bound_focus_line: Option<u32>,
+    selected_line: Option<usize>,
+    scroll: UniformListScrollHandle,
+    cached_sig: Option<(String, u64)>,
+    cached_lines: Vec<Vec<SyntaxSpan>>,
+    last_scrolled_target: Option<(String, usize)>,
+}
 
-    let highlighted = highlight_lines(path, &content);
-    let count = highlighted.len();
-    let list_theme = *theme;
-    let store_click = store.clone();
+impl FileInspectorView {
+    /// Creates a new [`FileInspectorView`] observing `store`.
+    pub fn new(store: Entity<DesktopStore>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        Self {
+            store,
+            session_id: String::new(),
+            path: String::new(),
+            bound_focus_line: None,
+            selected_line: None,
+            scroll: UniformListScrollHandle::new(),
+            cached_sig: None,
+            cached_lines: Vec::new(),
+            last_scrolled_target: None,
+        }
+    }
 
-    uniform_list("file-buffer-uniform-list", count, move |range, _, _| {
-        range
-            .map(|idx| {
-                let ln = idx + 1;
-                let is_cur = ln == active_line;
-                let spans = highlighted.get(idx).cloned().unwrap_or_default();
-                let st_c = store_click.clone();
-                div()
-                    .id(("file-buf-line", idx))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(list_theme.code_line_px())
-                    .font_family(mono_font_family())
-                    .text_size(list_theme.code_px())
-                    .bg(if is_cur {
-                        list_theme.control_highlight()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        st_c.update(cx, |st, cx| {
-                            let scroll = st.active_session().map_or(0usize, |s| s.scroll_offset);
-                            st.set_scroll_and_cursor(scroll, ln, 1);
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .w(list_theme.scaled(44.0))
-                            .pr(list_theme.space(surco_tokens::Space::Md))
-                            .flex()
-                            .justify_end()
-                            .text_color(if is_cur {
-                                list_theme.ink_muted()
-                            } else {
-                                list_theme.ink_disabled()
-                            })
-                            .child(SharedString::from(ln.to_string())),
-                    )
-                    .child(render_syntax_spans(&spans, &list_theme))
-                    .into_any_element()
-            })
-            .collect()
-    })
-    .flex_1()
-    .w_full()
-    .bg(theme.surface_base())
-    .into_any_element()
+    /// Binds this inspector to `(session_id, path, focus_line)` before rendering.
+    pub fn bind(&mut self, session_id: String, path: String, focus_line: Option<u32>) {
+        if self.session_id != session_id || self.path != path || self.bound_focus_line != focus_line
+        {
+            if self.path != path || self.bound_focus_line != focus_line {
+                self.selected_line = None;
+                self.last_scrolled_target = None;
+            }
+            self.session_id = session_id;
+            self.path = path;
+            self.bound_focus_line = focus_line;
+        }
+    }
+
+    fn ensure_highlight_cache(&mut self, path: &str, content: &str) {
+        let mut hasher = DefaultHasher::new();
+        content.hash(&mut hasher);
+        let sig = (path.to_string(), hasher.finish());
+        if self.cached_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        self.cached_lines = highlight_lines(path, content);
+        self.cached_sig = Some(sig);
+    }
+}
+
+impl Render for FileInspectorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.path.is_empty() {
+            return div().into_any_element();
+        }
+        let (theme, content, persisted_cursor) = {
+            let s = self.store.read(cx);
+            let content = s
+                .cached_file_contents
+                .get(&self.path)
+                .cloned()
+                .unwrap_or_else(|| format!("// File preview unavailable for {}\n", self.path));
+            let cursor = s
+                .sessions
+                .get(&self.session_id)
+                .filter(|sess| sess.open_file.as_deref() == Some(self.path.as_str()))
+                .map(|sess| sess.cursor_line);
+            (s.theme, content, cursor)
+        };
+
+        let path = self.path.clone();
+        self.ensure_highlight_cache(&path, &content);
+        let active_line = self
+            .selected_line
+            .or_else(|| self.bound_focus_line.map(|n| n.max(1) as usize))
+            .or(persisted_cursor)
+            .unwrap_or(1);
+
+        let count = self.cached_lines.len();
+        if count > 0 {
+            let target_sig = (path.clone(), active_line);
+            if self.last_scrolled_target.as_ref() != Some(&target_sig) {
+                let target_idx = active_line.saturating_sub(1).min(count - 1);
+                self.scroll
+                    .scroll_to_item(target_idx, gpui::ScrollStrategy::Center);
+                self.last_scrolled_target = Some(target_sig);
+            }
+        }
+
+        let highlighted = self.cached_lines.clone();
+        let store_click = self.store.clone();
+        let session_click = self.session_id.clone();
+        let path_click = path;
+        let view_entity = cx.entity().clone();
+
+        uniform_list("file-buffer-uniform-list", count, move |range, _, _| {
+            range
+                .map(|idx| {
+                    let ln = idx + 1;
+                    let is_cur = ln == active_line;
+                    let spans = highlighted.get(idx).cloned().unwrap_or_default();
+                    let st_c = store_click.clone();
+                    let sid_c = session_click.clone();
+                    let path_c = path_click.clone();
+                    let view_c = view_entity.clone();
+                    div()
+                        .id(("file-buf-line", idx))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(theme.code_line_px())
+                        .font_family(mono_font_family())
+                        .text_size(theme.code_px())
+                        .bg(if is_cur {
+                            theme.control_highlight()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            view_c.update(cx, |v, cx| {
+                                v.selected_line = Some(ln);
+                                v.last_scrolled_target = Some((path_c.clone(), ln));
+                                cx.notify();
+                            });
+                            st_c.update(cx, |st, cx| {
+                                st.set_scroll_and_cursor_for_session(
+                                    &sid_c,
+                                    Some(path_c.clone()),
+                                    ln.saturating_sub(1),
+                                    ln,
+                                    1,
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(theme.scaled(44.0))
+                                .pr(theme.space(surco_tokens::Space::Md))
+                                .flex()
+                                .justify_end()
+                                .text_color(if is_cur {
+                                    theme.ink_muted()
+                                } else {
+                                    theme.ink_disabled()
+                                })
+                                .child(SharedString::from(ln.to_string())),
+                        )
+                        .child(render_syntax_spans(&spans, &theme))
+                        .into_any_element()
+                })
+                .collect()
+        })
+        .track_scroll(&self.scroll)
+        .flex_1()
+        .w_full()
+        .bg(theme.surface_base())
+        .into_any_element()
+    }
 }
 
 #[cfg(test)]

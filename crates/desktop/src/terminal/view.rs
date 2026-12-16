@@ -15,6 +15,7 @@ use gpui::{
 #[cfg(unix)]
 use gpui::{ClipboardItem, KeyDownEvent, MouseButton, ScrollEvent};
 
+use crate::geometry::FOCUS_FRAME_BREAKPOINT_PX;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::workspace::DesktopStore;
 #[cfg(unix)]
@@ -109,10 +110,21 @@ impl TerminalPane {
 
     /// Ensures a live Unix PTY exists when the dock is open on a local worktree, or tears it
     /// down when switching to a remote server.
+    ///
+    /// Never auto-respawns an exited shell on unrelated store updates so operators can inspect
+    /// and copy final output before explicitly pressing `Enter` or clicking `Restart`.
     #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn sync_worktree_if_open(&mut self, cx: &mut Context<Self>) {
         #[cfg(unix)]
         {
+            let pending_launch = self
+                .store
+                .update(cx, |s, _| s.pending_terminal_launch.take());
+            if let Some(req) = pending_launch {
+                let arg_refs: Vec<&str> = req.args.iter().map(String::as_str).collect();
+                self.start_program_in_dir(&req.program, &arg_refs, req.cwd, cx);
+                return;
+            }
             let (is_open, is_remote, is_preview, worktree) = {
                 let s = self.store.read(cx);
                 (
@@ -137,12 +149,7 @@ impl TerminalPane {
                 self.stop_session();
                 return;
             };
-            let needs_spawn = self.session.is_none()
-                || self.session_cwd.as_ref() != Some(&dir)
-                || self
-                    .session
-                    .as_ref()
-                    .is_some_and(UnixPtySession::has_exited);
+            let needs_spawn = self.session.is_none() || self.session_cwd.as_ref() != Some(&dir);
             if needs_spawn {
                 self.start_in_dir(dir, cx);
             }
@@ -153,7 +160,33 @@ impl TerminalPane {
     #[cfg(unix)]
     pub fn start_in_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.stop_session();
-        match UnixPtySession::spawn(&dir, self.rows, self.cols) {
+        let res = UnixPtySession::spawn(&dir, self.rows, self.cols);
+        self.attach_spawn_result(dir, res, cx);
+    }
+
+    /// Starts an explicit program (such as a terminal `$EDITOR` like `nvim` or `hx`)
+    /// directly inside the embedded Unix PTY.
+    #[cfg(unix)]
+    pub fn start_program_in_dir(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_session();
+        let res = UnixPtySession::spawn_program(program, args, &dir, self.rows, self.cols);
+        self.attach_spawn_result(dir, res, cx);
+    }
+
+    #[cfg(unix)]
+    fn attach_spawn_result(
+        &mut self,
+        dir: PathBuf,
+        res: Result<UnixPtySession, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
             Ok(session) => {
                 let mut rx = session.subscribe_updates();
                 self.session_cwd = Some(dir);
@@ -284,13 +317,40 @@ impl TerminalPane {
             return;
         }
 
+        // Explicit respawn on Enter after the previous shell or terminal editor exited.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(UnixPtySession::has_exited)
+        {
+            if ks.key == "enter"
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+            {
+                let dir = self.session_cwd.clone().or_else(|| {
+                    let s = self.store.read(cx);
+                    if s.active_daemon.is_preview {
+                        s.active_local_worktree()
+                            .or_else(|| std::env::current_dir().ok())
+                    } else {
+                        s.active_local_worktree()
+                    }
+                });
+                if let Some(d) = dir {
+                    self.start_in_dir(d, cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         let Some(bytes) = encode_keystroke_for_pty(ks) else {
             return;
         };
         if let Some(ref session) = self.session {
             if self.scrollback_offset > 0 {
-                self.scrollback_offset = 0;
-                session.set_scrollback(0);
+                self.scrollback_offset = session.set_scrollback(0);
             }
             // best-effort: PTY write fails only after shell exit.
             let _ = session.write_bytes(&bytes);
@@ -304,17 +364,19 @@ impl TerminalPane {
             gpui::ScrollDelta::Lines(p) => p.y,
             gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
         };
-        if delta_y > 0.0 {
-            self.scrollback_offset = self
-                .scrollback_offset
-                .saturating_add(SCROLLBACK_WHEEL_LINES);
+        let requested = if delta_y > 0.0 {
+            self.scrollback_offset
+                .saturating_add(SCROLLBACK_WHEEL_LINES)
         } else if delta_y < 0.0 {
-            self.scrollback_offset = self
-                .scrollback_offset
-                .saturating_sub(SCROLLBACK_WHEEL_LINES);
-        }
+            self.scrollback_offset
+                .saturating_sub(SCROLLBACK_WHEEL_LINES)
+        } else {
+            self.scrollback_offset
+        };
         if let Some(ref session) = self.session {
-            session.set_scrollback(self.scrollback_offset);
+            self.scrollback_offset = session.set_scrollback(requested);
+        } else {
+            self.scrollback_offset = 0;
         }
         cx.notify();
     }
@@ -446,6 +508,9 @@ impl TerminalPane {
             let cursor_col = usize::from(snap.cursor.1);
 
             for (col_idx, cell) in cells.iter().enumerate() {
+                if cell.is_wide_continuation {
+                    continue;
+                }
                 let is_cursor = cursor_on_row && col_idx == cursor_col;
                 let (fg, bg) =
                     resolve_cell_colors(cell.fg, cell.bg, cell.inverse || is_cursor, theme);
@@ -468,6 +533,49 @@ impl TerminalPane {
             }
             row_div = flush(row_div, &mut run_text, run_fg, run_bg, run_bold);
             rows_el = rows_el.child(row_div);
+        }
+
+        if snap.exited {
+            let cwd_for_respawn = snap.cwd.clone();
+            rows_el = rows_el.child(
+                div()
+                    .mt(theme.space(surco_tokens::Space::Xs))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xxs))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .bg(theme.surface_subtle())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child("Process exited. Press Enter or click Restart to start a new shell."),
+                    )
+                    .child(
+                        div()
+                            .id("terminal-exited-respawn-btn")
+                            .cursor_pointer()
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .bg(theme.surface_base())
+                            .border_1()
+                            .border_color(theme.border_default())
+                            .hover(|st| st.bg(theme.control_highlight()))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(theme.tone_accent_fg())
+                            .child("Restart shell")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_in_dir(cwd_for_respawn.clone(), cx);
+                                window.focus(&this.focus, cx);
+                            })),
+                    ),
+            );
         }
 
         rows_el.into_any_element()
@@ -507,20 +615,15 @@ impl Render for TerminalPane {
         #[cfg(unix)]
         if !is_remote && self.session.is_some() {
             let vp = window.viewport_size();
-            let vp_w = f32::from(vp.width);
-            let vp_h = f32::from(vp.height);
-            let avail_w = (vp_w - left_w - right_w - TERMINAL_HPAD_PX).max(160.0);
-            let pane_h = if maximized {
-                (vp_h - TERMINAL_MAXIMIZED_CHROME_PX).max(120.0)
-            } else {
-                dock_h
-            };
-            let avail_h =
-                (pane_h - f32::from(theme.scaled(TERMINAL_HEADER_PX)) - TERMINAL_VPAD_PX).max(64.0);
-            let cell_h = f32::from(theme.code_line_px()).max(12.0);
-            let cell_w = (f32::from(theme.code_px()) * MONO_CELL_WIDTH_RATIO).max(6.0);
-            let target_rows = (avail_h / cell_h).floor().clamp(4.0, 200.0) as u16;
-            let target_cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
+            let (target_rows, target_cols) = compute_terminal_grid(
+                f32::from(vp.width),
+                f32::from(vp.height),
+                dock_h,
+                maximized,
+                left_w,
+                right_w,
+                &theme,
+            );
             self.apply_grid_dimensions(target_rows, target_cols);
         }
 
@@ -693,6 +796,39 @@ impl Render for TerminalPane {
     }
 }
 
+/// Computes live `(rows, cols)` for the embedded PTY viewport, ignoring side dock widths
+/// when the window is in compact Focus Frame mode (`< 1024px`) where docks float as overlays.
+#[cfg(unix)]
+#[must_use]
+pub fn compute_terminal_grid(
+    viewport_w: f32,
+    viewport_h: f32,
+    dock_h: f32,
+    maximized: bool,
+    left_w: f32,
+    right_w: f32,
+    theme: &DesktopTheme,
+) -> (u16, u16) {
+    let (inline_left_w, inline_right_w) = if viewport_w < FOCUS_FRAME_BREAKPOINT_PX {
+        (0.0, 0.0)
+    } else {
+        (left_w, right_w)
+    };
+    let avail_w = (viewport_w - inline_left_w - inline_right_w - TERMINAL_HPAD_PX).max(160.0);
+    let pane_h = if maximized {
+        (viewport_h - TERMINAL_MAXIMIZED_CHROME_PX).max(120.0)
+    } else {
+        dock_h
+    };
+    let avail_h =
+        (pane_h - f32::from(theme.scaled(TERMINAL_HEADER_PX)) - TERMINAL_VPAD_PX).max(64.0);
+    let cell_h = f32::from(theme.code_line_px()).max(12.0);
+    let cell_w = (f32::from(theme.code_px()) * MONO_CELL_WIDTH_RATIO).max(6.0);
+    let target_rows = (avail_h / cell_h).floor().clamp(4.0, 200.0) as u16;
+    let target_cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
+    (target_rows, target_cols)
+}
+
 #[cfg(unix)]
 fn resolve_cell_colors(
     fg: CellColor,
@@ -775,4 +911,32 @@ fn encode_keystroke_for_pty(ks: &gpui::Keystroke) -> Option<Vec<u8>> {
         }
     };
     Some(bytes.to_vec())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeMode;
+
+    #[test]
+    fn compact_mode_terminal_columns_ignore_overlay_dock_widths() {
+        let theme = DesktopTheme::new(ThemeMode::Dark, gpui::WindowAppearance::Dark, 1.0);
+        let (_wide_rows, wide_cols) =
+            compute_terminal_grid(1440.0, 900.0, 220.0, false, 256.0, 384.0, &theme);
+        let (_narrow_rows, narrow_cols) =
+            compute_terminal_grid(800.0, 700.0, 220.0, false, 256.0, 384.0, &theme);
+        // At 800px (< 1024px breakpoint), side docks overlay instead of shrinking center width,
+        // so columns match the full 800px center pane rather than collapsing to 160px.
+        let (_narrow_closed_rows, narrow_closed_cols) =
+            compute_terminal_grid(800.0, 700.0, 220.0, false, 0.0, 0.0, &theme);
+        assert_eq!(narrow_cols, narrow_closed_cols);
+        assert!(
+            narrow_cols >= 90,
+            "expected >=90 cols at 800px, got {narrow_cols}"
+        );
+        assert!(
+            wide_cols >= 90,
+            "expected >=90 cols at 1440px, got {wide_cols}"
+        );
+    }
 }

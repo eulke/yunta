@@ -130,7 +130,7 @@ fn build_config_with_env(
         }
         #[cfg(not(unix))]
         {
-            DaemonTarget::OfflinePreview
+            DaemonTarget::Unconfigured
         }
     } else if let Some(endpoint) = env_server {
         DaemonTarget::RemoteHttp {
@@ -145,7 +145,7 @@ fn build_config_with_env(
         }
         #[cfg(not(unix))]
         {
-            DaemonTarget::OfflinePreview
+            DaemonTarget::Unconfigured
         }
     };
 
@@ -211,7 +211,7 @@ mod tests {
             }
         ));
         #[cfg(not(unix))]
-        assert_eq!(default_cfg.target, DaemonTarget::OfflinePreview);
+        assert_eq!(default_cfg.target, DaemonTarget::Unconfigured);
         assert!(default_cfg.geometry_path.is_some());
 
         let zero_parsed = parse_args(&[]).expect("zero-arg desktop launch must parse");
@@ -237,7 +237,7 @@ mod tests {
             } if path == &PathBuf::from("/tmp/override.sock")
         ));
         #[cfg(not(unix))]
-        assert_eq!(sock_cfg.target, DaemonTarget::OfflinePreview);
+        assert_eq!(sock_cfg.target, DaemonTarget::Unconfigured);
 
         let preview_cfg = build_config_with_env(
             parse_args(&["--preview".to_string()]).expect("parse --preview"),

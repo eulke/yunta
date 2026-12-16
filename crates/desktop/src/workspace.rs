@@ -266,12 +266,6 @@ pub struct PlanReviewUiState {
     pub active_place: PlanPlace,
     pub diff_mode: DiffViewMode,
     pub show_proof: bool,
-    pub active_diff_file: Option<String>,
-    pub selected_line_anchor: Option<usize>,
-    pub selected_line_end: Option<usize>,
-    pub note_composer_open: bool,
-    pub note_composer_text: String,
-    pub rail_window_offset: usize,
 }
 
 impl Default for PlanReviewUiState {
@@ -280,12 +274,6 @@ impl Default for PlanReviewUiState {
             active_place: PlanPlace::Summary,
             diff_mode: DiffViewMode::Unified,
             show_proof: true,
-            active_diff_file: None,
-            selected_line_anchor: None,
-            selected_line_end: None,
-            note_composer_open: false,
-            note_composer_text: String::new(),
-            rail_window_offset: 0,
         }
     }
 }
@@ -299,6 +287,9 @@ pub struct WorkflowEditorState {
     pub draft_source: String,
     pub revision: Option<String>,
     pub check_view: Option<WorkflowCheckView>,
+    pub check_is_server: bool,
+    pub server_checked_source: Option<String>,
+    pub last_server_check: Option<WorkflowCheckView>,
     pub selected_node: Option<String>,
     pub connect_from_node: Option<String>,
     pub zoom: f32,
@@ -322,6 +313,9 @@ impl WorkflowEditorState {
             draft_source: view.source,
             revision: Some(view.revision),
             check_view: None,
+            check_is_server: false,
+            server_checked_source: None,
+            last_server_check: None,
             selected_node: None,
             connect_from_node: None,
             zoom: 1.0,
@@ -406,14 +400,45 @@ impl WorkflowEditorState {
         }
     }
 
-    /// Runs instant client-side workflow validation via `yunta_domain::workflow::parse_workflow`.
+    /// Applies an authoritative daemon `workflow.check` result for `checked_source`.
+    ///
+    /// Ignores stale responses when `draft_source` has already changed, and caches the
+    /// server result so subsequent local syntax checks never overwrite server diagnostics
+    /// with a false green `"valid"` badge.
+    pub fn apply_server_check(&mut self, checked_source: String, check: WorkflowCheckView) {
+        if checked_source != self.draft_source {
+            return;
+        }
+        self.server_checked_source = Some(checked_source);
+        self.last_server_check = Some(check.clone());
+        self.check_view = Some(check);
+        self.check_is_server = true;
+    }
+
+    /// Runs instant client-side workflow syntax validation via `yunta_domain::workflow::parse_workflow`
+    /// while preserving prior server-reported semantic diagnostics until re-checked by the daemon.
     pub fn run_local_check(&mut self) {
         match yunta_domain::workflow::parse_workflow(&self.draft_source) {
             Ok(_) => {
+                if self.server_checked_source.as_deref() == Some(self.draft_source.as_str()) {
+                    if let Some(ref server) = self.last_server_check {
+                        self.check_view = Some(server.clone());
+                        self.check_is_server = true;
+                        return;
+                    }
+                }
+                if let Some(ref server) = self.last_server_check {
+                    if !server.ok {
+                        self.check_view = Some(server.clone());
+                        self.check_is_server = false;
+                        return;
+                    }
+                }
                 self.check_view = Some(WorkflowCheckView {
                     ok: true,
                     diagnostics: Vec::new(),
                 });
+                self.check_is_server = false;
             }
             Err(err) => {
                 let (line, column, length) = err.span.to_caret(&self.draft_source);
@@ -429,6 +454,7 @@ impl WorkflowEditorState {
                         length: Some(length),
                     }],
                 });
+                self.check_is_server = false;
             }
         }
     }
@@ -484,6 +510,26 @@ pub struct DaemonOption {
     pub label: String,
     pub is_remote: bool,
     pub is_preview: bool,
+}
+
+impl DaemonOption {
+    /// Stable identifier used when no server or local daemon target is configured yet.
+    pub const UNCONFIGURED_ID: &'static str = "unconfigured";
+
+    /// Returns `true` when the desktop has no configured server yet (for example Windows
+    /// launched without `--server` or `--preview`).
+    #[must_use]
+    pub fn is_unconfigured(&self) -> bool {
+        self.id == Self::UNCONFIGURED_ID
+    }
+}
+
+/// Pending explicit program launch inside the embedded Unix PTY (used for terminal `$EDITOR`s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLaunchRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
 }
 
 /// Registered repository project returned by `project.list`.
@@ -808,7 +854,7 @@ pub struct SessionContinuity {
     pub steer_draft: String,
     pub note_drafts: BTreeMap<String, String>,
     pub question_answers: BTreeMap<String, String>,
-    pub opened_places: BTreeSet<String>,
+    pub opened_places: BTreeMap<DecisionId, BTreeSet<String>>,
     pub worktree_path: Option<PathBuf>,
 }
 
@@ -958,9 +1004,7 @@ pub fn read_only_role_notice(role: Role) -> Option<String> {
         Role::Deployer => "deployer",
         Role::Runner | Role::Approver | Role::Admin => return None,
     };
-    Some(format!(
-        "Read-only role ({label}): mutations are disabled."
-    ))
+    Some(format!("Read-only role ({label}): mutations are disabled."))
 }
 
 /// Exact reason why a Layer 2 confirmation submission was refused.
@@ -1097,6 +1141,11 @@ pub struct DesktopStore {
     pub geometry_path: Option<PathBuf>,
     pub main_window_geometry: WindowGeometry,
     pub tearoff_window_geometry: WindowGeometry,
+    pub last_project_root: Option<String>,
+    pub needs_project_picker: bool,
+    pub pending_terminal_launch: Option<TerminalLaunchRequest>,
+    pub last_committed_note: Option<(RunId, DecisionId, String, u64)>,
+    pub committed_note_seq: u64,
 
     pub active_daemon: DaemonOption,
     pub available_daemons: Vec<DaemonOption>,
@@ -1171,10 +1220,12 @@ pub struct DesktopStore {
     pub knowledge_sources: Vec<KnowledgeSourceSpec>,
     pub knowledge_hits: Vec<KnowledgeSearchHit>,
     pub knowledge_query: String,
+    pub knowledge_error: Option<String>,
     pub learning_proposals: Vec<LearningProposal>,
     pub merge_queue: Option<MergeQueueStatusView>,
     pub initiatives: Vec<InitiativeView>,
     pub packs: Vec<PackSummary>,
+    pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
     pub provider_models: Vec<ProviderModelCatalogView>,
     pub work_subtab: WorkSubtab,
@@ -1193,6 +1244,7 @@ impl DesktopStore {
     ) -> Self {
         let geom = geometry.sanitized();
         let is_preview = active_daemon.is_preview;
+        let is_unconfigured = active_daemon.is_unconfigured();
         let theme = DesktopTheme::new(geom.theme_mode, gpui::WindowAppearance::Dark, geom.zoom);
 
         let mut store = Self {
@@ -1201,10 +1253,17 @@ impl DesktopStore {
             geometry_path,
             main_window_geometry: geom.main_window,
             tearoff_window_geometry: geom.tearoff_window,
+            last_project_root: geom.last_project_root.clone(),
+            needs_project_picker: false,
+            pending_terminal_launch: None,
+            last_committed_note: None,
+            committed_note_seq: 0,
             active_daemon,
             available_daemons,
             connection_state: if is_preview {
                 ConnectionState::Preview
+            } else if is_unconfigured {
+                ConnectionState::Disconnected("No remote server configured".to_string())
             } else {
                 ConnectionState::Connecting
             },
@@ -1225,7 +1284,7 @@ impl DesktopStore {
             init_submitting: false,
             init_show_yaml: false,
             migration_applying: false,
-            operational_state: if is_preview {
+            operational_state: if is_preview || is_unconfigured {
                 OperationalState::Normal
             } else {
                 OperationalState::Loading
@@ -1276,10 +1335,12 @@ impl DesktopStore {
             knowledge_sources: Vec::new(),
             knowledge_hits: Vec::new(),
             knowledge_query: String::new(),
+            knowledge_error: None,
             learning_proposals: Vec::new(),
             merge_queue: None,
             initiatives: Vec::new(),
             packs: Vec::new(),
+            global_packs: Vec::new(),
             providers: Vec::new(),
             provider_models: Vec::new(),
             work_subtab: WorkSubtab::Runs,
@@ -1529,6 +1590,7 @@ impl DesktopStore {
             theme_mode: self.theme.mode,
             open_sessions: self.session_tabs.clone(),
             active_session: Some(self.active_session_id.clone()),
+            last_project_root: self.last_project_root.clone(),
         }
     }
 
@@ -1583,6 +1645,48 @@ impl DesktopStore {
             .find(|r| r.id.as_str() == self.active_session_id.as_str())
     }
 
+    /// Returns the local git worktree path for `run_id` explicitly (safe in tear-off windows).
+    #[must_use]
+    pub fn local_worktree_for_run(&self, run_id: &RunId) -> Option<PathBuf> {
+        if self.active_daemon.is_remote {
+            return None;
+        }
+        if let Some(run) = self.runs.iter().find(|r| &r.id == run_id) {
+            if let Some(tree) = run.trees.first() {
+                let p = PathBuf::from(&tree.path);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+            if let Some(ref proj_name) = run.project {
+                if let Some(proj) = self
+                    .projects
+                    .iter()
+                    .find(|p| &p.name == proj_name || &p.path == proj_name)
+                {
+                    let p = PathBuf::from(&proj.path);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        if let Some(session) = self.sessions.get(run_id.as_str()) {
+            if let Some(ref p) = session.worktree_path {
+                if p.is_dir() {
+                    return Some(p.clone());
+                }
+            }
+        }
+        if let Some(project) = self.projects.first() {
+            let p = PathBuf::from(&project.path);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     /// Returns the local git worktree path of the active run when connected locally.
     #[must_use]
     pub fn active_local_worktree(&self) -> Option<PathBuf> {
@@ -1590,12 +1694,7 @@ impl DesktopStore {
             return None;
         }
         if let Some(run) = self.active_run() {
-            if let Some(tree) = run.trees.first() {
-                let p = PathBuf::from(&tree.path);
-                if p.is_dir() {
-                    return Some(p);
-                }
-            }
+            return self.local_worktree_for_run(&run.id);
         }
         if let Some(session) = self.active_session() {
             if let Some(ref p) = session.worktree_path {
@@ -1613,6 +1712,19 @@ impl DesktopStore {
         None
     }
 
+    /// Records the last opened local project root (ignoring `/`) and persists geometry.
+    pub fn record_last_project_root(&mut self, root: &Path) {
+        if root == Path::new("/") || !root.is_dir() {
+            return;
+        }
+        let next = root.to_string_lossy().into_owned();
+        self.needs_project_picker = false;
+        if self.last_project_root.as_deref() != Some(next.as_str()) {
+            self.last_project_root = Some(next);
+            self.persist_geometry();
+        }
+    }
+
     /// Switches active session to `session_id`, preserving all state of the outgoing
     /// session (open tabs, open file, scroll, cursor, drafts) and restoring the target's state.
     pub fn switch_session(&mut self, session_id: &str) {
@@ -1628,7 +1740,6 @@ impl DesktopStore {
         }
         self.active_session_id = session_id.to_string();
         self.context_menu_run = None;
-        self.refresh_active_worktree_files();
         self.persist_geometry();
     }
 
@@ -1842,12 +1953,61 @@ impl DesktopStore {
         }
     }
 
-    /// Marks `place` as opened/viewed for the active session.
-    pub fn mark_place_opened(&mut self, place: impl Into<String>) {
-        self.active_session_mut().opened_places.insert(place.into());
+    /// Marks `place` as opened/viewed for a specific `(run_id, decision_id)`.
+    ///
+    /// Returns `true` when `place` was newly recorded so callers can emit
+    /// `Method::DecisionMarkOpened` once per `(decision_id, place)`.
+    pub fn mark_place_opened_for_decision(
+        &mut self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        place: impl Into<String>,
+    ) -> bool {
+        let key = run_id.as_str().to_string();
+        let sess = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionContinuity::new(key));
+        sess.opened_places
+            .entry(decision_id.clone())
+            .or_default()
+            .insert(place.into())
     }
 
-    /// Updates a passage-keyed note draft and invalidates any armed confirmation.
+    /// Returns the set of opened places recorded specifically for `(run_id, decision_id)`.
+    #[must_use]
+    pub fn opened_places_for_decision(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+    ) -> BTreeSet<String> {
+        self.sessions
+            .get(run_id.as_str())
+            .and_then(|s| s.opened_places.get(decision_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Updates a passage-keyed note draft for `run_id` explicitly (safe in tear-off windows)
+    /// and invalidates any armed confirmation.
+    pub fn set_note_draft_for_run(&mut self, run_id: &RunId, passage_key: String, text: String) {
+        let key = run_id.as_str().to_string();
+        self.sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionContinuity::new(key))
+            .note_drafts
+            .insert(passage_key, text);
+        self.invalidate_review_arm();
+    }
+
+    /// Removes a passage-keyed note draft for `run_id` after `decision.note` succeeds.
+    pub fn remove_note_draft_for_run(&mut self, run_id: &RunId, passage_key: &str) {
+        if let Some(sess) = self.sessions.get_mut(run_id.as_str()) {
+            sess.note_drafts.remove(passage_key);
+        }
+    }
+
+    /// Updates a passage-keyed note draft on the active session and invalidates any armed confirmation.
     pub fn set_note_draft(&mut self, passage_key: String, text: String) {
         self.active_session_mut()
             .note_drafts
@@ -1855,31 +2015,82 @@ impl DesktopStore {
         self.invalidate_review_arm();
     }
 
-    /// Updates a structured question answer scoped to `decision_id` and invalidates any armed confirmation.
-    pub fn set_question_answer_for_decision(
+    /// Updates a structured question answer scoped to `(run_id, decision_id)` explicitly
+    /// (safe in multi-window tear-offs) and invalidates any armed confirmation.
+    pub fn set_question_answer_for_run_decision(
         &mut self,
+        run_id: &RunId,
         decision_id: &DecisionId,
         question_id: &str,
         answer: String,
     ) {
+        let run_key = run_id.as_str().to_string();
         let key = scoped_question_key(decision_id, question_id);
-        self.active_session_mut()
+        self.sessions
+            .entry(run_key.clone())
+            .or_insert_with(|| SessionContinuity::new(run_key))
             .question_answers
             .insert(key, answer);
         self.invalidate_review_arm();
     }
 
-    /// Updates a structured question answer and invalidates any armed confirmation.
-    pub fn set_question_answer(&mut self, question_id: String, answer: String) {
-        self.active_session_mut()
-            .question_answers
-            .insert(question_id, answer);
-        self.invalidate_review_arm();
+    /// Updates the unsent steer composer draft for a specific `run_id`.
+    pub fn set_steer_draft_for_run(&mut self, run_id: &RunId, text: String) {
+        let run_key = run_id.as_str().to_string();
+        self.sessions
+            .entry(run_key.clone())
+            .or_insert_with(|| SessionContinuity::new(run_key))
+            .steer_draft = text;
     }
 
     /// Updates the unsent steer composer draft for the active session.
     pub fn set_steer_draft(&mut self, text: String) {
         self.active_session_mut().steer_draft = text;
+    }
+
+    /// Rolls back an optimistic steer voice entry when `session.steer` fails and restores
+    /// the unsent draft text if the operator has not already typed a replacement.
+    pub fn rollback_optimistic_steer(&mut self, run_id: &RunId, seq: u64, message: &str) {
+        if let Some(stream) = self.voice_streams.get_mut(run_id) {
+            if let Some(pos) = stream.iter().rposition(|entry| {
+                entry.seq == seq
+                    && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
+                    && entry.text == message
+            }) {
+                stream.remove(pos);
+            }
+        }
+        let run_key = run_id.as_str().to_string();
+        let sess = self
+            .sessions
+            .entry(run_key.clone())
+            .or_insert_with(|| SessionContinuity::new(run_key));
+        if sess.steer_draft.trim().is_empty() {
+            sess.steer_draft = message.to_string();
+        }
+    }
+
+    /// Updates scroll and cursor position for a specific `session_id` explicitly (safe in split
+    /// panes and tear-off windows).
+    pub fn set_scroll_and_cursor_for_session(
+        &mut self,
+        session_id: &str,
+        open_file: Option<String>,
+        scroll_offset: usize,
+        line: usize,
+        col: usize,
+    ) {
+        let key = session_id.to_string();
+        let session = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionContinuity::new(key));
+        if let Some(path) = open_file {
+            session.open_file = Some(path);
+        }
+        session.scroll_offset = scroll_offset;
+        session.cursor_line = line.max(1);
+        session.cursor_col = col.max(1);
     }
 
     /// Updates scroll and cursor position for the active session.
@@ -1971,7 +2182,6 @@ impl DesktopStore {
         ) {
             self.operational_state = OperationalState::Normal;
         }
-        self.refresh_active_worktree_files();
     }
 
     /// Applies a single live `RunView` update without clobbering any local editor/draft continuity.
@@ -2070,6 +2280,86 @@ impl DesktopStore {
         self.loaded_decisions.insert(decision.id.clone(), decision);
     }
 
+    /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
+    /// returning any GPUI tear-off window handles that belonged to the deleted run so the caller
+    /// can close those native windows cleanly.
+    pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
+        let id_str = run_id.as_str().to_string();
+        self.runs.retain(|r| &r.id != run_id);
+        self.open_decisions.remove(run_id);
+        let removed_decs: Vec<DecisionId> = self
+            .loaded_decisions
+            .iter()
+            .filter_map(|(did, dec)| (&dec.run == run_id).then_some(did.clone()))
+            .collect();
+        for did in removed_decs {
+            self.loaded_decisions.remove(&did);
+            self.stale_decisions.remove(&did);
+        }
+        self.voice_streams.remove(run_id);
+        self.file_trees.remove(&id_str);
+        self.sessions.remove(&id_str);
+        self.session_tabs.retain(|sid| sid != &id_str);
+
+        let torn_ids: Vec<u64> = self
+            .torn_off_tabs
+            .iter()
+            .filter_map(|(&tid, entry)| {
+                let matches_run = entry.session_id == id_str
+                    || matches!(
+                        entry.tab.kind,
+                        TabKind::Session { run_id: ref r }
+                            | TabKind::PlanReview { run_id: ref r, .. }
+                            if r == run_id
+                    );
+                matches_run.then_some(tid)
+            })
+            .collect();
+        let mut closed_handles = Vec::new();
+        for tid in torn_ids {
+            if let Some(removed) = self.torn_off_tabs.remove(&tid) {
+                let origin = WindowOrigin::TearOff(tid);
+                if self
+                    .armed_confirmation
+                    .as_ref()
+                    .is_some_and(|arm| arm.source_window == origin)
+                {
+                    self.armed_confirmation = None;
+                }
+                if self.palette_window == Some(origin) {
+                    self.close_palette();
+                }
+                if let Some(h) = removed.window_handle {
+                    closed_handles.push(h);
+                }
+            }
+        }
+
+        if self.active_session_id == id_str {
+            self.active_session_id = self
+                .session_tabs
+                .first()
+                .cloned()
+                .or_else(|| self.runs.first().map(|r| r.id.as_str().to_string()))
+                .unwrap_or_else(|| OVERVIEW_SESSION_ID.to_string());
+        }
+        if self.context_menu_run.as_ref() == Some(run_id) {
+            self.context_menu_run = None;
+        }
+        if self
+            .armed_confirmation
+            .as_ref()
+            .is_some_and(|arm| &arm.run_id == run_id)
+        {
+            self.invalidate_review_arm();
+        }
+        if self.runs.is_empty() && !self.active_daemon.is_preview && !self.is_read_only() {
+            self.operational_state = OperationalState::Empty;
+        }
+        self.persist_geometry();
+        closed_handles
+    }
+
     /// Applies one decoded server-pushed [`SubscriptionEvent`].
     pub fn apply_subscription_event(&mut self, event: SubscriptionEvent) {
         match event {
@@ -2110,21 +2400,8 @@ impl DesktopStore {
                 }
             }
             SubscriptionEvent::RunDeleted { run_id, .. } => {
-                self.runs.retain(|r| r.id != run_id);
-                self.open_decisions.remove(&run_id);
-                self.loaded_decisions.retain(|_, dec| dec.run != run_id);
-                self.voice_streams.remove(&run_id);
-                self.file_trees.remove(run_id.as_str());
-                if self.context_menu_run.as_ref() == Some(&run_id) {
-                    self.context_menu_run = None;
-                }
-                if self
-                    .armed_confirmation
-                    .as_ref()
-                    .is_some_and(|arm| arm.run_id == run_id)
-                {
-                    self.invalidate_review_arm();
-                }
+                // Tear-off handles are closed by the subscription pump caller when present.
+                let _closed = self.apply_run_deleted(&run_id);
             }
             SubscriptionEvent::MergeQueueChanged { .. }
             | SubscriptionEvent::InitiativesChanged { .. }
@@ -2186,6 +2463,7 @@ impl DesktopStore {
         self.invalidate_review_arm();
         self.armed_migration_confirmation = None;
         self.active_daemon = daemon.clone();
+        self.latency_ms = None;
         self.daemon_status = None;
         self.connected_role = None;
         self.maintenance_reason = None;
@@ -2202,6 +2480,12 @@ impl DesktopStore {
         self.init_submitting = false;
         self.init_show_yaml = false;
         self.migration_applying = false;
+        self.status_notice = None;
+        self.pending_terminal_launch = None;
+        self.last_committed_note = None;
+        self.close_palette();
+        self.palette_query.clear();
+        self.palette_selected_index = 0;
         self.daemon_popover_open = false;
         self.pending_popover_open = false;
         self.context_menu_run = None;
@@ -2222,12 +2506,16 @@ impl DesktopStore {
         self.metrics_summary = None;
         self.knowledge_sources.clear();
         self.knowledge_hits.clear();
+        self.knowledge_query.clear();
+        self.knowledge_error = None;
         self.learning_proposals.clear();
         self.merge_queue = None;
         self.initiatives.clear();
         self.packs.clear();
+        self.global_packs.clear();
         self.providers.clear();
         self.provider_models.clear();
+        self.work_status_filter = None;
         self.sessions.clear();
         self.session_tabs.clear();
         self.sessions.insert(
@@ -2237,6 +2525,10 @@ impl DesktopStore {
         self.active_session_id = OVERVIEW_SESSION_ID.to_string();
         if daemon.is_preview {
             self.load_preview_dataset();
+        } else if daemon.is_unconfigured() {
+            self.connection_state =
+                ConnectionState::Disconnected("No remote server configured".to_string());
+            self.operational_state = OperationalState::Normal;
         } else {
             self.connection_state = ConnectionState::Connecting;
             self.operational_state = OperationalState::Loading;
@@ -2256,6 +2548,17 @@ impl DesktopStore {
                 })
             })
             .collect();
+        if !self.active_daemon.is_remote && !self.active_daemon.is_preview {
+            if let Some(first) = self.projects.first() {
+                let p = PathBuf::from(&first.path);
+                if p != Path::new("/") && p.is_dir() {
+                    self.needs_project_picker = false;
+                    if self.last_project_root.is_none() {
+                        self.last_project_root = Some(first.path.clone());
+                    }
+                }
+            }
+        }
     }
 
     /// Opens the `Cmd+K` palette scoped strictly to `origin`.
@@ -2422,11 +2725,7 @@ impl DesktopStore {
             });
             return;
         }
-        let opened = self
-            .sessions
-            .get(run_id.as_str())
-            .map(|s| s.opened_places.clone())
-            .unwrap_or_default();
+        let opened = self.opened_places_for_decision(&run_id, &decision_id);
 
         let (
             unopened_places,
@@ -2847,8 +3146,17 @@ impl DesktopStore {
         self.persist_geometry();
     }
 
-    /// Scans the active local worktree (when not already populated by preview) so the left
-    /// Files dock and `Cmd+K` fuzzy file search operate on real worktree files.
+    /// Applies asynchronously scanned worktree files for `session_id`.
+    pub fn apply_scanned_worktree_files(
+        &mut self,
+        session_id: String,
+        files: Vec<WorktreeFileEntry>,
+    ) {
+        self.file_trees.insert(session_id, files);
+    }
+
+    /// Synchronously scans the active local worktree (used in deterministic tests; live UI
+    /// updates scan off-thread via `DaemonConnection::refresh_worktree_files`).
     pub fn refresh_active_worktree_files(&mut self) {
         if self.active_daemon.is_preview || self.active_daemon.is_remote {
             return;
@@ -3221,7 +3529,10 @@ fn read_worktree_file_preview(worktree: Option<&Path>, rel_path: &str) -> Option
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn scan_worktree_files(root: &Path) -> Vec<WorktreeFileEntry> {
+/// Walks `root` bounded by `MAX_SCANNED_WORKTREE_DIRS` and `MAX_SCANNED_WORKTREE_FILES`
+/// without following symlinks, returning sorted [`WorktreeFileEntry`] items.
+#[must_use]
+pub fn scan_worktree_files(root: &Path) -> Vec<WorktreeFileEntry> {
     let mut out: Vec<WorktreeFileEntry> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited_dirs = 0usize;

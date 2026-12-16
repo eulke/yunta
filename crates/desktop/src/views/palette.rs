@@ -468,6 +468,7 @@ impl Render for PaletteOverlay {
             }
         }
 
+        let selected_for_tear = preview.clone();
         let preview_col = div()
             .flex_1()
             .h_full()
@@ -502,8 +503,6 @@ impl Render for PaletteOverlay {
             }));
 
         let action_panel = actions_open.then(|| {
-            let on_tear = self.on_tear_off.clone();
-            let store_close = self.store.clone();
             let tear_label = if self.origin == WindowOrigin::Main {
                 format!("Open in Tear-Off Window  {PRIMARY_MOD_LABEL}+Shift+O")
             } else {
@@ -534,13 +533,32 @@ impl Render for PaletteOverlay {
                         .text_size(theme.type_px(TypeRole::Label))
                         .text_color(theme.ink_primary())
                         .child(SharedString::from(tear_label))
-                        .on_click(move |_, _, cx| {
-                            store_close.update(cx, |s, cx| {
-                                s.close_palette();
-                                cx.notify();
-                            });
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.origin == WindowOrigin::Main {
+                                if let Some(item) = selected_for_tear.clone() {
+                                    if !matches!(item.target, PaletteTarget::RunCommand(_)) {
+                                        this.execute_item(item, Some(window), cx);
+                                    } else {
+                                        this.store.update(cx, |s, cx| {
+                                            s.close_palette();
+                                            cx.notify();
+                                        });
+                                    }
+                                } else {
+                                    this.store.update(cx, |s, cx| {
+                                        s.close_palette();
+                                        cx.notify();
+                                    });
+                                }
+                            } else {
+                                this.store.update(cx, |s, cx| {
+                                    s.close_palette();
+                                    cx.notify();
+                                });
+                            }
+                            let on_tear = this.on_tear_off.clone();
                             on_tear(cx);
-                        }),
+                        })),
                 )
         });
 
