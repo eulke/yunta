@@ -225,6 +225,16 @@ export function WorkflowStudioPage({
   const [reloadError, setReloadError] = useState<unknown>(null);
   const editEpochRef = useRef<number>(0);
   const pendingPlaceNavRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const currentPlaceSearchRef = useRef(search.place);
+  currentPlaceSearchRef.current = search.place;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const conflictFloorSeqRef = useRef<number>(0);
   const conflictBaselineUpdateCountRef = useRef<number>(0);
   const conflictBaselineErrorCountRef = useRef<number>(0);
@@ -720,7 +730,7 @@ export function WorkflowStudioPage({
               ? `Saved to ${res.revision}.`
               : `Saved ${res.name} (${res.revision.slice(0, 10)}).`,
           );
-          if (search.place !== placeTag) {
+          if (mountedRef.current && search.place !== placeTag) {
             pendingPlaceNavRef.current = placeTag;
             void navigate({
               to: "/editor/$workflow",
@@ -753,6 +763,7 @@ export function WorkflowStudioPage({
 
   const handleConflictReload = async () => {
     const editEpochAtStart = editEpochRef.current;
+    const placeAtStart = currentPlaceSearchRef.current;
     const targetPlace = conflictPlace ?? requestedPlace ?? null;
     setAddPopoverOpen(false);
     setReloadingConflict(true);
@@ -768,6 +779,9 @@ export function WorkflowStudioPage({
 
       if (sameAsRoute) {
         const res = await sourceQuery.refetch();
+        if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
+          return;
+        }
         if (res.isSuccess && res.data) {
           freshData = res.data;
         } else {
@@ -779,19 +793,35 @@ export function WorkflowStudioPage({
             name: workflowName,
             place: targetPlace,
           });
+          if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
+            return;
+          }
           qc.setQueryData<WorkflowSourceView>(
             queryKeys.workflowSource(workflowName, fetched.place),
             fetched,
           );
           freshData = fetched;
         } catch (err) {
+          if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
+            return;
+          }
           fetchError = err;
           if (isWorkflowNotFoundError(err, workflowName)) {
+            const liveState = qc.getQueryState(sourceQueryKey);
+            conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
+            conflictBaselineUpdateCountRef.current =
+              liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
+            conflictBaselineErrorCountRef.current =
+              liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
+            void qc.cancelQueries({ queryKey: sourceQueryKey });
             setConflictSha(null);
           }
         }
       }
 
+      if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
+        return;
+      }
       if (fetchError) {
         setReloadError(fetchError);
         return;
@@ -801,6 +831,12 @@ export function WorkflowStudioPage({
       }
       // Preserve edits made concurrently if any local mutation occurred before lock took effect.
       if (editEpochRef.current !== editEpochAtStart) {
+        const liveState = qc.getQueryState(sourceQueryKey);
+        conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
+        conflictBaselineUpdateCountRef.current =
+          liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
+        conflictBaselineErrorCountRef.current =
+          liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
         setConflictSha(freshData.revision);
         setConflictPlace(freshData.place);
         return;
@@ -820,7 +856,7 @@ export function WorkflowStudioPage({
       setConflictPlace(null);
       setOverwriteConfirmOpen(false);
       mutations.saveWorkflow.reset();
-      if (search.place !== placeTag) {
+      if (currentPlaceSearchRef.current !== placeTag) {
         pendingPlaceNavRef.current = placeTag;
         await navigate({
           to: "/editor/$workflow",
@@ -833,7 +869,9 @@ export function WorkflowStudioPage({
         });
       }
     } finally {
-      setReloadingConflict(false);
+      if (mountedRef.current) {
+        setReloadingConflict(false);
+      }
     }
   };
 

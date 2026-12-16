@@ -1396,6 +1396,171 @@ describe("WorkflowStudioPage", () => {
     expect(savedExpected[0]?.expected).toEqual({ kind: "absent" });
   });
 
+  it("ignores a delayed Reload response after navigating away from the workflow", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let resolvePersonalReload!: (val: unknown) => void;
+    const personalReloadPromise = new Promise((res) => {
+      resolvePersonalReload = res;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "person") {
+          return (await personalReloadPromise) as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-person-99" },
+          fix: "Personal workflow already exists.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText("Save destination"), { target: { value: "person" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-person/i)).toBeTruthy();
+    });
+
+    // Start cross-destination Reload, then navigate away to /editor before it resolves.
+    fireEvent.click(screen.getByRole("button", { name: /^reload$/i }));
+    fireEvent.click(screen.getByRole("link", { name: /workflows/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Workflows list")).toBeTruthy();
+    });
+
+    // Delayed Reload resolves after unmount -> must NOT navigate back or populate cache.
+    await act(async () => {
+      resolvePersonalReload({
+        name: "fragua",
+        place: { kind: "person" },
+        revision: "rev-person-99",
+        source: "version: 1\ndescription: Personal\nnodes:\n  plan:\n    kind: gate\n",
+        gates: {},
+        inputs: [],
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Workflows list")).toBeTruthy();
+    expect(qc.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeUndefined();
+  });
+
+  it("advances conflict baselines when explicit Reload confirms deletion so older refreshes do not revert absent", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let unqualifiedCalls = 0;
+    let rejectExplicitReload!: (err: unknown) => void;
+    const explicitReloadPromise = new Promise((_, rej) => {
+      rejectExplicitReload = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "project") {
+          return (await explicitReloadPromise) as never;
+        }
+        unqualifiedCalls += 1;
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: unqualifiedCalls === 1 ? "rev-proj-A" : "rev-proj-B",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-proj-B" },
+          fix: "Workflow changed on disk.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", {}, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-proj-B/i)).toBeTruthy();
+    });
+
+    // Start explicit Reload (deferred) for the conflicted project destination.
+    fireEvent.click(screen.getByRole("button", { name: /^reload$/i }));
+
+    // While Reload is locked, an older background unqualified refresh settles with stale rev-proj-B.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource"] });
+      await Promise.resolve();
+    });
+    expect(unqualifiedCalls).toBe(2);
+
+    // Explicit Reload now confirms workflow deletion.
+    await act(async () => {
+      rejectExplicitReload(
+        new YuntaRpcError({
+          code: "not_found",
+          rule: "not_found",
+          data: { entity: "workflow", id: "fragua" },
+          fix: "Workflow file is absent.",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+    // Hydration unlocking must NOT revert conflictSha back to rev-proj-B.
+    expect(screen.queryByText(/rev rev-proj-B/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/disk revision: absent/i)).toBeTruthy();
+    });
+  });
+
   it("reads live query update count on deferred deletion conflict so pre-conflict refetches do not overwrite absent", async () => {
     setDomainWasmEngineForTest(makeFakeEngine());
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
