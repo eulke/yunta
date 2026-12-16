@@ -1925,6 +1925,150 @@ describe("WorkflowStudioPage", () => {
     expect((screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(
       true,
     );
+
+    // Dirty round-trip back to project must restore destination to project and submit rev-proj-1.
+    await act(async () => {
+      await dirtyView.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "project" },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
+    expect(screen.getByText("unsaved")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(2);
+    });
+    expect(savedPayloads[1]?.place).toEqual({ kind: "project" });
+    expect(savedPayloads[1]?.expected).toEqual({ kind: "revision", sha256: "rev-proj-1" });
+  });
+
+  it("surfaces refresh errors on cached destinations and refreshes remounted editors on delayed found:null", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let failBetaRefresh = false;
+    let projectDeleted = false;
+    let projectGetCount = 0;
+    let rejectSave!: (err: unknown) => void;
+    const savePromise = new Promise((_, rej) => {
+      rejectSave = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "other_project") {
+          if (failBetaRefresh) {
+            throw new YuntaRpcError({
+              code: "refused",
+              rule: "permission_denied",
+              fix: "Beta access revoked.",
+            });
+          }
+          return {
+            name: "fragua",
+            place: { kind: "other_project", project: "beta" },
+            revision: "rev-beta-1",
+            source: "version: 1\ndescription: Beta\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        projectGetCount += 1;
+        if (projectDeleted) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-1",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const first = renderStudio("fragua", { place: "other:beta" }, qc);
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "other:beta",
+      );
+    });
+
+    // Cached beta becomes stale and its refresh fails with permission_denied.
+    failBetaRefresh = true;
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/beta access revoked/i)).toBeTruthy();
+    });
+    expect(screen.getByRole("button", { name: /retry/i })).toBeTruthy();
+    expect((screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    first.unmount();
+
+    // Now test remounting BEFORE a prior instance's deletion conflict (`found: null`) settles.
+    const second = renderStudio("fragua", { place: "project" }, qc);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+    const getsBeforeSave = projectGetCount;
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    second.unmount();
+
+    // Remount Studio on the same workflow within staleTime BEFORE found: null settles.
+    renderStudio("fragua", { place: "project" }, qc);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    // Now the deleted file settles with found: null from the unmounted instance's save.
+    projectDeleted = true;
+    await act(async () => {
+      rejectSave(
+        new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: null },
+          fix: "Deleted on disk.",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // Mutation-level onError resets & refetches the active query so the remounted editor clears deleted YAML.
+    await waitFor(() => {
+      expect(projectGetCount).toBeGreaterThan(getsBeforeSave);
+    });
+    expect(qc.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeUndefined();
   });
 
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {

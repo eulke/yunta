@@ -1100,6 +1100,13 @@ export function useSettingsMutations() {
 
 export function useWorkflowMutations() {
   const qc = useQueryClient();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   return {
     checkWorkflow: useMutation({
       mutationFn: (params: WorkflowCheckParams) => yuntaClient.call("workflow.check", params),
@@ -1116,33 +1123,30 @@ export function useWorkflowMutations() {
         if (!isConflictError(err) || extractConflictFoundSha(err) !== null) {
           return;
         }
-        // Runs at the mutation level even after Studio unmounts; remove inactive caches so remount
-        // cannot hydrate deleted revisions within staleTime, while avoiding spurious refetches on active views.
-        const targetKey = queryKeys.workflowSource(vars.name, vars.place);
-        const targetQuery = qc.getQueryCache().find({ queryKey: targetKey, exact: true });
-        if (!targetQuery || targetQuery.getObserversCount() === 0) {
-          qc.removeQueries({ queryKey: targetKey, exact: true });
-        } else {
-          void qc.invalidateQueries({ queryKey: targetKey, exact: true, refetchType: "none" });
-        }
+        // Runs at the mutation level even after the initiating Studio instance unmounts:
+        // - If no observer exists, remove the deleted cache entry immediately.
+        // - If the initiating instance unmounted and a remounted observer exists, reset & refetch
+        //   so the remounted view cannot keep displaying the deleted revision.
+        // - If the initiating instance is still mounted, mark stale without refetching to avoid
+        //   racing with its active conflict modal.
+        const reconcileDeletedKey = (key: readonly unknown[]) => {
+          const query = qc.getQueryCache().find({ queryKey: key, exact: true });
+          if (!query || query.getObserversCount() === 0) {
+            qc.removeQueries({ queryKey: key, exact: true });
+          } else if (!mountedRef.current) {
+            void qc.resetQueries({ queryKey: key, exact: true });
+          } else {
+            void qc.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+          }
+        };
+        reconcileDeletedKey(queryKeys.workflowSource(vars.name, vars.place));
         const unqualifiedKey = queryKeys.workflowSource(vars.name, null);
         const cachedUnqualified = qc.getQueryData<WorkflowSourceView>(unqualifiedKey);
         if (
           cachedUnqualified &&
           JSON.stringify(cachedUnqualified.place) === JSON.stringify(vars.place)
         ) {
-          const unqualifiedQuery = qc
-            .getQueryCache()
-            .find({ queryKey: unqualifiedKey, exact: true });
-          if (!unqualifiedQuery || unqualifiedQuery.getObserversCount() === 0) {
-            qc.removeQueries({ queryKey: unqualifiedKey, exact: true });
-          } else {
-            void qc.invalidateQueries({
-              queryKey: unqualifiedKey,
-              exact: true,
-              refetchType: "none",
-            });
-          }
+          reconcileDeletedKey(unqualifiedKey);
         }
       },
     }),

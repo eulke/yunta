@@ -273,9 +273,12 @@ export function WorkflowStudioPage({
         setConflictSha(null);
         setConflictPlace(null);
         setOverwriteConfirmOpen(false);
+        if (requestedPlace) {
+          setSavePlace(requestedPlace);
+        }
       }
     }
-  }, [search.place]);
+  }, [search.place, requestedPlace]);
 
   useEffect(() => {
     return () => {
@@ -392,6 +395,54 @@ export function WorkflowStudioPage({
       return;
     }
 
+    if (sourceQuery.isError && !isPackWorkflow) {
+      // Allow authoring a brand-new workflow before any version is loaded, after switching to a
+      // missing ?place=, or when an authoritative refetch confirms the loaded workflow disappeared.
+      if (isNewWorkflowNotFound(sourceQuery.error)) {
+        const defaultPlace: WorkflowPlace =
+          requestedPlace ??
+          (activeProject ? { kind: "other_project", project: activeProject } : { kind: "project" });
+        const targetPrefix = `${workflowName}:${encodeSavePlace(defaultPlace)}:`;
+        const targetNewKey = `${targetPrefix}new`;
+        const switchedToMissingPlace =
+          requestedPlace !== undefined && loadedKey !== null && !loadedKey.startsWith(targetPrefix);
+        const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
+        const loadedDisappeared =
+          loadedKey !== null &&
+          loadedKey !== targetNewKey &&
+          isWorkflowNotFoundError(sourceQuery.error, workflowName) &&
+          settled.errorSeq > settled.dataSeq;
+        if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
+          const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
+          if (hasLocalEdits) {
+            setConflictActive(true);
+            setConflictSha(null);
+            setConflictPlace(defaultPlace);
+            setSavePlace(defaultPlace);
+            confirmedAbsentPlaceRef.current = defaultPlace;
+            evictDeletedWorkflowCaches(defaultPlace, false);
+            conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
+            conflictBaselineUpdateCountRef.current = sourceUpdateCount;
+            conflictBaselineErrorCountRef.current = sourceErrorCount;
+            return;
+          }
+          setHistory({ yaml: NEW_WORKFLOW_TEMPLATE, undo: [], redo: [] });
+          lastEditSourceRef.current = null;
+          setLoadedSource(NEW_WORKFLOW_TEMPLATE);
+          setRevision(null);
+          setOriginPlace(null);
+          setLoadedPlace(defaultPlace);
+          setSavePlace(defaultPlace);
+          setConflictActive(false);
+          setConflictSha(null);
+          setConflictPlace(null);
+          setOverwriteConfirmOpen(false);
+          setLoadedKey(targetNewKey);
+        }
+      }
+      return;
+    }
+
     if (sourceQuery.data) {
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
@@ -439,43 +490,6 @@ export function WorkflowStudioPage({
           : prev,
       );
       setLoadedKey(key);
-    } else if (sourceQuery.isError && !isPackWorkflow) {
-      // Allow authoring a brand-new workflow before any version is loaded or after switching to a missing ?place=.
-      if (isNewWorkflowNotFound(sourceQuery.error)) {
-        const defaultPlace: WorkflowPlace =
-          requestedPlace ??
-          (activeProject ? { kind: "other_project", project: activeProject } : { kind: "project" });
-        const targetPrefix = `${workflowName}:${encodeSavePlace(defaultPlace)}:`;
-        const switchedToMissingPlace =
-          requestedPlace !== undefined && loadedKey !== null && !loadedKey.startsWith(targetPrefix);
-        if (loadedKey === null || switchedToMissingPlace) {
-          const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
-          if (hasLocalEdits) {
-            setConflictActive(true);
-            setConflictSha(null);
-            setConflictPlace(defaultPlace);
-            setSavePlace(defaultPlace);
-            confirmedAbsentPlaceRef.current = defaultPlace;
-            evictDeletedWorkflowCaches(defaultPlace, false);
-            conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
-            conflictBaselineUpdateCountRef.current = sourceUpdateCount;
-            conflictBaselineErrorCountRef.current = sourceErrorCount;
-            return;
-          }
-          setHistory({ yaml: NEW_WORKFLOW_TEMPLATE, undo: [], redo: [] });
-          lastEditSourceRef.current = null;
-          setLoadedSource(NEW_WORKFLOW_TEMPLATE);
-          setRevision(null);
-          setOriginPlace(null);
-          setLoadedPlace(defaultPlace);
-          setSavePlace(defaultPlace);
-          setConflictActive(false);
-          setConflictSha(null);
-          setConflictPlace(null);
-          setOverwriteConfirmOpen(false);
-          setLoadedKey(`${targetPrefix}new`);
-        }
-      }
     }
   }, [
     mutations.saveWorkflow.isPending,
@@ -1050,11 +1064,8 @@ export function WorkflowStudioPage({
     );
   }
 
-  const inlineRouteFetchError =
-    sourceQuery.isError &&
-    routeMismatch &&
-    isDirty &&
-    (isPackWorkflow || !isNewWorkflowNotFound(sourceQuery.error))
+  const inlineSourceFetchError =
+    sourceQuery.isError && (isPackWorkflow || !isNewWorkflowNotFound(sourceQuery.error))
       ? sourceQuery.error
       : null;
 
@@ -1304,6 +1315,7 @@ export function WorkflowStudioPage({
                 disabled={
                   mutations.saveWorkflow.isPending ||
                   conflictActive ||
+                  inlineSourceFetchError !== null ||
                   !yamlText.trim() ||
                   (requestedPlace !== undefined &&
                     loadedKey !== null &&
@@ -1429,9 +1441,9 @@ export function WorkflowStudioPage({
         <div className="shrink-0 px-4 py-2">
           <ErrorBanner error={saveError} />
         </div>
-      ) : inlineRouteFetchError ? (
+      ) : inlineSourceFetchError ? (
         <div className="shrink-0 px-4 py-2">
-          <ErrorBanner error={inlineRouteFetchError} onRetry={() => void sourceQuery.refetch()} />
+          <ErrorBanner error={inlineSourceFetchError} onRetry={() => void sourceQuery.refetch()} />
         </div>
       ) : sourceQuery.isLoading && routeMismatch && isDirty ? (
         <div
