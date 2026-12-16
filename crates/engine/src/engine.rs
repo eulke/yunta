@@ -787,6 +787,12 @@ fn apply_run_request_overrides_raw(
         };
         match &mut node.kind {
             NodeKind::Agent(a) => {
+                if a.runners.len() > 1 {
+                    return Err(ProtocolError::invalid(
+                        "review_roles_required",
+                        format!("Node {nid} requires multiple reviewers. A single runner cannot replace them."),
+                    ));
+                }
                 a.runner = Some(runner_name.clone());
                 a.runners.clear();
             }
@@ -6055,8 +6061,45 @@ impl Engine {
             {
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                // Clients may already have a durable acknowledgment. Preserve a
+                // recoverable stop under the driver lock even after they disconnect.
+                self.stop_failed_drive(run_id, &err)?;
+                Err(err)
+            }
         }
+    }
+
+    fn stop_failed_drive(
+        &self,
+        run_id: &RunId,
+        error: &ProtocolError,
+    ) -> Result<(), ProtocolError> {
+        for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
+            let events = self.events_for_run(run_id)?;
+            if events.is_empty()
+                || events.iter().fold(RunState::default(), fold).status != RunStatus::Running
+            {
+                return Ok(());
+            }
+            let fault_id = error.rule.clone().unwrap_or_else(|| "run_execution".into());
+            if self.try_stop_and_fence(
+                run_id,
+                Actor::engine(),
+                StopReason::EngineFault { fault_id },
+                &events,
+                Vec::new(),
+                None,
+            )? {
+                self.release_all_leases_for_run(run_id);
+                return Ok(());
+            }
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("concurrent_run_event"),
+            "The run changed while recording an execution fault",
+        ))
     }
 
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
@@ -6151,25 +6194,10 @@ impl Engine {
                     }
                     Step::RunTasks { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        match Box::pin(crate::exec_loop::tasks::execute_run_tasks(
+                        waited = Box::pin(crate::exec_loop::tasks::execute_run_tasks(
                             self, run_id, &state, &events, &checked, node, visit,
                         ))
-                        .await
-                        {
-                            Ok(paused) => waited = paused,
-                            Err(err) => {
-                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
-                                    crate::exec_loop::judge::emit_run_stopped(
-                                        self,
-                                        run_id,
-                                        StopReason::EngineFault {
-                                            fault_id: "task_execution".into(),
-                                        },
-                                    )?;
-                                }
-                                return Err(err);
-                            }
-                        }
+                        .await?;
                     }
                     Step::OpenGate {
                         node,

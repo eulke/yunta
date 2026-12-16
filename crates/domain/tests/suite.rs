@@ -1578,6 +1578,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             reason: "manual check".to_string(),
             accepted_by: "alice".to_string(),
         }],
+        pending_usage: BTreeMap::new(),
         sessions: vec![ReceiptSession {
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".to_string(),

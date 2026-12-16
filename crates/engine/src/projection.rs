@@ -456,8 +456,12 @@ pub fn project_run_view(
                 let mut review_roles = BTreeMap::new();
                 if let NodeKind::Agent(agent) = &node.kind {
                     if agent.runners.len() > 1 {
-                        review_roles
-                            .extend(agent.runners.iter().map(|role| (role.to_string(), None)));
+                        review_roles.extend(
+                            agent
+                                .review_roles()
+                                .into_iter()
+                                .map(|role| (role.to_string(), None)),
+                        );
                         let mut current = None;
                         for e in events.iter().rev() {
                             match &e.body {

@@ -1776,6 +1776,11 @@ export type PendingMigrationView = {
   target: string;
 };
 
+export type PendingUsage = {
+  reported?: TokenTotals | null | undefined;
+  reserved_weighted: number;
+};
+
 export type PermissionsConfig = {
   commands_allow?: Array<string> | undefined;
   commands_deny?: Array<string> | undefined;
@@ -1994,6 +1999,7 @@ export type Receipt = {
   delivered_commit?: string | null | undefined;
   knowledge_pins?: Array<KnowledgePin> | undefined;
   log_digest: Digest;
+  pending_usage?: Record<string, PendingUsage> | undefined;
   run: RunId;
   sessions?: Array<ReceiptSession> | undefined;
   through: Seq;

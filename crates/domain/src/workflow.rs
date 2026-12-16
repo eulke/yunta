@@ -314,6 +314,25 @@ pub struct AgentNode {
     pub allows_protected_proposal: Vec<String>,
 }
 
+impl AgentNode {
+    /// Distinct names are stable roles. Repeated profiles require positional
+    /// seats so both sessions have independent evidence after replay.
+    pub fn review_roles(&self) -> Vec<RunnerName> {
+        if self
+            .runners
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == self.runners.len()
+        {
+            return self.runners.clone();
+        }
+        (1..=self.runners.len())
+            .filter_map(|n| RunnerName::parse(format!("review-{n}")).ok())
+            .collect()
+    }
+}
+
 /// `command` node fields.
 #[derive(Debug, Clone)]
 pub struct CommandNode {
@@ -778,19 +797,6 @@ fn parse_agent_node(
         Some((_, p)) => parse_permissions_mode(p)?,
         None => PermissionsMode::Read,
     };
-    if runners
-        .iter()
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        != runners.len()
-    {
-        return Err(YamlError::at(
-            "duplicate-review-role",
-            span,
-            "Each runner role must have a distinct name".to_string(),
-            None,
-        ));
-    }
     let independence = match map.get("independence") {
         None => Independence::Session,
         Some((_, val)) => match val.as_str("independence")? {

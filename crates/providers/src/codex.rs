@@ -291,6 +291,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut turn_text = String::new();
         let mut voice_redactor = redactor.streaming();
         let mut prev_usage = Usage::default();
+        let mut current_usage = None::<Usage>;
         let mut started_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut pending_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut framing_error: Option<String> = None;
@@ -417,6 +418,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                     "thread/tokenUsage/updated" => {
                         if let Some(delta_usage) = parse_codex_usage_delta(&params, &mut prev_usage)
                         {
+                            current_usage
+                                .get_or_insert_default()
+                                .saturating_add_assign(delta_usage);
                             // best-effort: emit monotonic token delta.
                             let _ = tx_bg.send(SessionEvent::Usage(delta_usage)).await;
                         }
@@ -462,6 +466,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                         // Redact the full assembled response text so secrets split across deltas cannot leak.
                         let response_text = redactor.redact(&std::mem::take(&mut turn_text));
 
+                        // Codex reports thread totals before completion, including
+                        // interrupted turns. Only deltas since the last boundary belong here.
+                        let usage = current_usage.take();
                         match status {
                             "interrupted" | "cancelled" => {
                                 // best-effort: emit interrupted turn end.
@@ -469,7 +476,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     .send(SessionEvent::TurnEnded {
                                         turn_id: logical_turn_id,
                                         stop_reason: StopReason::Interrupted,
-                                        usage: None,
+                                        usage,
                                         response_text,
                                     })
                                     .await;
@@ -492,7 +499,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         stop_reason: StopReason::Error {
                                             message: redacted.clone(),
                                         },
-                                        usage: None,
+                                        usage,
                                         response_text,
                                     })
                                     .await;
@@ -515,7 +522,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     .send(SessionEvent::TurnEnded {
                                         turn_id: logical_turn_id,
                                         stop_reason: StopReason::EndTurn,
-                                        usage: None,
+                                        usage,
                                         response_text,
                                     })
                                     .await;

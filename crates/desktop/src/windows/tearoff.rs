@@ -935,13 +935,8 @@ fn render_session_pane(
             .font_family(mono_font_family())
             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
             .text_color(theme.ink_muted())
-            .child(SharedString::from(format!(
-                "{} weighted | {} live | {} reserved | {} available",
-                run.usage.weighted_tokens,
-                run.pending_tokens().0,
-                run.pending_tokens().1,
-                run.available_tokens()
-                    .map_or_else(|| "unlimited".into(), |n| n.to_string())
+            .child(SharedString::from(crate::workspace::format_run_progress(
+                &run,
             ))),
     );
 

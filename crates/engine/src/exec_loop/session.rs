@@ -121,6 +121,95 @@ fn matches_review_checkout(engine: &Engine, tree: &std::path::Path, candidate: &
         && matches!(git.is_dirty(tree), Ok(false))
 }
 
+/// Reconstruct messages accepted before an interrupted turn ended but never
+/// carried by a subsequent start. A different assignment must not receive them.
+fn undelivered_messages(
+    events: &[Event],
+    owner: &NodePath,
+    task: Option<&yunta_domain::id::TaskId>,
+    role: Option<&yunta_domain::id::RunnerName>,
+) -> Vec<(Digest, bool)> {
+    let mut sessions = BTreeSet::new();
+    let mut messages = Vec::new();
+    for event in events {
+        match &event.body {
+            EventBody::NodeFinished { node, .. } if node == owner => {
+                sessions.clear();
+                messages.clear();
+            }
+            EventBody::NodeRouted { to, .. } if to == owner => {
+                sessions.clear();
+                messages.clear();
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
+                ..
+            } if task.is_some() => {
+                sessions.clear();
+                messages.clear();
+            }
+            EventBody::TurnStarted {
+                session,
+                allocation: Some(a),
+                carried_messages,
+                ..
+            } if &a.node == owner && a.task.as_ref() == task && a.role.as_ref() == role => {
+                sessions.insert(session);
+                for digest in carried_messages {
+                    if let Some(index) = messages.iter().position(|(d, _)| d == digest) {
+                        messages.remove(index);
+                    }
+                }
+            }
+            EventBody::MessageAccepted {
+                session,
+                text,
+                interrupt,
+            } if sessions.contains(session) => {
+                messages.push((text.clone(), *interrupt));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+/// Only a later visit of the issuing role can revise its unresolved findings.
+/// The session identifier comes from the engine, never from the tool arguments.
+fn review_findings(
+    events: &[Event],
+    owner: &NodePath,
+    role: &yunta_domain::id::RunnerName,
+) -> BTreeSet<yunta_domain::id::FindingId> {
+    let mut senders = BTreeSet::new();
+    let mut findings = BTreeSet::new();
+    for event in events {
+        match &event.body {
+            EventBody::TurnStarted {
+                session,
+                allocation: Some(a),
+                ..
+            } if a.node == *owner && a.role.as_ref() == Some(role) => {
+                senders.insert(session.as_str());
+            }
+            EventBody::FindingPosted { node, id, .. } if node == owner => {
+                if event.actor.kind == yunta_domain::event::ActorKind::Agent
+                    && senders.contains(event.actor.id.as_str())
+                {
+                    findings.insert(id.clone());
+                } else {
+                    findings.remove(id);
+                }
+            }
+            EventBody::FindingWithdrawn { id, .. } | EventBody::FindingSettled { id, .. } => {
+                findings.remove(id);
+            }
+            _ => {}
+        }
+    }
+    findings
+}
+
 fn review_evidence_exists(
     engine: &Engine,
     declared: &BTreeMap<OutputName, OutputType>,
@@ -395,9 +484,16 @@ pub async fn execute_run_agent(
         }
         let mut identities = BTreeSet::new();
         let mut pending = Vec::new();
-        for role in &agent_node.runners {
+        let seats = agent_node.review_roles();
+        if seats.len() != agent_node.runners.len() {
+            return Err(ProtocolError::invalid(
+                "review_role",
+                "Cannot assign all review roles",
+            ));
+        }
+        for (role, profile) in seats.iter().zip(&agent_node.runners) {
             // A single resume override cannot represent several independent roles.
-            let mut chain = resolve_runner_chain(state, &[], &node, Some(role));
+            let mut chain = resolve_runner_chain(state, &[], &node, Some(profile));
             if agent_node.independence != Independence::Session {
                 let identity = chain.first().and_then(|r| match agent_node.independence {
                     Independence::Provider => {
@@ -569,8 +665,7 @@ pub async fn execute_run_agent(
                     _ => {}
                 }
             }
-            let distinct = agent_node
-                .runners
+            let distinct = seats
                 .iter()
                 .filter_map(|role| actual.get(roles.get(role)?))
                 .collect::<BTreeSet<_>>();
@@ -591,7 +686,7 @@ pub async fn execute_run_agent(
             }
         }
         let mut merged_outputs = BTreeMap::new();
-        for role in &agent_node.runners {
+        for role in &seats {
             if let Some(outputs) = reports.remove(role) {
                 merged_outputs.extend(outputs);
             }
@@ -1244,9 +1339,13 @@ impl OpenTaskSession {
                         | SessionFailureCause::RefusedAuthentication { .. }
                 )
             );
-            metrics.unsettled = !received_total
-                && (reported || !refused)
-                && !matches!(turn_stop, Some(ProviderStopReason::EndTurn));
+            // A clean stream can supply only deltas. An incomplete or interrupted
+            // result cannot convert an estimate into confirmed spend.
+            let confirmed = !turn_usage.uncertain
+                && (received_total
+                    || (reported && matches!(turn_stop, Some(ProviderStopReason::EndTurn))));
+            metrics.unsettled = !confirmed && (reported || !refused);
+            let unsettled = metrics.unsettled;
             metrics.uncertain = turn_usage.uncertain || !reported || metrics.unsettled;
             metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
             // Re-check graceful daemon shutdown right after the turn stream ends so an
@@ -1424,6 +1523,15 @@ impl OpenTaskSession {
                 return Ok((None, Some(VisitOutcome::Parked)));
             }
 
+            if unsettled
+                && (matches!(turn_stop, Some(ProviderStopReason::Interrupted))
+                    || self.steer_inbox.lock().is_ok_and(|q| !q.is_empty()))
+            {
+                return Ok((None, Some(VisitOutcome::Failed(Failure::Infra {
+                    detail: "Provider usage remains unconfirmed. The reservation and undelivered instructions are saved for retry.".into(),
+                    retries: 0,
+                }))));
+            }
             let has_queued_steer = self
                 .steer_inbox
                 .lock()
@@ -2049,8 +2157,31 @@ async fn run_assigned_session(
                     })?,
             );
 
+            let run_events = engine.events_for_run(&inv.run_id)?;
+            let mut saved_instructions = VecDeque::new();
+            for (digest, interrupt) in undelivered_messages(
+                &run_events,
+                &inv.node,
+                inv.current_task.as_ref().map(|t| &t.id),
+                review.as_ref().map(|a| &a.role),
+            ) {
+                let message = engine
+                    .blobs()
+                    .get(&digest)
+                    .ok()
+                    .filter(|bytes| Digest::of_bytes(bytes) == digest)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "missing_instruction",
+                            "Cannot recover an undelivered instruction",
+                        )
+                    })?;
+                if !message.trim().is_empty() {
+                    saved_instructions.push_back((message, digest, interrupt));
+                }
+            }
             let mut initial_tool_state = if inv.parked_resume.is_some() {
-                let run_events = engine.events_for_run(&inv.run_id).unwrap_or_default();
                 super::prompt::hydrate_parked_tool_state(
                     engine.blobs().as_ref(),
                     &run_events,
@@ -2072,8 +2203,9 @@ async fn run_assigned_session(
                 }
             }
             initial_tool_state.independent_review = review.is_some();
-            if review.is_some() {
-                initial_tool_state.posted_findings.clear();
+            if let Some(assignment) = &review {
+                initial_tool_state.posted_findings =
+                    review_findings(&run_events, &inv.node, &assignment.role);
             }
             let tool_state = Arc::new(Mutex::new(initial_tool_state));
             let rt_handle = tokio::runtime::Handle::current();
@@ -2082,6 +2214,11 @@ async fn run_assigned_session(
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
             let session_plan = inv.checked.clone();
+            let reviewer = review.as_ref().map(|_| Actor {
+                kind: yunta_domain::event::ActorKind::Agent,
+                id: session_id.to_string(),
+                ..Actor::engine()
+            });
             let append_event = Arc::new(move |body: EventBody| {
                 if let EventBody::DecisionOpened {
                     decision_kind: yunta_domain::event::DecisionKind::Reopen,
@@ -2110,8 +2247,13 @@ async fn run_assigned_session(
                         );
                     }
                 }
+                let actor = if matches!(body, EventBody::FindingPosted { .. }) {
+                    reviewer.clone().unwrap_or_else(Actor::engine)
+                } else {
+                    Actor::engine()
+                };
                 engine_ref
-                    .append_next_event(&run_id_ev, Actor::engine(), body)
+                    .append_next_event(&run_id_ev, actor, body)
                     .map_err(|e| e.to_string())
             });
 
@@ -2892,7 +3034,7 @@ async fn run_assigned_session(
                 )
             };
 
-            let steer_inbox = Arc::new(Mutex::new(VecDeque::<(String, Digest, bool)>::new()));
+            let steer_inbox = Arc::new(Mutex::new(saved_instructions));
             engine.register_live_session(
                 session_id.clone(),
                 LiveSessionHandle {
@@ -3132,4 +3274,106 @@ async fn run_assigned_session(
 
     // All runners in the fallback chain exhausted with quota/auth errors: keep worktree intact.
     Ok(VisitOutcome::Stopped(last_stop_reason))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::document::{FindingLocation, FindingSeverity};
+    use yunta_domain::event::{ActorKind, TurnAllocation};
+    use yunta_domain::id::{FindingId, RunnerName, Seq, Timestamp};
+
+    #[test]
+    fn only_the_issuing_role_inherits_messages_and_open_findings() {
+        let node = NodePath::example();
+        let owner = RunnerName::parse("first").unwrap();
+        let other = RunnerName::parse("second").unwrap();
+        let session = SessionId::from_parts(1, 1);
+        let sibling = SessionId::from_parts(1, 2);
+        let message = Digest::example();
+        let finding = FindingId::example();
+        let event = |seq, actor, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor,
+            body,
+        };
+        let start = |seq, session, role, carried_messages| {
+            event(
+                seq,
+                Actor::engine(),
+                EventBody::TurnStarted {
+                    session,
+                    step: StepId::derive(&node, 1, None, StepKind::Turn, seq as u32),
+                    allocation: Some(TurnAllocation {
+                        node: node.clone(),
+                        visit: 1,
+                        task: None,
+                        role: Some(role),
+                        implementation: false,
+                        tokens: 100,
+                    }),
+                    carried_messages,
+                },
+            )
+        };
+        let mut events = vec![
+            start(1, session.clone(), owner.clone(), vec![]),
+            event(
+                2,
+                Actor::engine(),
+                EventBody::MessageAccepted {
+                    session: session.clone(),
+                    text: message.clone(),
+                    interrupt: true,
+                },
+            ),
+            event(
+                3,
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: session.as_str().into(),
+                    ..Actor::engine()
+                },
+                EventBody::FindingPosted {
+                    id: finding.clone(),
+                    node: node.clone(),
+                    severity: FindingSeverity::Major,
+                    title: "Missing check".into(),
+                    location: FindingLocation::Tree {
+                        path: "app.txt".into(),
+                        line: None,
+                    },
+                },
+            ),
+            start(4, sibling, other.clone(), vec![message.clone()]),
+        ];
+        assert!(undelivered_messages(&events, &node, None, Some(&other)).is_empty());
+        assert!(review_findings(&events, &node, &other).is_empty());
+        assert_eq!(
+            undelivered_messages(&events, &node, None, Some(&owner)),
+            [(message.clone(), true)]
+        );
+        assert_eq!(
+            review_findings(&events, &node, &owner),
+            BTreeSet::from([finding.clone()])
+        );
+        events.push(start(
+            5,
+            SessionId::from_parts(1, 3),
+            owner.clone(),
+            vec![message],
+        ));
+        events.push(event(
+            6,
+            Actor::engine(),
+            EventBody::FindingSettled {
+                id: finding,
+                how: "fixed".into(),
+            },
+        ));
+        assert!(undelivered_messages(&events, &node, None, Some(&owner)).is_empty());
+        assert!(review_findings(&events, &node, &owner).is_empty());
+    }
 }

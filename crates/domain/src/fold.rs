@@ -222,6 +222,41 @@ impl RunState {
         }
     }
 
+    /// Captures unresolved starts without counting partial reports as final spend.
+    pub fn pending_usage(
+        &self,
+        events: &[Event],
+    ) -> BTreeMap<String, crate::document::PendingUsage> {
+        let mut outstanding = BTreeMap::new();
+        for (session, (start, allocation)) in &self.allocations {
+            let reported = events.iter().rev().find_map(|event| match &event.body {
+                EventBody::TurnFinished {
+                    session: owner,
+                    usage,
+                    metrics: Some(m),
+                    ..
+                } if owner == session
+                    && m.start == Some(*start)
+                    && m.unsettled
+                    && usage.weighted_tokens > 0 =>
+                {
+                    Some(*usage)
+                }
+                _ => None,
+            });
+            outstanding.insert(
+                start.to_string(),
+                crate::document::PendingUsage {
+                    reported,
+                    reserved_weighted: allocation
+                        .tokens
+                        .saturating_sub(reported.map_or(0, |u| u.weighted_tokens)),
+                },
+            );
+        }
+        outstanding
+    }
+
     /// Computes total token cap including any person-granted extensions.
     pub fn effective_token_cap(&self) -> u64 {
         let extra = self.grants.get("tokens").copied().unwrap_or(0);

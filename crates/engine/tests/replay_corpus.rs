@@ -261,12 +261,18 @@ fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
     let snapshot = serde_json::to_vec(&state).unwrap();
     let restored: RunState = serde_json::from_slice(&snapshot).unwrap();
     assert_eq!(restored.committed_and_reserved(&Default::default()), 100);
+    let exposure = restored.pending_usage(std::slice::from_ref(&partial));
+    assert_eq!(exposure["2"].reported.unwrap().weighted_tokens, 35);
+    assert_eq!(exposure["2"].reserved_weighted, 65);
     let confirmed = finish(5, 50, false);
     let duplicate = finish(6, 50, false);
     let actual = fold(fold(restored, &confirmed), &duplicate);
     assert_eq!(actual.committed_and_reserved(&Default::default()), 50);
     assert_eq!(actual.tokens.weighted_tokens, 50);
     assert!(actual.allocations.is_empty());
+    assert!(actual
+        .pending_usage(std::slice::from_ref(&partial))
+        .is_empty());
     let events = [seed, opened, partial, stopped, confirmed, duplicate];
     assert_eq!(actual, fold_all(&events));
     let tmp = TempDir::new().unwrap();

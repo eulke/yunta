@@ -349,7 +349,7 @@ pub async fn execute_run_tasks(
                     }
                 }
             }
-            if closed_ids.is_empty() && contract.revised_plan {
+            if closed_ids.is_empty() && latest_plan_seq > contract.spec_sequence {
                 let eligible = unchanged_assignments(
                     engine,
                     events,
@@ -357,7 +357,7 @@ pub async fn execute_run_tasks(
                     source,
                     latest_plan_seq,
                     &plan,
-                    accepted_spec.as_ref(),
+                    contract.spec_sequence,
                     &base_commit,
                 );
                 if !eligible.is_empty()
@@ -493,8 +493,6 @@ pub async fn execute_run_tasks(
                         cap.saturating_sub(snapshot.committed_and_reserved(&BTreeMap::new()))
                     });
                     let width = super::budget::task_width(
-                        &engine.events_for_run(run_id)?,
-                        &node,
                         room,
                         max_parallel,
                         super::budget::session_ceiling(&snapshot, tasks_node.max_weighted_tokens),
@@ -1600,7 +1598,7 @@ struct TaskContract {
     plan: TasksDocument,
     spec: Option<SpecDocument>,
     sequence: u64,
-    revised_plan: bool,
+    spec_sequence: u64,
 }
 
 fn task_contract(
@@ -1727,7 +1725,7 @@ fn task_contract(
         plan,
         spec,
         sequence: plan_seq.max(spec_seq),
-        revised_plan: plan_seq > spec_seq,
+        spec_sequence: spec_seq,
     })
 }
 
@@ -1814,11 +1812,10 @@ fn unchanged_assignments(
     source: &str,
     seq: u64,
     plan: &TasksDocument,
-    spec: Option<&SpecDocument>,
+    spec_sequence: u64,
     head: &str,
 ) -> Vec<TaskItem> {
     let mut closed = BTreeSet::new();
-    let mut found_spec = None;
     let mut integrated = false;
     let published = super::published_documents(events);
     for event in events.iter().rev() {
@@ -1835,7 +1832,7 @@ fn unchanged_assignments(
                 digest,
                 ..
             } if event.seq.get() < seq && source == format!("nodes.{owner}.{output}") => {
-                if !integrated || spec != found_spec.as_ref() {
+                if !integrated {
                     return Vec::new();
                 }
                 let Some(previous) = engine
@@ -1855,27 +1852,14 @@ fn unchanged_assignments(
                     .cloned()
                     .collect();
             }
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Spec,
-                digest,
-                ..
-            } if event.seq.get() < seq && found_spec.is_none() => {
-                found_spec = engine
-                    .blobs()
-                    .get(digest)
-                    .ok()
-                    .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
-                    .and_then(|b| serde_json::from_slice::<SpecDocument>(&b).ok());
-                if found_spec.is_none() {
-                    return Vec::new();
-                }
-            }
+            // A closure must postdate the exact proof selected by the current
+            // source. An unrelated producer cannot donate a proof by content.
             EventBody::TaskClosed {
                 node: owner,
                 task,
                 passed: true,
                 commit: Some(commit),
-            } if owner == node && event.seq.get() < seq => {
+            } if owner == node && event.seq.get() < seq && event.seq.get() > spec_sequence => {
                 if closed.is_empty() {
                     integrated = commit == head;
                 }

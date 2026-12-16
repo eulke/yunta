@@ -431,6 +431,13 @@ fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
     }
     lines.push(Line::default());
 
+    let (done, required) = run.review_progress();
+    if required > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("Reviews {done}/{required}"),
+            theme.body(),
+        )));
+    }
     if let Some(graph) = app
         .run_graphs
         .get(&run.id)

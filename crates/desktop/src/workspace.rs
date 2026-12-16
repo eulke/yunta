@@ -3865,6 +3865,24 @@ pub fn short_decision_id(id: &DecisionId) -> &str {
     s.get(skip..).unwrap_or(s)
 }
 
+/// Show report coverage beside spending, including after a partial review.
+pub(crate) fn format_run_progress(run: &RunView) -> String {
+    let (done, required) = run.review_progress();
+    let reviews = if required > 0 {
+        format!("Reviews {done}/{required} | ")
+    } else {
+        String::new()
+    };
+    let (live, reserved) = run.pending_tokens();
+    let available = run
+        .available_tokens()
+        .map_or_else(|| "unlimited".into(), |n| n.to_string());
+    format!(
+        "{reviews}{} weighted tokens | {live} live | {reserved} reserved | {available} available",
+        run.usage.weighted_tokens
+    )
+}
+
 /// Returns a concise English status string for a protocol [`RunStatus`].
 #[must_use]
 pub const fn format_run_status(status: RunStatus) -> &'static str {

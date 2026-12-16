@@ -76,6 +76,31 @@
       "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
       "type": "string"
     },
+    "PendingUsage": {
+      "description": "Exposure unresolved when a receipt is issued. A missing observation is unknown.",
+      "properties": {
+        "reported": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenTotals"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reserved_weighted": {
+          "description": "Only the unused portion remains reserved in addition to the observation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reserved_weighted"
+      ],
+      "type": "object"
+    },
     "ProviderId": {
       "description": "Identifier of a configured provider.",
       "type": "string"
@@ -194,6 +219,13 @@
     },
     "log_digest": {
       "$ref": "#/$defs/Digest"
+    },
+    "pending_usage": {
+      "additionalProperties": {
+        "$ref": "#/$defs/PendingUsage"
+      },
+      "description": "Pending usage indexed by turn start. These counters remain outside settled tokens.",
+      "type": "object"
     },
     "run": {
       "$ref": "#/$defs/RunId"

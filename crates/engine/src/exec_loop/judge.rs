@@ -2001,6 +2001,18 @@ fn render_receipt_markdown(
     events: &[Event],
 ) -> String {
     let mut out = String::new();
+    if !receipt.pending_usage.is_empty() {
+        out.push_str("### Unsettled provider usage\n\n");
+        for (start, pending) in &receipt.pending_usage {
+            let observed = pending
+                .reported
+                .map_or_else(|| "unknown".to_owned(), |u| u.weighted_tokens.to_string());
+            out.push_str(&format!(
+                "- Turn {start} has {observed} reported and {} reserved weighted tokens.\n",
+                pending.reserved_weighted
+            ));
+        }
+    }
     if !receipt.accepted_without_evidence.is_empty() {
         out.push_str("### Accepted Without Evidence\n");
         for dev in &receipt.accepted_without_evidence {
@@ -2376,6 +2388,7 @@ fn build_and_store_receipt(
         accepted_without_evidence,
         sessions,
         tokens: state.tokens,
+        pending_usage: state.pending_usage(events),
         cited_objects: cited_set.into_iter().collect(),
         knowledge_pins,
         workflow_outputs,

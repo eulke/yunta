@@ -846,6 +846,18 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ),
         kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
     ];
+    for (start, pending) in &receipt.pending_usage {
+        let observed = pending
+            .reported
+            .map_or_else(|| "unknown".to_owned(), |u| u.weighted_tokens.to_string());
+        rows.push(kv(
+            format!("unsettled turn {start}"),
+            format!(
+                "{observed} reported, {} reserved",
+                pending.reserved_weighted
+            ),
+        ));
+    }
     if !receipt.accepted_without_evidence.is_empty() {
         rows.push(kv(
             "accepted without evidence",

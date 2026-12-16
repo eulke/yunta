@@ -1,14 +1,14 @@
 //! Active turns share one ledger per run. The log owns completed spend. A turn
 //! publishes cumulative usage and hands it to the log under the same lock.
-//! Forecasts control admission only and never enter receipts or spend totals.
+//! Admission uses the same reservation as the durable turn start.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::watch;
 use yunta_domain::event::{Actor, CapKind, Event, EventBody, Failure, RunStatus, TurnAllocation};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{Digest, NodePath, RunId, SessionId, StepId};
+use yunta_domain::id::{Digest, RunId, SessionId, StepId};
 use yunta_protocol::error::ProtocolError;
 
 use crate::engine::Engine;
@@ -25,12 +25,6 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn total(&self, committed: u64) -> u64 {
-        self.turns
-            .values()
-            .fold(committed, |sum, (used, _)| sum.saturating_add(*used))
-    }
-
     fn occupied(&self, state: &RunState) -> u64 {
         state.committed_and_reserved(
             &self
@@ -55,18 +49,33 @@ impl Ledger {
         &mut self,
         id: &SessionId,
         spent: u64,
-        committed: u64,
-        limit: Option<u64>,
-    ) -> Option<(u64, u64)> {
+        state: &RunState,
+        run_limit: Option<u64>,
+        task_limit: Option<u64>,
+    ) -> Option<Breach> {
         if let Some((value, _)) = self.turns.get_mut(id) {
             *value = spent;
         }
-        let used = self.total(committed);
-        let cap = limit.filter(|limit| used > *limit)?;
-        for (_, signal) in self.turns.values() {
-            signal.send_replace(Some((used, cap)));
+        let used = self.occupied(state);
+        let mut current = None;
+        for (owner, (_, signal)) in &self.turns {
+            let limit = if state
+                .allocations
+                .get(owner)
+                .is_some_and(|(_, turn)| turn.implementation)
+            {
+                task_limit
+            } else {
+                run_limit
+            };
+            if let Some(cap) = limit.filter(|limit| used > *limit) {
+                signal.send_replace(Some((used, cap)));
+                if owner == id {
+                    current = Some((used, cap));
+                }
+            }
         }
-        Some((used, cap))
+        current
     }
 }
 
@@ -74,7 +83,6 @@ pub(super) struct ActiveTurn {
     ledger: Arc<Mutex<Ledger>>,
     id: SessionId,
     run: RunId,
-    task: bool,
     pub(super) start: u64,
     pub(super) limit: watch::Receiver<Option<(u64, u64)>>,
 }
@@ -194,7 +202,6 @@ impl Budgets {
             ledger,
             id: id.clone(),
             run: run.clone(),
-            task,
             limit,
             start,
         }))
@@ -212,8 +219,9 @@ impl ActiveTurn {
         Ok(live.publish(
             &self.id,
             spent,
-            state.tokens.weighted_tokens,
-            ceiling(engine, &state, self.task),
+            &state,
+            ceiling(engine, &state, false),
+            ceiling(engine, &state, true),
         ))
     }
 
@@ -264,77 +272,27 @@ pub(super) fn session_ceiling(state: &RunState, node: Option<u64>) -> Option<u64
         .min()
 }
 
-/// Reserve one observed turn per concurrent slot. A single sample cannot
-/// distinguish a typical turn from an outlier. Cold starts respect an explicit
-/// task ceiling and otherwise share the available space.
-pub(super) fn task_width(
-    events: &[Event],
-    node: &NodePath,
-    remaining: Option<u64>,
-    max: usize,
-    explicit: Option<u64>,
-) -> usize {
-    let Some(room) = remaining else { return max };
-    let mut sessions = BTreeSet::new();
-    let mut samples = Vec::new();
-    for e in events {
-        match &e.body {
-            EventBody::SessionOpened {
-                session,
-                node: owner,
-                task: Some(_),
-                ..
-            } if owner == node => {
-                sessions.insert(session);
-            }
-            EventBody::TurnFinished {
-                session,
-                usage,
-                stop_reason,
-                ..
-            } if sessions.contains(session)
-                && stop_reason == "end_turn"
-                && usage.weighted_tokens > 0 =>
-            {
-                samples.push(usage.weighted_tokens)
-            }
-            _ => {}
-        }
+/// Tasks may use a partial last slot when the run has no competing claims.
+/// An uncapped session reserves all remaining room, so it must run alone.
+pub(super) fn task_width(room: Option<u64>, max: usize, per_task: Option<u64>) -> usize {
+    let funded = review_width(room, max, per_task);
+    if room.is_some_and(|n| n > 0) && max > 0 {
+        funded.max(1)
+    } else {
+        funded
     }
-    let slots = width(&mut samples, room, max, explicit);
-    slots.min(width(&mut [], room, max, explicit))
 }
 
 /// Independent reviewers require a full slot even after an earlier role settles.
 pub(super) fn review_width(room: Option<u64>, count: usize, per_role: Option<u64>) -> usize {
-    match (room, per_role) {
+    match (room, per_role.filter(|n| *n > 0)) {
         (Some(0), _) => 0,
         (Some(balance), Some(cost)) => {
-            count.min(usize::try_from(balance / cost.max(1)).unwrap_or(usize::MAX))
+            count.min(usize::try_from(balance / cost).unwrap_or(usize::MAX))
         }
         (Some(_), None) => count.min(1),
         (None, _) => count,
     }
-}
-
-fn width(samples: &mut [u64], room: u64, max: usize, explicit: Option<u64>) -> usize {
-    if room == 0 || max == 0 {
-        return 0;
-    }
-    let ceiling = explicit.filter(|n| *n > 0);
-    let estimate = if samples.len() >= 2 {
-        samples.sort_unstable();
-        samples
-            .get(samples.len() / 2)
-            .map(|n| ceiling.map_or(*n, |limit| limit.min(*n)))
-    } else {
-        ceiling
-    };
-    estimate.map_or(max, |n| {
-        usize::try_from(room / n.max(1))
-            .unwrap_or(max)
-            .clamp(1, max)
-    })
 }
 
 #[cfg(test)]
@@ -353,17 +311,63 @@ mod tests {
             review_width(Some(room - 550_000 + 55_222), 1, Some(600_000)),
             1
         );
-        assert_eq!(width(&mut [], 0, 2, Some(600_000)), 0);
-        assert_eq!(width(&mut [], 1_200_000, 2, Some(600_000)), 2);
+        assert_eq!(task_width(Some(0), 2, Some(600_000)), 0);
+        assert_eq!(task_width(Some(1_200_000), 2, Some(600_000)), 2);
         assert_eq!(committed + 602_117 + 825_370 - cap, 332_709);
     }
 
     #[test]
-    fn admission_limits_concurrency_without_charging_a_prediction() {
-        let mut sample = [107761, 479738, 256878, 306533, 386003];
-        assert_eq!(width(&mut sample, 260080, 3, None), 1);
-        assert_eq!(width(&mut sample, 640000, 3, None), 2);
-        assert_eq!(width(&mut [], 600, 4, Some(300)), 2);
+    fn task_admission_uses_the_same_claim_as_turn_start() {
+        assert_eq!(task_width(Some(260_080), 3, Some(300_000)), 1);
+        assert_eq!(task_width(Some(640_000), 3, Some(300_000)), 2);
+        assert_eq!(task_width(Some(1_000), 2, None), 1);
+        assert_eq!(task_width(Some(1_000), 2, Some(0)), 1);
+        assert_eq!(task_width(None, 2, None), 2);
+        assert_eq!(task_width(Some(100), 0, None), 0);
+    }
+
+    #[test]
+    fn unsettled_exposure_and_downstream_reservations_use_each_senders_limit() {
+        let mut ledger = Ledger::default();
+        let mut state = RunState::default();
+        let task = SessionId::from_parts(1, 1);
+        let review = SessionId::from_parts(1, 2);
+        let lost = SessionId::from_parts(1, 3);
+        let node = yunta_domain::id::NodePath::example();
+        for (session, tokens, implementation) in [
+            (&lost, 600, false),
+            (&task, 100, true),
+            (&review, 100, false),
+        ] {
+            state.allocations.insert(
+                session.clone(),
+                (
+                    1,
+                    TurnAllocation {
+                        node: node.clone(),
+                        visit: 1,
+                        role: None,
+                        task: None,
+                        implementation,
+                        tokens,
+                    },
+                ),
+            );
+        }
+        let (task_signal, task_msg) = watch::channel(None);
+        let (review_signal, review_msg) = watch::channel(None);
+        ledger.turns.insert(task.clone(), (0, task_signal));
+        ledger.turns.insert(review.clone(), (0, review_signal));
+        assert_eq!(
+            ledger.publish(&review, 150, &state, Some(1_000), Some(800)),
+            None
+        );
+        assert_eq!(*task_msg.borrow(), Some((850, 800)));
+        assert_eq!(*review_msg.borrow(), None);
+        assert_eq!(
+            ledger.publish(&review, 500, &state, Some(1_000), Some(800)),
+            Some((1_200, 1_000))
+        );
     }
 
     #[test]
@@ -374,10 +378,16 @@ mod tests {
         let (tx, rx) = watch::channel(None);
         ledger.turns.insert(a.clone(), (0, tx));
         ledger.turns.insert(b.clone(), (0, watch::channel(None).0));
-        assert_eq!(ledger.publish(&a, 40, 10, Some(100)), None);
-        assert_eq!(ledger.publish(&b, 51, 10, Some(100)), Some((101, 100)));
+        let mut state = RunState::default();
+        state.tokens.weighted_tokens = 10;
+        assert_eq!(ledger.publish(&a, 40, &state, Some(100), Some(100)), None);
+        assert_eq!(
+            ledger.publish(&b, 51, &state, Some(100), Some(100)),
+            Some((101, 100))
+        );
         assert_eq!(*rx.borrow(), Some((101, 100)));
         ledger.turns.remove(&a);
-        assert_eq!(ledger.total(50), 101);
+        state.tokens.weighted_tokens = 50;
+        assert_eq!(ledger.occupied(&state), 101);
     }
 }

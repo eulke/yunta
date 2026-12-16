@@ -962,6 +962,9 @@ pub struct Receipt {
     pub accepted_without_evidence: Vec<AcceptedDeviation>,
     #[serde(default)]
     pub sessions: Vec<ReceiptSession>,
+    /// Pending usage indexed by turn start. These counters remain outside settled tokens.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_usage: BTreeMap<String, PendingUsage>,
     pub tokens: TokenTotals,
     #[serde(default)]
     pub cited_objects: Vec<Digest>,
@@ -993,6 +996,7 @@ impl Receipt {
             delivered_commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             accepted_without_evidence: Vec::new(),
             sessions: Vec::new(),
+            pending_usage: BTreeMap::new(),
             tokens: TokenTotals::default(),
             cited_objects: vec![Digest::example()],
             knowledge_pins: Vec::new(),
@@ -1022,6 +1026,14 @@ pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
     pub sandbox: String,
+}
+
+/// Exposure unresolved when a receipt is issued. A missing observation is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingUsage {
+    pub reported: Option<TokenTotals>,
+    /// Only the unused portion remains reserved in addition to the observation.
+    pub reserved_weighted: u64,
 }
 
 /// Four-counter raw token usage plus cost-weighted normalized total.

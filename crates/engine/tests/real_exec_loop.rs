@@ -2128,7 +2128,9 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: None,
+                                usage: Some(yunta_providers::port::Usage::from_counters(
+                                    35, 0, 0, 0, None,
+                                )),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -8134,13 +8136,17 @@ nodes:
                         .map_err(|_| ProviderError::Closed)?;
                     return Err(ProviderError::Protocol("start acknowledgement lost".into()));
                 }
-                if self.model.as_deref() == Some("lost-usage") {
+                if matches!(self.model.as_deref(), Some("lost-usage" | "partial-usage")) {
+                    let usage = (self.model.as_deref() == Some("partial-usage")).then(|| Usage {
+                        uncertain: true,
+                        ..Usage::from_counters(35, 0, 0, 0, None)
+                    });
                     return self
                         .tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
                             stop_reason: TurnStop::Interrupted,
-                            usage: None,
+                            usage,
                             response_text: String::new(),
                         })
                         .await
@@ -8216,7 +8222,7 @@ nodes:
 
     #[tokio::test]
     async fn incomplete_handoffs_keep_the_balance_and_any_reported_usage_on_restart() {
-        for (model, observed) in [("lost-ack", 35), ("lost-usage", 0)] {
+        for (model, observed) in [("lost-ack", 35), ("lost-usage", 0), ("partial-usage", 35)] {
             let tmp = project(false);
             let config = tmp.path().join("repo/.yunta/config.yaml");
             let mut source = std::fs::read_to_string(&config)
@@ -8424,6 +8430,34 @@ nodes:
                 .revision,
             done.revision
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_profiles_have_separate_seats_and_cannot_be_collapsed_by_an_override() {
+        let tmp = project(false);
+        let workflow = tmp.path().join("repo/.yunta/workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("[logic, compatibility]", "[logic, logic]");
+        std::fs::write(&workflow, &source).unwrap();
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Finished);
+        assert_eq!(run.review_progress(), (2, 2));
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
+        let request = RunRequest {
+            workflow: "review".into(),
+            runners: BTreeMap::from([("review".into(), RunnerName::parse("logic").unwrap())]),
+            ..Default::default()
+        };
+        assert!(!engine.preflight(&request).unwrap().ok);
+        let err = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("review_roles_required"));
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

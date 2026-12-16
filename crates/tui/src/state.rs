@@ -3752,14 +3752,19 @@ impl TuiApp {
                 self.notice = Some("Note saved.".to_string());
             }
             News::DecisionResolved(run) => {
-                self.last_error = None;
-                self.upsert_run(run.clone());
-                self.set_active_run(Some(run));
-                self.plan_review = None;
-                if !self.is_editor_recovery_locked() {
-                    self.screen = ScreenId::RunMap;
+                let same_run = self
+                    .active_run
+                    .as_ref()
+                    .is_none_or(|current| current.id == run.id);
+                if self.upsert_run(run.clone()) && same_run {
+                    self.last_error = None;
+                    self.set_active_run(Some(run));
+                    self.plan_review = None;
+                    if !self.is_editor_recovery_locked() {
+                        self.screen = ScreenId::RunMap;
+                    }
+                    self.notice = Some("Decision recorded.".to_string());
                 }
-                self.notice = Some("Decision recorded.".to_string());
             }
             News::DecisionPlaceMarked => {}
             News::DecisionRequested {
@@ -6678,6 +6683,22 @@ mod in_flight_graph_tests {
 #[cfg(test)]
 mod voice_tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_receipt_preserves_newer_runs_and_the_selected_run() {
+        let mut app = seeded_app();
+        let answer = app.runs[0].clone();
+        let mut latest = answer.clone();
+        latest.revision += 1;
+        app.upsert_run(latest.clone());
+        app.set_active_run(Some(latest.clone()));
+        app.apply_news(News::DecisionResolved(answer));
+        assert_eq!(app.active_run.as_ref(), Some(&latest));
+        let other = app.runs[1].clone();
+        app.set_active_run(Some(other.clone()));
+        app.apply_news(News::DecisionResolved(latest));
+        assert_eq!(app.active_run.as_ref(), Some(&other));
+    }
 
     #[test]
     fn live_shortcut_keeps_only_the_selected_runs_voice() {

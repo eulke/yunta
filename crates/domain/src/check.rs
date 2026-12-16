@@ -876,6 +876,15 @@ fn check_known_names(
 
     match &node.kind {
         NodeKind::Agent(a) => {
+            if a.independence != crate::workflow::Independence::Session && a.runners.len() < 2 {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("agent node {id} needs at least two independent reviewers"),
+                    fix: "declare multiple runners to check their independence".into(),
+                });
+            }
             if !a.runners.is_empty() {
                 for r in &a.runners {
                     check_runner(r, node.common.span, diags);
