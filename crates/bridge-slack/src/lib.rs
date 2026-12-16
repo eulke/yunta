@@ -526,8 +526,17 @@ impl SlackCorrelationTable {
         let mut recorded_thread = false;
         if let Some(ts) = incoming_clean {
             if merged.owns_thread(&channel, &ts) {
-                self.bind_thread(channel, ts, run_id.clone());
-                recorded_thread = true;
+                let existing_is_other_live = !merged.live
+                    && self
+                        .thread_index
+                        .get(&(channel.clone(), ts.clone()))
+                        .is_some_and(|existing| {
+                            existing != &run_id && self.runs.get(existing).is_some_and(|r| r.live)
+                        });
+                if !existing_is_other_live {
+                    self.bind_thread(channel, ts, run_id.clone());
+                    recorded_thread = true;
+                }
             }
         }
         if let Some(ref primary_ts) = merged.primary_thread_ts {
@@ -1050,13 +1059,22 @@ impl SlackServerState {
             let recorded_thread = {
                 let mut table = self.correlations.lock().await;
                 let mut st = self.channel_state.lock().await;
-                st.record_active(channel.clone(), run_id.clone());
+                // Do not resurrect a run already observed terminal or stopped while the slash
+                // introduction post was awaiting Slack delivery.
+                let already_inactive =
+                    st.terminal_runs.contains(&run_id) || table.stopped_seq.contains_key(&run_id);
+                let live = if already_inactive {
+                    None
+                } else {
+                    st.record_active(channel.clone(), run_id.clone());
+                    Some(true)
+                };
                 let (_, recorded) = table.record_posted_root(
                     run_id,
                     channel,
                     thread_ts,
                     true,
-                    Some(true),
+                    live,
                     &st.terminal_runs,
                 );
                 recorded
@@ -4269,8 +4287,13 @@ mod tests {
             "C-SEC".into(),
             Some("1700000000.000200".into()),
             true,
-            Some(false),
+            Some(true),
             &BTreeSet::new(),
+        );
+        initial.set_live(&finished_on_secondary_c, false);
+        assert_eq!(
+            initial.get_thread("C-SEC", "1700000000.000200"),
+            Some(&finished_on_secondary_c)
         );
         let correlations = Arc::new(Mutex::new(initial));
         let cstate = Arc::new(Mutex::new(ChannelRunState::default()));
@@ -4579,15 +4602,16 @@ mod tests {
             Some(true),
             &BTreeSet::new(),
         );
-        // Newer C (absent from `run.list`) currently owns `1700000000.000200`.
+        // Newer C (absent from `run.list`) took over `1700000000.000200` while live, then stopped.
         initial.record_posted_root(
             reval_resumed_c.clone(),
             "C-STOP".into(),
             Some("1700000000.000200".into()),
             true,
-            Some(false),
+            Some(true),
             &BTreeSet::new(),
         );
+        initial.set_live(&reval_resumed_c, false);
         let correlations = Arc::new(Mutex::new(initial));
         let cstate = Arc::new(Mutex::new(ChannelRunState::default()));
 
@@ -5066,6 +5090,188 @@ mod tests {
             );
         }
         r36_server.abort();
+
+        // 6. Delayed slash-command introduction (`record_thread_mapping`) completing while
+        // recovery is in flight after B already stopped must NOT clear `stopped_seq` or resurrect
+        // B as live; recovery and `resolve_slack_target_run` must return active A instead.
+        let r37_list_entered = Arc::new(tokio::sync::Notify::new());
+        let r37_list_release = Arc::new(tokio::sync::Notify::new());
+        let r37_a_json = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-SLASH:1700000000.000500",
+        );
+        let r37_b_stopped_json = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Stopped,
+            "slack:C-SLASH:1700000000.000500",
+        );
+        let r37_b_str = stopped_mid_scan_b.to_string();
+        let r37_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r37_addr = r37_listener.local_addr().unwrap();
+        let r37_app = Router::new().route(
+            "/rpc",
+            post({
+                let r37_list_entered = Arc::clone(&r37_list_entered);
+                let r37_list_release = Arc::clone(&r37_list_release);
+                move |Json(body): Json<Value>| {
+                    let r37_list_entered = Arc::clone(&r37_list_entered);
+                    let r37_list_release = Arc::clone(&r37_list_release);
+                    let r37_a_json = r37_a_json.clone();
+                    let r37_b_stopped_json = r37_b_stopped_json.clone();
+                    let r37_b_str = r37_b_str.clone();
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => {
+                                r37_list_entered.notify_one();
+                                r37_list_release.notified().await;
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [r37_a_json, r37_b_stopped_json],
+                                            "next_cursor": null
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                            "run.get" => {
+                                let req_id = body
+                                    .get("params")
+                                    .and_then(|p| p.get("run_id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if req_id == r37_b_str {
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": r37_b_stopped_json
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        format!("unexpected run.get {req_id}"),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let r37_server = tokio::spawn(async move {
+            let _ = axum::serve(r37_listener, r37_app).await;
+        });
+        let r37_client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{r37_addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut r37_init = SlackCorrelationTable::default();
+        r37_init.record_posted_root(
+            active_a.clone(),
+            "C-SLASH".into(),
+            Some("1700000000.000500".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        // Thread currently points to newer B before B stops and command revalidates it.
+        r37_init.record_posted_root(
+            stopped_mid_scan_b.clone(),
+            "C-SLASH".into(),
+            Some("1700000000.000500".into()),
+            true,
+            Some(true),
+            &BTreeSet::new(),
+        );
+        let r37_cstate = Arc::new(Mutex::new(ChannelRunState {
+            recovery_complete: true,
+            ..Default::default()
+        }));
+        let r37_state = Arc::new(SlackServerState {
+            config: SlackBridgeConfig::default(),
+            client: Arc::clone(&r37_client),
+            api: None,
+            now_ms: Arc::new(|| 0),
+            wall_now_secs: Arc::new(|| 0),
+            correlations: Arc::new(Mutex::new(r37_init)),
+            channel_state: r37_cstate,
+            thread_store_flush_lock: Arc::new(Mutex::new(())),
+            recovery_lock: Arc::new(Mutex::new(())),
+            opened_places: Arc::new(Mutex::new(BTreeMap::new())),
+            last_action_ms: Mutex::new(BTreeMap::new()),
+            in_flight_opens: Mutex::new(BTreeSet::new()),
+            pending_confirms: Mutex::new(BTreeMap::new()),
+            confirm_seq: AtomicU64::new(1),
+        });
+        let resolve_task = tokio::spawn({
+            let r37_state = Arc::clone(&r37_state);
+            async move {
+                resolve_slack_target_run(&r37_state, None, "C-SLASH", Some("1700000000.000500"))
+                    .await
+            }
+        });
+        // Wait until the resolver validated B as Stopped and paused inside `run.list`.
+        r37_list_entered.notified().await;
+        // Delayed slash-command introduction for B completes now: must NOT resurrect B!
+        r37_state
+            .record_thread_mapping(
+                "C-SLASH".into(),
+                Some("1700000000.000500".into()),
+                stopped_mid_scan_b.clone(),
+            )
+            .await;
+        r37_list_release.notify_one();
+        let resolved = resolve_task.await.unwrap().unwrap();
+        assert_eq!(
+            resolved,
+            Some(active_a),
+            "delayed slash introduction for already-stopped B must not resurrect B over active A"
+        );
+        assert!(
+            !r37_state
+                .correlations
+                .lock()
+                .await
+                .get_run(&stopped_mid_scan_b)
+                .is_some_and(|r| r.live),
+            "delayed slash introduction must keep stopped B inactive"
+        );
+        r37_server.abort();
         server.abort();
     }
 
