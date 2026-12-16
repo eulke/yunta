@@ -244,6 +244,7 @@ export function PacksPage() {
 
       <ModalDialog
         open={addOpen}
+        dismissDisabled={mutations.addPack.isPending}
         onOpenChange={(open) => {
           if (open) {
             setAddOpen(true);

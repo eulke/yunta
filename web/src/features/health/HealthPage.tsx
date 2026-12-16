@@ -38,6 +38,7 @@ export interface HealthSearchParams {
 }
 
 const RANGES: readonly HealthRange[] = ["7d", "30d", "90d"];
+/** Minute bucket duration in milliseconds so rolling Health query keys stay stable across renders. */
 const MINUTE_MS = 60_000;
 const ALL_PROJECTS_SENTINEL = "*";
 
@@ -588,7 +589,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
         <LoadingSkeleton rows={4} label="Loading health telemetry" />
       ) : metricsQuery.isError ? (
         <ErrorBanner error={metricsQuery.error} onRetry={() => void metricsQuery.refetch()} />
-      ) : data.outcomes.total === 0 && !data.flow ? (
+      ) : data.outcomes.total === 0 &&
+        !data.flow &&
+        !data.quality &&
+        !data.harness &&
+        !data.economics ? (
         runsQuery.isError ? (
           <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
         ) : (

@@ -186,7 +186,7 @@ export function DecisionDeskPage({
   const visitedReviewableRef = useRef<Set<string>>(new Set());
   const syncedPlacesRef = useRef<Set<string>>(new Set());
   const terminalFailedPlacesRef = useRef<Set<string>>(new Set());
-  const placeRetriesRef = useRef<Map<string, number>>(new Map());
+  const placeRetriesRef = useRef<Map<string, { attempts: number; nextRetryAt: number }>>(new Map());
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
   const prevConnRef = useRef(connectionState);
@@ -233,22 +233,27 @@ export function DecisionDeskPage({
         pendingPlaces.add(draftPlace);
       }
     }
-    const scheduleTransientRetry = (syncKey: string) => {
-      const priorAttempts = placeRetriesRef.current.get(syncKey) ?? 0;
-      if (priorAttempts >= MAX_OPENED_PLACE_RETRIES) {
-        terminalFailedPlacesRef.current.add(syncKey);
-        return;
-      }
-      const delayMs = OPENED_PLACE_RETRY_BASE_MS * 2 ** priorAttempts;
-      placeRetriesRef.current.set(syncKey, priorAttempts + 1);
+    const scheduleTimerAt = (targetMs: number) => {
+      const delayMs = Math.max(50, targetMs - Date.now());
       if (retryTimerRef.current !== null) {
-        return;
+        clearTimeout(retryTimerRef.current);
       }
       retryTimerRef.current = setTimeout(() => {
         retryTimerRef.current = null;
         setOpenedSyncNonce((n) => n + 1);
       }, delayMs);
     };
+    const scheduleTransientRetry = (syncKey: string) => {
+      const prior = placeRetriesRef.current.get(syncKey)?.attempts ?? 0;
+      const nextAttempts = prior + 1;
+      const nextRetryAt = Date.now() + OPENED_PLACE_RETRY_BASE_MS * 2 ** prior;
+      placeRetriesRef.current.set(syncKey, { attempts: nextAttempts, nextRetryAt });
+      if (nextAttempts < MAX_OPENED_PLACE_RETRIES) {
+        scheduleTimerAt(nextRetryAt);
+      }
+    };
+    let earliestPendingRetryAt: number | null = null;
+    const now = Date.now();
     for (const place of pendingPlaces) {
       const syncKey = `${decisionIdLoaded}:${place}`;
       if (syncedPlacesRef.current.has(syncKey) || terminalFailedPlacesRef.current.has(syncKey)) {
@@ -258,6 +263,18 @@ export function DecisionDeskPage({
         syncedPlacesRef.current.add(syncKey);
         placeRetriesRef.current.delete(syncKey);
         continue;
+      }
+      const retryState = placeRetriesRef.current.get(syncKey);
+      if (retryState) {
+        if (retryState.attempts >= MAX_OPENED_PLACE_RETRIES) {
+          continue;
+        }
+        if (now < retryState.nextRetryAt) {
+          if (earliestPendingRetryAt === null || retryState.nextRetryAt < earliestPendingRetryAt) {
+            earliestPendingRetryAt = retryState.nextRetryAt;
+          }
+          continue;
+        }
       }
       syncedPlacesRef.current.add(syncKey);
       void recordOpenedPlaceMutateAsync({
@@ -281,6 +298,9 @@ export function DecisionDeskPage({
             terminalFailedPlacesRef.current.add(syncKey);
           }
         });
+    }
+    if (earliestPendingRetryAt !== null && retryTimerRef.current === null) {
+      scheduleTimerAt(earliestPendingRetryAt);
     }
   }, [
     runId,

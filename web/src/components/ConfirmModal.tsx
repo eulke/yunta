@@ -58,15 +58,23 @@ export function ConfirmModal({
     return () => clearTimeout(timer);
   }, [open, armKey]);
 
+  const handleOpenChange = (next: boolean) => {
+    if (!next && busy) {
+      return;
+    }
+    onOpenChange(next);
+  };
+
   return (
     <ModalDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={handleOpenChange}
+      dismissDisabled={busy}
       title={title}
       {...(description ? { description } : {})}
       footer={
         <>
-          <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={busy}>
+          <Button variant="secondary" onClick={() => handleOpenChange(false)} disabled={busy}>
             Cancel
           </Button>
           <Button

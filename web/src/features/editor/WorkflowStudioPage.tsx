@@ -192,6 +192,7 @@ export function WorkflowStudioPage({
   const [editError, setEditError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [conflictSha, setConflictSha] = useState<string | null>(null);
+  const [conflictPlace, setConflictPlace] = useState<WorkflowPlace | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
   const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
@@ -228,6 +229,7 @@ export function WorkflowStudioPage({
       if (hasLocalEdits) {
         setConflictActive(true);
         setConflictSha(sourceQuery.data.revision);
+        setConflictPlace(sourceQuery.data.place);
         return;
       }
       if (!conflictActive) {
@@ -570,6 +572,7 @@ export function WorkflowStudioPage({
           });
           setConflictActive(false);
           setConflictSha(null);
+          setConflictPlace(null);
           setOverwriteConfirmOpen(false);
           setSaveNotice(
             res.revision.startsWith("draft-pr#")
@@ -592,6 +595,7 @@ export function WorkflowStudioPage({
           if (isConflictError(err)) {
             setConflictActive(true);
             setConflictSha(extractConflictFoundSha(err));
+            setConflictPlace(savePlace);
           }
         },
       },
@@ -716,12 +720,14 @@ export function WorkflowStudioPage({
               className="inline-flex items-center gap-1 text-caption text-tone-success-fg"
               title={
                 hasUncheckedFileRefs
-                  ? "Syntax and config names are valid; referenced file paths are verified on save."
+                  ? "Syntax and config names are valid; referenced file paths are not checked inline or on save."
                   : "Validated against effective project configuration."
               }
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>{hasUncheckedFileRefs ? "Syntax valid (files checked on save)" : "Valid"}</span>
+              <span>
+                {hasUncheckedFileRefs ? "Syntax valid (file references unchecked)" : "Valid"}
+              </span>
             </span>
           ) : validationPending ? (
             <span className="inline-flex items-center gap-1 text-caption text-ink-muted">
@@ -974,6 +980,7 @@ export function WorkflowStudioPage({
               onClick={() => {
                 setConflictActive(false);
                 setConflictSha(null);
+                setConflictPlace(null);
                 setLoadedKey(null);
                 void sourceQuery.refetch();
               }}
@@ -1144,20 +1151,33 @@ export function WorkflowStudioPage({
           }
         }}
         title={`Overwrite ${workflowName}?`}
-        description="Saving replaces the newer workflow file on disk with your local YAML edits."
+        description="Saving replaces the workflow file at the selected destination with your local YAML edits."
         confirmLabel="Overwrite file"
         confirmTone="danger"
         busy={mutations.saveWorkflow.isPending}
         {...(conflictSha ? { revisionKey: conflictSha } : {})}
-        onConfirm={() =>
-          performSave(conflictSha ? { kind: "revision", sha256: conflictSha } : { kind: "absent" })
-        }
+        onConfirm={() => {
+          const conflictMatchesDestination =
+            conflictPlace !== null && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace);
+          const originMatchesDestination =
+            originPlace !== null && encodeSavePlace(originPlace) === encodeSavePlace(savePlace);
+          const expected: ExpectedRevision =
+            conflictMatchesDestination && conflictSha
+              ? { kind: "revision", sha256: conflictSha }
+              : originMatchesDestination && revision
+                ? { kind: "revision", sha256: revision }
+                : { kind: "absent" };
+          performSave(expected);
+        }}
       >
         {mutations.saveWorkflow.isError ? (
           <ErrorBanner error={mutations.saveWorkflow.error} />
         ) : null}
         <p className="font-mono text-caption text-ink-muted">
-          Disk revision: {conflictSha ?? "unknown"}
+          Target destination: {encodeSavePlace(savePlace)} · Disk revision:{" "}
+          {conflictPlace && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace)
+            ? (conflictSha ?? "unknown")
+            : (revision ?? "absent")}
         </p>
       </ConfirmModal>
     </div>

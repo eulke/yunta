@@ -248,6 +248,7 @@ export function MergeQueueTab() {
 
       <ModalDialog
         open={enqueueOpen}
+        dismissDisabled={mutations.enqueue.isPending}
         onOpenChange={(open) => {
           if (!open && mutations.enqueue.isPending) {
             return;
@@ -327,6 +328,7 @@ export function MergeQueueTab() {
 
       <ModalDialog
         open={Boolean(evictTarget)}
+        dismissDisabled={mutations.evictItem.isPending}
         onOpenChange={(open) => {
           if (!open && !mutations.evictItem.isPending) {
             setEvictTarget(null);

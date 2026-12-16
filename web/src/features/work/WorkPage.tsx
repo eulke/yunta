@@ -448,6 +448,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
       <ModalDialog
         open={Boolean(runnerTarget)}
+        dismissDisabled={mutations.resumeRun.isPending}
         onOpenChange={(open) => {
           if (!open && !mutations.resumeRun.isPending) {
             setRunnerTarget(null);
@@ -514,6 +515,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
       <ModalDialog
         open={Boolean(grantTarget)}
+        dismissDisabled={mutations.grantRun.isPending}
         onOpenChange={(open) => {
           if (!open && !mutations.grantRun.isPending) {
             setGrantTarget(null);

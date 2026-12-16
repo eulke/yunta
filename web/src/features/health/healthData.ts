@@ -276,7 +276,8 @@ export function buildHealthData(args: {
     ? args.flakyTests.filter((t) => t.project_id === selectedRepo)
     : [...args.flakyTests];
 
-  const hasRunsInWindow = outcomes.total > 0;
+  // Preserve populated summary quadrants whenever runs exist in the window OR run details are unavailable.
+  const includeSummaryQuadrants = outcomes.total > 0 || !runsAvailable;
   return {
     range: args.range,
     days,
@@ -285,10 +286,10 @@ export function buildHealthData(args: {
     outcomes,
     byRepo,
     dailySeries,
-    flow: hasRunsInWindow ? (args.summary?.flow ?? null) : null,
-    quality: hasRunsInWindow ? (args.summary?.quality_rework ?? null) : null,
-    harness: hasRunsInWindow ? (args.summary?.harness_health ?? null) : null,
-    economics: hasRunsInWindow ? (args.summary?.economics ?? null) : null,
+    flow: includeSummaryQuadrants ? (args.summary?.flow ?? null) : null,
+    quality: includeSummaryQuadrants ? (args.summary?.quality_rework ?? null) : null,
+    harness: includeSummaryQuadrants ? (args.summary?.harness_health ?? null) : null,
+    economics: includeSummaryQuadrants ? (args.summary?.economics ?? null) : null,
     flakyTests,
     usingRunFilter,
   };

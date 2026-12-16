@@ -201,7 +201,9 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 title={
                   isSecondaryPackWorkflow
                     ? "Pack-provided workflows can only be opened in Studio from the default workspace."
-                    : "Resolving workflow location…"
+                    : workflowsQuery.isFetched
+                      ? "Workflow source is not available in this project."
+                      : "Resolving workflow location…"
                 }
               >
                 {run.workflow}

@@ -241,16 +241,24 @@ export function StartRunDialog({
     }
   };
 
+  const mutationBusy = startRun.isPending || initProjectMutation.isPending;
+
   return (
     <ModalDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (!next && mutationBusy) {
+          return;
+        }
+        onOpenChange(next);
+      }}
+      dismissDisabled={mutationBusy}
       title="Start a run"
       description="Launch a workflow on the current repository."
       maxWidthClass="max-w-[38rem]"
       footer={
         <>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+          <Button variant="secondary" disabled={mutationBusy} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           <Button
@@ -307,8 +315,9 @@ export function StartRunDialog({
           <select
             id="start-workflow"
             value={effectiveWorkflow}
-            disabled={Boolean(maintenanceReason) || workflowsQuery.isLoading}
+            disabled={Boolean(maintenanceReason) || workflowsQuery.isLoading || mutationBusy}
             onChange={(e) => {
+              if (mutationBusy) return;
               setSelectedWorkflow(e.target.value);
               startRun.reset();
               setInitSuccessNotice(null);

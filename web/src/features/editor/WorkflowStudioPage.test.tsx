@@ -536,12 +536,18 @@ describe("WorkflowStudioPage", () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
 
     let workflowGetCalls = 0;
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+    const saveCalls: Array<{ place: unknown; expected: unknown }> = [];
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "project.list") return { items: [] } as never;
       if (method === "run.list") return { items: [] } as never;
       if (method === "config.get") return SAMPLE_CONFIG as never;
       if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.save") {
+        const p = params as { place: unknown; expected: unknown };
+        saveCalls.push(p);
+        return { name: "fragua", place: p.place, revision: "rev-person-2" } as never;
+      }
       if (method === "workflow.get") {
         workflowGetCalls += 1;
         if (workflowGetCalls === 1) {
@@ -587,5 +593,26 @@ describe("WorkflowStudioPage", () => {
       expect(screen.getByText(/workflow changed on disk/i)).toBeTruthy();
     });
     expect(screen.getByText("unsaved")).toBeTruthy();
+
+    // Confirming Overwrite against the personal destination sends the personal revision (never the project revision).
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    const confirmBtn = await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+        return btn;
+      },
+      { timeout: 2_000 },
+    );
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(saveCalls).toHaveLength(1);
+    });
+    expect(saveCalls[0]).toEqual(
+      expect.objectContaining({
+        place: { kind: "person" },
+        expected: { kind: "revision", sha256: "rev-person-1" },
+      }),
+    );
   });
 });
