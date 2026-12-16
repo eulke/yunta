@@ -103,11 +103,20 @@ pub(crate) fn render_command_palette(
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
+/// Returns the maximum valid scroll offset for the contextual `?` keymap overlay.
+#[must_use]
+pub(crate) fn keymap_max_scroll(screen: ScreenId, viewport_rows: u16) -> usize {
+    let entries = contextual_keymap_entries(screen);
+    let modal_h = HELP_MAX_HEIGHT.min(viewport_rows.saturating_sub(2)).max(8);
+    let inner_h = usize::from(modal_h.saturating_sub(2)).max(1);
+    entries.len().saturating_sub(inner_h)
+}
+
 /// Renders the contextual `?` keymap cheat-sheet overlay centered inside `area`.
 pub(crate) fn render_keymap_overlay(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
     let entries = contextual_keymap_entries(app.screen);
@@ -131,6 +140,7 @@ pub(crate) fn render_keymap_overlay(
 
     let max_scroll = entries.len().saturating_sub(h);
     let offset = app.help_scroll.min(max_scroll);
+    app.help_scroll = offset;
     let lines: Vec<Line<'static>> = entries
         .into_iter()
         .skip(offset)

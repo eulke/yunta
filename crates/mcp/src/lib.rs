@@ -149,8 +149,8 @@ fn augment_mcp_tool_schema(tool_name: &str, schema: &mut JsonObject) {
                 "format".to_string(),
                 json!({
                     "type": "string",
-                    "enum": ["diagram", "mermaid", "json"],
-                    "description": "Optional text output format (`diagram`, `mermaid`, or `json`)."
+                    "enum": ["diagram", "mermaid", "dot", "json"],
+                    "description": "Optional text output format (`diagram`, `mermaid`, `dot`, or `json`)."
                 }),
             );
         }
@@ -1013,12 +1013,12 @@ async fn prepare_workflow_graph_args<T: McpTransport>(
     )?;
     let format = match args.get("format") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if matches!(s.as_str(), "diagram" | "mermaid" | "json") => {
+        Some(Value::String(s)) if matches!(s.as_str(), "diagram" | "mermaid" | "dot" | "json") => {
             Some(s.clone())
         }
         Some(_) => {
             return Err(McpError::invalid_params(
-                "`workflow_graph` parameter `format` must be one of `diagram`, `mermaid`, or `json`",
+                "`workflow_graph` parameter `format` must be one of `diagram`, `mermaid`, `dot`, or `json`",
                 Some(json!({ "parameter": "format" })),
             ));
         }
@@ -1058,6 +1058,7 @@ fn render_workflow_graph_text(val: &Value, format: Option<&str>) -> String {
     if let Ok(graph) = serde_json::from_value::<WorkflowGraphView>(val.clone()) {
         match format {
             Some("mermaid") => return yunta_render::views::format_graph_mermaid(&graph),
+            Some("dot") => return yunta_render::views::format_graph_dot(&graph),
             Some("json") => {
                 return serde_json::to_string_pretty(&graph).unwrap_or_else(|_| val.to_string());
             }
@@ -1065,6 +1066,18 @@ fn render_workflow_graph_text(val: &Value, format: Option<&str>) -> String {
         }
     }
     render_result_markdown(Method::WorkflowGraph, val)
+}
+
+fn format_confirm_error_message(headline: &str, token: &str, consequences: &[String]) -> String {
+    let mut msg = format!("{headline}\nconfirmation_token: {token}");
+    if !consequences.is_empty() {
+        msg.push_str("\nconsequences:");
+        for line in consequences {
+            msg.push_str("\n  ");
+            msg.push_str(line);
+        }
+    }
+    msg
 }
 
 async fn handle_decision_resolve_call<T: McpTransport>(
@@ -1152,11 +1165,18 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     })?;
 
     if !dec.open {
-        return Err(McpError::new(
-            JsonRpcErrorCode(JSONRPC_UNAVAILABLE_ACTION),
-            format!("decision `{}` is already resolved", params.decision_id),
-            Some(json!({ "rule": "decision_already_resolved" })),
-        ));
+        // Delegate already-resolved calls to the engine so identical replays remain
+        // idempotent while conflicting options surface `-32005` (`decision_already_resolved`).
+        return match transport.invoke(Method::DecisionResolve, clean_val).await {
+            Ok(val) => {
+                let summary = render_result_markdown(Method::DecisionResolve, &val);
+                let mut res = CallToolResult::success(vec![ContentBlock::text(summary)]);
+                res.structured_content = Some(val);
+                res.is_error = Some(false);
+                Ok(CallToolResponse::Complete(res))
+            }
+            Err(err) => Err(map_protocol_error(Method::DecisionResolve, &err)),
+        };
     }
     if let Some(expected_rev) = params.expected_revision {
         if expected_rev != run.revision {
@@ -1188,69 +1208,73 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         ));
     };
 
-    if let Some(qdoc) = &dec.questions {
-        use yunta_domain::document::QuestionType;
-        for (qid, ans) in &params.answers {
-            let Some(q) = qdoc.questions.iter().find(|q| q.id.as_str() == qid) else {
-                return Err(McpError::invalid_params(
-                    format!("`decision_resolve` unknown question answer `{qid}`"),
-                    Some(json!({ "parameter": format!("answers.{qid}") })),
-                ));
-            };
-            match q.kind {
-                QuestionType::Bool if !ans.is_boolean() => {
+    if dec.kind == yunta_domain::event::DecisionKind::Questions {
+        if let Some(qdoc) = &dec.questions {
+            use yunta_domain::document::QuestionType;
+            for (qid, ans) in &params.answers {
+                let Some(q) = qdoc.questions.iter().find(|q| q.id.as_str() == qid) else {
                     return Err(McpError::invalid_params(
-                        format!(
-                            "`decision_resolve` answer `{qid}` must be a strict JSON boolean (`true` or `false`), not `{ans}`"
-                        ),
-                        Some(json!({ "parameter": format!("answers.{qid}"), "expected_type": "boolean" })),
+                        format!("`decision_resolve` unknown question answer `{qid}`"),
+                        Some(json!({ "parameter": format!("answers.{qid}") })),
                     ));
-                }
-                QuestionType::Choice => {
-                    let Some(s) = ans.as_str() else {
+                };
+                match q.kind {
+                    QuestionType::Bool if !ans.is_boolean() => {
                         return Err(McpError::invalid_params(
-                            format!("`decision_resolve` answer `{qid}` must be a string choice"),
+                            format!(
+                                "`decision_resolve` answer `{qid}` must be a strict JSON boolean (`true` or `false`), not `{ans}`"
+                            ),
+                            Some(json!({ "parameter": format!("answers.{qid}"), "expected_type": "boolean" })),
+                        ));
+                    }
+                    QuestionType::Choice => {
+                        let Some(s) = ans.as_str() else {
+                            return Err(McpError::invalid_params(
+                                format!(
+                                    "`decision_resolve` answer `{qid}` must be a string choice"
+                                ),
+                                Some(
+                                    json!({ "parameter": format!("answers.{qid}"), "expected_type": "string" }),
+                                ),
+                            ));
+                        };
+                        if !q.values.is_empty() && !q.values.iter().any(|v| v == s) {
+                            return Err(McpError::invalid_params(
+                                format!(
+                                    "`decision_resolve` answer `{qid}` must be one of [{}]",
+                                    q.values.join(", ")
+                                ),
+                                Some(json!({ "parameter": format!("answers.{qid}") })),
+                            ));
+                        }
+                    }
+                    QuestionType::Text if !ans.is_string() => {
+                        return Err(McpError::invalid_params(
+                            format!("`decision_resolve` answer `{qid}` must be a JSON string"),
                             Some(
                                 json!({ "parameter": format!("answers.{qid}"), "expected_type": "string" }),
                             ),
                         ));
+                    }
+                    _ => {}
+                }
+            }
+            for q in &qdoc.questions {
+                if q.required && q.assumes.as_deref().is_none_or(|a| a.trim().is_empty()) {
+                    let missing = match params.answers.get(q.id.as_str()) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.trim().is_empty(),
+                        Some(_) => false,
                     };
-                    if !q.values.is_empty() && !q.values.iter().any(|v| v == s) {
+                    if missing {
                         return Err(McpError::invalid_params(
                             format!(
-                                "`decision_resolve` answer `{qid}` must be one of [{}]",
-                                q.values.join(", ")
+                                "`decision_resolve` missing required answer for question `{}`",
+                                q.id
                             ),
-                            Some(json!({ "parameter": format!("answers.{qid}") })),
+                            Some(json!({ "parameter": format!("answers.{}", q.id) })),
                         ));
                     }
-                }
-                QuestionType::Text if !ans.is_string() => {
-                    return Err(McpError::invalid_params(
-                        format!("`decision_resolve` answer `{qid}` must be a JSON string"),
-                        Some(
-                            json!({ "parameter": format!("answers.{qid}"), "expected_type": "string" }),
-                        ),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        for q in &qdoc.questions {
-            if q.required && q.assumes.as_deref().is_none_or(|a| a.trim().is_empty()) {
-                let missing = match params.answers.get(q.id.as_str()) {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(s)) => s.trim().is_empty(),
-                    Some(_) => false,
-                };
-                if missing {
-                    return Err(McpError::invalid_params(
-                        format!(
-                            "`decision_resolve` missing required answer for question `{}`",
-                            q.id
-                        ),
-                        Some(json!({ "parameter": format!("answers.{}", q.id) })),
-                    ));
                 }
             }
         }
@@ -1286,12 +1310,13 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     let Some(token) = confirmation_token else {
         let mut guard = pending_confirms.lock().await;
         let fresh_token = mint_token(&mut guard);
+        let headline = format!(
+            "step-2 confirmation required before committing `{}` on decision `{}` (review r{})",
+            params.option, params.decision_id, run.revision
+        );
         return Err(McpError::new(
             JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-            format!(
-                "step-2 confirmation required before committing `{}` on decision `{}` (review r{})",
-                params.option, params.decision_id, run.revision
-            ),
+            format_confirm_error_message(&headline, &fresh_token, &consequences),
             Some(json!({
                 "code": "confirmation_required",
                 "confirmation_token": fresh_token,
@@ -1309,9 +1334,10 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         let mut guard = pending_confirms.lock().await;
         let Some(pending) = guard.get(&token).cloned() else {
             let fresh_token = mint_token(&mut guard);
+            let headline = "unknown, expired, or already-used confirmation_token; re-confirm with the fresh token";
             return Err(McpError::new(
                 JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-                "unknown, expired, or already-used confirmation_token; re-confirm with the fresh token",
+                format_confirm_error_message(headline, &fresh_token, &consequences),
                 Some(json!({
                     "code": "invalid_confirmation_token",
                     "confirmation_token": fresh_token,
@@ -1345,12 +1371,13 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         if pending.review_rev != run.revision || pending.note_count != dec.notes.len() {
             guard.remove(&token);
             let fresh_token = mint_token(&mut guard);
+            let headline = format!(
+                "confirmation_token is stale (token r{}, live r{}); review updated consequences and re-confirm",
+                pending.review_rev, run.revision
+            );
             return Err(McpError::new(
                 JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
-                format!(
-                    "confirmation_token is stale (token r{}, live r{}); review updated consequences and re-confirm",
-                    pending.review_rev, run.revision
-                ),
+                format_confirm_error_message(&headline, &fresh_token, &consequences),
                 Some(json!({
                     "code": "stale_confirmation_token",
                     "confirmation_token": fresh_token,

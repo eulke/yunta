@@ -6,7 +6,8 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use url::Url;
-use yunta_protocol::error::ProtocolError;
+use yunta_client::bridge::parse_retry_after_header;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 /// Timeout for each Jira REST API HTTP request (`30` seconds).
 const JIRA_API_TIMEOUT_SECS: u64 = 30;
@@ -19,6 +20,9 @@ const JIRA_API_RETRY_MIN_MS: u64 = 200;
 
 /// Maximum exponential backoff delay between Jira REST API retries (`4` seconds).
 const JIRA_API_RETRY_MAX_SECS: u64 = 4;
+
+/// Maximum `Retry-After` wait respected on Jira 429 / 503 responses (`60` seconds).
+const JIRA_API_MAX_RETRY_AFTER_SECS: u64 = 60;
 
 /// Hidden Jira comment property key marking comments written by this bridge for anti-loop immunity.
 pub const JIRA_BRIDGE_PROPERTY_KEY: &str = "yunta.bridge";
@@ -72,7 +76,6 @@ impl JiraApiClient {
             ));
         }
         let http = Client::builder()
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(JIRA_API_TIMEOUT_SECS))
             .build()
@@ -93,17 +96,24 @@ impl JiraApiClient {
         issue_key: &str,
         adf: &Value,
         run_id: &str,
+        event_position: Option<u64>,
     ) -> Result<(), ProtocolError> {
         let url = self.issue_endpoint(issue_key, "comment")?;
+        let mut prop_val = json!({
+            "origin": "bridge-jira",
+            "run_id": run_id,
+        });
+        if let Some(pos) = event_position {
+            if let Some(obj) = prop_val.as_object_mut() {
+                obj.insert("event_position".to_string(), json!(pos));
+            }
+        }
         let payload = json!({
             "body": adf,
             "properties": [
                 {
                     "key": JIRA_BRIDGE_PROPERTY_KEY,
-                    "value": {
-                        "origin": "bridge-jira",
-                        "run_id": run_id
-                    }
+                    "value": prop_val
                 }
             ]
         });
@@ -179,29 +189,54 @@ impl JiraApiClient {
                         || resp.status().is_server_error() =>
                 {
                     let status = resp.status();
-                    if let Some(delay) = backoff.next() {
+                    let retry_after = parse_retry_after_header(
+                        resp.headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok()),
+                        Duration::from_secs(JIRA_API_MAX_RETRY_AFTER_SECS),
+                    );
+                    if let Some(base_delay) = backoff.next() {
+                        let delay = retry_after.unwrap_or(base_delay);
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(ProtocolError::internal(format!(
-                        "Jira API request to {url} failed after retries with status {status}"
-                    )));
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("jira_api_unavailable"),
+                        format!(
+                            "Jira API request to {url} failed after retries with status {status}"
+                        ),
+                    ));
                 }
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    return Err(ProtocolError::internal(format!(
-                        "Jira API request to {url} rejected ({status}): {body}"
-                    )));
+                    let code = match status {
+                        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                            ErrorCode::Invalid
+                        }
+                        StatusCode::UNAUTHORIZED => ErrorCode::Unauthenticated,
+                        StatusCode::FORBIDDEN => ErrorCode::Forbidden,
+                        StatusCode::NOT_FOUND => ErrorCode::NotFound,
+                        StatusCode::CONFLICT => ErrorCode::Conflict,
+                        _ => ErrorCode::Internal,
+                    };
+                    return Err(ProtocolError::new(
+                        code,
+                        Some("jira_api_rejected"),
+                        format!("Jira API request to {url} rejected ({status}): {body}"),
+                    ));
                 }
                 Err(err) => {
                     if let Some(delay) = backoff.next() {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(ProtocolError::internal(format!(
-                        "Jira API network error on {url}: {err}"
-                    )));
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("jira_api_network"),
+                        format!("Jira API network error on {url}: {err}"),
+                    ));
                 }
             }
         }

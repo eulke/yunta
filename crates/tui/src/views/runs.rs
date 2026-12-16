@@ -27,7 +27,7 @@ const MEDIUM_LIST_COLS: u16 = 32;
 const STACKED_LIST_ROWS: u16 = 9;
 
 /// Renders the action-first `Today` overview screen.
-pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -64,9 +64,17 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         .filter(|r| r.status == RunStatus::Stopped)
         .collect();
 
+    let selectable_total = waiting.len() + running.len();
+    if selectable_total == 0 {
+        app.selected_today = 0;
+    } else {
+        app.selected_today = app.selected_today.min(selectable_total - 1);
+    }
+
     let inner_w = usize::from(body_area.width.saturating_sub(2)).max(1);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::from(Span::styled(
+    let inner_h = usize::from(body_area.height.saturating_sub(2)).max(1);
+    let mut header_lines: Vec<Line<'static>> = Vec::new();
+    header_lines.push(Line::from(Span::styled(
         truncate_to_width(
             &format!(
                 "Needs you: {}   Running: {}   Stopped: {}   Queue: {}   Initiatives: {}",
@@ -81,52 +89,81 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         ),
         theme.primary(),
     )));
-    lines.push(Line::default());
+    header_lines.push(Line::default());
+
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_body_row: Option<usize> = None;
+    let mut item_idx = 0usize;
 
     if waiting.is_empty() {
-        lines.push(Line::from(Span::styled(
+        body_lines.push(Line::from(Span::styled(
             "No runs are waiting for your decision.",
             theme.muted(),
         )));
     } else {
-        lines.push(Line::from(Span::styled(
+        body_lines.push(Line::from(Span::styled(
             "Needs your decision",
             theme.tone(Tone::Warning),
         )));
         for run in waiting {
+            let is_sel = item_idx == app.selected_today;
+            if is_sel {
+                selected_body_row = Some(body_lines.len());
+            }
+            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let row = format!(
-                "{} {}  {}  {}",
-                theme.cursor_glyph(),
+                "{cursor} {}  {}  {}",
                 run.id.short_id(),
                 run.workflow,
                 run.request.as_deref().unwrap_or("waiting at gate")
             );
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(&row, inner_w, theme.ellipsis()),
-                theme.body(),
+            let style = if is_sel {
+                theme.selected()
+            } else {
+                theme.body()
+            };
+            body_lines.push(Line::from(Span::styled(
+                pad_to_width(&row, inner_w, theme.ellipsis()),
+                style,
             )));
+            item_idx += 1;
         }
     }
 
     if !running.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
+        body_lines.push(Line::default());
+        body_lines.push(Line::from(Span::styled(
             "Active runs",
             theme.tone(Tone::Info),
         )));
         for run in running {
+            let is_sel = item_idx == app.selected_today;
+            if is_sel {
+                selected_body_row = Some(body_lines.len());
+            }
+            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let row = format!(
-                "  {}  {}  {}",
+                "{cursor} {}  {}  {}",
                 run.id.short_id(),
                 run.workflow,
                 run.request.as_deref().unwrap_or("running")
             );
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(&row, inner_w, theme.ellipsis()),
-                theme.body(),
+            let style = if is_sel {
+                theme.selected()
+            } else {
+                theme.body()
+            };
+            body_lines.push(Line::from(Span::styled(
+                pad_to_width(&row, inner_w, theme.ellipsis()),
+                style,
             )));
+            item_idx += 1;
         }
     }
+
+    let body_h = inner_h.saturating_sub(header_lines.len()).max(1);
+    let offset = compute_cursor_window(body_lines.len(), selected_body_row, body_h);
+    header_lines.extend(body_lines.into_iter().skip(offset).take(body_h));
 
     let block = Block::default()
         .title(" Today ")
@@ -134,14 +171,14 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         .border_set(theme.border_set())
         .border_style(theme.border(true))
         .style(theme.surface());
-    frame.render_widget(Paragraph::new(lines).block(block), body_area);
+    frame.render_widget(Paragraph::new(header_lines).block(block), body_area);
 
     render_status_bar(
         frame,
         status_area,
         "NORMAL",
         "Today",
-        "d decide  s start  1 Runs  2 Queue  3 Packs  4 Health  6 Initiatives  r refresh  q quit",
+        "j/k move  Enter open  d decide  s start  1 Runs  2 Queue  3 Packs  4 Health  r refresh  q quit",
         theme,
     );
 }

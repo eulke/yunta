@@ -641,6 +641,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         socket: None,
         server: None,
         token: None,
+        no_tui: false,
     };
     let out_pf = format_method_output(
         Method::RunPreflight,
@@ -804,6 +805,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
         socket: None,
         server: None,
         token: None,
+        no_tui: false,
     };
     let always_flags = GlobalFlags {
         color: ColorWhen::Always,

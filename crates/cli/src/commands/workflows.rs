@@ -142,38 +142,31 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             }
         };
         if val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
-            if let Some((label, source)) = local_source {
+            if let (Some((label, source)), Ok(report)) = (
+                local_source,
+                serde_json::from_value::<yunta_protocol::views::WorkflowCheckView>(val.clone()),
+            ) {
                 let scope = match args.scope {
                     Some(ConfigScopeArg::Person) => yunta_tui::SettingsScope::Person,
                     _ => yunta_tui::SettingsScope::Project,
                 };
-                let diags = yunta_tui::editor::extract_config_span_diagnostics(&source, scope);
-                if !diags.is_empty() {
-                    if ctx.flags.json {
-                        if let Some(arr) = val
-                            .get_mut("diagnostics")
-                            .and_then(serde_json::Value::as_array_mut)
+                let enriched = yunta_tui::editor::enrich_config_daemon_diagnostics(
+                    &source,
+                    scope,
+                    &report.diagnostics,
+                );
+                if ctx.flags.json {
+                    merge_json_diagnostic_spans(&mut val, &enriched);
+                } else if !enriched.is_empty() {
+                    let mut rendered = String::new();
+                    for d in &enriched {
+                        for line in yunta_tui::editor::format_diagnostic_snippet(&label, &source, d)
                         {
-                            for (slot, diag) in arr.iter_mut().zip(diags.iter()) {
-                                if let Some(obj) = slot.as_object_mut() {
-                                    obj.insert("line".to_string(), json!(diag.line));
-                                    obj.insert("column".to_string(), json!(diag.column));
-                                    obj.insert("length".to_string(), json!(diag.length));
-                                }
-                            }
+                            rendered.push_str(&line);
+                            rendered.push('\n');
                         }
-                    } else {
-                        let mut rendered = String::new();
-                        for d in &diags {
-                            for line in
-                                yunta_tui::editor::format_diagnostic_snippet(&label, &source, d)
-                            {
-                                rendered.push_str(&line);
-                                rendered.push('\n');
-                            }
-                        }
-                        return CliOutput::err(rendered, 2);
                     }
+                    return CliOutput::err(rendered, 2);
                 }
             }
         }
@@ -257,18 +250,7 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             let enriched =
                 yunta_tui::editor::enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
             if ctx.flags.json {
-                if let Some(arr) = val
-                    .get_mut("diagnostics")
-                    .and_then(serde_json::Value::as_array_mut)
-                {
-                    for (slot, diag) in arr.iter_mut().zip(enriched.iter()) {
-                        if let Some(obj) = slot.as_object_mut() {
-                            obj.insert("line".to_string(), json!(diag.line));
-                            obj.insert("column".to_string(), json!(diag.column));
-                            obj.insert("length".to_string(), json!(diag.length));
-                        }
-                    }
-                }
+                merge_json_diagnostic_spans(&mut val, &enriched);
             } else if !enriched.is_empty() {
                 let mut rendered = String::new();
                 for d in &enriched {
@@ -282,6 +264,57 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
         }
     }
     ctx.format_output(Method::WorkflowCheck, &val, None)
+}
+
+fn merge_json_diagnostic_spans(
+    val: &mut serde_json::Value,
+    enriched: &[yunta_tui::editor::EditorSpanDiagnostic],
+) {
+    let Some(arr) = val
+        .get_mut("diagnostics")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut used = vec![false; enriched.len()];
+    for slot in arr.iter_mut() {
+        let Some(obj) = slot.as_object_mut() else {
+            continue;
+        };
+        if obj.get("line").is_some_and(serde_json::Value::is_u64)
+            && obj.get("column").is_some_and(serde_json::Value::is_u64)
+        {
+            continue;
+        }
+        let rule = obj
+            .get("rule")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let message = obj
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let matched = enriched
+            .iter()
+            .enumerate()
+            .find(|(idx, d)| {
+                !used.get(*idx).copied().unwrap_or(false) && d.rule == rule && d.message == message
+            })
+            .or_else(|| {
+                enriched
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, d)| !used.get(*idx).copied().unwrap_or(false) && d.rule == rule)
+            });
+        if let Some((idx, diag)) = matched {
+            if let Some(flag) = used.get_mut(idx) {
+                *flag = true;
+            }
+            obj.insert("line".to_string(), json!(diag.line));
+            obj.insert("column".to_string(), json!(diag.column));
+            obj.insert("length".to_string(), json!(diag.length));
+        }
+    }
 }
 
 pub(super) async fn handle_graph(

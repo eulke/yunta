@@ -28,7 +28,7 @@ pub enum WorkspaceAction {
         #[arg(long = "title", value_name = "TITLE")]
         work_title: Option<String>,
         /// Workflow name used for template variables.
-        #[arg(long, default_value = "fragua", value_name = "WORKFLOW")]
+        #[arg(long, default_value = "yunta/fix", value_name = "WORKFLOW")]
         workflow: String,
         /// Simulated run id.
         #[arg(long, default_value = "01ARZ3NDEKTSV4RRFFQ69G5FAV", value_name = "RUN")]

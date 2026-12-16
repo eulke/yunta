@@ -21,25 +21,30 @@ use yunta_client::bridge::{
     BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
     WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_forge::port::ForgePort;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunIdParams, RunListParams,
 };
 use yunta_protocol::views::{Page, RunView};
 
 use crate::{
-    classify_github_trust, post_comment_async, prepare_github_public_event,
-    verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
+    classify_github_trust, insert_bounded, parse_github_fingerprint, post_comment_async,
+    prepare_github_public_event, verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
+    MAX_GITHUB_CORRELATION_ENTRIES,
 };
 
 /// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
 const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
+
+/// Maximum pages scanned when recovering run correlation from `run.list` (`20` pages = `2000` runs).
+const MAX_GITHUB_RECOVERY_PAGES: usize = 20;
 
 /// Bounded FIFO replay cache of processed `X-GitHub-Delivery` identifiers, optionally
 /// persisted to disk so duplicate deliveries stay rejected across bridge restarts.
@@ -51,29 +56,38 @@ struct DeliveryReplayCache {
 }
 
 impl DeliveryReplayCache {
-    fn load(store_path: Option<PathBuf>) -> Self {
+    fn from_lines(store_path: Option<PathBuf>, raw: Option<String>) -> Self {
         let mut cache = Self {
             order: VecDeque::new(),
             set: BTreeSet::new(),
             in_flight: BTreeSet::new(),
             store_path,
         };
-        if let Some(ref path) = cache.store_path {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                for line in raw.lines() {
-                    let id = line.trim();
-                    if !id.is_empty() && cache.set.insert(id.to_string()) {
-                        cache.order.push_back(id.to_string());
-                        if cache.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
-                            if let Some(oldest) = cache.order.pop_front() {
-                                cache.set.remove(&oldest);
-                            }
+        if let Some(raw) = raw {
+            for line in raw.lines() {
+                let id = line.trim();
+                if !id.is_empty() && cache.set.insert(id.to_string()) {
+                    cache.order.push_back(id.to_string());
+                    if cache.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+                        if let Some(oldest) = cache.order.pop_front() {
+                            cache.set.remove(&oldest);
                         }
                     }
                 }
             }
         }
         cache
+    }
+
+    async fn load_async(store_path: Option<PathBuf>) -> Self {
+        let raw = match store_path.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || std::fs::read_to_string(path).ok())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        Self::from_lines(store_path, raw)
     }
 
     /// Atomically reserves `delivery` for single-flight processing, returning `false`
@@ -91,98 +105,159 @@ impl DeliveryReplayCache {
         self.in_flight.remove(delivery);
     }
 
-    /// Atomically commits `delivery` to the FIFO set and durably flushes `store_path`
-    /// via temp-file write + `sync_all` + atomic rename.
-    fn commit(&mut self, delivery: String) -> Result<(), ProtocolError> {
-        self.in_flight.remove(&delivery);
-        if self.set.contains(&delivery) {
-            return Ok(());
+    /// Prepares the updated FIFO snapshot for async durable flushing without blocking the runtime.
+    fn stage_commit(&self, delivery: &str) -> Option<(Option<PathBuf>, Vec<String>)> {
+        if self.set.contains(delivery) {
+            return None;
         }
-        let mut next_order = self.order.clone();
-        next_order.push_back(delivery.clone());
-        while next_order.len() > MAX_SEEN_GITHUB_DELIVERIES {
-            next_order.pop_front();
+        let mut next: Vec<String> = self.order.iter().cloned().collect();
+        next.push(delivery.to_string());
+        if next.len() > MAX_SEEN_GITHUB_DELIVERIES {
+            let excess = next.len() - MAX_SEEN_GITHUB_DELIVERIES;
+            next.drain(0..excess);
         }
-        if let Some(ref path) = self.store_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ProtocolError::internal(format!(
-                        "failed to create GitHub replay store dir {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            let body = next_order
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tmp_path = path.with_extension("tmp");
-            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to create temp GitHub replay cache {}: {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            std::io::Write::write_all(&mut f, format!("{body}\n").as_bytes()).map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to write GitHub replay cache {}: {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            f.sync_all().map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to fsync GitHub replay cache {}: {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            drop(f);
-            std::fs::rename(&tmp_path, path).map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to atomically replace GitHub replay cache {}: {e}",
-                    path.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                let parent_dir = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let dir = std::fs::File::open(parent_dir).map_err(|e| {
-                    ProtocolError::internal(format!(
-                        "failed to open GitHub replay cache dir {}: {e}",
-                        parent_dir.display()
-                    ))
-                })?;
-                dir.sync_all().map_err(|e| {
-                    ProtocolError::internal(format!(
-                        "failed to fsync GitHub replay cache dir {}: {e}",
-                        parent_dir.display()
-                    ))
-                })?;
-            }
-        }
-        self.set.insert(delivery);
-        self.order = next_order;
-        self.set.retain(|id| self.order.iter().any(|x| x == id));
-        Ok(())
+        Some((self.store_path.clone(), next))
     }
+
+    /// Finalizes `delivery` in memory after durable flush has completed.
+    fn finish_commit(&mut self, delivery: String) {
+        self.in_flight.remove(&delivery);
+        if self.set.insert(delivery.clone()) {
+            self.order.push_back(delivery);
+            while self.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+fn flush_replay_store_blocking(path: &Path, entries: &[String]) -> Result<(), ProtocolError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to create GitHub replay store dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let body = entries.join("\n");
+    let tmp_path = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to create temp GitHub replay cache {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    std::io::Write::write_all(&mut f, format!("{body}\n").as_bytes()).map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to write GitHub replay cache {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    f.sync_all().map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to fsync GitHub replay cache {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(f);
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to atomically replace GitHub replay cache {}: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = std::fs::File::open(parent_dir).map_err(|e| {
+            ProtocolError::internal(format!(
+                "failed to open GitHub replay cache dir {}: {e}",
+                parent_dir.display()
+            ))
+        })?;
+        dir.sync_all().map_err(|e| {
+            ProtocolError::internal(format!(
+                "failed to fsync GitHub replay cache dir {}: {e}",
+                parent_dir.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 struct BridgeState {
     config: GitHubBridgeConfig,
-    client: Arc<Mutex<HttpClient>>,
-    /// Bidirectional correlation between `(owner/repo, issue/PR number)` and Yunta runs.
-    issue_to_run: Mutex<BTreeMap<(String, u64), RunId>>,
+    client: Arc<HttpClient>,
+    forge: Arc<dyn ForgePort>,
+    /// Bounded bidirectional correlation between `(owner/repo, issue/PR number)` and Yunta runs.
+    issue_to_run: Arc<Mutex<BTreeMap<(String, u64), RunId>>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
-    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate PR sync replays.
+    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate webhook replays.
     seen_deliveries: Mutex<DeliveryReplayCache>,
+    /// Serializes durable temp-file writes in `spawn_blocking` without holding `seen_deliveries`.
+    replay_flush_lock: Mutex<()>,
+}
+
+impl BridgeState {
+    async fn commit_delivery(&self, delivery: &str) -> Result<(), ProtocolError> {
+        let _flush_guard = self.replay_flush_lock.lock().await;
+        let staged = {
+            let mut guard = self.seen_deliveries.lock().await;
+            let s = guard.stage_commit(delivery);
+            if s.is_none() {
+                guard.finish_commit(delivery.to_string());
+                return Ok(());
+            }
+            s
+        };
+        if let Some((Some(path), entries)) = staged {
+            let flush_res =
+                tokio::task::spawn_blocking(move || flush_replay_store_blocking(&path, &entries))
+                    .await
+                    .map_err(|e| {
+                        ProtocolError::internal(format!("GitHub replay flush join error: {e}"))
+                    })?;
+            if let Err(err) = flush_res {
+                self.seen_deliveries.lock().await.abort(delivery);
+                return Err(err);
+            }
+        }
+        self.seen_deliveries
+            .lock()
+            .await
+            .finish_commit(delivery.to_string());
+        Ok(())
+    }
+
+    async fn record_correlation(&self, repo_k: String, number: u64, run_id: RunId) {
+        insert_bounded(
+            &mut *self.issue_to_run.lock().await,
+            (repo_k, number),
+            run_id.clone(),
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+        insert_bounded(
+            &mut *self.run_to_issue.lock().await,
+            run_id,
+            number,
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+    }
 }
 
 /// Running GitHub bridge server (webhook listener + background `events.since` poller).
 pub struct GitHubBridgeServer {
     addr: SocketAddr,
+    issue_to_run: Arc<Mutex<BTreeMap<(String, u64), RunId>>>,
+    run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
     shutdown_tx: watch::Sender<bool>,
     http_task: Option<JoinHandle<()>>,
     poll_task: Option<JoinHandle<()>>,
@@ -214,16 +289,18 @@ impl GitHubBridgeServer {
             ProtocolError::internal(format!("failed to read GitHub bridge local addr: {e}"))
         })?;
 
-        let client_arc = Arc::new(Mutex::new(client));
+        let client_arc = Arc::new(client);
+        let issue_to_run = Arc::new(Mutex::new(BTreeMap::new()));
         let run_to_issue = Arc::new(Mutex::new(BTreeMap::new()));
+        let replay_cache = DeliveryReplayCache::load_async(config.replay_store_path.clone()).await;
         let state = Arc::new(BridgeState {
             config: config.clone(),
             client: Arc::clone(&client_arc),
-            issue_to_run: Mutex::new(BTreeMap::new()),
+            forge: Arc::clone(&forge),
+            issue_to_run: Arc::clone(&issue_to_run),
             run_to_issue: Arc::clone(&run_to_issue),
-            seen_deliveries: Mutex::new(DeliveryReplayCache::load(
-                config.replay_store_path.clone(),
-            )),
+            seen_deliveries: Mutex::new(replay_cache),
+            replay_flush_lock: Mutex::new(()),
         });
 
         let app = Router::new()
@@ -254,8 +331,8 @@ impl GitHubBridgeServer {
         let poll_reader = config.reader_name.clone();
         let poll_interval = config.poll_interval;
         let poll_public_url = config.public_url.clone();
-        let poll_project_id = config.default_project_id.clone();
 
+        let poll_run_to_issue = Arc::clone(&run_to_issue);
         let poll_task = tokio::spawn(async move {
             run_event_poller(
                 Arc::clone(&poll_client),
@@ -265,27 +342,24 @@ impl GitHubBridgeServer {
                 move |ev| {
                     let c = Arc::clone(&poll_client);
                     let f = Arc::clone(&poll_forge);
-                    let map = Arc::clone(&run_to_issue);
+                    let map = Arc::clone(&poll_run_to_issue);
                     let pub_url = poll_public_url.clone();
-                    let proj = poll_project_id.clone();
                     async move {
-                        let prepared = {
-                            let mut client_guard = c.lock().await;
-                            let mut map_guard = map.lock().await;
-                            prepare_github_public_event(
-                                &mut client_guard,
-                                &ev,
-                                &mut map_guard,
-                                pub_url.as_deref(),
-                                &proj,
-                            )
-                            .await?
-                        };
+                        let prepared =
+                            prepare_github_public_event(&c, &ev, &map, pub_url.as_deref()).await?;
                         if let Some((number, comment)) = prepared {
                             post_comment_async(&f, number, comment).await?;
                         }
                         Ok(())
                     }
+                },
+                |stage, pos, err| {
+                    tracing::warn!(
+                        stage = ?stage,
+                        position = ?pos,
+                        error = %err,
+                        "github bridge event poller error"
+                    );
                 },
             )
             .await;
@@ -293,10 +367,30 @@ impl GitHubBridgeServer {
 
         Ok(Self {
             addr,
+            issue_to_run,
+            run_to_issue,
             shutdown_tx,
             http_task: Some(http_task),
             poll_task: Some(poll_task),
         })
+    }
+
+    /// Associates `repo_full_name` (`owner/repo`) and issue/PR `number` with `run_id`
+    /// in the bounded correlation maps.
+    pub async fn associate_issue(&self, repo_full_name: &str, number: u64, run_id: RunId) {
+        let rk = repo_full_name.trim().to_ascii_lowercase();
+        insert_bounded(
+            &mut *self.issue_to_run.lock().await,
+            (rk, number),
+            run_id.clone(),
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+        insert_bounded(
+            &mut *self.run_to_issue.lock().await,
+            run_id,
+            number,
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
     }
 
     /// Returns the bound HTTP socket address.
@@ -509,27 +603,52 @@ struct GhWebhookPayload {
     pull_request: Option<GhPullRequest>,
 }
 
-fn split_owner_repo(repo: Option<&GhRepository>) -> (String, String) {
-    if let Some(r) = repo {
-        if let Some(ref full) = r.full_name {
-            if let Some((o, n)) = full.split_once('/') {
-                return (o.to_string(), n.to_string());
-            }
-        }
+fn validate_owner_repo(
+    repo: Option<&GhRepository>,
+    configured_repo: Option<&str>,
+) -> Result<(String, String), ProtocolError> {
+    let Some(r) = repo else {
+        return Err(ProtocolError::invalid(
+            "missing_repository",
+            "GitHub webhook payload missing `repository`",
+        ));
+    };
+    let parsed = if let Some(ref full) = r.full_name {
+        full.split_once('/')
+            .map(|(o, n)| (o.trim().to_string(), n.trim().to_string()))
+            .filter(|(o, n)| !o.is_empty() && !n.is_empty())
+    } else {
         let owner = r
             .owner
             .as_ref()
-            .map(|a| a.login.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "owner".to_string());
+            .map(|a| a.login.trim().to_string())
+            .filter(|s| !s.is_empty());
         let name = r
             .name
-            .clone()
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "repo".to_string());
-        return (owner, name);
+            .map(ToString::to_string);
+        owner.zip(name)
+    };
+    let Some((owner, name)) = parsed else {
+        return Err(ProtocolError::invalid(
+            "invalid_repository",
+            "GitHub webhook `repository` must include non-empty owner and name",
+        ));
+    };
+    if let Some(expected) = configured_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        if !repo_key(&owner, &name).eq_ignore_ascii_case(expected) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("repository_mismatch"),
+                format!(
+                    "GitHub webhook repository `{owner}/{name}` does not match configured `{expected}`"
+                ),
+            ));
+        }
     }
-    ("owner".to_string(), "repo".to_string())
+    Ok((owner, name))
 }
 
 fn extract_run_marker(text: &str) -> Option<RunId> {
@@ -562,6 +681,20 @@ fn pr_matches_repo_and_number(
     format!("{o}/{r}").eq_ignore_ascii_case(expected_repo_key)
 }
 
+fn run_matches_repo_and_number(run: &RunView, expected_repo_key: &str, number: u64) -> bool {
+    if run
+        .pull_request
+        .as_ref()
+        .is_some_and(|pr| pr_matches_repo_and_number(pr, expected_repo_key, number))
+    {
+        return true;
+    }
+    run.work_item_fingerprint
+        .as_deref()
+        .and_then(parse_github_fingerprint)
+        .is_some_and(|(rk, n)| n == number && rk.eq_ignore_ascii_case(expected_repo_key))
+}
+
 async fn resolve_run_for_issue_or_pr(
     state: &BridgeState,
     owner: &str,
@@ -582,62 +715,63 @@ async fn resolve_run_for_issue_or_pr(
     if let Some(hint) = body_hint {
         if let Some(id) = extract_run_marker(hint) {
             // Verify ownership on the daemon before trusting an untrusted HTML marker.
-            let verified = {
-                let client = state.client.lock().await;
-                client
-                    .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
-                    .await
-                    .ok()
-            };
-            if verified.is_some_and(|run| {
-                run.pull_request
-                    .as_ref()
-                    .is_some_and(|pr| pr_matches_repo_and_number(pr, &rk, number))
-            }) {
-                state
-                    .issue_to_run
-                    .lock()
-                    .await
-                    .insert((rk, number), id.clone());
-                state.run_to_issue.lock().await.insert(id.clone(), number);
+            let verified = state
+                .client
+                .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
+                .await
+                .ok();
+            if verified.is_some_and(|run| run_matches_repo_and_number(&run, &rk, number)) {
+                state.record_correlation(rk, number, id.clone()).await;
                 return Ok(Some(id));
             }
         }
     }
-    let page: Page<RunView> = {
-        let client = state.client.lock().await;
-        client
+    let mut cursor: Option<String> = None;
+    let mut fallback_match: Option<RunId> = None;
+    for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
+        let page: Page<RunView> = state
+            .client
             .call(
                 "run.list",
                 &RunListParams {
-                    cursor: None,
+                    cursor: cursor.clone(),
                     limit: Some(100),
-                    all: false,
+                    all: true,
                     project: None,
                 },
             )
-            .await?
-    };
-    for run in page.items {
-        if run
-            .pull_request
-            .as_ref()
-            .is_some_and(|pr| pr_matches_repo_and_number(pr, &rk, number))
-        {
-            state
-                .issue_to_run
-                .lock()
-                .await
-                .insert((rk, number), run.id.clone());
-            state
-                .run_to_issue
-                .lock()
-                .await
-                .insert(run.id.clone(), number);
-            return Ok(Some(run.id));
+            .await?;
+        for run in page.items {
+            if run_matches_repo_and_number(&run, &rk, number) {
+                let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+                if is_active {
+                    state.record_correlation(rk, number, run.id.clone()).await;
+                    return Ok(Some(run.id));
+                }
+                if fallback_match.is_none() {
+                    fallback_match = Some(run.id);
+                }
+            }
         }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    if let Some(id) = fallback_match {
+        state.record_correlation(rk, number, id.clone()).await;
+        return Ok(Some(id));
     }
     Ok(None)
+}
+
+async fn pr_is_from_fork(forge: &Arc<dyn ForgePort>, pr_number: u64) -> bool {
+    let f = Arc::clone(forge);
+    match tokio::task::spawn_blocking(move || f.get_pull_request(pr_number)).await {
+        Ok(Ok(pr)) => pr.is_fork,
+        // Fail closed as ExternalUntrusted when the forge cannot verify PR head/base repo.
+        _ => true,
+    }
 }
 
 async fn dispatch_github_webhook(
@@ -653,12 +787,8 @@ async fn dispatch_github_webhook(
         )
     })?;
 
-    if matches!(event_type, "pull_request" | "pull_request_review")
-        && delivery_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-    {
+    let delivery = delivery_id.map(str::trim).filter(|s| !s.is_empty());
+    if matches!(event_type, "pull_request" | "pull_request_review") && delivery.is_none() {
         return Err(ProtocolError::invalid(
             "missing_delivery_id",
             "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
@@ -673,8 +803,52 @@ async fn dispatch_github_webhook(
         return Ok(json!({ "ok": true, "ignored": "bot_sender" }));
     }
 
-    let (owner, repo) = split_owner_repo(payload.repository.as_ref());
+    let (owner, repo) = validate_owner_repo(
+        payload.repository.as_ref(),
+        state.config.configured_repo.as_deref(),
+    )?;
 
+    let tracked_delivery = matches!(
+        event_type,
+        "issues" | "issue_comment" | "pull_request" | "pull_request_review"
+    )
+    .then_some(delivery)
+    .flatten();
+
+    if let Some(deliv) = tracked_delivery {
+        if !state.seen_deliveries.lock().await.try_begin(deliv) {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("duplicate_webhook_delivery"),
+                format!("GitHub delivery `{deliv}` was already processed or is in flight"),
+            ));
+        }
+    }
+
+    let result =
+        dispatch_github_event_inner(state, event_type, delivery, &owner, &repo, payload).await;
+
+    match (tracked_delivery, result) {
+        (Some(deliv), Ok(val)) => {
+            state.commit_delivery(deliv).await?;
+            Ok(val)
+        }
+        (Some(deliv), Err(err)) => {
+            state.seen_deliveries.lock().await.abort(deliv);
+            Err(err)
+        }
+        (None, res) => res,
+    }
+}
+
+async fn dispatch_github_event_inner(
+    state: &BridgeState,
+    event_type: &str,
+    delivery_id: Option<&str>,
+    owner: &str,
+    repo: &str,
+    payload: GhWebhookPayload,
+) -> Result<Value, ProtocolError> {
     match event_type {
         "issues" => {
             let Some(issue) = payload.issue else {
@@ -710,7 +884,7 @@ async fn dispatch_github_webhook(
             let envelope = WorkItemEnvelope {
                 source: WorkItemSource::Github,
                 external_id: external_id.clone(),
-                fingerprint: WorkItemEnvelope::github_fingerprint(&owner, &repo, issue.number),
+                fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                 idempotency_key: format!("github:{external_id}:{delivery_suffix}"),
                 target: WorkItemTarget {
                     project_id: state.config.default_project_id.clone(),
@@ -734,31 +908,21 @@ async fn dispatch_github_webhook(
                     thread_ref: external_id,
                 }),
             };
-            let res: IngestionSubmitResult = {
-                let client = state.client.lock().await;
-                let res: IngestionSubmitResult = client
-                    .call(
-                        "ingestion.submit",
-                        &IngestionSubmitParams {
-                            envelope,
-                            cooldown_ms: None,
-                        },
-                    )
-                    .await?;
-                if let Some(ref run_id) = res.run_id {
-                    state
-                        .run_to_issue
-                        .lock()
-                        .await
-                        .insert(run_id.clone(), issue.number);
-                    state
-                        .issue_to_run
-                        .lock()
-                        .await
-                        .insert((repo_key(&owner, &repo), issue.number), run_id.clone());
-                }
-                res
-            };
+            let res: IngestionSubmitResult = state
+                .client
+                .call(
+                    "ingestion.submit",
+                    &IngestionSubmitParams {
+                        envelope,
+                        cooldown_ms: None,
+                    },
+                )
+                .await?;
+            if let Some(ref run_id) = res.run_id {
+                state
+                    .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+                    .await;
+            }
             Ok(json!({ "ok": true, "ingested": res }))
         }
         "issue_comment" => {
@@ -788,9 +952,13 @@ async fn dispatch_github_webhook(
                 .or(payload.sender.as_ref())
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
             if let BridgeCommand::Run { workflow, prompt } = cmd {
-                let is_pr = issue.pull_request.is_some();
-                let issue_trust = classify_github_trust(&issue.author_association, is_pr);
-                let comment_trust = classify_github_trust(&comment.author_association, is_pr);
+                let from_fork = if issue.pull_request.is_some() {
+                    pr_is_from_fork(&state.forge, issue.number).await
+                } else {
+                    false
+                };
+                let issue_trust = classify_github_trust(&issue.author_association, from_fork);
+                let comment_trust = classify_github_trust(&comment.author_association, from_fork);
                 let content_trust = if issue_trust == ContentTrust::Internal
                     && comment_trust == ContentTrust::Internal
                 {
@@ -810,7 +978,7 @@ async fn dispatch_github_webhook(
                 let envelope = WorkItemEnvelope {
                     source: WorkItemSource::Github,
                     external_id: external_id.clone(),
-                    fingerprint: WorkItemEnvelope::github_fingerprint(&owner, &repo, issue.number),
+                    fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                     idempotency_key: format!("github:{external_id}:{event_suffix}"),
                     target: WorkItemTarget {
                         project_id: state.config.default_project_id.clone(),
@@ -841,38 +1009,28 @@ async fn dispatch_github_webhook(
                         thread_ref: external_id,
                     }),
                 };
-                let res: IngestionSubmitResult = {
-                    let client = state.client.lock().await;
-                    let res: IngestionSubmitResult = client
-                        .call(
-                            "ingestion.submit",
-                            &IngestionSubmitParams {
-                                envelope,
-                                cooldown_ms: None,
-                            },
-                        )
-                        .await?;
-                    if let Some(ref run_id) = res.run_id {
-                        state
-                            .run_to_issue
-                            .lock()
-                            .await
-                            .insert(run_id.clone(), issue.number);
-                        state
-                            .issue_to_run
-                            .lock()
-                            .await
-                            .insert((repo_key(&owner, &repo), issue.number), run_id.clone());
-                    }
-                    res
-                };
+                let res: IngestionSubmitResult = state
+                    .client
+                    .call(
+                        "ingestion.submit",
+                        &IngestionSubmitParams {
+                            envelope,
+                            cooldown_ms: None,
+                        },
+                    )
+                    .await?;
+                if let Some(ref run_id) = res.run_id {
+                    state
+                        .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+                        .await;
+                }
                 return Ok(json!({ "ok": true, "ingested": res }));
             }
 
             let Some(run_id) = resolve_run_for_issue_or_pr(
                 state,
-                &owner,
-                &repo,
+                owner,
+                repo,
                 issue.number,
                 issue.body.as_deref(),
             )
@@ -897,36 +1055,14 @@ async fn dispatch_github_webhook(
                 external_account_id: actor,
                 webhook_event_id: event_id,
             };
-            let client = state.client.lock().await;
-            execute_bridge_command(&client, &run_id, cmd, Some(delegated), None).await?;
+            execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await?;
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
-            let delivery = delivery_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ProtocolError::invalid(
-                        "missing_delivery_id",
-                        "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
-                    )
-                })?;
-            if !state.seen_deliveries.lock().await.try_begin(delivery) {
-                return Err(ProtocolError::new(
-                    yunta_protocol::error::ErrorCode::Conflict,
-                    Some("duplicate_webhook_delivery"),
-                    format!("GitHub delivery `{delivery}` was already processed or is in flight"),
-                ));
-            }
             let Some(pr) = payload.pull_request else {
-                state
-                    .seen_deliveries
-                    .lock()
-                    .await
-                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };
-            let expected_repo = repo_key(&owner, &repo);
+            let expected_repo = repo_key(owner, repo);
             let is_fork = match pr.head.as_ref().and_then(|h| h.repo.as_ref()) {
                 // Deleted fork repositories omit `head.repo`; fail closed as a fork PR.
                 None => true,
@@ -952,57 +1088,23 @@ async fn dispatch_github_webhook(
                 },
             };
             if is_fork {
-                state
-                    .seen_deliveries
-                    .lock()
-                    .await
-                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
-            let resolved = match resolve_run_for_issue_or_pr(
-                state,
-                &owner,
-                &repo,
-                pr.number,
-                pr.body.as_deref(),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    state.seen_deliveries.lock().await.abort(delivery);
-                    return Err(err);
-                }
-            };
-            let Some(run_id) = resolved else {
-                state
-                    .seen_deliveries
-                    .lock()
-                    .await
-                    .commit(delivery.to_string())?;
+            let Some(run_id) =
+                resolve_run_for_issue_or_pr(state, owner, repo, pr.number, pr.body.as_deref())
+                    .await?
+            else {
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
-            let sync_res: Result<RunView, ProtocolError> = {
-                let client = state.client.lock().await;
-                client
-                    .call(
-                        "run.sync",
-                        &RunIdParams {
-                            run_id: run_id.clone(),
-                        },
-                    )
-                    .await
-            };
-            if let Err(err) = sync_res {
-                state.seen_deliveries.lock().await.abort(delivery);
-                return Err(err);
-            }
-            // Commit durably ONLY after run.sync succeeds so transient failures remain retryable.
-            state
-                .seen_deliveries
-                .lock()
-                .await
-                .commit(delivery.to_string())?;
+            let _: RunView = state
+                .client
+                .call(
+                    "run.sync",
+                    &RunIdParams {
+                        run_id: run_id.clone(),
+                    },
+                )
+                .await?;
             Ok(json!({ "ok": true, "synced": true, "run_id": run_id }))
         }
         _ => Ok(json!({ "ok": true, "ignored": "unsupported_event" })),

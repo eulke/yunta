@@ -22,23 +22,23 @@ use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionNoteParams,
-    DecisionResolveParams, InitiativeIdParams, InitiativeListResult, KnowledgeSearchHit,
-    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
-    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
-    MergeQueueItemIdParams, MergeQueueStatusView, Method, MetricsFlakyResult, PackParams,
-    PolicyStatusView, ProjectInitParams, Role, RunDeleteParams, RunGrantParams, RunListParams,
-    RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
-    WorkflowSaveResult,
+    ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
+    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
+    KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
+    KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
+    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, Role, RunDeleteParams,
+    RunGrantParams, RunListParams, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, MigrationApplyParams,
-    MigrationApplyResult, MigrationPlanParams, MigrationPlanView, PackSummary, Page,
-    PreflightReport, ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView,
-    SubscriptionEvent, VoiceMessage, WorkflowCheckView, WorkflowGraphView, WorkflowPlace,
-    WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
+    MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
+    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Configuration layer edited in the TUI Settings view.
@@ -170,6 +170,11 @@ pub enum Effect {
         run_id: RunId,
         decision_id: DecisionId,
     },
+    MarkDecisionOpened {
+        run_id: RunId,
+        decision_id: DecisionId,
+        place: String,
+    },
     AddNote {
         run_id: RunId,
         decision_id: DecisionId,
@@ -251,7 +256,9 @@ pub enum Effect {
     DismissLearningProposal {
         proposal_id: String,
     },
-    ListPacks,
+    ListPacks {
+        global: bool,
+    },
 }
 
 impl Effect {
@@ -280,6 +287,7 @@ impl Effect {
             Self::PruneRuns { .. } => Method::RunPrune,
             Self::SyncRun { .. } => Method::RunSync,
             Self::GetDecision { .. } => Method::DecisionGet,
+            Self::MarkDecisionOpened { .. } => Method::DecisionMarkOpened,
             Self::AddNote { .. } => Method::DecisionNote,
             Self::ResolveDecision { .. } => Method::DecisionResolve,
             Self::SteerSession { .. } => Method::SessionSteer,
@@ -306,7 +314,7 @@ impl Effect {
             Self::SyncKnowledge { .. } => Method::KnowledgeSync,
             Self::ListLearningProposals => Method::LearningProposals,
             Self::DismissLearningProposal { .. } => Method::LearningDismiss,
-            Self::ListPacks => Method::PackList,
+            Self::ListPacks { .. } => Method::PackList,
         }
     }
 
@@ -323,6 +331,7 @@ impl Effect {
             | Self::CloseRun { run_id }
             | Self::SyncRun { run_id }
             | Self::GetDecision { run_id, .. }
+            | Self::MarkDecisionOpened { run_id, .. }
             | Self::AddNote { run_id, .. }
             | Self::ResolveDecision { run_id, .. }
             | Self::SteerSession { run_id, .. }
@@ -434,6 +443,16 @@ impl Effect {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
             }),
+            Self::MarkDecisionOpened {
+                run_id,
+                decision_id,
+                place,
+            } => to_json(DecisionMarkOpenedParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                place: place.clone(),
+                delegated_actor: None,
+            }),
             Self::AddNote {
                 run_id,
                 decision_id,
@@ -494,7 +513,10 @@ impl Effect {
                 proposal_id: proposal_id.clone(),
                 cooldown_ms: None,
             }),
-            Self::ListPacks => to_json(PackParams::default()),
+            Self::ListPacks { global } => to_json(PackParams {
+                global: *global,
+                ..PackParams::default()
+            }),
             Self::MergeQueuePause { item_id } | Self::MergeQueueResume { item_id } => {
                 to_json(MergeQueueItemIdParams {
                     item_id: item_id.clone(),
@@ -651,6 +673,7 @@ impl Effect {
                     revision: None,
                 })
             }
+            Self::MarkDecisionOpened { .. } => News::DecisionPlaceMarked,
             Self::AddNote { submission_id, .. } => {
                 let sub_id = *submission_id;
                 decode_or_err::<DecisionView>(val, |decision| News::NoteSaved {
@@ -768,8 +791,12 @@ impl Effect {
             Self::DismissLearningProposal { proposal_id } => {
                 News::LearningProposalDismissed(proposal_id.clone())
             }
-            Self::ListPacks => {
-                decode_or_err::<Page<PackSummary>>(val, |p| News::PacksLoaded(p.items))
+            Self::ListPacks { global } => {
+                let is_global = *global;
+                decode_or_err::<Page<PackSummary>>(val, |p| News::PacksLoaded {
+                    global: is_global,
+                    packs: p.items,
+                })
             }
         }
     }
@@ -879,10 +906,11 @@ pub enum News {
         error: ProtocolError,
     },
     DecisionResolved(RunView),
+    DecisionPlaceMarked,
     DecisionRequested {
         run_id: RunId,
         revision: u64,
-        decision_id: Option<DecisionId>,
+        decisions: Vec<DecisionSummaryView>,
     },
     VoiceReceived(VoiceMessage),
     SessionSteered,
@@ -936,7 +964,10 @@ pub enum News {
     KnowledgeSynced(usize),
     LearningProposalsLoaded(Vec<LearningProposal>),
     LearningProposalDismissed(String),
-    PacksLoaded(Vec<PackSummary>),
+    PacksLoaded {
+        global: bool,
+        packs: Vec<PackSummary>,
+    },
     ConnectionChanged {
         connected: bool,
         resyncing: bool,
@@ -1008,14 +1039,11 @@ pub fn decode_push_notification(
             revision,
             decisions,
             ..
-        } => {
-            let open_id = decisions.into_iter().find(|d| d.open).map(|d| d.id);
-            Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
-                run_id,
-                revision,
-                decision_id: open_id,
-            })))
-        }
+        } => Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
+            run_id,
+            revision,
+            decisions,
+        }))),
         SubscriptionEvent::MergeQueueChanged { status, .. } => Some(PushOutcome::Deliver(
             Box::new(News::MergeQueueLoaded(status)),
         )),
@@ -1347,7 +1375,12 @@ mod tests {
             Effect::DismissLearningProposal {
                 proposal_id: "p1".into(),
             },
-            Effect::ListPacks,
+            Effect::ListPacks { global: false },
+            Effect::MarkDecisionOpened {
+                run_id: RunId::example(),
+                decision_id: DecisionId::example(),
+                place: "overview".into(),
+            },
         ];
 
         for effect in &all_effects {

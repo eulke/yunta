@@ -296,7 +296,7 @@ fn render_health_table(
     } else {
         format!(
             "{:<20} {:>9} {:>9}  {:<12}  {}",
-            "Metric", "Now", "Peak/p95", "Trend", "Scale"
+            "Metric", "Now", "Detail", "Trend", "Scale"
         )
     };
     flat.push((
@@ -434,7 +434,7 @@ fn render_health_inspector(
         Line::from(Span::styled(
             truncate_to_width(
                 &format!(
-                    "{} ({})  now: {}  peak/p95: {}  scale: {}",
+                    "{} ({})  now: {}  detail: {}  scale: {}",
                     metric.name,
                     metric.unit,
                     metric.now_label,
@@ -861,8 +861,16 @@ fn render_packs_list(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &Tu
     {
         let is_sel = idx == sel;
         let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+        let scope_tag = if app
+            .global_pack_keys
+            .contains(&(pack.publisher.clone(), pack.name.clone()))
+        {
+            " [global]"
+        } else {
+            ""
+        };
         let row = format!(
-            "{cursor} {}/{}  {}  ({})",
+            "{cursor} {}/{}  {}  ({}){scope_tag}",
             pack.publisher, pack.name, pack.version, pack.source
         );
         lines.push(Line::from(Span::styled(
@@ -1382,7 +1390,7 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
 pub(crate) fn render_editor_diagnostics(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
     let chunks = Layout::default()
@@ -1557,7 +1565,11 @@ pub(crate) fn render_editor_diagnostics(
     } else {
         "e reopen at line | j/k scroll | q discard | Ctrl+Z suspend"
     };
-    render_status_bar(frame, status_area, "EDITOR", &recovery.label, hints, theme);
+    let label = recovery.label.clone();
+    if let Some(rec) = &mut app.editor_recovery {
+        rec.scroll = offset;
+    }
+    render_status_bar(frame, status_area, "EDITOR", &label, hints, theme);
 }
 
 #[cfg(test)]

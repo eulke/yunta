@@ -113,8 +113,9 @@ pub fn append_editor_target_args(cmd: &mut Vec<String>, path: &Path, jump_line: 
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let bin_stem = bin.strip_suffix(".exe").unwrap_or(&bin);
     let line_opt = jump_line.filter(|&l| l > 0);
-    match bin.as_str() {
+    match bin_stem {
         "code" | "code-insiders" | "cursor" | "codium" => {
             if !cmd.iter().any(|arg| arg == "--wait" || arg == "-w") {
                 cmd.push("--wait".to_string());
@@ -126,8 +127,25 @@ pub fn append_editor_target_args(cmd: &mut Vec<String>, path: &Path, jump_line: 
                 cmd.push(path_str);
             }
         }
-        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient" | "kak"
-        | "less" | "micro" | "joe" | "jed" => {
+        "zed" | "subl" | "sublime_text" => {
+            if !cmd.iter().any(|arg| arg == "--wait" || arg == "-w") {
+                cmd.push("--wait".to_string());
+            }
+            if let Some(line) = line_opt {
+                cmd.push(format!("{path_str}:{line}"));
+            } else {
+                cmd.push(path_str);
+            }
+        }
+        "hx" | "helix" => {
+            if let Some(line) = line_opt {
+                cmd.push(format!("{path_str}:{line}"));
+            } else {
+                cmd.push(path_str);
+            }
+        }
+        "vi" | "vim" | "nvim" | "nano" | "emacs" | "emacsclient" | "kak" | "less" | "micro"
+        | "joe" | "jed" => {
             if let Some(line) = line_opt {
                 cmd.push(format!("+{line}"));
             }
@@ -286,17 +304,53 @@ pub fn enrich_workflow_daemon_diagnostics(
     source: &str,
     daemon_diags: &[yunta_protocol::views::WorkflowDiagnosticView],
 ) -> Vec<EditorSpanDiagnostic> {
-    let syntax = extract_workflow_syntax_diagnostics(source);
-    if !syntax.is_empty() {
-        return syntax;
-    }
-    let local_spans = extract_workflow_span_diagnostics(source);
     if daemon_diags.is_empty() {
         return Vec::new();
     }
+    let syntax = extract_workflow_syntax_diagnostics(source);
+    let local_spans = if syntax.is_empty() {
+        extract_workflow_span_diagnostics(source)
+    } else {
+        syntax
+    };
+    merge_daemon_and_local_diagnostics(source, daemon_diags, &local_spans)
+}
+
+/// Enriches daemon-reported config check diagnostics with 1-based `(line, column, length)`
+/// spans derived from `source`, preserving every daemon diagnostic without dropping
+/// server-only findings or misaligning indices.
+#[must_use]
+pub fn enrich_config_daemon_diagnostics(
+    source: &str,
+    scope: SettingsScope,
+    daemon_diags: &[yunta_protocol::views::WorkflowDiagnosticView],
+) -> Vec<EditorSpanDiagnostic> {
+    if daemon_diags.is_empty() {
+        return Vec::new();
+    }
+    let local_spans = extract_config_span_diagnostics(source, scope);
+    merge_daemon_and_local_diagnostics(source, daemon_diags, &local_spans)
+}
+
+fn merge_daemon_and_local_diagnostics(
+    source: &str,
+    daemon_diags: &[yunta_protocol::views::WorkflowDiagnosticView],
+    local_spans: &[EditorSpanDiagnostic],
+) -> Vec<EditorSpanDiagnostic> {
     let mut used = vec![false; local_spans.len()];
     let mut out = Vec::with_capacity(daemon_diags.len());
     for d in daemon_diags {
+        if let (Some(line), Some(column)) = (d.line, d.column) {
+            out.push(EditorSpanDiagnostic {
+                rule: d.rule.clone(),
+                message: d.message.clone(),
+                fix: d.fix.clone(),
+                line: line.max(1),
+                column: column.max(1),
+                length: d.length.unwrap_or(1).max(1),
+            });
+            continue;
+        }
         let matched = local_spans
             .iter()
             .enumerate()

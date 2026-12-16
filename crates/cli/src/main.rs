@@ -133,6 +133,9 @@ async fn main() -> ExitCode {
             )
             .await;
         }
+        Some(Command::Logout) => {
+            return run_logout_cmd(&flags, stream);
+        }
         Some(Command::Completions { shell }) => {
             return match completions_script(*shell) {
                 Ok(script) => emit_cli_output(&yunta::commands::CliOutput {
@@ -305,6 +308,65 @@ async fn run_login_cmd(
     ExitCode::SUCCESS
 }
 
+fn run_logout_cmd(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
+    let emit_logout_err = |err: yunta_protocol::error::ProtocolError, code: u8| -> ExitCode {
+        if flags.json {
+            let mut out = render_error_output(&err, flags, stream);
+            out.exit_code = code;
+            emit_cli_output(&out)
+        } else {
+            eprintln!("yunta logout: {err}");
+            ExitCode::from(code)
+        }
+    };
+
+    let Some(server) = flags
+        .server
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("YUNTA_SERVER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    else {
+        let err = yunta_protocol::error::ProtocolError::invalid(
+            "missing_server",
+            "specify `--server <url>` (or set `YUNTA_SERVER`) to clear stored credentials",
+        );
+        return emit_logout_err(err, 2);
+    };
+
+    let creds_path = yunta_client::credentials::default_credentials_path();
+    let removed = match yunta_client::credentials::clear_credential(&creds_path, &server) {
+        Ok(removed) => removed,
+        Err(err) => {
+            return emit_logout_err(err, 1);
+        }
+    };
+
+    if flags.json {
+        let out = serde_json::json!({
+            "ok": true,
+            "server": server,
+            "removed": removed,
+            "credentials_path": creds_path.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else if removed {
+        println!(
+            "Cleared stored credentials for {} (from {})",
+            server,
+            creds_path.display()
+        );
+    } else {
+        println!("No stored credentials found for {server}");
+    }
+    ExitCode::SUCCESS
+}
+
 async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
     let flags = cli.global_flags();
 
@@ -322,17 +384,20 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
 
     #[cfg(unix)]
     {
-        let is_stop = matches!(
+        let skip_auto_start = matches!(
             cli.command,
             Some(Command::Daemon {
-                action: DaemonAction::Stop
+                action: DaemonAction::Stop | DaemonAction::Status
             })
         );
-        let transport =
-            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
-                .with_cwd_project_root()
-                .with_quiet_notices(flags.json || flags.tsv)
-                .with_skip_upgrade_check(is_stop);
+        let transport = yunta::SocketRpcTransport::new(
+            socket,
+            yunta_domain::event::Surface::Cli,
+            !skip_auto_start,
+        )
+        .with_cwd_project_root()
+        .with_quiet_notices(flags.json || flags.tsv)
+        .with_skip_upgrade_check(skip_auto_start);
         let out = execute_parsed(cli, &transport, stream).await;
         emit_cli_output(&out)
     }
@@ -341,7 +406,7 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
     {
         drop((socket, cli, stream));
         eprintln!(
-            "yunta: specify `--server <host:port>` (or `YUNTA_SERVER`) and `--token <tok>` (or `YUNTA_TOKEN`) to connect from Windows"
+            "yunta: specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` (or set `YUNTA_TOKEN`) to connect from Windows"
         );
         ExitCode::from(1)
     }
@@ -406,7 +471,7 @@ async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
     {
         drop(socket);
         eprintln!(
-            "yunta mcp: specify `--server <host:port>` (or `YUNTA_SERVER`) to connect from Windows"
+            "yunta mcp: specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` to connect from Windows"
         );
         ExitCode::from(1)
     }
@@ -532,7 +597,7 @@ async fn run_tui_target(
     {
         drop((socket, flags, target, stream));
         eprintln!(
-            "yunta tui: specify `--server <host:port>` (or `YUNTA_SERVER`) to connect from Windows"
+            "yunta tui: specify `--server https://<host>` (or `YUNTA_SERVER`) and run `yunta login --server https://<host>` to connect from Windows"
         );
         ExitCode::from(1)
     }
@@ -641,10 +706,11 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| env_non_empty("GITHUB_API_URL"));
 
-            let forge: Arc<dyn yunta_forge::port::ForgePort> = match (repo_val, gh_token) {
+            let forge: Arc<dyn yunta_forge::port::ForgePort> = match (repo_val.as_deref(), gh_token)
+            {
                 (Some(repo_spec), Some(tok)) => {
                     let Some((owner, name)) =
-                        yunta_forge::github::parse_github_owner_repo(&repo_spec)
+                        yunta_forge::github::parse_github_owner_repo(repo_spec)
                     else {
                         eprintln!(
                             "yunta bridge github: invalid `--repo` `{repo_spec}` (expected `owner/repo`)"
@@ -704,6 +770,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
                 replay_store_path: Some(default_data_dir().join("github-bridge-deliveries.log")),
+                configured_repo: repo_val,
             };
             match yunta_bridge_github::run_github_bridge_server(cfg, client, forge, shutdown_rx)
                 .await
@@ -824,6 +891,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
+                replay_store_path: Some(default_data_dir().join("jira-bridge-deliveries.log")),
             };
             match yunta_bridge_jira::run_jira_bridge_server(cfg, client, api, shutdown_rx).await {
                 Ok(()) => ExitCode::SUCCESS,

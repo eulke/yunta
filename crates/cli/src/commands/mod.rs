@@ -286,9 +286,10 @@ fn env_flag_truthy(val: Option<String>) -> bool {
 /// Decides whether `cli` should automatically open the interactive TUI rather than
 /// printing a one-shot CLI view.
 ///
-/// Always returns [`AutoOpenTarget::None`] when `--json` is set, stdin or stdout is not a
-/// TTY, `TERM=dumb`, `CI` is truthy, `YUNTA_NO_TUI` is truthy, or non-interactive flags
-/// (`--follow`, `--node`, `[option]`, `--decision`, `--note`, `--text`, `--answers`) are present.
+/// Always returns [`AutoOpenTarget::None`] when `--json`, `--tsv`, or `--no-tui` is set,
+/// stdin or stdout is not a TTY, `TERM=dumb`, `CI` is truthy, `YUNTA_NO_TUI` is truthy,
+/// or non-interactive flags (`--follow`, `--node`, `[option]`, `--decision`, `--note`,
+/// `--text`, `--answers`) are present.
 #[must_use]
 pub fn determine_auto_open_tui(
     cli: &Cli,
@@ -298,6 +299,7 @@ pub fn determine_auto_open_tui(
 ) -> AutoOpenTarget {
     if cli.json
         || cli.tsv
+        || cli.no_tui
         || !stdin_tty
         || !stdout_tty
         || env("TERM").as_deref() == Some("dumb")
@@ -824,6 +826,11 @@ pub async fn execute_parsed(
                 .into(),
             2,
         ),
+        Command::Logout => CliOutput::err(
+            "yunta logout: run via the `yunta` binary with `--server <url>` or `YUNTA_SERVER`\n"
+                .into(),
+            2,
+        ),
         Command::Tui | Command::Mcp => CliOutput::err(
             "interactive `tui` and `mcp` commands must be started via the `yunta` binary\n".into(),
             2,
@@ -911,10 +918,7 @@ pub fn format_method_output(
     }
 
     if flags.tsv {
-        let tsv = format_tsv_output(method, val).unwrap_or_else(|| {
-            let compact = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
-            tsv_line(&[compact])
-        });
+        let tsv = format_tsv_output(method, val).unwrap_or_else(|| format_generic_tsv(val));
         return CliOutput {
             stdout: tsv,
             stderr: String::new(),
@@ -1091,6 +1095,44 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             }
             Some(out)
         }
+        Method::DecisionList => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::DecisionSummaryView>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for dec in page.items {
+                let state = if dec.open {
+                    "open".to_string()
+                } else {
+                    dec.resolved_option
+                        .as_ref()
+                        .map(|o| o.as_str().to_string())
+                        .unwrap_or_else(|| "resolved".to_string())
+                };
+                out.push_str(&tsv_line(&[
+                    dec.id.as_str().to_string(),
+                    yunta_render::views::decision_kind_label(dec.kind).to_string(),
+                    dec.node.as_str().to_string(),
+                    state,
+                    dec.note_count.to_string(),
+                ]));
+            }
+            Some(out)
+        }
+        Method::DecisionGet => {
+            let dec =
+                serde_json::from_value::<yunta_protocol::views::DecisionView>(val.clone()).ok()?;
+            let state = if dec.open { "open" } else { "resolved" };
+            Some(tsv_line(&[
+                dec.run.as_str().to_string(),
+                dec.id.as_str().to_string(),
+                yunta_render::views::decision_kind_label(dec.kind).to_string(),
+                dec.node.as_str().to_string(),
+                state.to_string(),
+                dec.notes.len().to_string(),
+            ]))
+        }
         Method::DecisionNote => {
             let dec =
                 serde_json::from_value::<yunta_protocol::views::DecisionView>(val.clone()).ok()?;
@@ -1110,8 +1152,130 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             }
             Some(out)
         }
+        Method::RunEvents => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_domain::event::Event>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for ev in page.items {
+                out.push_str(&tsv_line(&[
+                    ev.seq.get().to_string(),
+                    ev.body.kind_name().to_string(),
+                    ev.actor.id.as_str().to_string(),
+                    ev.at.as_millis().to_string(),
+                ]));
+            }
+            Some(out)
+        }
+        Method::ProjectList => {
+            let page =
+                serde_json::from_value::<yunta_protocol::views::Page<String>>(val.clone()).ok()?;
+            let mut out = String::new();
+            for entry in page.items {
+                let (name, path) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
+                out.push_str(&tsv_line(&[name.to_string(), path.to_string()]));
+            }
+            Some(out)
+        }
+        Method::PackList => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::PackSummary>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for pack in page.items {
+                out.push_str(&tsv_line(&[
+                    pack.publisher,
+                    pack.name,
+                    pack.version,
+                    pack.source,
+                ]));
+            }
+            Some(out)
+        }
+        Method::ProviderList | Method::ProviderStatus => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::ProviderStatusView>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for p in page.items {
+                out.push_str(&tsv_line(&[
+                    p.id,
+                    p.binary,
+                    if p.available { "available" } else { "missing" }.to_string(),
+                    p.hosts.join(","),
+                ]));
+            }
+            Some(out)
+        }
+        Method::DaemonStatus => {
+            let status =
+                serde_json::from_value::<yunta_protocol::views::DaemonStatusView>(val.clone())
+                    .ok()?;
+            Some(tsv_line(&[
+                status.version,
+                status.uptime_secs.to_string(),
+                status.sandbox_backend,
+                status.live_runs.to_string(),
+                status.waiting_runs.to_string(),
+            ]))
+        }
         _ => None,
     }
+}
+
+fn tsv_scalar(val: &Value) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(tsv_scalar)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| format!("{k}={}", tsv_scalar(v)))
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+/// Converts arbitrary protocol JSON objects, pages, or arrays into clean headerless
+/// tab-separated rows without dumping raw JSON strings into a single column.
+fn format_generic_tsv(val: &Value) -> String {
+    if let Some(items) = val.get("items").and_then(Value::as_array) {
+        return format_generic_tsv_array(items);
+    }
+    if let Some(arr) = val.as_array() {
+        return format_generic_tsv_array(arr);
+    }
+    if let Some(obj) = val.as_object() {
+        let mut out = String::new();
+        for (key, value) in obj {
+            out.push_str(&tsv_line(&[key.clone(), tsv_scalar(value)]));
+        }
+        return out;
+    }
+    tsv_line(&[tsv_scalar(val)])
+}
+
+fn format_generic_tsv_array(items: &[Value]) -> String {
+    let mut out = String::new();
+    for item in items {
+        if let Some(obj) = item.as_object() {
+            let fields: Vec<String> = obj.values().map(tsv_scalar).collect();
+            out.push_str(&tsv_line(&fields));
+        } else {
+            out.push_str(&tsv_line(&[tsv_scalar(item)]));
+        }
+    }
+    out
 }
 
 /// Renders a [`ProtocolError`] to [`CliOutput`] honoring `--json`, color, and TTY width.
@@ -1536,6 +1700,7 @@ mod box_run_exit_tests {
             socket: None,
             server: None,
             token: None,
+            no_tui: false,
         };
         let stream = StreamContext {
             stdout_tty: false,

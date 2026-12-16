@@ -8,8 +8,9 @@ use yunta_domain::config::Config;
 use yunta_domain::event::Event;
 use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, MigrationPlanView, ModelDiscoverySource, NodeRouteView,
-    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, WorkflowCheckView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView,
+    ModelDiscoverySource, NodeRouteView, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, WorkflowCheckView,
 };
 
 use super::labels::{ask_policy_label, loads_policy_label, read_mode_label, workflow_place_label};
@@ -162,6 +163,55 @@ pub fn render_document_shape(val: &Value) -> Document {
     doc.with(prose("No document schemas available."))
 }
 
+/// Milliseconds per second for UTC timestamp conversion.
+const MILLIS_PER_SECOND: i64 = 1_000;
+
+/// Seconds per civil day for UTC timestamp conversion.
+const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Seconds per hour for UTC timestamp conversion.
+const SECONDS_PER_HOUR: i64 = 3_600;
+
+/// Seconds per minute for UTC timestamp conversion.
+const SECONDS_PER_MINUTE: i64 = 60;
+
+/// Days between 0000-03-01 and the Unix epoch 1970-01-01 (Howard Hinnant's civil calendar offset).
+const HINNANT_EPOCH_SHIFT_DAYS: i64 = 719_468;
+
+/// Number of days in one 400-year proleptic Gregorian era.
+const DAYS_PER_400_YEAR_ERA: i64 = 146_097;
+
+/// Formats a Unix epoch timestamp in milliseconds into a human-readable UTC RFC 3339 timestamp.
+#[must_use]
+pub fn format_utc_timestamp_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(MILLIS_PER_SECOND);
+    let millis = ms.rem_euclid(MILLIS_PER_SECOND);
+    let days = secs.div_euclid(SECONDS_PER_DAY);
+    let sod = secs.rem_euclid(SECONDS_PER_DAY);
+    let hour = sod / SECONDS_PER_HOUR;
+    let minute = (sod % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+    let second = sod % SECONDS_PER_MINUTE;
+
+    let z = days + HINNANT_EPOCH_SHIFT_DAYS;
+    let era = z.div_euclid(DAYS_PER_400_YEAR_ERA);
+    let doe = z - era * DAYS_PER_400_YEAR_ERA;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    if millis == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    }
+}
+
 /// Renders raw run event log rows (`yunta events <run>`).
 #[must_use]
 pub fn render_run_events(events: &[Event]) -> Document {
@@ -175,7 +225,7 @@ pub fn render_run_events(events: &[Event]) -> Document {
                 cell_plain(ev.seq.get().to_string()),
                 cell_strong(ev.body.kind_name()),
                 cell_plain(ev.actor.id.as_str()),
-                cell_toned(Tone::Muted, ev.at.as_millis().to_string()),
+                cell_toned(Tone::Muted, format_utc_timestamp_ms(ev.at.as_millis())),
             ])
         })
         .collect();
@@ -444,9 +494,29 @@ pub fn render_provider_models(catalogs: &[ProviderModelCatalogView]) -> Document
     doc
 }
 
-/// Renders resolved configuration (`yunta config show`).
+/// Renders resolved configuration (`yunta config show`) or raw scoped source (`yunta config show --scope ...`).
 #[must_use]
 pub fn render_config_value(val: &Value) -> Document {
+    if let Ok(src) = serde_json::from_value::<ConfigSourceView>(val.clone()) {
+        let mut rows = vec![kv("scope", &src.scope)];
+        if let Some(ref rev) = src.revision {
+            rows.push(kv_code("revision", rev));
+        }
+        let mut doc = titled_doc(format!("Configuration ({})", src.scope)).with(kv_block(rows));
+        if src.source.trim().is_empty() {
+            doc = doc.with(prose("No configuration file written for this scope yet."));
+        } else {
+            doc = doc.with(section(
+                "YAML source",
+                vec![code_block(
+                    format!("{}.yaml", src.scope),
+                    Some("yaml".to_string()),
+                    &src.source,
+                )],
+            ));
+        }
+        return doc;
+    }
     let Ok(cfg) = serde_json::from_value::<Config>(val.clone()) else {
         return render_generic_value("Configuration", val);
     };

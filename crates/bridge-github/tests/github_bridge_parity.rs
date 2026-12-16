@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_bridge_github::{
-    format_decision_comment, GitHubBridge, GitHubInboundEvent, GITHUB_COMMENT_LIMIT,
+    format_decision_comment_with_run, sign_github_webhook, GitHubBridgeConfig, GitHubBridgeServer,
+    GITHUB_COMMENT_LIMIT,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
@@ -201,7 +202,116 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         .await
         .unwrap();
 
-    // Run B: GitHub bridge `/yunta note plan Tighter scope.`.
+    // Run B: GitHub bridge HTTP server ingesting an internal issue (`acme/app#77`),
+    // relaying `/yunta note plan Tighter scope.` and `/yunta decide approve`,
+    // polling outbound comments, and syncing PR review via `pull_request_review`.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp_b
+        .policy()
+        .save_policy(
+            yunta_domain::policy::OrgPolicy {
+                trusted_identity_mapping: true,
+                ..Default::default()
+            },
+            now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp_b
+        .engine()
+        .set_active_policy(disp_b.policy().active_policy());
+    disp_b
+        .engine()
+        .set_identity_mapping("github", "alice", "oidc:alice@acme.test")
+        .unwrap();
+    disp_b
+        .engine()
+        .adoption_promote(
+            &yunta_protocol::methods::AdoptionPromoteParams {
+                project_id: Some("default".into()),
+                pack_ref: "project/ship".into(),
+                target_level: 1,
+            },
+            disp_b.policy().active_policy().as_ref(),
+        )
+        .unwrap();
+
+    let relay_tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "gh-bridge-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let secret = "gh-parity-secret";
+    let bridge_client = HttpClient::connect(
+        &srv_b.local_addr().to_string(),
+        &relay_tok_b,
+        "github-bridge",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let bridge_srv = GitHubBridgeServer::bind(
+        GitHubBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: secret.into(),
+            reader_name: "github-bridge".into(),
+            default_workflow: "ship".into(),
+            poll_interval: std::time::Duration::from_millis(40),
+            ..Default::default()
+        },
+        bridge_client,
+        forge_b.clone(),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let issue_body = serde_json::to_vec(&serde_json::json!({
+        "action": "labeled",
+        "label": { "name": "ai-ready" },
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "issue": {
+            "number": 77,
+            "title": "Add feature",
+            "body": "Add feature",
+            "author_association": "MEMBER",
+            "labels": [{ "name": "ai-ready" }]
+        }
+    }))
+    .unwrap();
+    let issue_sig = sign_github_webhook(secret, &issue_body);
+    let ingest_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issues")
+        .header("x-github-delivery", "gh-parity-ingest-1")
+        .header("x-hub-signature-256", issue_sig)
+        .body(issue_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.status().as_u16(), 200);
+    let ingest_json: serde_json::Value = ingest_resp.json().await.unwrap();
+    let run_b_id = yunta_domain::id::RunId::parse(
+        ingest_json["ingested"]["run_id"]
+            .as_str()
+            .expect("ingested run_id"),
+    )
+    .unwrap();
+
     let cli_b = HttpClient::connect(
         &srv_b.local_addr().to_string(),
         &tok_b,
@@ -211,7 +321,15 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     )
     .await
     .unwrap();
-    let run_b: RunView = cli_b.call("run.start", &req).await.unwrap();
+    let run_b: RunView = cli_b
+        .call(
+            "run.get",
+            &yunta_protocol::methods::RunIdParams {
+                run_id: run_b_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
     let dec_b = run_b.decisions.iter().find(|d| d.open).unwrap().id.clone();
     let dec_view_b: DecisionView = cli_b
         .call(
@@ -223,29 +341,37 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         )
         .await
         .unwrap();
-    let comment_md = format_decision_comment(&dec_view_b, GITHUB_COMMENT_LIMIT);
+    let comment_md =
+        format_decision_comment_with_run(&dec_view_b, Some(&run_b), GITHUB_COMMENT_LIMIT);
     assert!(
         comment_md.contains("approve") && comment_md.contains("/yunta note"),
         "expected host-native GitHub options and /yunta note hint:\n{comment_md}"
     );
 
-    let mut bridge = GitHubBridge::connect(
-        &srv_b.local_addr().to_string(),
-        &tok_b,
-        "github-bridge",
-        forge_b.clone(),
-    )
-    .await
+    let note_body = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "issue": { "number": 77, "title": "Add feature" },
+        "comment": {
+            "id": 7701,
+            "body": "/yunta note plan Tighter scope.",
+            "author_association": "MEMBER",
+            "user": { "id": 10, "login": "alice", "type": "User" }
+        }
+    }))
     .unwrap();
-    let handled = bridge
-        .handle_inbound(GitHubInboundEvent::IssueComment {
-            run_id: run_b.id.clone(),
-            decision_id: None,
-            body: "/yunta note plan Tighter scope.".into(),
-        })
+    let note_sig = sign_github_webhook(secret, &note_body);
+    let note_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "gh-parity-note-1")
+        .header("x-hub-signature-256", note_sig)
+        .body(note_body)
+        .send()
         .await
         .unwrap();
-    assert!(handled);
+    assert_eq!(note_resp.status().as_u16(), 200);
 
     // Compare `DecisionNoted` events between CLI and GitHub bridge: identical payload, only `actor.via` differs!
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
@@ -282,29 +408,86 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         other => panic!("unexpected bodies: {other:?}"),
     }
 
-    // Approve via `/yunta decide approve` -> opens PR -> poll_once posts comment -> PullRequestReview triggers sync -> finishes run!
-    bridge
-        .handle_inbound(GitHubInboundEvent::IssueComment {
-            run_id: run_b.id.clone(),
-            decision_id: Some(dec_b),
-            body: "/yunta decide approve".into(),
-        })
+    // Approve via `/yunta decide approve` -> opens PR #1 -> poller posts comment -> pull_request_review triggers sync -> finishes run!
+    let decide_body = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "issue": { "number": 77, "title": "Add feature" },
+        "comment": {
+            "id": 7702,
+            "body": format!("/yunta decide --decision {dec_b} approve"),
+            "author_association": "MEMBER",
+            "user": { "id": 10, "login": "alice", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let decide_sig = sign_github_webhook(secret, &decide_body);
+    let decide_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "gh-parity-decide-1")
+        .header("x-hub-signature-256", decide_sig)
+        .body(decide_body)
+        .send()
         .await
         .unwrap();
-    let posted = bridge.poll_once().await.unwrap();
-    assert!(posted >= 1, "bridge should post comment on opened PR");
-    assert!(!forge_b.comments_for(1).is_empty());
+    assert_eq!(decide_resp.status().as_u16(), 200);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            if !forge_b.comments_for(77).is_empty() || !forge_b.comments_for(1).is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("bridge poller should post comment on issue/PR");
 
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
-    bridge
-        .handle_inbound(GitHubInboundEvent::PullRequestReview {
-            run_id: run_b.id.clone(),
+    let pr_url = disp_b
+        .engine()
+        .get_run(&run_b.id)
+        .unwrap()
+        .pull_request
+        .as_ref()
+        .map(|pr| pr.url.clone())
+        .unwrap_or_default();
+    let repo_full = url::Url::parse(&pr_url)
+        .ok()
+        .and_then(|u| {
+            let mut segs = u.path_segments()?;
+            Some(format!("{}/{}", segs.next()?, segs.next()?))
         })
+        .unwrap_or_else(|| "acme/app".to_string());
+    let review_body = serde_json::to_vec(&serde_json::json!({
+        "action": "submitted",
+        "repository": { "full_name": repo_full },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "pull_request": {
+            "number": 1,
+            "head": { "repo": { "full_name": repo_full } },
+            "base": { "repo": { "full_name": repo_full } }
+        }
+    }))
+    .unwrap();
+    let review_sig = sign_github_webhook(secret, &review_body);
+    let review_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request_review")
+        .header("x-github-delivery", "gh-parity-review-1")
+        .header("x-hub-signature-256", review_sig)
+        .body(review_body)
+        .send()
         .await
         .unwrap();
+    assert_eq!(review_resp.status().as_u16(), 200);
     let finished = disp_b.engine().get_run(&run_b.id).unwrap();
     assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
 
+    bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;
 }
@@ -506,6 +689,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
             public_url: Some(format!("http://{remote_endpoint}")),
             poll_interval: Duration::from_millis(40),
             replay_store_path: Some(tmp.path().join("gh-deliveries.log")),
+            configured_repo: Some("acme/app".into()),
         },
         bridge_client,
         gh_forge.clone(),
@@ -589,8 +773,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     assert!(
         first_comment.contains(&format!(
             "http://{remote_endpoint}/runs/{run_id_str}/decisions/"
-        )) && first_comment.contains("?t="),
-        "outbound GitHub comment must include single-use decision gate_link URL: {first_comment}"
+        )) && !first_comment.contains("?t="),
+        "outbound GitHub comment must include bookmarkable OIDC decision URL without single-use query token: {first_comment}"
     );
 
     // Redeem an anchored GateLink URL (`?t=...&place=task:auth&lines=12-24`) against remote HTTP server:
@@ -634,26 +818,21 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         401
     );
 
-    // Redeem the single-use gate_link URL against remote HTTP server: first succeeds 303, second 401.
+    // Verify the outbound comment's bookmarkable OIDC decision URL omits single-use `?t=` tokens.
     let link_start = first_comment
         .find(&format!("http://{remote_endpoint}/runs/"))
         .unwrap();
     let link_end = first_comment[link_start..].find(')').unwrap() + link_start;
-    let gate_url = &first_comment[link_start..link_end];
-    let gate_first = http.get(gate_url).send().await.unwrap();
-    assert_eq!(gate_first.status().as_u16(), 303);
-    assert!(gate_first.headers().contains_key("set-cookie"));
-    let redirect_loc = gate_first
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
+    let review_url = &first_comment[link_start..link_end];
     assert!(
-        redirect_loc.starts_with(&format!("/runs/{run_id_str}/decisions/")),
-        "GateLink 303 must redirect directly to the decision route: {redirect_loc}"
+        review_url.starts_with(&format!(
+            "http://{remote_endpoint}/runs/{run_id_str}/decisions/"
+        )) && !review_url.contains("?t=")
+            && !review_url.contains("&t="),
+        "outbound GitHub review link must be bookmarkable without single-use token: {review_url}"
     );
-    let gate_second = http.get(gate_url).send().await.unwrap();
-    assert_eq!(gate_second.status().as_u16(), 401);
+    let review_get = http.get(review_url).send().await.unwrap();
+    assert_eq!(review_get.status().as_u16(), 200);
 
     // 3. Echoing our own comment with GITHUB_BRIDGE_MARKER is ignored (anti-loop).
     let loop_payload = serde_json::to_vec(&serde_json::json!({
@@ -962,7 +1141,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     }))
     .unwrap();
     let wrong_repo_sig = sign_github_webhook(secret, &wrong_repo_pr_payload);
-    let wrong_repo_resp: serde_json::Value = http
+    let wrong_repo_http = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")
         .header("x-github-delivery", "del-pr-wrong-repo-42")
@@ -970,14 +1149,17 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .body(wrong_repo_pr_payload)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
     assert_eq!(
-        wrong_repo_resp["ignored"],
-        serde_json::json!("untracked_pr"),
-        "PR #42 from a different repository must not match acme/app's run: {wrong_repo_resp}"
+        wrong_repo_http.status().as_u16(),
+        403,
+        "PR #42 from a different repository must be rejected 403 when configured_repo is set"
+    );
+    let wrong_repo_resp: serde_json::Value = wrong_repo_http.json().await.unwrap();
+    assert_eq!(
+        wrong_repo_resp["error"]["rule"],
+        serde_json::json!("repository_mismatch"),
+        "expected repository_mismatch error: {wrong_repo_resp}"
     );
     assert_eq!(forge.get_pull_request_calls(42), 0);
 
@@ -1041,6 +1223,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
             public_url: Some(format!("http://{remote_endpoint}")),
             poll_interval: Duration::from_millis(40),
             replay_store_path: Some(tmp.path().join("gh-deliveries.log")),
+            configured_repo: Some("acme/app".into()),
         },
         restart_client,
         gh_forge,
@@ -1170,15 +1353,69 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .await
         .unwrap();
 
-    // Run B: GitHub bridge drives identical start -> `/yunta note` -> `/yunta decide approve` -> PullRequestReview sync -> Finished.
-    let mut bridge = GitHubBridge::connect(
+    // Run B: GitHub bridge HTTP server drives identical start -> `/yunta note` -> `/yunta decide approve` -> pull_request_review sync -> Finished.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp_b
+        .policy()
+        .save_policy(
+            yunta_domain::policy::OrgPolicy {
+                trusted_identity_mapping: true,
+                ..Default::default()
+            },
+            now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp_b
+        .engine()
+        .set_active_policy(disp_b.policy().active_policy());
+    disp_b
+        .engine()
+        .set_identity_mapping("github", "alice", "alice")
+        .unwrap();
+    let relay_tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "gh-bridge-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let secret = "gh-canonical-secret";
+    let bridge_client = HttpClient::connect(
         &srv_b.local_addr().to_string(),
-        &tok_b,
+        &relay_tok_b,
         "github-bridge",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let bridge_srv = GitHubBridgeServer::bind(
+        GitHubBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: secret.into(),
+            reader_name: "github-bridge-canonical".into(),
+            default_workflow: "ship".into(),
+            poll_interval: std::time::Duration::from_secs(60),
+            ..Default::default()
+        },
+        bridge_client,
         forge_b.clone(),
     )
     .await
     .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
     let gh_client = HttpClient::connect(
         &srv_b.local_addr().to_string(),
         &tok_b,
@@ -1190,29 +1427,98 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     .unwrap();
     let run_b: RunView = gh_client.call("run.start", &req).await.unwrap();
     let dec_b = run_b.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    assert!(bridge
-        .handle_inbound(GitHubInboundEvent::IssueComment {
-            run_id: run_b.id.clone(),
-            decision_id: Some(dec_b.clone()),
-            body: "/yunta note plan Tighter scope.".into(),
-        })
+    bridge_srv
+        .associate_issue("acme/app", 99, run_b.id.clone())
+        .await;
+
+    let note_body = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "issue": { "number": 99, "title": "Add feature" },
+        "comment": {
+            "id": 9901,
+            "body": format!("/yunta note --decision {dec_b} plan Tighter scope."),
+            "author_association": "MEMBER",
+            "user": { "id": 10, "login": "alice", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let note_sig = sign_github_webhook(secret, &note_body);
+    let note_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "gh-canon-note-1")
+        .header("x-hub-signature-256", note_sig)
+        .body(note_body)
+        .send()
         .await
-        .unwrap());
-    assert!(bridge
-        .handle_inbound(GitHubInboundEvent::IssueComment {
-            run_id: run_b.id.clone(),
-            decision_id: Some(dec_b),
-            body: "/yunta decide approve".into(),
-        })
+        .unwrap();
+    assert_eq!(note_resp.status().as_u16(), 200);
+
+    let decide_body = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "issue": { "number": 99, "title": "Add feature" },
+        "comment": {
+            "id": 9902,
+            "body": format!("/yunta decide --decision {dec_b} approve"),
+            "author_association": "MEMBER",
+            "user": { "id": 10, "login": "alice", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let decide_sig = sign_github_webhook(secret, &decide_body);
+    let decide_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "gh-canon-decide-1")
+        .header("x-hub-signature-256", decide_sig)
+        .body(decide_body)
+        .send()
         .await
-        .unwrap());
+        .unwrap();
+    assert_eq!(decide_resp.status().as_u16(), 200);
+
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
-    assert!(bridge
-        .handle_inbound(GitHubInboundEvent::PullRequestReview {
-            run_id: run_b.id.clone(),
+    let pr_url = disp_b
+        .engine()
+        .get_run(&run_b.id)
+        .unwrap()
+        .pull_request
+        .as_ref()
+        .map(|pr| pr.url.clone())
+        .unwrap_or_default();
+    let pr_repo = url::Url::parse(&pr_url)
+        .ok()
+        .and_then(|u| {
+            let mut segs = u.path_segments()?;
+            Some(format!("{}/{}", segs.next()?, segs.next()?))
         })
+        .unwrap_or_else(|| "acme/app".to_string());
+    let review_body = serde_json::to_vec(&serde_json::json!({
+        "action": "submitted",
+        "repository": { "full_name": pr_repo },
+        "sender": { "id": 10, "login": "alice", "type": "User" },
+        "pull_request": {
+            "number": 1,
+            "head": { "repo": { "full_name": pr_repo } },
+            "base": { "repo": { "full_name": pr_repo } }
+        }
+    }))
+    .unwrap();
+    let review_sig = sign_github_webhook(secret, &review_body);
+    let review_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request_review")
+        .header("x-github-delivery", "gh-canon-review-1")
+        .header("x-hub-signature-256", review_sig)
+        .body(review_body)
+        .send()
         .await
-        .unwrap());
+        .unwrap();
+    assert_eq!(review_resp.status().as_u16(), 200);
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
@@ -1223,9 +1529,13 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         "github_bridge",
         &evs_b,
         Surface::Bridge,
-        CanonicalizeOptions::default(),
+        CanonicalizeOptions {
+            normalize_timestamps: false,
+            normalize_relayed_by: true,
+        },
     );
 
+    bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;
 }

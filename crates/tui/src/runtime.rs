@@ -123,6 +123,11 @@ pub trait TuiTransport: Send + Sync {
     fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
         None
     }
+
+    /// Returns a human-readable connection target label (`None` defaults to `"local"`).
+    fn target_label(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +242,19 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 loop {
                     match rx.recv().await {
                         Ok(TransportEvent::Notification(notif)) => {
-                            forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
+                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                                resync_after_lag(
+                                    tx.as_ref(),
+                                    &watched,
+                                    &resync_needed,
+                                    &disconnect_epoch,
+                                    &resync_lock,
+                                    &last_role,
+                                    true,
+                                    &mail,
+                                )
+                                .await;
+                            }
                         }
                         Ok(TransportEvent::Lagged(_)) => {
                             resync_after_lag(
@@ -308,7 +325,19 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 loop {
                     match rx.recv().await {
                         Ok(notif) => {
-                            forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
+                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                                resync_after_lag(
+                                    tx.as_ref(),
+                                    &watched,
+                                    &resync_needed,
+                                    &disconnect_epoch,
+                                    &resync_lock,
+                                    &last_role,
+                                    true,
+                                    &mail,
+                                )
+                                .await;
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             resync_after_lag(
@@ -501,6 +530,11 @@ async fn resync_after_lag_inner(
         });
     }
 
+    // Re-attach global and watched-run topics so lag recovery or initially failed
+    // subscriptions are restored before fetching fresh snapshots.
+    subscribe_global_topics(tx).await;
+    resubscribe_watched_run(tx, watched_run).await;
+
     // Check live `daemon.status` first so Maintenance Mode stays cleanly Connected
     // and refreshes only `migration.plan` instead of hammering blocked run queries.
     if let Ok(val) = tx.invoke(Method::DaemonStatus, json!({})).await {
@@ -648,6 +682,32 @@ async fn resync_after_lag_inner(
         }
     }
 
+    match tx.invoke(Method::InitiativeList, json!({})).await {
+        Ok(val) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            let news = Effect::ListInitiatives.decode_response(val);
+            if matches!(news, News::Error(_)) {
+                all_ok = false;
+            }
+            // best-effort: refresh initiatives alongside runs and merge queue on lag recovery.
+            let _ = mail.send(news);
+        }
+        Err(err) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            if !matches!(err.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
+                all_ok = false;
+                // best-effort: surface initiative refresh failure while keeping resyncing active.
+                let _ = mail.send(News::Error(err));
+            }
+        }
+    }
+
     let watched = watched_run.lock().ok().and_then(|g| g.clone());
     if let Some(run_id_str) = watched {
         match tx
@@ -743,19 +803,22 @@ async fn resync_after_lag_inner(
     }
 }
 
+/// Forwards one push notification; returns `true` when the server signaled `ResyncRequired`
+/// and the caller should run full `resync_after_lag`.
 async fn forward_notification(
     transport: &dyn TuiTransport,
     core: &mut ClientCore,
     news_tx: &mpsc::UnboundedSender<News>,
     notif: RpcNotification,
-) {
+) -> bool {
     let Some(outcome) = decode_push_notification(core, notif) else {
-        return;
+        return false;
     };
     match outcome {
         PushOutcome::Deliver(news) => {
             // best-effort: receiver may close during shutdown.
             let _ = news_tx.send(*news);
+            false
         }
         PushOutcome::RefreshRun { run_id, fallback } => {
             let run = match transport
@@ -773,33 +836,9 @@ async fn forward_notification(
             };
             // best-effort: receiver may close during shutdown.
             let _ = news_tx.send(News::RunUpdated(run));
+            false
         }
-        PushOutcome::ResyncAll => {
-            if let Ok(val) = transport
-                .invoke(Method::RunList, json!({ "all": true }))
-                .await
-            {
-                if let Ok(page) =
-                    serde_json::from_value::<yunta_protocol::views::Page<RunView>>(val)
-                {
-                    for run in &page.items {
-                        // best-effort: refresh revision baseline for each resynced run.
-                        let _ = core.record_revision(run.id.as_str(), run.revision);
-                    }
-                    // best-effort: receiver may close during shutdown.
-                    let _ = news_tx.send(News::RunsLoaded(page.items));
-                }
-            }
-            if let Ok(val) = transport.invoke(Method::InitiativeList, json!({})).await {
-                if let Ok(page) = serde_json::from_value::<
-                    yunta_protocol::views::Page<yunta_domain::initiative::InitiativeView>,
-                >(val)
-                {
-                    // best-effort: receiver may close during shutdown.
-                    let _ = news_tx.send(News::InitiativesLoaded(page.items));
-                }
-            }
-        }
+        PushOutcome::ResyncAll => true,
     }
 }
 
@@ -986,6 +1025,15 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                     error: err,
                 }
             }
+            (Effect::MarkDecisionOpened { .. }, _) => News::DecisionPlaceMarked,
+            (Effect::ListPacks { global: true }, ErrorCode::Forbidden)
+                if err.rule.as_deref() == Some("remote_person_pack_forbidden") =>
+            {
+                News::PacksLoaded {
+                    global: true,
+                    packs: Vec::new(),
+                }
+            }
             (Effect::CheckConfig { scope, .. } | Effect::SaveConfig { scope, .. }, _) => {
                 News::EditorSaveFailed {
                     label: format!("{}.config.yaml", scope.as_str()),
@@ -1047,6 +1095,12 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     let size = terminal.size()?;
 
     let mut app = TuiApp::with_initial_view(initial);
+    if let Some(label) = transport.target_label() {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            app.target_label = trimmed.to_string();
+        }
+    }
     app.on_resize(size.width, size.height);
 
     let performer = DaemonPerformer::new(transport, runtime.clone());
@@ -1055,23 +1109,24 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     let boot = app.bootstrap();
     performer.dispatch_all(boot, &news_tx);
 
-    terminal.draw(|frame| render_frame(frame, &mut app, &theme))?;
-
-    let exit = runtime.block_on(event_loop(
-        &mut terminal,
-        &reader,
-        &mut app,
-        &theme,
-        &performer,
-        &news_tx,
-        tty_rx,
-        news_rx,
-    ))?;
+    let result = match terminal.draw(|frame| render_frame(frame, &mut app, &theme)) {
+        Ok(_) => runtime.block_on(event_loop(
+            &mut terminal,
+            &reader,
+            &mut app,
+            &theme,
+            &performer,
+            &news_tx,
+            tty_rx,
+            news_rx,
+        )),
+        Err(err) => Err(TuiError::Io(err)),
+    };
 
     reader.shutdown();
     drop(terminal);
     drop(raw);
-    Ok(exit)
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

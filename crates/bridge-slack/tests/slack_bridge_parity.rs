@@ -15,14 +15,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tempfile::TempDir;
-use yunta_bridge_slack::{format_decision_card, SlackBridge, SlackInboundEvent, SLACK_TEXT_LIMIT};
+use yunta_bridge_slack::{
+    build_decision_card, sign_slack_request, SlackBridgeConfig, SlackBridgeServer,
+    SLACK_CONFIRM_NOTE_BLOCK_ID, SLACK_TEXT_LIMIT,
+};
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Part;
 use yunta_domain::event::{EventBody, Surface};
 use yunta_domain::id::{OptionId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionNoteParams, Role, RunRequest, TokenCreateParams, TokenPurpose,
 };
@@ -195,40 +197,122 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         .await
         .unwrap();
 
-    let card = format_decision_card(&dec_view);
+    let card = build_decision_card(&dec_view, None);
     assert!(card.markdown_body.len() <= SLACK_TEXT_LIMIT);
     assert_eq!(card.buttons.len(), 2);
 
-    let mut slack = SlackBridge::connect(
+    let now_secs = 1_700_000_000i64;
+    let signing_secret = "slack-parity-signing-secret";
+    let policy_now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp_b
+        .policy()
+        .save_policy(
+            yunta_domain::policy::OrgPolicy {
+                trusted_identity_mapping: true,
+                ..Default::default()
+            },
+            policy_now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp_b
+        .engine()
+        .set_active_policy(disp_b.policy().active_policy());
+    disp_b
+        .engine()
+        .set_identity_mapping("slack", "U_ALICE", "alice")
+        .unwrap();
+    let relay_tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "slack-bridge-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let slack_client = HttpClient::connect(
         &srv_b.local_addr().to_string(),
-        &tok_b,
-        ["U_ALICE".to_string()],
+        &relay_tok_b,
+        "bridge-slack",
+        "0.1.0",
+        Surface::Bridge,
     )
     .await
     .unwrap();
+    let bridge_srv = SlackBridgeServer::bind_with_clock(
+        SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: signing_secret.into(),
+            reader_name: "bridge-slack-parity-1".into(),
+            default_channel: "C_PAR".into(),
+            allowed_users: std::collections::BTreeSet::from(["U_ALICE".to_string()]),
+            default_workflow: "review".into(),
+            poll_interval: std::time::Duration::from_secs(60),
+            ..Default::default()
+        },
+        slack_client,
+        None,
+        Arc::new(move || now_secs * 1_000),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // Unauthorized user must be rejected with Forbidden.
-    let denied = slack
-        .handle_inbound(SlackInboundEvent::BlockAction {
-            slack_user: "U_INTRUDER".into(),
-            run_id: run_b.id.clone(),
-            decision_id: dec_b.clone(),
-            option: OptionId::parse("approve").unwrap(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, ErrorCode::Forbidden);
-
-    // Authorized user posts `/yunta note plan Tighter scope.`.
-    slack
-        .handle_inbound(SlackInboundEvent::SlashCommand {
-            slack_user: "U_ALICE".into(),
-            run_id: run_b.id.clone(),
-            decision_id: None,
-            text: "/yunta note plan Tighter scope.".into(),
-        })
+    // Unauthorized user must be rejected with 403 Forbidden.
+    let intruder_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_INTRUDER" },
+        "trigger_id": "trig-intruder",
+        "actions": [{
+            "action_id": format!("yunta:decide:{dec_b}:approve"),
+            "value": format!("{}:{dec_b}:approve", run_b.id)
+        }]
+    }))
+    .unwrap();
+    let intruder_form =
+        serde_urlencoded::to_string([("payload", intruder_payload.as_str())]).unwrap();
+    let intruder_sig = sign_slack_request(signing_secret, now_secs, intruder_form.as_bytes());
+    let denied = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", intruder_sig)
+        .body(intruder_form)
+        .send()
         .await
         .unwrap();
+    assert_eq!(denied.status().as_u16(), 403);
+    let denied_json: serde_json::Value = denied.json().await.unwrap();
+    assert_eq!(denied_json["error"]["code"], serde_json::json!("forbidden"));
+
+    // Authorized user posts channel-level `/yunta --run <id> note plan Tighter scope.` (without `thread_ts`!).
+    let note_text = format!("--run {} note plan Tighter scope.", run_b.id);
+    let note_form = serde_urlencoded::to_string([
+        ("text", note_text.as_str()),
+        ("user_id", "U_ALICE"),
+        ("channel_id", "C_PAR"),
+        ("trigger_id", "trig-note-1"),
+    ])
+    .unwrap();
+    let note_sig = sign_slack_request(signing_secret, now_secs, note_form.as_bytes());
+    let note_resp = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", note_sig)
+        .body(note_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(note_resp.status().as_u16(), 200);
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
@@ -264,34 +348,28 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         other => panic!("unexpected bodies: {other:?}"),
     }
 
-    // Public SlackBridge adapter MUST refuse 1-step BlockAction and `/yunta decide` resolves
-    // so all Slack decisions flow through the 2-step confirmation modal (`SlackBridgeServer`).
-    let direct_btn_err = slack
-        .handle_inbound(SlackInboundEvent::BlockAction {
-            slack_user: "U_ALICE".into(),
-            run_id: run_b.id.clone(),
-            decision_id: dec_b,
-            option: OptionId::parse("approve").unwrap(),
-        })
+    // `/yunta decide` without `trigger_id` MUST refuse 1-step resolution (`confirmation_modal_required`).
+    let decide_text = format!("--run {} decide approve", run_b.id);
+    let decide_form = serde_urlencoded::to_string([
+        ("text", decide_text.as_str()),
+        ("user_id", "U_ALICE"),
+        ("channel_id", "C_PAR"),
+    ])
+    .unwrap();
+    let decide_sig = sign_slack_request(signing_secret, now_secs, decide_form.as_bytes());
+    let direct_slash = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", decide_sig)
+        .body(decide_form)
+        .send()
         .await
-        .unwrap_err();
-    assert_eq!(direct_btn_err.code, ErrorCode::Refused);
+        .unwrap();
+    assert_eq!(direct_slash.status().as_u16(), 400);
+    let direct_slash_json: serde_json::Value = direct_slash.json().await.unwrap();
     assert_eq!(
-        direct_btn_err.rule.as_deref(),
-        Some("confirmation_modal_required")
-    );
-    let direct_slash_err = slack
-        .handle_inbound(SlackInboundEvent::SlashCommand {
-            slack_user: "U_ALICE".into(),
-            run_id: run_b.id.clone(),
-            decision_id: None,
-            text: "/yunta decide approve".into(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(direct_slash_err.code, ErrorCode::Refused);
-    assert_eq!(
-        direct_slash_err.rule.as_deref(),
+        direct_slash_json["error"]["rule"].as_str(),
         Some("confirmation_modal_required")
     );
     let still_waiting = disp_b.engine().get_run(&run_b.id).unwrap();
@@ -300,6 +378,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         yunta_domain::event::RunStatus::Waiting
     );
 
+    bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;
 }
@@ -544,10 +623,10 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .iter()
         .find(|el| {
             el["url"].as_str().is_some_and(|u| {
-                u.contains(&format!("/runs/{run_id_str}/decisions/")) && u.contains("?t=")
+                u.contains(&format!("/runs/{run_id_str}/decisions/")) && !u.contains("?t=")
             })
         })
-        .expect("Slack decision card must include single-use gate_link URL button");
+        .expect("Slack decision card must include bookmarkable OIDC decision URL button");
     for el in actions_block["elements"].as_array().unwrap() {
         let label = el["text"]["text"].as_str().unwrap_or("");
         assert!(
@@ -557,24 +636,8 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     }
     let gate_url = gate_btn["url"].as_str().unwrap();
     assert!(
-        gate_url.contains("place=overview"),
-        "Slack GateLink must carry canonical Web Desk anchor query param: {gate_url}"
-    );
-    // Redeem GateLink against RemoteServer: strips `t`, preserves `?place=overview` on 303, rejects replay 401!
-    let gate_first = http.get(gate_url).send().await.unwrap();
-    assert_eq!(gate_first.status().as_u16(), 303);
-    let gate_loc = gate_first
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(
-        gate_loc.contains("place=overview") && !gate_loc.contains("t="),
-        "GateLink 303 must preserve place query param and strip token: {gate_loc}"
-    );
-    assert_eq!(
-        http.get(gate_url).send().await.unwrap().status().as_u16(),
-        401
+        gate_url.contains("place=overview") && !gate_url.contains("?t="),
+        "Slack decision link must carry canonical Web Desk anchor without single-use query token: {gate_url}"
     );
 
     // 4. Bot event in thread is ignored (anti-loop).
@@ -862,11 +925,19 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .unwrap();
     assert_eq!(
         early_resp.status().as_u16(),
-        409,
-        "view_submission within < 400ms confirm lock must be rejected 409"
+        200,
+        "Slack view_submission errors must return HTTP 200 with response_action=errors"
+    );
+    let early_json: serde_json::Value = early_resp.json().await.unwrap();
+    assert_eq!(early_json["response_action"], serde_json::json!("errors"));
+    assert!(
+        early_json["errors"][SLACK_CONFIRM_NOTE_BLOCK_ID]
+            .as_str()
+            .is_some_and(|m| m.contains("confirm_lock_active")),
+        "expected confirm_lock_active modal error: {early_json}"
     );
 
-    // Advance past 400ms lock -> U_ALICE is blocked 403 (`no_self_approval`)!
+    // Advance past 400ms lock -> U_ALICE is blocked (`no_self_approval`) via Slack modal errors!
     clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS, Ordering::SeqCst);
     let after_lock_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
     let after_sig =
@@ -880,10 +951,14 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        self_resp.status().as_u16(),
-        403,
-        "run starter U_ALICE must be blocked by no_self_approval"
+    assert_eq!(self_resp.status().as_u16(), 200);
+    let self_json: serde_json::Value = self_resp.json().await.unwrap();
+    assert_eq!(self_json["response_action"], serde_json::json!("errors"));
+    assert!(
+        self_json["errors"][SLACK_CONFIRM_NOTE_BLOCK_ID]
+            .as_str()
+            .is_some_and(|m| m.contains("self") || m.contains("forbidden")),
+        "run starter U_ALICE must be blocked by no_self_approval: {self_json}"
     );
 
     // 5c. Distinct mapped approver `U_BOB` opens modal showing shared `openedPlaces` (1/1),
@@ -981,10 +1056,14 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        stale_submit_resp.status().as_u16(),
-        409,
-        "stale reviewRev confirmation modal must be rejected 409"
+    assert_eq!(stale_submit_resp.status().as_u16(), 200);
+    let stale_json: serde_json::Value = stale_submit_resp.json().await.unwrap();
+    assert_eq!(stale_json["response_action"], serde_json::json!("errors"));
+    assert!(
+        stale_json["errors"][SLACK_CONFIRM_NOTE_BLOCK_ID]
+            .as_str()
+            .is_some_and(|m| m.contains("stale_review_revision")),
+        "stale reviewRev confirmation modal must return response_action=errors: {stale_json}"
     );
 
     // 5d. U_BOB re-opens modal at the latest `reviewRev`, waits >= 400ms, and commits!
@@ -1044,8 +1123,14 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .await
         .unwrap();
     assert_eq!(inter_resp.status().as_u16(), 200);
+    let inter_json: serde_json::Value = inter_resp.json().await.unwrap();
+    assert_eq!(
+        inter_json["response_action"],
+        serde_json::json!("clear"),
+        "successful Slack view_submission must return response_action=clear: {inter_json}"
+    );
 
-    // Replaying the exact same view_submission is rejected 409 Conflict!
+    // Replaying the exact same view_submission is rejected with response_action=errors!
     let replay_resp = http
         .post(format!("{bridge_url}/slack/interactions"))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -1055,10 +1140,14 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        replay_resp.status().as_u16(),
-        409,
-        "replayed Slack view_submission must be rejected 409"
+    assert_eq!(replay_resp.status().as_u16(), 200);
+    let replay_json: serde_json::Value = replay_resp.json().await.unwrap();
+    assert_eq!(replay_json["response_action"], serde_json::json!("errors"));
+    assert!(
+        replay_json["errors"][SLACK_CONFIRM_NOTE_BLOCK_ID]
+            .as_str()
+            .is_some_and(|m| m.contains("invalid_or_replayed_confirmation")),
+        "replayed Slack view_submission must return invalid_or_replayed_confirmation: {replay_json}"
     );
 
     let finished = disp.engine().get_run(&run_id).unwrap();
@@ -1449,13 +1538,15 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
         .unwrap();
     assert_eq!(
         sub_resp.status().as_u16(),
-        409,
-        "same-build daemon restart with new instance_id must invalidate open Slack confirmation modal"
+        200,
+        "Slack view_submission errors must return HTTP 200 with response_action=errors"
     );
     let sub_json: serde_json::Value = sub_resp.json().await.unwrap();
-    assert_eq!(
-        sub_json["error"]["rule"].as_str(),
-        Some("stale_review_revision"),
+    assert_eq!(sub_json["response_action"], serde_json::json!("errors"));
+    assert!(
+        sub_json["errors"][SLACK_CONFIRM_NOTE_BLOCK_ID]
+            .as_str()
+            .is_some_and(|m| m.contains("stale_review_revision")),
         "expected stale_review_revision after daemon restart: {sub_json}"
     );
 
@@ -1807,27 +1898,31 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     .unwrap();
     let bridge_url = format!("http://{}", bridge_srv.local_addr());
 
-    // Post `/yunta note` via delegated BridgeRelay Slack adapter (`Surface::Bridge`,
+    // Post `/yunta note` via delegated BridgeRelay Slack HTTP slash command (`Surface::Bridge`,
     // resolving `U_BOB` -> `oidc:bob@acme.test` with `relayed_by`).
-    let mut slack_adapter = SlackBridge::connect(&ep_b, &relay_tok_b, ["U_BOB".to_string()])
+    let note_ts = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let note_text = format!(
+        "--run {} note --decision {} plan Looks sharp from Slack.",
+        run_b.id, dec_b
+    );
+    let note_form = serde_urlencoded::to_string([
+        ("text", note_text.as_str()),
+        ("user_id", "U_BOB"),
+        ("channel_id", "C_PAR"),
+        ("trigger_id", "slack-parity-note-1"),
+    ])
+    .unwrap();
+    let note_sig = sign_slack_request(signing_secret, note_ts, note_form.as_bytes());
+    let note_resp = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", note_ts.to_string())
+        .header("x-slack-signature", note_sig)
+        .body(note_form)
+        .send()
         .await
         .unwrap();
-    slack_adapter
-        .handle_inbound_with_actor(
-            SlackInboundEvent::SlashCommand {
-                slack_user: "U_BOB".into(),
-                run_id: run_b.id.clone(),
-                decision_id: Some(dec_b.clone()),
-                text: "/yunta note plan Looks sharp from Slack.".into(),
-            },
-            Some(yunta_protocol::methods::DelegatedActor {
-                provider: "slack".into(),
-                external_account_id: "U_BOB".into(),
-                webhook_event_id: "slack-parity-note-1".into(),
-            }),
-        )
-        .await
-        .unwrap();
+    assert_eq!(note_resp.status().as_u16(), 200);
 
     // Open Slack confirmation modal for `U_BOB` (who opened `overview` + `first_task_place`
     // on Web and `risks` via relay) AND negative control `U_CAROL` (who opened 0 places!).

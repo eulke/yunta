@@ -290,6 +290,7 @@ pub struct TuiApp {
     pub initial_view: InitialView,
     pub bootstrapped: bool,
     pub viewport: (u16, u16),
+    pub target_label: String,
     pub terminal_focused: bool,
     pub focus_explicitly_lost: bool,
     pub connection: ConnectionState,
@@ -317,6 +318,9 @@ pub struct TuiApp {
     pub pending_open_decision_run: Option<RunId>,
     pub pending_open_decision: Option<DecisionId>,
     pub selected_node: usize,
+    pub dag_scroll: usize,
+    pub receipt_scroll: usize,
+    pub events_scroll: usize,
     pub runner_override: Option<String>,
 
     pub voice: VecDeque<VoiceMessage>,
@@ -347,7 +351,11 @@ pub struct TuiApp {
     pub providers_detail_scroll: usize,
     pub migrations: MigrationsState,
     pub packs: Vec<PackSummary>,
+    pub project_packs: Vec<PackSummary>,
+    pub global_packs: Vec<PackSummary>,
+    pub global_pack_keys: BTreeSet<(String, String)>,
     pub selected_pack: usize,
+    pub selected_today: usize,
     pub health: HealthState,
     pub knowledge: KnowledgeState,
     pub merge_queue: Option<MergeQueueStatusView>,
@@ -407,6 +415,7 @@ impl TuiApp {
             initial_view: initial,
             bootstrapped: false,
             viewport: (DEFAULT_VIEWPORT_COLS, DEFAULT_VIEWPORT_ROWS),
+            target_label: "local".to_string(),
             terminal_focused: false,
             focus_explicitly_lost: false,
             connection: ConnectionState::default(),
@@ -431,6 +440,9 @@ impl TuiApp {
             pending_open_decision_run,
             pending_open_decision: None,
             selected_node: 0,
+            dag_scroll: 0,
+            receipt_scroll: 0,
+            events_scroll: 0,
             runner_override: None,
             voice: VecDeque::new(),
             voice_scroll: 0,
@@ -455,7 +467,11 @@ impl TuiApp {
             providers_detail_scroll: 0,
             migrations: MigrationsState::default(),
             packs: Vec::new(),
+            project_packs: Vec::new(),
+            global_packs: Vec::new(),
+            global_pack_keys: BTreeSet::new(),
             selected_pack: 0,
+            selected_today: 0,
             health: HealthState::default(),
             knowledge: KnowledgeState::default(),
             merge_queue: None,
@@ -801,6 +817,24 @@ impl TuiApp {
 
     /// Handles optional SGR mouse scroll / selection events (never submitting decisions).
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> UpdateOutcome {
+        if self.screen == ScreenId::PlanReview {
+            if let Some(pr) = &mut self.plan_review {
+                if pr.note_draft.is_some() {
+                    // Never mutate the active note anchor target on mouse wheel scroll.
+                    match mouse.kind {
+                        MouseKind::ScrollUp => {
+                            pr.scroll = pr.scroll.saturating_sub(1);
+                            return UpdateOutcome::handled(Vec::new());
+                        }
+                        MouseKind::ScrollDown => {
+                            pr.scroll = pr.scroll.saturating_add(1);
+                            return UpdateOutcome::handled(Vec::new());
+                        }
+                        _ => return UpdateOutcome::ignored(),
+                    }
+                }
+            }
+        }
         match mouse.kind {
             MouseKind::ScrollUp => self.handle_key(KeyEvent::plain(KeyCode::Up), false),
             MouseKind::ScrollDown => self.handle_key(KeyEvent::plain(KeyCode::Down), false),
@@ -878,6 +912,18 @@ impl TuiApp {
                     self.lifecycle_confirm = None;
                     if matches!(pending.effect, Effect::InitProject { .. }) {
                         self.init_applying = true;
+                    }
+                    if let Effect::GetConfig { scope: Some(ref s) } = pending.effect {
+                        let target_scope = match s.as_str() {
+                            "person" => SettingsScope::Person,
+                            "organization" | "org" => SettingsScope::Organization,
+                            _ => SettingsScope::Project,
+                        };
+                        self.config_state_mut(target_scope).dirty = false;
+                        self.notice = Some(format!(
+                            "Discarded unsaved {} edits; reloading from daemon.",
+                            target_scope.as_str()
+                        ));
                     }
                     UpdateOutcome::handled(vec![pending.effect])
                 }
@@ -1021,7 +1067,23 @@ impl TuiApp {
         false
     }
 
+    pub(crate) fn today_runs(&self) -> Vec<&RunView> {
+        let mut out: Vec<&RunView> = self
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Waiting)
+            .collect();
+        out.extend(self.runs.iter().filter(|r| r.status == RunStatus::Running));
+        out
+    }
+
     fn handle_today_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let total = self.today_runs().len();
+        if total == 0 {
+            self.selected_today = 0;
+        } else {
+            self.selected_today = self.selected_today.min(total - 1);
+        }
         match key.code {
             KeyCode::Char('q') => UpdateOutcome {
                 effects: Vec::new(),
@@ -1033,13 +1095,40 @@ impl TuiApp {
             KeyCode::Char(c @ ('2' | '3' | '4' | '5' | '6' | '7' | '8' | 'S' | 'M')) => {
                 self.jump_cockpit_screen(c)
             }
-            KeyCode::Char('d') | KeyCode::Enter => {
-                if let Some(run) = self
-                    .runs
-                    .iter()
-                    .find(|r| r.status == RunStatus::Waiting)
+            KeyCode::Char('j') | KeyCode::Down => {
+                if total > 0 {
+                    self.selected_today = (self.selected_today + 1).min(total - 1);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_today = self.selected_today.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Enter => {
+                if let Some(run) = self.today_runs().get(self.selected_today).copied().cloned() {
+                    if run.status == RunStatus::Waiting {
+                        return self.open_decision_for_run(&run);
+                    }
+                    return self.open_run_map(&run);
+                }
+                self.screen = ScreenId::Runs;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') => {
+                let target = self
+                    .today_runs()
+                    .get(self.selected_today)
+                    .copied()
+                    .filter(|r| r.status == RunStatus::Waiting)
                     .cloned()
-                {
+                    .or_else(|| {
+                        self.runs
+                            .iter()
+                            .find(|r| r.status == RunStatus::Waiting)
+                            .cloned()
+                    });
+                if let Some(run) = target {
                     return self.open_decision_for_run(&run);
                 }
                 self.screen = ScreenId::Runs;
@@ -1397,6 +1486,22 @@ impl TuiApp {
                     self.start_form.typing = false;
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match self.start_form.active_field() {
+                        StartField::Request => self.start_form.request.clear(),
+                        StartField::Input(i) => {
+                            if let Some(name) = self.start_form.custom_input_names().get(i) {
+                                self.start_form
+                                    .inputs
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .clear();
+                            }
+                        }
+                        _ => {}
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Backspace => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.backspace(),
@@ -1708,10 +1813,17 @@ impl TuiApp {
             return self.handle_steer_input_key(key);
         }
         if self.run_detail_tab == RunDetailTab::Voice
-            && matches!(
+            && (matches!(
                 key.code,
-                KeyCode::Char('j' | 'k' | 'G') | KeyCode::Up | KeyCode::Down | KeyCode::End
-            )
+                KeyCode::Char('j' | 'k' | 'G' | 'g')
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) || (matches!(key.code, KeyCode::Char('d' | 'u'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)))
         {
             return self.handle_live_session_key(key);
         }
@@ -1724,6 +1836,7 @@ impl TuiApp {
             }
             return UpdateOutcome::ignored();
         };
+        let half_page = usize::from((self.viewport.1 / 2).max(4));
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'h') => {
@@ -1734,10 +1847,14 @@ impl TuiApp {
             }
             KeyCode::Tab => {
                 self.run_detail_tab = self.run_detail_tab.next();
+                self.dag_scroll = 0;
+                self.receipt_scroll = 0;
+                self.events_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('1') => {
                 self.run_detail_tab = RunDetailTab::Dag;
+                self.dag_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('2') => {
@@ -1746,36 +1863,140 @@ impl TuiApp {
             }
             KeyCode::Char('3') => {
                 self.run_detail_tab = RunDetailTab::Receipt;
+                self.receipt_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('4') => {
                 self.run_detail_tab = RunDetailTab::Events;
+                self.events_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                if !run.route.nodes.is_empty() {
-                    self.selected_node =
-                        (self.selected_node + 1).min(run.route.nodes.len().saturating_sub(1));
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        if !run.route.nodes.is_empty() {
+                            self.selected_node = (self.selected_node + 1)
+                                .min(run.route.nodes.len().saturating_sub(1));
+                        }
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_add(1);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_add(1);
+                    }
+                    RunDetailTab::Voice => {}
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.selected_node = self.selected_node.saturating_sub(1);
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.selected_node = self.selected_node.saturating_sub(1);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_sub(1);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_sub(1);
+                    }
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('J') if self.run_detail_tab == RunDetailTab::Dag => {
+                self.dag_scroll = self.dag_scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('K') if self.run_detail_tab == RunDetailTab::Dag => {
+                self.dag_scroll = self.dag_scroll.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.dag_scroll = self.dag_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.dag_scroll = self.dag_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home => {
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => self.dag_scroll = 0,
+                    RunDetailTab::Receipt => self.receipt_scroll = 0,
+                    RunDetailTab::Events => self.events_scroll = 0,
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::End | KeyCode::Char('G')
+                if matches!(
+                    self.run_detail_tab,
+                    RunDetailTab::Receipt | RunDetailTab::Events
+                ) =>
+            {
+                match self.run_detail_tab {
+                    RunDetailTab::Receipt => self.receipt_scroll = usize::MAX,
+                    RunDetailTab::Events => self.events_scroll = usize::MAX,
+                    _ => {}
+                }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !run.route.nodes.is_empty() {
-                    let half = usize::from((self.viewport.1 / 2).max(4));
-                    self.selected_node = self
-                        .selected_node
-                        .saturating_add(half)
-                        .min(run.route.nodes.len().saturating_sub(1));
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        if !run.route.nodes.is_empty() {
+                            self.selected_node = self
+                                .selected_node
+                                .saturating_add(half_page)
+                                .min(run.route.nodes.len().saturating_sub(1));
+                        }
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Voice => {}
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half = usize::from((self.viewport.1 / 2).max(4));
-                self.selected_node = self.selected_node.saturating_sub(half);
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.selected_node = self.selected_node.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Voice => {}
+                }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('e') => self.request_edit_workflow_by_name(&run.workflow),
@@ -1906,6 +2127,9 @@ impl TuiApp {
             self.voice_scroll = 0;
             self.voice_tailing = true;
             self.voice_unread_below = 0;
+            self.dag_scroll = 0;
+            self.receipt_scroll = 0;
+            self.events_scroll = 0;
         }
         self.active_run = run;
     }
@@ -1973,11 +2197,66 @@ impl TuiApp {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let tail = self.voice_tail_start();
-                self.voice_scroll = self.voice_scroll.saturating_add(1).min(tail);
-                if self.voice_scroll == tail {
-                    self.voice_tailing = true;
-                    self.voice_unread_below = 0;
+                if self.voice_tailing {
+                    self.voice_scroll = tail;
+                } else {
+                    self.voice_scroll = self.voice_scroll.saturating_add(1).min(tail);
+                    if self.voice_scroll == tail {
+                        self.voice_tailing = true;
+                        self.voice_unread_below = 0;
+                    }
                 }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                if self.voice_tailing {
+                    self.voice_scroll = self.voice_tail_start();
+                }
+                self.voice_tailing = false;
+                self.voice_scroll = self.voice_scroll.saturating_sub(half);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                let tail = self.voice_tail_start();
+                if self.voice_tailing {
+                    self.voice_scroll = tail;
+                } else {
+                    self.voice_scroll = self.voice_scroll.saturating_add(half).min(tail);
+                    if self.voice_scroll == tail {
+                        self.voice_tailing = true;
+                        self.voice_unread_below = 0;
+                    }
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                if self.voice_tailing {
+                    self.voice_scroll = self.voice_tail_start();
+                }
+                self.voice_tailing = false;
+                self.voice_scroll = self.voice_scroll.saturating_sub(half);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                let tail = self.voice_tail_start();
+                if self.voice_tailing {
+                    self.voice_scroll = tail;
+                } else {
+                    self.voice_scroll = self.voice_scroll.saturating_add(half).min(tail);
+                    if self.voice_scroll == tail {
+                        self.voice_tailing = true;
+                        self.voice_unread_below = 0;
+                    }
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.voice_tailing = false;
+                self.voice_scroll = 0;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::End | KeyCode::Char('G') => {
@@ -2009,6 +2288,18 @@ impl TuiApp {
                         text,
                     }]);
                 }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.steer_input.clear();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Left => {
+                self.steer_input.move_left();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Right => {
+                self.steer_input.move_right();
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Backspace => {
@@ -2062,6 +2353,12 @@ impl TuiApp {
                     pr.stretch_note_span(-1);
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(draft) = &mut pr.note_draft {
+                        draft.buffer.clear();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Left => {
                     if let Some(draft) = &mut pr.note_draft {
                         draft.buffer.move_left();
@@ -2099,6 +2396,12 @@ impl TuiApp {
                 }
                 KeyCode::Esc => {
                     pr.revert_typed_question();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(buf) = &mut pr.typing_question {
+                        buf.clear();
+                    }
                     UpdateOutcome::handled(Vec::new())
                 }
                 KeyCode::Backspace => {
@@ -2177,6 +2480,24 @@ impl TuiApp {
                     }
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(confirm) = &mut pr.confirm {
+                        confirm.answer_text.clear();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Left => {
+                    if let Some(confirm) = &mut pr.confirm {
+                        confirm.answer_text.move_left();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Right => {
+                    if let Some(confirm) = &mut pr.confirm {
+                        confirm.answer_text.move_right();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Backspace => {
                     if let Some(confirm) = &mut pr.confirm {
                         confirm.answer_text.backspace();
@@ -2211,27 +2532,39 @@ impl TuiApp {
             }
             KeyCode::Tab => {
                 pr.next_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::BackTab => {
                 pr.prev_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::Char(']') => {
                 pr.next_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::Char('[') => {
                 pr.prev_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::Char('f') => {
-                pr.jump_to_place(PlanPlaceKind::Findings);
-                UpdateOutcome::handled(Vec::new())
+                let effs = if pr.jump_to_place(PlanPlaceKind::Findings) {
+                    vec![pr.mark_active_place_effect()]
+                } else {
+                    Vec::new()
+                };
+                UpdateOutcome::handled(effs)
             }
             KeyCode::Char('b') => {
-                pr.jump_to_place(PlanPlaceKind::TheChange);
-                UpdateOutcome::handled(Vec::new())
+                let effs = if pr.jump_to_place(PlanPlaceKind::TheChange) {
+                    vec![pr.mark_active_place_effect()]
+                } else {
+                    Vec::new()
+                };
+                UpdateOutcome::handled(effs)
             }
             KeyCode::Char('p') => {
                 pr.toggle_proof();
@@ -2368,6 +2701,18 @@ impl TuiApp {
                     cfg.dirty = true;
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.settings_edit_line.clear();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Left => {
+                    self.settings_edit_line.move_left();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Right => {
+                    self.settings_edit_line.move_right();
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Backspace => {
                     self.settings_edit_line.backspace();
                     UpdateOutcome::handled(Vec::new())
@@ -2389,6 +2734,7 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char(c @ ('1'..='8')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('S') => UpdateOutcome::handled(Vec::new()),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
@@ -2507,7 +2853,8 @@ impl TuiApp {
                     cfg.source.clone()
                 };
                 let expected_revision = cfg.revision.clone();
-                UpdateOutcome::handled(vec![Effect::SaveConfig {
+                self.previous_screen_before_editor = ScreenId::Settings;
+                UpdateOutcome::handled(vec![Effect::CheckConfig {
                     scope,
                     source,
                     expected_revision,
@@ -2547,8 +2894,20 @@ impl TuiApp {
                         Effect::LoadMigrationPlan,
                     ]);
                 }
+                let scope = self.settings_scope;
+                if scope != SettingsScope::Organization && self.config_state(scope).dirty {
+                    self.lifecycle_confirm = Some(LifecycleConfirm {
+                        title: format!("Discard {} edits", scope.as_str()),
+                        consequence: format!(
+                            "Discards unsaved inline edits for {} configuration and reloads from the daemon. Enter confirms, Esc cancels.",
+                            scope.as_str()
+                        ),
+                        effect: self.fetch_effect_for_settings_scope(scope),
+                    });
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let mut effects = vec![
-                    self.fetch_effect_for_settings_scope(self.settings_scope),
+                    self.fetch_effect_for_settings_scope(scope),
                     Effect::LoadMigrationPlan,
                 ];
                 if self.connection.resyncing || !self.connection.connected {
@@ -2806,13 +3165,13 @@ impl TuiApp {
                     .retain(|rid, _| live_ids.contains(rid));
                 self.in_flight_run_graphs
                     .retain(|rid| live_ids.contains(rid));
-                if let Some(active) = self.active_run.as_ref() {
+                if let Some(active) = self.active_run.clone() {
                     if let Some(fresh) = merged.iter().find(|r| r.id == active.id) {
                         if fresh.revision >= active.revision {
-                            self.active_run = Some(fresh.clone());
+                            self.set_active_run(Some(fresh.clone()));
                         }
                     } else {
-                        self.active_run = None;
+                        self.set_active_run(None);
                         if matches!(
                             self.screen,
                             ScreenId::RunMap | ScreenId::LiveSession | ScreenId::PlanReview
@@ -3002,6 +3361,17 @@ impl TuiApp {
                     if is_active {
                         self.set_active_run(Some(run.clone()));
                         self.clamp_selected_node();
+                        if self.screen == ScreenId::RunMap {
+                            match self.run_detail_tab {
+                                RunDetailTab::Receipt => effects.push(Effect::GetRunReceipt {
+                                    run_id: run_id.clone(),
+                                }),
+                                RunDetailTab::Events => effects.push(Effect::GetRunEvents {
+                                    run_id: run_id.clone(),
+                                }),
+                                RunDetailTab::Dag | RunDetailTab::Voice => {}
+                            }
+                        }
                     }
                     let is_selected = self.work_tab == WorkTab::Runs
                         && self.selected_run_id.as_ref() == Some(&run_id);
@@ -3050,6 +3420,27 @@ impl TuiApp {
                     ) {
                         self.screen = ScreenId::Runs;
                     }
+                }
+                if self
+                    .active_receipt
+                    .as_ref()
+                    .is_some_and(|(rid, _)| rid == &run_id)
+                {
+                    self.active_receipt = None;
+                }
+                if self
+                    .active_events
+                    .as_ref()
+                    .is_some_and(|(rid, _)| rid == &run_id)
+                {
+                    self.active_events = None;
+                }
+                if self
+                    .plan_review
+                    .as_ref()
+                    .is_some_and(|pr| pr.decision.run == run_id)
+                {
+                    self.plan_review = None;
                 }
                 self.sync_selected_run_after_filter();
                 self.notice = Some(format!("Deleted run {}.", run_id.short_id()));
@@ -3174,7 +3565,9 @@ impl TuiApp {
                         self.decision_rev_retry_count = 0;
                         self.decision_rev_retry_target = None;
                         let stale_against_live = live_run_rev.is_some_and(|live| live > snap_rev);
-                        self.plan_review = Some(PlanReviewState::new(dec, snap_rev, self.viewport));
+                        let state = PlanReviewState::new(dec, snap_rev, self.viewport);
+                        effects.push(state.mark_active_place_effect());
+                        self.plan_review = Some(state);
                         self.screen = ScreenId::PlanReview;
                         if stale_against_live {
                             effects.push(Effect::GetDecision {
@@ -3190,6 +3583,7 @@ impl TuiApp {
                             self.decision_rev_retry_count = 0;
                         }
                         let mut state = PlanReviewState::new_unverified(dec, self.viewport);
+                        effects.push(state.mark_active_place_effect());
                         if self.decision_rev_retry_count < MAX_UNVERIFIED_DECISION_RETRIES {
                             self.decision_rev_retry_count =
                                 self.decision_rev_retry_count.saturating_add(1);
@@ -3293,17 +3687,31 @@ impl TuiApp {
                 self.screen = ScreenId::RunMap;
                 self.notice = Some("Decision recorded.".to_string());
             }
+            News::DecisionPlaceMarked => {}
             News::DecisionRequested {
                 run_id,
                 revision,
-                decision_id,
+                decisions,
             } => {
                 self.connection.last_revision = self.connection.last_revision.max(revision);
+                if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
+                    if revision >= run.revision {
+                        run.decisions = decisions.clone();
+                        run.revision = revision;
+                    }
+                }
+                if let Some(active) = self.active_run.as_mut() {
+                    if active.id == run_id && revision >= active.revision {
+                        active.decisions = decisions.clone();
+                        active.revision = revision;
+                    }
+                }
                 if let Some(pr) = &mut self.plan_review {
                     if pr.decision.run == run_id {
-                        let same_id = decision_id.as_ref() == Some(&pr.decision.id);
-                        if !same_id || revision > pr.review_rev {
-                            let reason = if decision_id.is_none() {
+                        let matching = decisions.iter().find(|d| d.id == pr.decision.id);
+                        let still_open = matching.is_some_and(|d| d.open);
+                        if !still_open || revision > pr.review_rev {
+                            let reason = if !still_open {
                                 format_plan_review_message(
                                     PlanReviewMessage::GateResolvedExternally,
                                 )
@@ -3572,6 +3980,9 @@ impl TuiApp {
                         confirm_discard: false,
                         scroll: 0,
                     });
+                    if self.screen != ScreenId::EditorDiagnostics {
+                        self.previous_screen_before_editor = self.screen;
+                    }
                     self.screen = ScreenId::EditorDiagnostics;
                 }
             }
@@ -3581,24 +3992,34 @@ impl TuiApp {
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                if let Some(existing) = self.editor_recovery.clone() {
-                    self.editor_recovery = Some(EditorRecoveryState {
-                        target: EditorTarget::Config { scope },
-                        label: format!("{}.config.yaml", scope.as_str()),
-                        source: existing.source,
-                        expected_revision: existing.expected_revision,
-                        diagnostics: Vec::new(),
-                        editor_error: None,
-                        conflict_notice: Some(format!(
-                            "Save conflict (409) on {} config: {message}",
-                            scope.as_str()
-                        )),
-                        ready_to_save: false,
-                        confirm_discard: false,
-                        scroll: 0,
+                let (source, expected_revision) = self
+                    .editor_recovery
+                    .as_ref()
+                    .filter(|r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope))
+                    .map(|r| (r.source.clone(), r.expected_revision.clone()))
+                    .unwrap_or_else(|| {
+                        let cfg = self.config_state(scope);
+                        (cfg.source.clone(), cfg.revision.clone())
                     });
-                    self.screen = ScreenId::EditorDiagnostics;
+                self.editor_recovery = Some(EditorRecoveryState {
+                    target: EditorTarget::Config { scope },
+                    label: format!("{}.config.yaml", scope.as_str()),
+                    source,
+                    expected_revision,
+                    diagnostics: Vec::new(),
+                    editor_error: None,
+                    conflict_notice: Some(format!(
+                        "Save conflict (409) on {} config: {message}",
+                        scope.as_str()
+                    )),
+                    ready_to_save: false,
+                    confirm_discard: false,
+                    scroll: 0,
+                });
+                if self.screen != ScreenId::EditorDiagnostics {
+                    self.previous_screen_before_editor = self.screen;
                 }
+                self.screen = ScreenId::EditorDiagnostics;
             }
             News::WorkflowChecked {
                 name,
@@ -3744,19 +4165,21 @@ impl TuiApp {
                 self.notice = Some(format!("Dismissed proposal {id}."));
                 effects.push(Effect::ListLearningProposals);
             }
-            News::PacksLoaded(packs) => {
-                self.packs = packs;
-                if !self.packs.is_empty() {
-                    self.selected_pack = self.selected_pack.min(self.packs.len() - 1);
+            News::PacksLoaded { global, packs } => {
+                if global {
+                    self.global_packs = packs;
                 } else {
-                    self.selected_pack = 0;
+                    self.project_packs = packs;
                 }
+                self.rebuild_merged_packs();
             }
             News::ConnectionChanged {
                 connected,
                 resyncing,
                 detail,
             } => {
+                let was_resyncing = self.connection.resyncing;
+                let was_connected = self.connection.connected;
                 self.connection.connected = connected;
                 self.connection.resyncing = resyncing;
                 self.connection.detail = detail;
@@ -3774,6 +4197,8 @@ impl TuiApp {
                         };
                         pr.disarm_confirm(Some(reason));
                     }
+                } else if (was_resyncing || !was_connected) && !self.is_in_maintenance() {
+                    effects.extend(self.refresh_effects_for_active_screen());
                 }
             }
             News::StaleRevisionIgnored {
@@ -3991,6 +4416,10 @@ impl TuiApp {
         let Some(run) = self.selected_run().cloned() else {
             return UpdateOutcome::handled(Vec::new());
         };
+        self.open_run_map(&run)
+    }
+
+    fn open_run_map(&mut self, run: &RunView) -> UpdateOutcome {
         self.set_active_run(Some(run.clone()));
         self.pending_open_run = Some(run.id.clone());
         self.screen = ScreenId::RunMap;
@@ -4003,6 +4432,70 @@ impl TuiApp {
             effects.push(eff);
         }
         UpdateOutcome::handled(effects)
+    }
+
+    fn rebuild_merged_packs(&mut self) {
+        let mut merged = self.project_packs.clone();
+        let mut seen: BTreeSet<(String, String)> = merged
+            .iter()
+            .map(|p| (p.publisher.clone(), p.name.clone()))
+            .collect();
+        self.global_pack_keys.clear();
+        for pack in &self.global_packs {
+            let key = (pack.publisher.clone(), pack.name.clone());
+            if seen.insert(key.clone()) {
+                self.global_pack_keys.insert(key);
+                merged.push(pack.clone());
+            }
+        }
+        self.packs = merged;
+        if !self.packs.is_empty() {
+            self.selected_pack = self.selected_pack.min(self.packs.len() - 1);
+        } else {
+            self.selected_pack = 0;
+        }
+    }
+
+    fn list_packs_effects(&self) -> Vec<Effect> {
+        let mut effs = vec![Effect::ListPacks { global: false }];
+        if self.target_label == "local" {
+            effs.push(Effect::ListPacks { global: true });
+        }
+        effs
+    }
+
+    fn refresh_effects_for_active_screen(&mut self) -> Vec<Effect> {
+        match self.screen {
+            ScreenId::Health => vec![Effect::GetMetricsSummary, Effect::GetMetricsFlaky],
+            ScreenId::Knowledge => {
+                vec![Effect::ListKnowledgeSources, Effect::ListLearningProposals]
+            }
+            ScreenId::Packs => self.list_packs_effects(),
+            ScreenId::Providers => vec![Effect::GetProviderStatus, Effect::GetProviderModels],
+            ScreenId::Daemon | ScreenId::Migrations => {
+                vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan]
+            }
+            ScreenId::Settings => vec![
+                self.fetch_effect_for_settings_scope(self.settings_scope),
+                Effect::LoadMigrationPlan,
+            ],
+            ScreenId::RunMap => {
+                if let Some(run) = self.active_run.clone() {
+                    let mut effs = self.fetch_effects_for_run_detail_tab(&run);
+                    if let Some(graph_eff) = self.request_run_graph_if_idle(&run.workflow, &run.id)
+                    {
+                        if !effs.contains(&graph_eff) {
+                            effs.push(graph_eff);
+                        }
+                    }
+                    effs
+                } else {
+                    Vec::new()
+                }
+            }
+            ScreenId::StartForm => vec![Effect::ListWorkflows, self.trigger_start_preflight()],
+            _ => Vec::new(),
+        }
     }
 
     fn open_decision_for_run(&mut self, run: &RunView) -> UpdateOutcome {
@@ -4587,7 +5080,7 @@ impl TuiApp {
             }
             '3' => {
                 self.screen = ScreenId::Packs;
-                UpdateOutcome::handled(vec![Effect::ListPacks])
+                UpdateOutcome::handled(self.list_packs_effects())
             }
             '4' => {
                 self.screen = ScreenId::Health;
@@ -4843,17 +5336,36 @@ impl TuiApp {
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let max_scroll = crate::views::keymap_max_scroll(self.screen, self.viewport.1);
         match key.code {
             KeyCode::Esc | KeyCode::Char('?' | 'q') => {
                 self.show_help = false;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.help_scroll = self.help_scroll.saturating_add(1);
+                self.help_scroll = self.help_scroll.saturating_add(1).min(max_scroll);
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.help_scroll = self.help_scroll.saturating_sub(1);
+                self.help_scroll = self.help_scroll.saturating_sub(1).min(max_scroll);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                self.help_scroll = self.help_scroll.saturating_add(step).min(max_scroll);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                self.help_scroll = self.help_scroll.saturating_sub(step).min(max_scroll);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.help_scroll = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.help_scroll = max_scroll;
                 UpdateOutcome::handled(Vec::new())
             }
             _ => UpdateOutcome::handled(Vec::new()),
@@ -5043,7 +5555,7 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
-                let mut effs = vec![Effect::ListPacks];
+                let mut effs = self.list_packs_effects();
                 if self.connection.resyncing || !self.connection.connected {
                     effs.push(Effect::ListRuns { all: true });
                 }
@@ -5481,13 +5993,43 @@ impl TuiApp {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(r) = &mut self.editor_recovery {
-                    r.scroll = r.scroll.saturating_add(1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    r.scroll = r.scroll.saturating_add(1).min(max_scroll);
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let Some(r) = &mut self.editor_recovery {
-                    r.scroll = r.scroll.saturating_sub(1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    r.scroll = r.scroll.saturating_sub(1).min(max_scroll);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                if let Some(r) = &mut self.editor_recovery {
+                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    r.scroll = r.scroll.saturating_add(step).min(max_scroll);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                if let Some(r) = &mut self.editor_recovery {
+                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    r.scroll = r.scroll.saturating_sub(step).min(max_scroll);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.scroll = 0;
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.scroll = r.estimated_max_scroll(self.viewport.1);
                 }
                 UpdateOutcome::handled(Vec::new())
             }

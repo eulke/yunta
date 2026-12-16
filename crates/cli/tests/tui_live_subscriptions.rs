@@ -496,6 +496,17 @@ nodes:
                 .contains("base: develop"),
             "stale CAS save must not overwrite concurrent disk changes"
         );
+        // Inline Settings 409 Conflict must open the EditorDiagnostics conflict recovery screen,
+        // and dismissing it returns cleanly to Settings.
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        assert!(app
+            .editor_recovery
+            .as_ref()
+            .and_then(|r| r.conflict_notice.as_deref())
+            .is_some());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert_eq!(app.screen, ScreenId::Settings);
 
         // Switching to Organization scope (`Tab`) loads read-only policy via `policy.status` cleanly
         // with zero Invalid("config_scope") error and clears the prior error banner!
