@@ -516,7 +516,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     let mut resolved_option: Option<OptionId> = None;
     let mut resolved_text: Option<String> = None;
 
-    let mut accepted_docs_history: Vec<(
+    type AcceptedDocHistoryEntry = (
         u64,
         NodePath,
         u32,
@@ -524,7 +524,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         DocumentKind,
         Digest,
         Option<SessionId>,
-    )> = Vec::new();
+    );
+    let mut accepted_docs_history: Vec<AcceptedDocHistoryEntry> = Vec::new();
     let mut call_entries: Vec<(
         u64,
         NodePath,
@@ -1127,7 +1128,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             DocumentKind::Recommendation => {
                 let matches_recommender = expected_rec_node
                     .as_ref()
-                    .map_or(true, |expected| expected == doc_node);
+                    .is_none_or(|expected| expected == doc_node);
                 if matches_recommender {
                     latest_recommendation_digest = Some(digest.clone());
                 }

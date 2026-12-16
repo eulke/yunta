@@ -192,6 +192,9 @@ impl CheckedWorkflow {
     }
 }
 
+/// Prompt file validation metadata for a workflow: `(known_prompt_files, prompt_file_contents)`.
+pub type PromptFilesMetadata = (Option<BTreeSet<String>>, BTreeMap<String, String>);
+
 /// Context passed into [`check_workflow`] beyond the workflow and config.
 #[derive(Debug, Clone, Default)]
 pub struct CheckContext {
@@ -212,9 +215,8 @@ pub struct CheckContext {
     pub call_stack: Vec<String>,
     /// Preloaded workflows reachable via `NodeKind::Call`, keyed by workflow name.
     pub called_workflows: BTreeMap<String, Workflow>,
-    /// Prompt file validation metadata per called workflow name: `(known_prompt_files, prompt_file_contents)`.
-    pub called_workflow_prompts:
-        BTreeMap<String, (Option<BTreeSet<String>>, BTreeMap<String, String>)>,
+    /// Prompt file validation metadata per called workflow name.
+    pub called_workflow_prompts: BTreeMap<String, PromptFilesMetadata>,
     /// Parse errors for reachable called workflows that exist on disk but failed YAML parsing.
     pub called_workflow_errors: BTreeMap<String, String>,
     /// Current hierarchical call path prefix when statically checking a called sub-workflow.
@@ -225,8 +227,7 @@ pub struct CheckContext {
     /// `called_workflows` by name during replay when two calls resolved different digests).
     pub called_workflows_by_path: BTreeMap<NodePath, Workflow>,
     /// Rehydrated prompt file metadata pinned by exact invocation [`NodePath`].
-    pub called_workflow_prompts_by_path:
-        BTreeMap<NodePath, (Option<BTreeSet<String>>, BTreeMap<String, String>)>,
+    pub called_workflow_prompts_by_path: BTreeMap<NodePath, PromptFilesMetadata>,
 }
 
 /// Validates `workflow` against `config` and `ctx`, returning a [`CheckedWorkflow`]
@@ -4289,8 +4290,10 @@ nodes:
         // MUST also cache equivalent ancestor contexts in both `CheckedCallMemo` and
         // `OutputInferenceMemo` instead of expanding 40^4 = 2.56M diagnostics.
         cfg.limits.call_depth = 4;
-        let mut ancestor_cycle_ctx = CheckContext::default();
-        ancestor_cycle_ctx.current_workflow = Some("root".into());
+        let mut ancestor_cycle_ctx = CheckContext {
+            current_workflow: Some("root".into()),
+            ..Default::default()
+        };
         ancestor_cycle_ctx.called_workflows.insert(
             "d3".into(),
             crate::workflow::parse_workflow(&mk_diamond("root")).unwrap(),
@@ -4340,8 +4343,10 @@ nodes:
         );
 
         // Soundness: caching a visit on `first` MUST NOT mask a cycle on `second`.
-        let mut cycle_ctx = CheckContext::default();
-        cycle_ctx.current_workflow = Some("root".into());
+        let mut cycle_ctx = CheckContext {
+            current_workflow: Some("root".into()),
+            ..Default::default()
+        };
         cycle_ctx.called_workflows.insert(
             "a".into(),
             crate::workflow::parse_workflow(
@@ -4381,8 +4386,10 @@ nodes:
         // Even when the first arm caches `shared` cleanly without hitting a cycle (because `shared -> b`
         // hits the depth cap at depth 3 when `limits.call_depth == 3`), the second arm (`root -> b -> mid -> shared -> b`)
         // MUST miss the cache because `b` is in `shared`'s reachable set and report a cycle!
-        let mut depth_cycle_ctx = CheckContext::default();
-        depth_cycle_ctx.current_workflow = Some("root".into());
+        let mut depth_cycle_ctx = CheckContext {
+            current_workflow: Some("root".into()),
+            ..Default::default()
+        };
         depth_cycle_ctx.called_workflows.insert(
             "a".into(),
             crate::workflow::parse_workflow(

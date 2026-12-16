@@ -401,7 +401,7 @@ fn events_for_active_invocation<'a>(events: &'a [Event], node: &NodePath) -> &'a
             )
         })
         .unwrap_or(0);
-    &events[start_idx..]
+    events.get(start_idx..).unwrap_or(&[])
 }
 
 /// Finds the latest parked session candidate matching `(node, task_id)` whose
@@ -1024,8 +1024,8 @@ pub(crate) fn latest_plan_and_spec_with_digests(
                 None
             }
         }) {
-            Some((idx, docs)) => (&events[idx..], Some(docs)),
-            None => (&events[events.len()..], None),
+            Some((idx, docs)) => (events.get(idx..).unwrap_or(&[]), Some(docs)),
+            None => (&[], None),
         }
     } else {
         (events, None)
@@ -2258,8 +2258,12 @@ pub(crate) fn collect_carried_notes(
             matches!(&ev.body, EventBody::CallEntered { node: cn, .. } if cn == &anc).then_some(i)
         });
         if let Some(eidx) = entered_idx {
-            let entered_seq = full_events[eidx].seq.get();
-            let (input_plan_ids, input_spec_ids) = match &full_events[eidx].body {
+            let Some(entered_ev) = full_events.get(eidx) else {
+                cur_anc = anc.parent();
+                continue;
+            };
+            let entered_seq = entered_ev.seq.get();
+            let (input_plan_ids, input_spec_ids) = match &entered_ev.body {
                 EventBody::CallEntered {
                     input_documents, ..
                 } => (
@@ -2278,7 +2282,11 @@ pub(crate) fn collect_carried_notes(
             };
             let mut input_sources = BTreeMap::new();
             if let Some(yunta_domain::workflow::NodeKind::Call(call_node)) = engine
-                .workflow_for_node_path(run_id, &full_events[..=eidx], &anc)
+                .workflow_for_node_path(
+                    run_id,
+                    full_events.get(..=eidx).unwrap_or(full_events),
+                    &anc,
+                )
                 .and_then(|wf| wf.nodes.get(&anc.leaf()).cloned())
                 .map(|n| n.kind)
             {
@@ -2296,7 +2304,9 @@ pub(crate) fn collect_carried_notes(
                 }
             }
             let parent_start_seq = match anc.parent() {
-                Some(gp) => full_events[..eidx]
+                Some(gp) => full_events
+                    .get(..eidx)
+                    .unwrap_or(&[])
                     .iter()
                     .rev()
                     .find_map(|ev| {
@@ -2480,7 +2490,11 @@ pub(crate) fn collect_carried_notes(
                 let mut shown_outputs_vec: Vec<Option<(NodePath, yunta_domain::id::OutputName)>> =
                     Vec::new();
                 if let Some(node_def) = engine
-                    .workflow_for_node_path(run_id, &full_events[..=ev_idx], dec_node)
+                    .workflow_for_node_path(
+                        run_id,
+                        full_events.get(..=ev_idx).unwrap_or(full_events),
+                        dec_node,
+                    )
                     .and_then(|wf| wf.nodes.get(&dec_node.leaf()).cloned())
                 {
                     match node_def.kind {
@@ -2778,10 +2792,11 @@ pub(crate) fn collect_carried_notes(
                         .collect();
                     let plan_anc_idx = current_plan_id.as_ref().and_then(|(cpd, cpo)| {
                         ancestor_windows.iter().enumerate().find_map(|(idx, w)| {
+                            let anc_slice = ancestor_windows.get(..=idx)?;
                             if !(ev_seq >= w.parent_start_seq
                                 && ev_seq < w.entered_seq
                                 && dec_parent == w.call_path.parent()
-                                && ancestor_windows[..=idx].iter().all(|aw| {
+                                && anc_slice.iter().all(|aw| {
                                     aw.input_plan_ids
                                         .iter()
                                         .any(|id| super::doc_identity_matches(cpd, *cpo, id))
@@ -2794,7 +2809,7 @@ pub(crate) fn collect_carried_notes(
                                     return false;
                                 }
                                 if let Some(mut traced) = current_plan_source.clone() {
-                                    for aw in &ancestor_windows[..=idx] {
+                                    for aw in anc_slice {
                                         let PlanSource::CallInput(in_name) = traced else {
                                             return false;
                                         };
@@ -2813,10 +2828,11 @@ pub(crate) fn collect_carried_notes(
                     });
                     let spec_anc_idx = current_spec_id.as_ref().and_then(|(csd, cso)| {
                         ancestor_windows.iter().enumerate().find_map(|(idx, w)| {
+                            let anc_slice = ancestor_windows.get(..=idx)?;
                             if !(ev_seq >= w.parent_start_seq
                                 && ev_seq < w.entered_seq
                                 && dec_parent == w.call_path.parent()
-                                && ancestor_windows[..=idx].iter().all(|aw| {
+                                && anc_slice.iter().all(|aw| {
                                     aw.input_spec_ids
                                         .iter()
                                         .any(|id| super::doc_identity_matches(csd, *cso, id))
@@ -2829,7 +2845,7 @@ pub(crate) fn collect_carried_notes(
                                     return false;
                                 }
                                 if let Some(mut traced) = current_spec_source.clone() {
-                                    for aw in &ancestor_windows[..=idx] {
+                                    for aw in anc_slice {
                                         let PlanSource::CallInput(in_name) = traced else {
                                             return false;
                                         };
@@ -3004,7 +3020,7 @@ pub(crate) fn collect_carried_notes(
                                 .map(|(_, src_out)| {
                                     crate::notes::trace_exported_output_producer(
                                         engine.blobs().as_ref(),
-                                        &full_events,
+                                        full_events,
                                         dec_opened_seq,
                                         call_path,
                                         src_out,
@@ -3017,7 +3033,7 @@ pub(crate) fn collect_carried_notes(
                                 {
                                     Some(crate::notes::trace_exported_output_producer(
                                         engine.blobs().as_ref(),
-                                        &full_events,
+                                        full_events,
                                         dec_opened_seq,
                                         call_path,
                                         src_out,
@@ -3032,7 +3048,7 @@ pub(crate) fn collect_carried_notes(
                                 {
                                     Some(crate::notes::trace_exported_output_producer(
                                         engine.blobs().as_ref(),
-                                        &full_events,
+                                        full_events,
                                         dec_opened_seq,
                                         call_path,
                                         src_out,
@@ -3093,7 +3109,10 @@ pub(crate) fn collect_carried_notes(
                                     if !super::doc_identity_matches(cpd, *cpo, dpid) {
                                         return false;
                                     }
-                                    if !ancestor_windows[..=anc_idx].iter().all(|aw| {
+                                    let Some(anc_slice) = ancestor_windows.get(..=anc_idx) else {
+                                        return false;
+                                    };
+                                    if !anc_slice.iter().all(|aw| {
                                         aw.input_plan_ids
                                             .iter()
                                             .any(|id| super::doc_identity_matches(cpd, *cpo, id))
@@ -3101,7 +3120,7 @@ pub(crate) fn collect_carried_notes(
                                         return false;
                                     }
                                     if let Some(mut traced) = current_plan_source.clone() {
-                                        for aw in &ancestor_windows[..=anc_idx] {
+                                        for aw in anc_slice {
                                             let PlanSource::CallInput(in_name) = traced else {
                                                 return false;
                                             };
@@ -3152,7 +3171,10 @@ pub(crate) fn collect_carried_notes(
                                     if !super::doc_identity_matches(csd, *cso, dsid) {
                                         return false;
                                     }
-                                    if !ancestor_windows[..=anc_idx].iter().all(|aw| {
+                                    let Some(anc_slice) = ancestor_windows.get(..=anc_idx) else {
+                                        return false;
+                                    };
+                                    if !anc_slice.iter().all(|aw| {
                                         aw.input_spec_ids
                                             .iter()
                                             .any(|id| super::doc_identity_matches(csd, *cso, id))
@@ -3160,7 +3182,7 @@ pub(crate) fn collect_carried_notes(
                                         return false;
                                     }
                                     if let Some(mut traced) = current_spec_source.clone() {
-                                        for aw in &ancestor_windows[..=anc_idx] {
+                                        for aw in anc_slice {
                                             let PlanSource::CallInput(in_name) = traced else {
                                                 return false;
                                             };

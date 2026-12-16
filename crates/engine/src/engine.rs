@@ -8583,16 +8583,17 @@ impl Engine {
         > = BTreeMap::new();
         let mut recorded_call_wfs: BTreeMap<String, Workflow> = BTreeMap::new();
         let mut recorded_call_wfs_by_path: BTreeMap<NodePath, Workflow> = BTreeMap::new();
-        let mut recorded_provenance: Vec<(
+        type RecordedProvenanceEntry = (
             WorkflowName,
             Digest,
             Workflow,
             Option<String>,
             Option<Digest>,
             u32,
-        )> = Vec::new();
-        let mut seen_provenance: BTreeSet<(String, Digest, Option<String>, Option<Digest>, u32)> =
-            BTreeSet::new();
+        );
+        type ProvenanceKey = (String, Digest, Option<String>, Option<Digest>, u32);
+        let mut recorded_provenance: Vec<RecordedProvenanceEntry> = Vec::new();
+        let mut seen_provenance: BTreeSet<ProvenanceKey> = BTreeSet::new();
         for ev in &events {
             if let EventBody::CallEntered {
                 node: call_node,
@@ -15230,7 +15231,7 @@ impl Engine {
                     ctx.known_prompt_files = None;
                     ctx.prompt_file_contents.clear();
                 }
-                let mut checked = check_workflow(wf, &config, &ctx).ok()?;
+                let mut checked = check_workflow(wf, config, &ctx).ok()?;
                 checked.ignore_given_gates =
                     active_pol.as_ref().is_some_and(|p| p.no_self_approval);
                 if self

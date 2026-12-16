@@ -3136,7 +3136,7 @@ nodes:
     // `DecisionResolved` persisted (run is durably `Running`).
     drop(disp);
     {
-        let store = yunta_store::sqlite::SqliteStore::open(&data.join("yunta.db")).unwrap();
+        let store = yunta_store::sqlite::SqliteStore::open(data.join("yunta.db")).unwrap();
         store
             .append_checked_batch(
                 &paused.id,
@@ -3559,7 +3559,7 @@ nodes:
 
     drop(disp);
     {
-        let store = yunta_store::sqlite::SqliteStore::open(&data.join("yunta.db")).unwrap();
+        let store = yunta_store::sqlite::SqliteStore::open(data.join("yunta.db")).unwrap();
         store
             .append_checked_batch(
                 &paused.id,
@@ -3675,7 +3675,7 @@ nodes:
     };
     drop(disp);
     {
-        let store = yunta_store::sqlite::SqliteStore::open(&data.join("yunta.db")).unwrap();
+        let store = yunta_store::sqlite::SqliteStore::open(data.join("yunta.db")).unwrap();
         store
             .append_checked_batch(
                 &paused.id,
@@ -3778,8 +3778,10 @@ nodes:
     disp.engine().set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let mut pol = OrgPolicy::default();
-    pol.providers_allow = vec!["claude".into()];
+    let pol = OrgPolicy {
+        providers_allow: vec!["claude".into()],
+        ..Default::default()
+    };
     disp.engine().set_active_policy(Some(pol));
     let admin = AuthContext::local_admin("alice".into());
 
@@ -5084,8 +5086,10 @@ nodes:
         &[("worker-wf", worker_allowed), ("root-wf", root_wf)],
     );
 
-    let mut pol = OrgPolicy::default();
-    pol.providers_allow = vec!["claude".into()];
+    let pol = OrgPolicy {
+        providers_allow: vec!["claude".into()],
+        ..Default::default()
+    };
 
     let disp = build_dispatcher(&repo, &data, &person);
     disp.engine().set_provider_factory(
@@ -6158,8 +6162,10 @@ nodes:
     disp.engine().set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let mut pol = OrgPolicy::default();
-    pol.providers_allow = vec!["claude".into()];
+    let pol = OrgPolicy {
+        providers_allow: vec!["claude".into()],
+        ..Default::default()
+    };
     disp.engine().set_active_policy(Some(pol.clone()));
     let admin = AuthContext::local_admin("alice".into());
 
@@ -6419,8 +6425,10 @@ nodes:
     disp.engine().set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let mut pol = OrgPolicy::default();
-    pol.packs_publishers_allow = vec!["acme".into()];
+    let pol = OrgPolicy {
+        packs_publishers_allow: vec!["acme".into()],
+        ..Default::default()
+    };
     disp.engine().set_active_policy(Some(pol));
     let admin = AuthContext::local_admin("alice".into());
 

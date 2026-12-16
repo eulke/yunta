@@ -1607,16 +1607,17 @@ async fn run_single_plan_task(
                     if sha == base_commit
             )
         }) {
-            Some(cutoff) => {
-                super::session::collect_closed_task_guards(engine, &fresh_events[..=cutoff])
-                    .map_err(|err| {
-                        ProtocolError::new(
-                            ErrorCode::Internal,
-                            Some("evidence_error"),
-                            format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
-                        )
-                    })?
-            }
+            Some(cutoff) => super::session::collect_closed_task_guards(
+                engine,
+                fresh_events.get(..=cutoff).unwrap_or(&fresh_events),
+            )
+            .map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("evidence_error"),
+                    format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+                )
+            })?,
             None => Vec::new(),
         }
     } else {

@@ -155,6 +155,20 @@ pub(crate) fn doc_lineage_alive<'a>(
     }
 }
 
+type AcceptedContestEntry = (
+    Option<yunta_domain::id::NodePath>,
+    Option<DocLineageId>,
+    Option<DocLineageId>,
+    String,
+);
+
+type OpenContestEntry = (
+    Option<yunta_domain::id::NodePath>,
+    Option<DocLineageId>,
+    Option<DocLineageId>,
+    Option<String>,
+);
+
 /// Accepted contested criterion deviations scoped by originating workflow frame, bound plan
 /// lineage `(digest, DocLineage)`, and (for `spec:` criteria) bound spec lineage so a waiver
 /// approved in one plan or spec never waives an identically named criterion in an unrelated
@@ -162,12 +176,7 @@ pub(crate) fn doc_lineage_alive<'a>(
 /// and forwarded inputs.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct AcceptedContests {
-    entries: BTreeSet<(
-        Option<yunta_domain::id::NodePath>,
-        Option<DocLineageId>,
-        Option<DocLineageId>,
-        String,
-    )>,
+    entries: BTreeSet<AcceptedContestEntry>,
     active_plan_origin_counts: BTreeMap<yunta_domain::id::Digest, usize>,
     active_spec_origin_counts: BTreeMap<yunta_domain::id::Digest, usize>,
 }
@@ -306,6 +315,7 @@ pub(crate) fn infer_historical_doc_lineage<'a>(
 /// Inspects every live lineage for `digest` visible in `scope`:
 /// - all live producers whose owning frame (`node.parent()`) equals `scope`
 /// - all live forwarded `CallInputDocument` bindings in `scope`
+///
 /// Returns `DocLineage::Ambiguous` whenever `scope` holds `> 1` distinct live origin or any
 /// `Ambiguous` forwarded input for `digest` so sibling producers or multi-input calls never
 /// promote ambiguous references by iteration order. Falls back to global
@@ -414,25 +424,12 @@ pub(crate) fn count_distinct_origins_by_digest<'a>(
 /// scoped by exact recorded `(plan_digest, plan_lineage)` / `(spec_digest, spec_lineage)`
 /// provenance and workflow frame.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedContests {
-    let mut entries: BTreeSet<(
-        Option<yunta_domain::id::NodePath>,
-        Option<DocLineageId>,
-        Option<DocLineageId>,
-        String,
-    )> = BTreeSet::new();
+    let mut entries: BTreeSet<AcceptedContestEntry> = BTreeSet::new();
     let mut contest_bindings: BTreeMap<
         yunta_domain::id::DecisionId,
         (Option<DocLineageId>, Option<DocLineageId>, String),
     > = BTreeMap::new();
-    let mut open: BTreeMap<
-        yunta_domain::id::DecisionId,
-        (
-            Option<yunta_domain::id::NodePath>,
-            Option<DocLineageId>,
-            Option<DocLineageId>,
-            Option<String>,
-        ),
-    > = BTreeMap::new();
+    let mut open: BTreeMap<yunta_domain::id::DecisionId, OpenContestEntry> = BTreeMap::new();
     let mut tasks_by_producer: BTreeMap<
         (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
         (DocIdentity, Option<yunta_domain::id::SessionId>),
