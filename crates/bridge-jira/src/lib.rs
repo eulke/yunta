@@ -801,6 +801,43 @@ async fn recover_jira_issue_mappings(
     exhausted
 }
 
+fn record_outbound_recovered_mapping(
+    run: &RunView,
+    site_id: &str,
+    run_to_issue: &mut BTreeMap<RunId, String>,
+    issue_to_run: &mut BTreeMap<String, RunId>,
+) -> Option<String> {
+    let prefix = format!("jira:{site_id}:");
+    let issue_key = run
+        .work_item_fingerprint
+        .as_deref()
+        .and_then(|fp| fp.strip_prefix(&prefix))
+        .filter(|k| !k.is_empty())
+        .map(ToString::to_string)?;
+    insert_bounded(
+        run_to_issue,
+        run.id.clone(),
+        issue_key.clone(),
+        MAX_JIRA_CACHE_ENTRIES,
+    );
+    // Outbound replay may revisit historical finished runs that fell outside startup recovery.
+    // Preserve any existing `issue_to_run` mapping (which tracks the active or newest run) and
+    // only seed an absent entry when the recovered run is still active.
+    let is_active = matches!(
+        run.status,
+        yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting
+    );
+    if is_active && !issue_to_run.contains_key(&issue_key) {
+        insert_bounded(
+            issue_to_run,
+            issue_key.clone(),
+            run.id.clone(),
+            MAX_JIRA_CACHE_ENTRIES,
+        );
+    }
+    Some(issue_key)
+}
+
 async fn dispatch_jira_event(
     client: &HttpClient,
     config: &JiraBridgeConfig,
@@ -1492,27 +1529,17 @@ impl JiraBridgeServer {
                                     },
                                 )
                                 .await?;
-                            let prefix = format!("jira:{}:", cfg.site_id);
-                            maybe_issue = run
-                                .work_item_fingerprint
-                                .as_deref()
-                                .and_then(|fp| fp.strip_prefix(&prefix))
-                                .filter(|k| !k.is_empty())
-                                .map(ToString::to_string);
-                            if let Some(ref issue_key) = maybe_issue {
-                                insert_bounded(
-                                    &mut *map.lock().await,
-                                    ev.run_id.clone(),
-                                    issue_key.clone(),
-                                    MAX_JIRA_CACHE_ENTRIES,
+                            {
+                                let mut r2i = map.lock().await;
+                                let mut i2r = rev_map.lock().await;
+                                maybe_issue = record_outbound_recovered_mapping(
+                                    &run,
+                                    &cfg.site_id,
+                                    &mut r2i,
+                                    &mut i2r,
                                 );
-                                insert_bounded(
-                                    &mut *rev_map.lock().await,
-                                    issue_key.clone(),
-                                    ev.run_id.clone(),
-                                    MAX_JIRA_CACHE_ENTRIES,
-                                );
-                            } else {
+                            }
+                            if maybe_issue.is_none() {
                                 let mut neg = neg_cache.lock().await;
                                 if neg.len() >= MAX_JIRA_CACHE_ENTRIES {
                                     neg.clear();
@@ -1838,5 +1865,78 @@ mod tests {
         let raw = serde_json::to_vec(&payload).unwrap();
         let ev = parse_jira_webhook_payload(&raw).unwrap();
         assert_eq!(ev.comment_body.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn outbound_recovery_preserves_newer_active_issue_mapping_on_historical_replay() {
+        let active_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC2").unwrap();
+        let old_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC1").unwrap();
+        let mut run_to_issue = BTreeMap::new();
+        let mut issue_to_run = BTreeMap::new();
+        run_to_issue.insert(active_run_id.clone(), "PAY-10".to_string());
+        issue_to_run.insert("PAY-10".to_string(), active_run_id.clone());
+
+        let old_finished_run = RunView {
+            id: old_run_id.clone(),
+            revision: 5,
+            workflow: "fix".into(),
+            status: yunta_domain::event::RunStatus::Finished,
+            stop_reason: None,
+            outcome: None,
+            request: None,
+            base_sha: "abc1234".into(),
+            head_commit: "def5678".into(),
+            branch: None,
+            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            tasks: Vec::new(),
+            decisions: Vec::new(),
+            findings: Vec::new(),
+            sessions: Vec::new(),
+            usage: yunta_protocol::views::UsageView {
+                tokens: Default::default(),
+                weighted_tokens: 0,
+                cap: 0,
+                cache_hit_rate: 0.0,
+            },
+            trees: Vec::new(),
+            delivery: Vec::new(),
+            pull_request: None,
+            receipt: None,
+            worker_recovery: None,
+            work_item_fingerprint: Some("jira:acme:PAY-10".into()),
+            project: None,
+        };
+
+        let recovered = record_outbound_recovered_mapping(
+            &old_finished_run,
+            "acme",
+            &mut run_to_issue,
+            &mut issue_to_run,
+        );
+        assert_eq!(recovered.as_deref(), Some("PAY-10"));
+        assert_eq!(
+            run_to_issue.get(&old_run_id).map(String::as_str),
+            Some("PAY-10"),
+            "outbound recovery must cache run_to_issue for the replayed run"
+        );
+        assert_eq!(
+            issue_to_run.get("PAY-10"),
+            Some(&active_run_id),
+            "historical outbound replay must not overwrite an existing newer active issue_to_run mapping"
+        );
+
+        // Even when no issue_to_run mapping exists yet, a historical finished run must not seed it.
+        let mut empty_i2r = BTreeMap::new();
+        let mut empty_r2i = BTreeMap::new();
+        let _ = record_outbound_recovered_mapping(
+            &old_finished_run,
+            "acme",
+            &mut empty_r2i,
+            &mut empty_i2r,
+        );
+        assert!(
+            !empty_i2r.contains_key("PAY-10"),
+            "finished historical run replay must not seed issue_to_run"
+        );
     }
 }
