@@ -263,10 +263,12 @@ export function WorkflowStudioPage({
   }, []);
 
   const prevPlaceSearchRef = useRef(search.place);
+  const externalPlaceSwitchRef = useRef(false);
   useEffect(() => {
     if (prevPlaceSearchRef.current !== search.place) {
       prevPlaceSearchRef.current = search.place;
       if (pendingPlaceNavRef.current !== search.place) {
+        externalPlaceSwitchRef.current = true;
         setSaveError(null);
         setReloadError(null);
         setConflictActive(false);
@@ -406,7 +408,14 @@ export function WorkflowStudioPage({
           loadedKey !== null &&
           isWorkflowNotFoundError(sourceQuery.error, workflowName) &&
           settled.errorSeq > settled.dataSeq;
-        const resolvedOrigin = authoritativeNotFound ? (originPlace ?? loadedPlace) : null;
+        // Unqualified lookup only searches the default project and personal layers; never treat
+        // an unqualified not_found as deletion of an unrelated other_project or an unsaved template.
+        const resolvedOrigin =
+          authoritativeNotFound &&
+          originPlace !== null &&
+          (originPlace.kind === "project" || originPlace.kind === "person")
+            ? originPlace
+            : null;
         const defaultPlace: WorkflowPlace =
           requestedPlace ??
           resolvedOrigin ??
@@ -414,17 +423,29 @@ export function WorkflowStudioPage({
         const targetPrefix = `${workflowName}:${encodeSavePlace(defaultPlace)}:`;
         const targetNewKey = `${targetPrefix}new`;
         const switchedToMissingPlace =
-          requestedPlace !== undefined && loadedKey !== null && !loadedKey.startsWith(targetPrefix);
+          (requestedPlace !== undefined || externalPlaceSwitchRef.current) &&
+          loadedKey !== null &&
+          !loadedKey.startsWith(targetPrefix);
         const loadedDisappeared = authoritativeNotFound && loadedKey !== targetNewKey;
         if (loadedKey === null || switchedToMissingPlace || loadedDisappeared) {
+          externalPlaceSwitchRef.current = false;
+          const lookupCoversDefaultPlace =
+            requestedPlace !== undefined ||
+            defaultPlace.kind === "project" ||
+            defaultPlace.kind === "person";
+          if (
+            lookupCoversDefaultPlace &&
+            isWorkflowNotFoundError(sourceQuery.error, workflowName)
+          ) {
+            confirmedAbsentPlaceRef.current = defaultPlace;
+            evictDeletedWorkflowCaches(defaultPlace, false);
+          }
           const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
           if (hasLocalEdits) {
             setConflictActive(true);
             setConflictSha(null);
             setConflictPlace(defaultPlace);
             setSavePlace(defaultPlace);
-            confirmedAbsentPlaceRef.current = defaultPlace;
-            evictDeletedWorkflowCaches(defaultPlace, false);
             conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
             conflictBaselineUpdateCountRef.current = sourceUpdateCount;
             conflictBaselineErrorCountRef.current = sourceErrorCount;
@@ -450,9 +471,13 @@ export function WorkflowStudioPage({
     if (sourceQuery.data) {
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
-      if (loadedKey === key) return;
+      if (loadedKey === key) {
+        externalPlaceSwitchRef.current = false;
+        return;
+      }
       const hasLocalEdits = loadedKey !== null && history.yaml !== loadedSource;
       if (hasLocalEdits) {
+        externalPlaceSwitchRef.current = false;
         setConflictActive(true);
         if (
           !requestedPlace &&
@@ -475,10 +500,8 @@ export function WorkflowStudioPage({
         return;
       }
       const nextPlace = sourceQuery.data.place;
-      const routeSwitchedPlace =
-        loadedPlace !== null &&
-        encodeSavePlace(loadedPlace) !== placeTag &&
-        (requestedPlace === undefined || encodeSavePlace(requestedPlace) === placeTag);
+      const routeSwitchedPlace = externalPlaceSwitchRef.current;
+      externalPlaceSwitchRef.current = false;
       setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
       lastEditSourceRef.current = null;
       setLoadedSource(sourceQuery.data.source);
@@ -511,7 +534,6 @@ export function WorkflowStudioPage({
     loadedKey,
     loadedSource,
     originPlace,
-    loadedPlace,
     history.yaml,
     conflictActive,
     conflictPlace,
