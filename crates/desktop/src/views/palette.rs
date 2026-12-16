@@ -144,6 +144,41 @@ impl PaletteOverlay {
         }
     }
 
+    /// Tears off the currently highlighted palette item (when in the main window and the item
+    /// targets a session, decision, file, workflow, or control-plane view) or re-docks when
+    /// invoked from a torn-off window.
+    pub fn tear_off_selected(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.origin == WindowOrigin::Main {
+            let selected = {
+                let s = self.store.read(cx);
+                let items = s.search_palette(&s.palette_query);
+                items.get(s.palette_selected_index).cloned()
+            };
+            let Some(item) = selected else {
+                self.store.update(cx, |s, cx| {
+                    s.close_palette();
+                    cx.notify();
+                });
+                return;
+            };
+            if matches!(item.target, PaletteTarget::RunCommand(_)) {
+                self.store.update(cx, |s, cx| {
+                    s.close_palette();
+                    cx.notify();
+                });
+                return;
+            }
+            self.execute_item(item, window, cx);
+        } else {
+            self.store.update(cx, |s, cx| {
+                s.close_palette();
+                cx.notify();
+            });
+        }
+        let on_tear = self.on_tear_off.clone();
+        on_tear(cx);
+    }
+
     /// Executes the currently highlighted palette item and closes the palette.
     pub fn activate_selected(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let items = {
@@ -468,6 +503,7 @@ impl Render for PaletteOverlay {
             }
         }
 
+        let selected_for_tear = preview.clone();
         let preview_col = div()
             .flex_1()
             .h_full()
@@ -501,11 +537,17 @@ impl Render for PaletteOverlay {
                 })
             }));
 
+        let can_tear_selected = self.origin != WindowOrigin::Main
+            || selected_for_tear
+                .as_ref()
+                .is_some_and(|item| !matches!(item.target, PaletteTarget::RunCommand(_)));
         let action_panel = actions_open.then(|| {
-            let on_tear = self.on_tear_off.clone();
-            let store_close = self.store.clone();
             let tear_label = if self.origin == WindowOrigin::Main {
-                format!("Open in Tear-Off Window  {PRIMARY_MOD_LABEL}+Shift+O")
+                if can_tear_selected {
+                    format!("Open in Tear-Off Window  {PRIMARY_MOD_LABEL}+Shift+O")
+                } else {
+                    "Tear-off unavailable for commands".to_string()
+                }
             } else {
                 format!("Re-dock to Main Window  {PRIMARY_MOD_LABEL}+Shift+O")
             };
@@ -526,20 +568,24 @@ impl Render for PaletteOverlay {
                 .child(
                     div()
                         .id("palette-action-tearoff")
-                        .cursor_pointer()
+                        .when(can_tear_selected, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(theme.control_highlight()))
+                        })
                         .px(theme.space(Space::Sm))
                         .py(theme.space(Space::Xs))
                         .rounded(theme.radius(RadiusStep::Xs))
-                        .hover(|s| s.bg(theme.control_highlight()))
                         .text_size(theme.type_px(TypeRole::Label))
-                        .text_color(theme.ink_primary())
+                        .text_color(if can_tear_selected {
+                            theme.ink_primary()
+                        } else {
+                            theme.ink_disabled()
+                        })
                         .child(SharedString::from(tear_label))
-                        .on_click(move |_, _, cx| {
-                            store_close.update(cx, |s, cx| {
-                                s.close_palette();
-                                cx.notify();
-                            });
-                            on_tear(cx);
+                        .when(can_tear_selected, |el| {
+                            el.on_click(cx.listener(|this, _, window, cx| {
+                                this.tear_off_selected(Some(window), cx);
+                            }))
                         }),
                 )
         });

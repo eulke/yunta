@@ -68,6 +68,15 @@ pub const MIN_BOTTOM_DOCK_PX: f32 = 120.0;
 /// Maximum bottom dock height in logical points (`520px`).
 pub const MAX_BOTTOM_DOCK_PX: f32 = 520.0;
 
+/// Logical width threshold below which the workstation enters compact Focus Frame mode (`1024px`).
+pub const FOCUS_FRAME_BREAKPOINT_PX: f32 = 1024.0;
+
+/// Minimum horizontal overlap in logical pixels required for a persisted window to count as visible on a display (`80px`).
+const MIN_VISIBLE_WINDOW_OVERLAP_X_PX: f32 = 80.0;
+
+/// Minimum vertical overlap in logical pixels required for a persisted window titlebar to remain reachable (`40px`).
+const MIN_VISIBLE_WINDOW_OVERLAP_Y_PX: f32 = 40.0;
+
 /// Serializable bounds for one OS window.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
@@ -75,8 +84,18 @@ pub struct WindowGeometry {
     pub x: Option<f32>,
     #[serde(default)]
     pub y: Option<f32>,
+    #[serde(default = "default_main_width")]
     pub width: f32,
+    #[serde(default = "default_main_height")]
     pub height: f32,
+}
+
+const fn default_main_width() -> f32 {
+    DEFAULT_MAIN_WIDTH
+}
+
+const fn default_main_height() -> f32 {
+    DEFAULT_MAIN_HEIGHT
 }
 
 impl Default for WindowGeometry {
@@ -137,6 +156,83 @@ impl WindowGeometry {
             height: self.height.clamp(min_h, MAX_WINDOW_DIMENSION_PX),
         }
     }
+
+    /// Validates persisted window bounds against connected monitor rectangles `(x, y, width, height)`.
+    ///
+    /// When the saved origin `(x, y)` no longer overlaps any connected display with enough
+    /// titlebar/body area to interact with (for example after unplugging an external monitor),
+    /// clears `x` and `y` to `None` so the caller opens the window centered on an active display.
+    #[must_use]
+    pub fn validated_for_displays(
+        self,
+        min_w: f32,
+        min_h: f32,
+        fallback: Self,
+        displays: &[(f32, f32, f32, f32)],
+    ) -> Self {
+        let mut geom = self.sanitized_with(min_w, min_h, fallback);
+        if displays.is_empty() {
+            return geom;
+        }
+        let (Some(wx), Some(wy)) = (geom.x, geom.y) else {
+            if let Some(&(_, _, dw, dh)) = displays.first() {
+                if dw.is_finite() && dw >= min_w {
+                    geom.width = geom.width.min(dw);
+                }
+                if dh.is_finite() && dh >= min_h {
+                    geom.height = geom.height.min(dh);
+                }
+            }
+            return geom;
+        };
+
+        let matching = displays.iter().copied().find(|&(dx, dy, dw, dh)| {
+            if !(dx.is_finite() && dy.is_finite() && dw.is_finite() && dh.is_finite())
+                || dw <= 0.0
+                || dh <= 0.0
+            {
+                return false;
+            }
+            let clamped_w = if dw >= min_w {
+                geom.width.min(dw)
+            } else {
+                geom.width
+            };
+            let clamped_h = if dh >= min_h {
+                geom.height.min(dh)
+            } else {
+                geom.height
+            };
+            let overlap_x = (wx + clamped_w).min(dx + dw) - wx.max(dx);
+            let overlap_y = (wy + clamped_h).min(dy + dh) - wy.max(dy);
+            let titlebar_reachable = wy >= dy && wy <= (dy + dh - MIN_VISIBLE_WINDOW_OVERLAP_Y_PX);
+            overlap_x >= MIN_VISIBLE_WINDOW_OVERLAP_X_PX
+                && overlap_y >= MIN_VISIBLE_WINDOW_OVERLAP_Y_PX
+                && titlebar_reachable
+        });
+
+        if let Some((_, _, dw, dh)) = matching {
+            if dw >= min_w {
+                geom.width = geom.width.min(dw);
+            }
+            if dh >= min_h {
+                geom.height = geom.height.min(dh);
+            }
+            geom
+        } else {
+            geom.x = None;
+            geom.y = None;
+            if let Some(&(_, _, dw, dh)) = displays.first() {
+                if dw.is_finite() && dw >= min_w {
+                    geom.width = geom.width.min(dw);
+                }
+                if dh.is_finite() && dh >= min_h {
+                    geom.height = geom.height.min(dh);
+                }
+            }
+            geom
+        }
+    }
 }
 
 /// Complete persisted desktop workstation layout and window geometry state.
@@ -166,6 +262,8 @@ pub struct PersistedWorkspaceGeometry {
     pub open_sessions: Vec<String>,
     #[serde(default)]
     pub active_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_project_root: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -203,6 +301,7 @@ impl Default for PersistedWorkspaceGeometry {
             theme_mode: ThemeMode::System,
             open_sessions: Vec::new(),
             active_session: None,
+            last_project_root: None,
         }
     }
 }
@@ -328,6 +427,7 @@ mod tests {
             theme_mode: ThemeMode::HighContrastDark,
             open_sessions: vec!["01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()],
             active_session: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()),
+            last_project_root: Some("/tmp/repo-a".to_string()),
         };
         save_workspace_geometry(&path, &custom).expect("save geometry");
         let loaded = load_workspace_geometry(&path);
@@ -343,5 +443,85 @@ mod tests {
         assert_eq!(fallback.main_window, WindowGeometry::default());
         assert_eq!(fallback.left_dock_px, MAX_LEFT_DOCK_PX);
         assert_eq!(fallback.zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn partial_window_geometry_deserializes_with_defaults_and_validates_monitor_bounds() {
+        let partial: WindowGeometry =
+            serde_json::from_str(r#"{"x": 100.0}"#).expect("partial window geometry");
+        assert_eq!(partial.width, DEFAULT_MAIN_WIDTH);
+        assert_eq!(partial.height, DEFAULT_MAIN_HEIGHT);
+        assert_eq!(partial.x, Some(100.0));
+        assert_eq!(partial.y, None);
+
+        let displays = [(0.0, 0.0, 1920.0, 1080.0)];
+
+        // On-screen window stays intact.
+        let visible = WindowGeometry {
+            x: Some(120.0),
+            y: Some(80.0),
+            width: 1200.0,
+            height: 800.0,
+        };
+        assert_eq!(
+            visible.validated_for_displays(
+                MIN_MAIN_WINDOW_WIDTH,
+                MIN_MAIN_WINDOW_HEIGHT,
+                WindowGeometry::default(),
+                &displays,
+            ),
+            visible
+        );
+
+        // Window on an unplugged secondary monitor resets coordinates to None so GPUI centers it.
+        let offscreen = WindowGeometry {
+            x: Some(3200.0),
+            y: Some(200.0),
+            width: 1440.0,
+            height: 900.0,
+        };
+        let reset = offscreen.validated_for_displays(
+            MIN_MAIN_WINDOW_WIDTH,
+            MIN_MAIN_WINDOW_HEIGHT,
+            WindowGeometry::default(),
+            &displays,
+        );
+        assert_eq!(reset.x, None);
+        assert_eq!(reset.y, None);
+        assert_eq!(reset.width, 1440.0);
+        assert_eq!(reset.height, 900.0);
+
+        // Oversized window clamps to the display dimensions.
+        let oversized = WindowGeometry {
+            x: Some(10.0),
+            y: Some(10.0),
+            width: 2600.0,
+            height: 1600.0,
+        };
+        let clamped = oversized.validated_for_displays(
+            MIN_MAIN_WINDOW_WIDTH,
+            MIN_MAIN_WINDOW_HEIGHT,
+            WindowGeometry::default(),
+            &displays,
+        );
+        assert_eq!(clamped.width, 1920.0);
+        assert_eq!(clamped.height, 1080.0);
+
+        // Wide negative-origin window that would vanish off-screen AFTER clamping width must recenter.
+        let wide_negative = WindowGeometry {
+            x: Some(-2000.0),
+            y: Some(20.0),
+            width: 3000.0,
+            height: 900.0,
+        };
+        let recentered = wide_negative.validated_for_displays(
+            MIN_MAIN_WINDOW_WIDTH,
+            MIN_MAIN_WINDOW_HEIGHT,
+            WindowGeometry::default(),
+            &[(0.0, 0.0, 1440.0, 900.0)],
+        );
+        assert_eq!(recentered.x, None);
+        assert_eq!(recentered.y, None);
+        assert_eq!(recentered.width, 1440.0);
     }
 }
