@@ -138,6 +138,7 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
     let posted_comments = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
     let posted_transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let comments_srv = Arc::clone(&posted_comments);
+    let comments_get = Arc::clone(&posted_comments);
     let transitions_srv = Arc::clone(&posted_transitions);
     let jira_api_app = axum::Router::new()
         .route(
@@ -151,6 +152,25 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
                         (
                             axum::http::StatusCode::CREATED,
                             axum::Json(serde_json::json!({ "id": "10001" })),
+                        )
+                    }
+                },
+            )
+            .get(
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let store = Arc::clone(&comments_get);
+                    async move {
+                        let items: Vec<serde_json::Value> = store
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(k, _)| k == &key)
+                            .map(|(_, body)| body.clone())
+                            .collect();
+                        let total = items.len();
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "comments": items, "total": total })),
                         )
                     }
                 },
@@ -548,6 +568,7 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     let transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let links = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
     let comments_srv = Arc::clone(&comments);
+    let comments_get = Arc::clone(&comments);
     let transitions_srv = Arc::clone(&transitions);
     let links_srv = Arc::clone(&links);
 
@@ -563,6 +584,25 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
                         (
                             axum::http::StatusCode::CREATED,
                             axum::Json(serde_json::json!({ "id": "10001" })),
+                        )
+                    }
+                },
+            )
+            .get(
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let store = Arc::clone(&comments_get);
+                    async move {
+                        let items: Vec<serde_json::Value> = store
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(k, _)| k == &key)
+                            .map(|(_, body)| body.clone())
+                            .collect();
+                        let total = items.len();
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "comments": items, "total": total })),
                         )
                     }
                 },
@@ -1146,6 +1186,12 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
                 (
                     axum::http::StatusCode::CREATED,
                     axum::Json(serde_json::json!({ "id": "10002" })),
+                )
+            })
+            .get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "comments": [], "total": 0 })),
                 )
             }),
         )

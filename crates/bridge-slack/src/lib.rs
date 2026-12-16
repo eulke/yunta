@@ -494,6 +494,9 @@ struct SlackServerState {
     run_to_thread: RunThreadMap,
     /// Maps `channel_id` -> latest active `RunId` for channel-level slash commands.
     channel_latest_run: ChannelLatestMap,
+    /// Bounded set of runs already observed in a terminal state so delayed slash-command
+    /// completion never reinserts a finished run into `channel_latest_run`.
+    terminal_runs: Arc<Mutex<BTreeSet<RunId>>>,
     /// Serializes async persistence of the Slack thread correlation store.
     thread_store_flush_lock: Arc<Mutex<()>>,
     /// Shared per-actor `openedPlaces` state synced from review links and Web sessions.
@@ -517,12 +520,14 @@ impl SlackServerState {
     ) {
         if !channel.trim().is_empty() {
             let mut recorded_thread = false;
-            insert_bounded(
-                &mut *self.channel_latest_run.lock().await,
-                channel.clone(),
-                run_id.clone(),
-                MAX_SLACK_CACHE_ENTRIES,
-            );
+            if !self.terminal_runs.lock().await.contains(&run_id) {
+                insert_bounded(
+                    &mut *self.channel_latest_run.lock().await,
+                    channel.clone(),
+                    run_id.clone(),
+                    MAX_SLACK_CACHE_ENTRIES,
+                );
+            }
             if let Some(ref ts) = thread_ts {
                 if !ts.trim().is_empty() {
                     insert_bounded(
@@ -700,6 +705,7 @@ impl SlackBridgeServer {
         let thread_to_run = Arc::new(Mutex::new(BTreeMap::new()));
         let run_to_thread = Arc::new(Mutex::new(BTreeMap::new()));
         let channel_latest_run = Arc::new(Mutex::new(BTreeMap::new()));
+        let terminal_runs = Arc::new(Mutex::new(BTreeSet::new()));
         let thread_store_flush_lock = Arc::new(Mutex::new(()));
         let opened_places = Arc::new(Mutex::new(BTreeMap::new()));
 
@@ -736,6 +742,7 @@ impl SlackBridgeServer {
             thread_to_run: Arc::clone(&thread_to_run),
             run_to_thread: Arc::clone(&run_to_thread),
             channel_latest_run: Arc::clone(&channel_latest_run),
+            terminal_runs: Arc::clone(&terminal_runs),
             thread_store_flush_lock: Arc::clone(&thread_store_flush_lock),
             opened_places: Arc::clone(&opened_places),
             last_action_ms: Mutex::new(BTreeMap::new()),
@@ -783,6 +790,7 @@ impl SlackBridgeServer {
                     let r2t = Arc::clone(&run_to_thread);
                     let t2r = Arc::clone(&thread_to_run);
                     let c2r = Arc::clone(&channel_latest_run);
+                    let term_runs = Arc::clone(&terminal_runs);
                     let flush_lock = Arc::clone(&thread_store_flush_lock);
                     async move {
                         let is_terminal = matches!(
@@ -792,6 +800,15 @@ impl SlackBridgeServer {
                         if is_terminal {
                             // Always invalidate terminal runs from implicit channel selection,
                             // independent of outbound Slack API token configuration or post success.
+                            {
+                                let mut term = term_runs.lock().await;
+                                if term.len() >= MAX_SLACK_CACHE_ENTRIES {
+                                    if let Some(oldest) = term.iter().next().cloned() {
+                                        term.remove(&oldest);
+                                    }
+                                }
+                                term.insert(ev.run_id.clone());
+                            }
                             let mut latest = c2r.lock().await;
                             latest.retain(|_, rid| rid != &ev.run_id);
                         }
@@ -815,7 +832,7 @@ impl SlackBridgeServer {
                                     &post.blocks,
                                 )
                                 .await?;
-                            if !is_terminal {
+                            if !is_terminal && !term_runs.lock().await.contains(&ev.run_id) {
                                 insert_bounded(
                                     &mut *c2r.lock().await,
                                     post.channel.clone(),
@@ -1045,7 +1062,42 @@ async fn resolve_slack_target_run(
             .get(channel_id)
             .cloned()
         {
-            return Ok(Some(rid));
+            match state
+                .client
+                .call::<_, RunView>(
+                    "run.get",
+                    &RunIdParams {
+                        run_id: rid.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {
+                    return Ok(Some(rid));
+                }
+                Ok(_) => {
+                    {
+                        let mut term = state.terminal_runs.lock().await;
+                        if term.len() >= MAX_SLACK_CACHE_ENTRIES {
+                            if let Some(oldest) = term.iter().next().cloned() {
+                                term.remove(&oldest);
+                            }
+                        }
+                        term.insert(rid.clone());
+                    }
+                    let mut latest = state.channel_latest_run.lock().await;
+                    if latest.get(channel_id) == Some(&rid) {
+                        latest.remove(channel_id);
+                    }
+                }
+                Err(err) if err.code == ErrorCode::NotFound => {
+                    let mut latest = state.channel_latest_run.lock().await;
+                    if latest.get(channel_id) == Some(&rid) {
+                        latest.remove(channel_id);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
         state.recover_mappings().await;
         if let Some(rid) = state

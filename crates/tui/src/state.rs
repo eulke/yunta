@@ -253,6 +253,9 @@ pub struct ScopeConfigState {
     pub dirty: bool,
     pub revision: Option<String>,
     pub source: String,
+    /// Last source saved by this TUI while follow-up edits remained dirty so the matching
+    /// post-save `ConfigLoaded` reply advances `revision` without losing newer edits.
+    pub last_acknowledged_source: Option<String>,
 }
 
 /// Output produced by handling one input event or daemon [`News`] message.
@@ -3873,6 +3876,12 @@ impl TuiApp {
                     if !cfg.dirty {
                         cfg.revision = revision.clone();
                         cfg.source = source.clone();
+                        cfg.last_acknowledged_source = None;
+                    } else if cfg.last_acknowledged_source.as_deref() == Some(source.as_str()) {
+                        // The reload reflects our own acknowledged save while newer edits stayed
+                        // dirty; advance the CAS base revision so the next save avoids a 409.
+                        cfg.revision = revision.clone();
+                        cfg.last_acknowledged_source = None;
                     }
                 }
                 if let Some(recovery) = &mut self.editor_recovery {
@@ -3938,15 +3947,23 @@ impl TuiApp {
                 saved_source,
             } => {
                 self.last_error = None;
-                self.awaiting_conflict_reload_scope = None;
-                let from_editor_diagnostics = self.screen == ScreenId::EditorDiagnostics;
-                if from_editor_diagnostics {
+                let matches_recovery = self.editor_recovery.as_ref().is_some_and(|r| {
+                    matches!(r.target, EditorTarget::Config { scope: s } if s == scope)
+                        && r.source == saved_source
+                });
+                if matches_recovery {
                     self.editor_recovery = None;
-                    self.screen = self.previous_screen_before_editor;
+                    self.awaiting_conflict_reload_scope = None;
+                    if self.screen == ScreenId::EditorDiagnostics {
+                        self.screen = self.previous_screen_before_editor;
+                    }
                 }
                 let cfg = self.config_state_mut(scope);
-                if from_editor_diagnostics || cfg.source == saved_source {
+                if cfg.source == saved_source {
                     cfg.dirty = false;
+                    cfg.last_acknowledged_source = None;
+                } else if cfg.dirty {
+                    cfg.last_acknowledged_source = Some(saved_source);
                 }
                 self.notice = Some(format!("Saved {} configuration.", scope.as_str()));
                 effects.push(Effect::GetConfig {
@@ -6414,6 +6431,7 @@ mod voice_tests {
     #[test]
     fn settings_preserves_mid_save_edits_and_ignores_unsolicited_reload_during_409_conflict() {
         let mut app = TuiApp::new();
+        app.connected_role = Some(Role::Admin);
         app.screen = ScreenId::Settings;
         app.settings_scope = SettingsScope::Project;
         app.apply_news(News::ConfigLoaded {
@@ -6442,6 +6460,21 @@ mod voice_tests {
             app.project_config.source.contains("# draft B"),
             "subsequent reload must not overwrite draft B"
         );
+        assert_eq!(
+            app.project_config.revision.as_deref(),
+            Some("rev-b"),
+            "reload matching our acknowledged draft A must advance CAS base revision for draft B"
+        );
+        // Pressing `w` now submits draft B with the updated `rev-b` base revision (no spurious 409).
+        let save_b = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(
+            save_b.effects,
+            vec![Effect::CheckConfig {
+                scope: SettingsScope::Project,
+                source: "version: 1\n# draft A\n# draft B\n".into(),
+                expected_revision: Some("rev-b".into()),
+            }]
+        );
 
         // Enter 409 Conflict recovery; an unsolicited ConfigLoaded must NOT clear the conflict.
         app.apply_news(News::ConfigSaveConflict {
@@ -6449,6 +6482,13 @@ mod voice_tests {
             message: "stale revision".into(),
         });
         assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        // An unrelated save acknowledgment for a different scope must not discard active recovery.
+        app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Person,
+            saved_source: "version: 1\n# person\n".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        assert!(app.editor_recovery.is_some());
         app.apply_news(News::ConfigLoaded {
             scope: Some(SettingsScope::Project),
             source: "version: 1\n# remote\n".into(),

@@ -257,6 +257,32 @@ impl BridgeState {
             MAX_GITHUB_CORRELATION_ENTRIES,
         );
     }
+
+    /// Caches a webhook lookup `(repo_k, lookup_number) -> run.id` without letting a PR number
+    /// overwrite the originating issue stored in `run_to_issue`.
+    async fn record_lookup_correlation(&self, repo_k: String, lookup_number: u64, run: &RunView) {
+        insert_bounded(
+            &mut *self.issue_to_run.lock().await,
+            (repo_k, lookup_number),
+            run.id.clone(),
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+        if let Some((_, fp_issue)) = run
+            .work_item_fingerprint
+            .as_deref()
+            .and_then(parse_github_fingerprint)
+        {
+            let mut r2i = self.run_to_issue.lock().await;
+            if !r2i.contains_key(&run.id) {
+                insert_bounded(
+                    &mut r2i,
+                    run.id.clone(),
+                    fp_issue,
+                    MAX_GITHUB_CORRELATION_ENTRIES,
+                );
+            }
+        }
+    }
 }
 
 /// Running GitHub bridge server (webhook listener + background `events.since` poller).
@@ -734,14 +760,15 @@ async fn resolve_run_for_issue_or_pr(
                 .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
                 .await
                 .ok();
-            if verified.is_some_and(|run| run_matches_repo_and_number(&run, &rk, number)) {
-                state.record_correlation(rk, number, id.clone()).await;
-                return Ok(Some(id));
+            if let Some(run) = verified.filter(|run| run_matches_repo_and_number(run, &rk, number))
+            {
+                state.record_lookup_correlation(rk, number, &run).await;
+                return Ok(Some(run.id));
             }
         }
     }
     let mut cursor: Option<String> = None;
-    let mut fallback_match: Option<RunId> = None;
+    let mut fallback_match: Option<RunView> = None;
     for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
         let page: Page<RunView> = state
             .client
@@ -759,11 +786,11 @@ async fn resolve_run_for_issue_or_pr(
             if run_matches_repo_and_number(&run, &rk, number) {
                 let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
                 if is_active {
-                    state.record_correlation(rk, number, run.id.clone()).await;
+                    state.record_lookup_correlation(rk, number, &run).await;
                     return Ok(Some(run.id));
                 }
                 if fallback_match.is_none() {
-                    fallback_match = Some(run.id);
+                    fallback_match = Some(run);
                 }
             }
         }
@@ -772,9 +799,9 @@ async fn resolve_run_for_issue_or_pr(
         }
         cursor = page.next_cursor;
     }
-    if let Some(id) = fallback_match {
-        state.record_correlation(rk, number, id.clone()).await;
-        return Ok(Some(id));
+    if let Some(run) = fallback_match {
+        state.record_lookup_correlation(rk, number, &run).await;
+        return Ok(Some(run.id));
     }
     Ok(None)
 }

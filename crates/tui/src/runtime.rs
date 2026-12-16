@@ -2249,8 +2249,17 @@ mod tests {
                             maintenance_reason: None,
                         })
                         .unwrap()),
-                        Method::RunList | Method::WorkflowList | Method::InitiativeList => {
+                        Method::RunList | Method::WorkflowList => {
                             Ok(json!({ "items": [], "next": null }))
+                        }
+                        Method::InitiativeList => Ok(json!({ "initiatives": [] })),
+                        Method::MergeQueueStatus => {
+                            Ok(serde_json::to_value(MergeQueueStatusView {
+                                mode: MergeQueueMode::default(),
+                                paused: false,
+                                items: Vec::new(),
+                            })
+                            .unwrap())
                         }
                         Method::RunGet => {
                             let mut run = crate::state::seeded_app().runs[0].clone();
@@ -2337,11 +2346,23 @@ mod tests {
             "lag recovery must refresh the watched second decision rather than replacing it with the first"
         );
         let mut loaded_dec = None;
+        let mut last_conn = None;
         while let Ok(news) = mail_rx.try_recv() {
-            if let News::DecisionLoaded { decision, .. } = news {
-                loaded_dec = Some(decision.id);
+            match news {
+                News::DecisionLoaded { decision, .. } => loaded_dec = Some(decision.id),
+                News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                } => last_conn = Some((connected, resyncing)),
+                _ => {}
             }
         }
         assert_eq!(loaded_dec, Some(dec2));
+        assert!(
+            !resync_needed.load(Ordering::Acquire),
+            "full resync must clear resync_needed when all snapshots succeed"
+        );
+        assert_eq!(last_conn, Some((true, false)));
     }
 }

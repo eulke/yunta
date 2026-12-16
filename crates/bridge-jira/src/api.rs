@@ -128,25 +128,28 @@ impl JiraApiClient {
                     format!("Jira comment lookup error on {url}: {err}"),
                 )
             })?;
-            if resp.status() == StatusCode::NOT_FOUND
-                || resp.status() == StatusCode::METHOD_NOT_ALLOWED
-            {
-                return Ok(false);
-            }
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("jira_api_unavailable"),
+                    Some("jira_reconcile_inconclusive"),
                     format!("Jira comment lookup on {url} failed ({status}): {body}"),
                 ));
             }
             let body: Value = resp.json().await.map_err(|err| {
-                ProtocolError::internal(format!("failed to decode Jira comments response: {err}"))
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("jira_reconcile_inconclusive"),
+                    format!("failed to decode Jira comments response: {err}"),
+                )
             })?;
             let Some(comments) = body.get("comments").and_then(Value::as_array) else {
-                return Ok(false);
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("jira_reconcile_inconclusive"),
+                    format!("Jira comments response from {url} missing `comments` array"),
+                ));
             };
             if comments.iter().any(|comment| {
                 comment
@@ -176,14 +179,22 @@ impl JiraApiClient {
                 .get("total")
                 .and_then(Value::as_u64)
                 .and_then(|t| usize::try_from(t).ok());
-            if comments.is_empty()
-                || comments.len() < JIRA_COMMENT_RECONCILE_LIMIT
-                || total.is_some_and(|t| start_at >= t)
+            let is_last = body.get("isLast").and_then(Value::as_bool);
+            if total.is_some_and(|t| start_at >= t)
+                || is_last == Some(true)
+                || comments.is_empty()
+                || (total.is_none() && comments.len() < JIRA_COMMENT_RECONCILE_LIMIT)
             {
                 return Ok(false);
             }
         }
-        Ok(false)
+        Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("jira_reconcile_truncated"),
+            format!(
+                "Jira comment reconciliation for `{issue_key}` exceeded {MAX_JIRA_COMMENT_RECONCILE_PAGES} pages without exhausting comments"
+            ),
+        ))
     }
 
     /// Posts an Atlassian Document Format (ADF) comment with hidden anti-loop metadata property.
