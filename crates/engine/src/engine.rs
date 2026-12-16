@@ -6909,12 +6909,40 @@ impl Engine {
             let enqueue = if let Some(binding) = interruption.filter(|_| {
                 open_dec.kind == DecisionKind::Failure && params.option.as_str() == "retry"
             }) {
-                self.store
+                let row = self
+                    .store
                     .get_worker_lease_row(params.run_id.as_str())
                     .map_err(store_err)?
                     .filter(|row| row.lease_epoch == binding.lease_epoch.0)
-                    .map(|row| self.worker_recovery_row(&row, at.as_millis()))
-                    .transpose()?
+                    .ok_or_else(|| {
+                        ProtocolError::refused(
+                            "stale_lease",
+                            "worker retry no longer matches the interrupted lease",
+                        )
+                    })?;
+                let spec = row
+                    .work_spec_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| {
+                        ProtocolError::refused(
+                            "invalid_work_spec",
+                            "the interrupted work specification is unreadable",
+                        )
+                    })?;
+                let step = yunta_domain::cluster::worker_step_history(&events);
+                if step
+                    .interruption
+                    .is_none_or(|(id, _)| id != &params.decision_id)
+                    || !step.permits_spec(spec.as_ref())
+                {
+                    return Err(ProtocolError::refused(
+                        "invalid_work_spec",
+                        "retry does not match the interrupted work",
+                    ));
+                }
+                Some(self.worker_recovery_row(&row, at.as_millis())?)
             } else {
                 None
             };
@@ -8120,7 +8148,12 @@ impl Engine {
     /// one atomic lock-guarded pass. When `params.dry_run` is `true`, returns the exact
     /// preview without mutating state.
     pub fn prune_runs(&self, params: &RunPruneParams) -> Result<RunPruneResult, ProtocolError> {
-        self.prune_runs_inner(params, |_| PruneRunOwner::DefaultRepo, |_| true, None)
+        self.prune_runs_with_resolver(
+            params,
+            None,
+            |_| Ok(("default".into(), PruneRunOwner::DefaultRepo)),
+            None,
+        )
     }
 
     /// Multi-project variant of [`Self::prune_runs`] that resolves each run's owning
@@ -8131,54 +8164,12 @@ impl Engine {
     pub fn prune_runs_with_resolver<F>(
         &self,
         params: &RunPruneParams,
-        resolve_owner: F,
-    ) -> Result<RunPruneResult, ProtocolError>
-    where
-        F: Fn(&RunId) -> PruneRunOwner,
-    {
-        self.prune_runs_inner(params, resolve_owner, |_| true, None)
-    }
-
-    /// Prunes eligible runs with an explicit owner resolver and optional candidate filter.
-    pub fn prune_runs_with_resolver_filtered<F, P>(
-        &self,
-        params: &RunPruneParams,
-        resolve_owner: F,
-        include_run: P,
+        scope: Option<&str>,
+        mut resolve_owner: F,
         public_event_kind: Option<&str>,
     ) -> Result<RunPruneResult, ProtocolError>
     where
-        F: Fn(&RunId) -> PruneRunOwner,
-        P: FnMut(&RunId) -> bool,
-    {
-        self.prune_runs_inner(params, resolve_owner, include_run, public_event_kind)
-    }
-
-    /// Prunes eligible runs and atomically records `public_event_kind` (`"RunsPruned"`) in the
-    /// same database transaction as run record deletion when `!params.dry_run`, ensuring
-    /// deletions can never commit without their audit/outbox event.
-    pub fn prune_runs_with_resolver_and_public_event<F>(
-        &self,
-        params: &RunPruneParams,
-        resolve_owner: F,
-        public_event_kind: &str,
-    ) -> Result<RunPruneResult, ProtocolError>
-    where
-        F: Fn(&RunId) -> PruneRunOwner,
-    {
-        self.prune_runs_inner(params, resolve_owner, |_| true, Some(public_event_kind))
-    }
-
-    fn prune_runs_inner<F, P>(
-        &self,
-        params: &RunPruneParams,
-        resolve_owner: F,
-        mut include_run: P,
-        public_event_kind: Option<&str>,
-    ) -> Result<RunPruneResult, ProtocolError>
-    where
-        F: Fn(&RunId) -> PruneRunOwner,
-        P: FnMut(&RunId) -> bool,
+        F: FnMut(&RunId) -> Result<(String, PruneRunOwner), ProtocolError>,
     {
         struct RepoPrunePlan {
             owner: Option<Arc<Engine>>,
@@ -8190,23 +8181,8 @@ impl Engine {
 
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
         let summaries = self.store.list_runs().map_err(store_err)?;
-        let mut candidates: Vec<RunId> = summaries
-            .iter()
-            .filter(|s| {
-                (s.status == RunStatus::Closed
-                    || (params.include_finished && s.status == RunStatus::Finished))
-                    && include_run(&s.run)
-            })
-            .map(|s| s.run.clone())
-            .collect();
-        candidates.sort();
-
-        let candidate_set: BTreeSet<&RunId> = candidates.iter().collect();
-        let keep_runs: BTreeSet<String> = summaries
-            .iter()
-            .filter(|s| !candidate_set.contains(&s.run) && !s.status.is_final())
-            .map(|s| s.run.to_string())
-            .collect();
+        let mut candidates = Vec::new();
+        let mut keep_runs = BTreeSet::new();
 
         let self_root_key =
             std::fs::canonicalize(&self.project_root).unwrap_or_else(|_| self.project_root.clone());
@@ -8225,9 +8201,18 @@ impl Engine {
         );
 
         for s in &summaries {
-            let owner_opt = match resolve_owner(&s.run) {
+            let (project, owner) = resolve_owner(&s.run)?;
+            let candidate = scope.is_none_or(|sc| sc == project)
+                && (s.status == RunStatus::Closed
+                    || (params.include_finished && s.status == RunStatus::Finished));
+            if candidate {
+                candidates.push(s.run.clone());
+            } else {
+                keep_runs.insert(s.run.to_string());
+            }
+            let owner_opt = match owner {
                 PruneRunOwner::OrphanedStoreOnly => {
-                    if candidate_set.contains(&s.run) {
+                    if candidate {
                         orphaned_candidate_runs.push(s.run.clone());
                     }
                     continue;
@@ -8249,9 +8234,9 @@ impl Engine {
                 target_trees: BTreeSet::new(),
                 target_branches: BTreeSet::new(),
             });
-            if candidate_set.contains(&s.run) {
+            if candidate {
                 plan.candidate_runs.push(s.run.clone());
-            } else if s.status != RunStatus::Closed {
+            } else {
                 let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
                 if let Some(branch) = eng.run_branch_name(&s.run) {
                     plan.kept_branches.insert(branch);
@@ -8280,17 +8265,20 @@ impl Engine {
             }
         }
 
-        let orphan_scan = self.workspace.gc(&keep_runs, true).map_err(ws_err)?;
-        if let Some(self_plan) = repo_plans.get_mut(&self_root_key) {
-            for tree in orphan_scan.removed_trees {
-                if let Some(canon) = self.workspace.confine_existing_run_tree(&tree) {
-                    if claimed_trees.insert(canon.clone()) {
-                        self_plan.target_trees.insert(canon);
+        candidates.sort();
+        // Orphans have no owner that a project-scoped caller can verify.
+        if scope.is_none() {
+            let orphan_scan = self.workspace.gc(&keep_runs, true).map_err(ws_err)?;
+            if let Some(self_plan) = repo_plans.get_mut(&self_root_key) {
+                for tree in orphan_scan.removed_trees {
+                    if let Some(canon) = self.workspace.confine_existing_run_tree(&tree) {
+                        if claimed_trees.insert(canon.clone()) {
+                            self_plan.target_trees.insert(canon);
+                        }
                     }
                 }
             }
         }
-
         for plan in repo_plans.values_mut() {
             let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
             for rid in &plan.candidate_runs {
@@ -8307,7 +8295,15 @@ impl Engine {
             }
         }
 
-        let stored = self.blobs.list().map_err(store_err)?;
+        let stored = if scope.is_some() {
+            let mut owned = BTreeSet::new();
+            for rid in &candidates {
+                owned.extend(self.store.list_run_object_refs(rid).map_err(store_err)?);
+            }
+            owned.into_iter().collect()
+        } else {
+            self.blobs.list().map_err(store_err)?
+        };
         let still_referenced = self
             .store
             .referenced_objects_excluding_runs(&candidates)
@@ -12309,15 +12305,7 @@ impl Engine {
         );
         let retry_required = step.interruption.is_some();
         if retry_required
-            && (retry_authorization.is_none()
-                || step
-                    .interruption
-                    .and_then(|(_, digest)| digest)
-                    .is_some_and(|expected| {
-                        work_spec
-                            .as_ref()
-                            .is_none_or(|spec| spec.digest().as_ref().ok() != Some(expected))
-                    }))
+            && (retry_authorization.is_none() || !step.permits_spec(work_spec.as_ref()))
         {
             rollback();
             return Err(ProtocolError::refused(

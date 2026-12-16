@@ -1690,10 +1690,7 @@ async fn handle_fallback(
             if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query())
                 .or_else(|| parse_decision_place_visit_from_href(&next_loc))
             {
-                if disp.check_decision_project_scope(&auth, &dec_id).is_ok() {
-                    let canonical_actor = disp.canonical_actor_key(&auth);
-                    disp.record_opened_place(&canonical_actor, &dec_id, &place);
-                }
+                disp.record_decision_visit(&auth, &dec_id, &place);
             }
         }
         let sid = match state.service.web_sessions().create_session(auth, now_ms) {
@@ -1770,17 +1767,11 @@ async fn handle_fallback(
     if let Some(disp) = state.service.ready_dispatcher() {
         if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query()) {
             if let Some(ctx) = cookie_auth {
-                if disp.check_decision_project_scope(&ctx, &dec_id).is_ok() {
-                    let canonical_actor = disp.canonical_actor_key(&ctx);
-                    disp.record_opened_place(&canonical_actor, &dec_id, &place);
-                }
+                disp.record_decision_visit(&ctx, &dec_id, &place);
             } else if let Some(raw_token) = bearer_header {
                 if let Ok(ctx) = authenticate_remote_bearer(&state.service, raw_token, now_ms).await
                 {
-                    if disp.check_decision_project_scope(&ctx, &dec_id).is_ok() {
-                        let canonical_actor = disp.canonical_actor_key(&ctx);
-                        disp.record_opened_place(&canonical_actor, &dec_id, &place);
-                    }
+                    disp.record_decision_visit(&ctx, &dec_id, &place);
                 }
             }
         }
@@ -1990,16 +1981,22 @@ async fn handle_opened_places_get_inner(
             serde_json::to_vec(&err).unwrap_or_default(),
         );
     }
-    let places: Vec<String> = match target_ext {
-        Some((prov, ext)) => disp
-            .opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
-            .into_iter()
-            .collect(),
-        None => {
-            let canonical_actor = disp.canonical_actor_key(&auth);
-            disp.opened_places_for_actor(&canonical_actor, None, None, &dec_id)
-                .into_iter()
-                .collect()
+    let places = match disp.opened_places_for_actor(
+        &disp.canonical_actor_key(&auth),
+        target_ext,
+        &dec_id,
+        None,
+    ) {
+        Ok(places) => places,
+        Err(err) => {
+            return json_vec_response(
+                if err.code == yunta_protocol::error::ErrorCode::NotFound {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                serde_json::to_vec(&err).unwrap_or_default(),
+            )
         }
     };
     let payload = serde_json::to_vec(&json!({
@@ -2077,19 +2074,22 @@ async fn handle_opened_places_post_inner(
     if place.is_empty() {
         return json_bytes_response(StatusCode::BAD_REQUEST, b"{\"error\":\"empty place\"}");
     }
-    let places: Vec<String> = match target_ext {
-        Some((prov, ext)) => {
-            disp.record_opened_place_for_external(prov, ext, &dec_id, place);
-            disp.opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
-                .into_iter()
-                .collect()
-        }
-        None => {
-            let canonical_actor = disp.canonical_actor_key(&auth);
-            disp.record_opened_place(&canonical_actor, &dec_id, place);
-            disp.opened_places_for_actor(&canonical_actor, None, None, &dec_id)
-                .into_iter()
-                .collect()
+    let places = match disp.opened_places_for_actor(
+        &disp.canonical_actor_key(&auth),
+        target_ext,
+        &dec_id,
+        Some(place),
+    ) {
+        Ok(places) => places,
+        Err(err) => {
+            return json_vec_response(
+                if err.code == yunta_protocol::error::ErrorCode::NotFound {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                serde_json::to_vec(&err).unwrap_or_default(),
+            )
         }
     };
     let payload = serde_json::to_vec(&json!({

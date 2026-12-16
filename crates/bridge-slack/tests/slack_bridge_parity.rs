@@ -1193,7 +1193,8 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     assert_eq!(other_proj_visit.status().as_u16(), 200);
     let parsed_dec_id = yunta_domain::id::DecisionId::parse(dec_id_from_btn).unwrap();
     assert!(
-        disp.opened_places_for_actor("other-project-viewer", None, None, &parsed_dec_id)
+        disp.opened_places_for_actor("other-project-viewer", None, &parsed_dec_id, None)
+            .unwrap()
             .is_empty(),
         "out-of-scope page visit must never record opened_places"
     );
@@ -1245,12 +1246,14 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .unwrap();
     assert_eq!(second_redeem.status().as_u16(), 303);
     assert!(
-        disp.opened_places_for_actor("gatelink-recipient", None, None, &parsed_dec_id)
+        disp.opened_places_for_actor("gatelink-recipient", None, &parsed_dec_id, None)
+            .unwrap()
             .contains("findings"),
         "GateLink recipient must record visited place"
     );
     assert!(
-        disp.opened_places_for_actor("cookie-holder", None, None, &parsed_dec_id)
+        disp.opened_places_for_actor("cookie-holder", None, &parsed_dec_id, None)
+            .unwrap()
             .is_empty(),
         "GateLink redemption must never dual-record onto a different pre-existing cookie principal"
     );

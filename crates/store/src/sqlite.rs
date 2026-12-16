@@ -3135,9 +3135,8 @@ impl SqliteStore {
         Ok(true)
     }
 
-    /// Atomically stops a non-final run, deactivates any active worker lease, removes any
-    /// `worker_queue` entry, and appends `WorkerReleased` (when active) + `RunStopped` in a
-    /// single immediate SQLite transaction so concurrent `worker.claim` cannot slip in.
+    /// Stops the run and fences its active lease in one transaction. Both claim
+    /// paths check status, so unclaimed work stays queued until resume.
     pub fn stop_run_and_fence_workers_atomic(
         &self,
         run: &RunId,
@@ -3173,8 +3172,6 @@ impl SqliteStore {
             return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
         }
         tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
-            .execute([run.as_str()])?;
-        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
             .execute([run.as_str()])?;
         let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
         if let Some((wid_s, epoch_i)) = active_lease {
@@ -3260,10 +3257,6 @@ impl SqliteStore {
             )?
             .query_row([run.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
-            .execute([run.as_str()])?;
-        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
-            .execute([run.as_str()])?;
         let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
         let fenced_lease = if let Some((wid_s, epoch_i)) = active_lease {
             let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
@@ -4480,6 +4473,17 @@ fn append_preserialized_in_tx(
         &ser.body_json,
     ])?;
 
+    // Only live terminal appends fence leases. Projection rebuilds replay history.
+    if matches!(
+        event.body,
+        EventBody::RunFinished { .. } | EventBody::RunClosed
+    ) {
+        let run = &event.run;
+        tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
+            .execute([run.as_str()])?;
+        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+            .execute([run.as_str()])?;
+    }
     if let Some((pub_kind, ref pub_json)) = ser.public_event {
         crate::server_state::append_public_event_in_tx(
             tx,

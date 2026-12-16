@@ -609,6 +609,25 @@ fn postgres_claims_skip_corrupt_rows_and_never_inherit_completed_commands() {
         .work_spec_json
         .is_none());
     assert_eq!(pg.list_worker_queue(Some("pool")).unwrap().len(), 1);
+    pg.enqueue_worker_run(&row).unwrap();
+    pg.append(&Event {
+        run: good.clone(),
+        seq: Seq::new(3).unwrap(),
+        at: Timestamp::from_millis(6),
+        actor: Actor::engine(),
+        body: EventBody::RunFinished {
+            outcome: yunta_domain::event::RunOutcome::Delivered,
+            receipt: Digest::of_bytes(b"finished"),
+        },
+    })
+    .unwrap();
+    assert!(pg
+        .get_worker_lease_with_meta(good.as_str())
+        .unwrap()
+        .is_none());
+    let remaining = pg.list_worker_queue(Some("pool")).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].run_id, bad.as_str());
 }
 
 #[tokio::test]

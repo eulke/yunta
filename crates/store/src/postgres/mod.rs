@@ -1308,9 +1308,8 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically stops a non-final run, deactivates any active worker lease, removes any
-    /// `worker_queue` entry, and appends `WorkerReleased` (when active) + `RunStopped` in one
-    /// PostgreSQL transaction ordered `(seed 2 -> seed 0)` so concurrent claims cannot slip in.
+    /// Stops the run and fences its active lease in one transaction. Both claim
+    /// paths check status, so unclaimed work stays queued until resume.
     pub fn stop_run_and_fence_workers_atomic(
         &self,
         run: &RunId,
@@ -1364,12 +1363,6 @@ impl PostgresStore {
             }
             tx.execute(
                 "UPDATE worker_leases SET active = FALSE WHERE run_id = $1 AND active = TRUE",
-                &[&run_clone.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.execute(
-                "DELETE FROM worker_queue WHERE run_id = $1",
                 &[&run_clone.as_str()],
             )
             .await
@@ -1477,18 +1470,6 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            tx.execute(
-                "UPDATE worker_leases SET active = FALSE WHERE run_id = $1 AND active = TRUE",
-                &[&run_clone.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.execute(
-                "DELETE FROM worker_queue WHERE run_id = $1",
-                &[&run_clone.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
             let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
             let fenced_lease = if let Some(lr) = active_lease {
                 let wid_s: String = lr.get(0);
@@ -2659,6 +2640,25 @@ async fn insert_event_and_projections_with_state_in_tx(
     .await
     .map_err(pg_err)?;
 
+    // Only live terminal appends fence leases. Projection rebuilds replay history.
+    if matches!(
+        ev.body,
+        EventBody::RunFinished { .. } | EventBody::RunClosed
+    ) {
+        let run = &ev.run;
+        tx.execute(
+            "UPDATE worker_leases SET active = FALSE WHERE run_id = $1 AND active = TRUE",
+            &[&run.as_str()],
+        )
+        .await
+        .map_err(pg_err)?;
+        tx.execute(
+            "DELETE FROM worker_queue WHERE run_id = $1",
+            &[&run.as_str()],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
     apply_event_projections_in_tx(tx, ev, next_state, digests).await?;
 
     if let Some(pub_ev) = public_event {

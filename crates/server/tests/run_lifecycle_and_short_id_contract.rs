@@ -1215,6 +1215,29 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         sec_wt.display()
     );
 
+    let mut scoped = admin.clone();
+    scoped.project = Some("default".into());
+    for (actor, include_finished, dry_run) in [
+        (&scoped, true, true),
+        (&admin, false, true),
+        (&scoped, true, false),
+    ] {
+        let excluded: RunPruneResult = rpc_ok(
+            &disp,
+            actor,
+            "run.prune",
+            json!({ "include_finished": include_finished, "dry_run": dry_run }),
+        )
+        .await;
+        assert!(excluded.deleted_runs.is_empty());
+        assert!(
+            excluded.removed_trees.is_empty(),
+            "excluded worktree appears in prune results: {:?}",
+            excluded.removed_trees
+        );
+        assert!(sec_wt.is_dir());
+    }
+
     // 2. Primary finished run sharing its branch with a kept `stopped` run -> branch MUST survive.
     let prim_shared_fin: RunView = rpc_ok(&disp, &admin, "run.start", json!(quick_req)).await;
     assert_eq!(prim_shared_fin.status, RunStatus::Finished);

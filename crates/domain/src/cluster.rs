@@ -238,6 +238,16 @@ pub struct WorkerStepHistory<'a> {
 }
 
 impl WorkerStepHistory<'_> {
+    /// Older interruption records can omit the binding when no work spec exists.
+    #[must_use]
+    pub fn permits_spec(&self, spec: Option<&WorkerWorkSpec>) -> bool {
+        self.interruption
+            .and_then(|(_, digest)| digest)
+            .is_none_or(|expected| {
+                spec.is_some_and(|spec| spec.digest().as_ref().ok() == Some(expected))
+            })
+    }
+
     #[must_use]
     pub fn unsettled_checkpoint(&self) -> Option<&Digest> {
         self.checkpoint.filter(|_| !self.checkpoint_settled)

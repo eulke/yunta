@@ -1010,88 +1010,81 @@ impl Dispatcher {
         }
     }
 
+    pub(crate) fn record_decision_visit(
+        &self,
+        auth: &AuthContext,
+        decision: &DecisionId,
+        place: &str,
+    ) {
+        if self.check_decision_project_scope(auth, decision).is_ok() {
+            // best-effort: a passive page visit must not block login or navigation.
+            let _ = self.record_opened_place(&self.canonical_actor_key(auth), decision, place);
+        }
+    }
+
     /// Records durably in [`yunta_store::backend::ControlStore`] that `actor_id` opened
     /// canonical decision review `place` (e.g. `overview`, `task:t1`, `file:src/lib.rs`,
     /// `findings`) so state survives restarts and stays consistent across surfaces and pods.
-    pub fn record_opened_place(&self, actor_id: &str, decision_id: &DecisionId, place: &str) {
+    fn record_opened_place(
+        &self,
+        actor_id: &str,
+        decision_id: &DecisionId,
+        place: &str,
+    ) -> Result<(), ProtocolError> {
         let actor = actor_id.trim();
         let canonical = place.trim();
         if actor.is_empty() || canonical.is_empty() {
-            return;
+            return Err(ProtocolError::invalid(
+                "invalid_place",
+                "actor and place must be nonempty",
+            ));
         }
         let store = self.engine.store_arc();
-        let run_id_str =
-            yunta_store::traits::EventStore::decision_run_id(store.as_ref(), decision_id)
-                .ok()
-                .flatten()
-                .map(|rid| rid.as_str().to_string())
-                .unwrap_or_default();
-        // best-effort: persist opened decision review place durably in ControlStore.
-        let _ = store.record_opened_place(
-            actor,
-            decision_id.as_str(),
-            &run_id_str,
-            canonical,
-            now_epoch_ms(),
-        );
+        let run = yunta_store::traits::EventStore::decision_run_id(store.as_ref(), decision_id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("decision", decision_id.as_str()))?;
+        store
+            .record_opened_place(
+                actor,
+                decision_id.as_str(),
+                run.as_str(),
+                canonical,
+                now_epoch_ms(),
+            )
+            .map_err(store_err)
     }
 
-    /// Records that external bridge actor `(provider, external_user_id)` opened `place`,
-    /// storing strictly under namespaced `"{provider}:{external_user_id}"` and the
-    /// server-resolved OIDC mapping (never under a shared relay service account or bare ID).
-    pub fn record_opened_place_for_external(
-        &self,
-        provider: &str,
-        external_user_id: &str,
-        decision_id: &DecisionId,
-        place: &str,
-    ) {
-        let prov = provider.trim();
-        let ext = external_user_id.trim();
-        if prov.is_empty() || ext.is_empty() {
-            return;
-        }
-        self.record_opened_place(&format!("{prov}:{ext}"), decision_id, place);
-        if let Ok(Some(mapped)) = self.engine.resolve_identity_mapping(prov, ext) {
-            self.record_opened_place(&mapped, decision_id, place);
-        }
-    }
-
-    /// Returns canonical decision places opened by `actor_id` (when `external` is `None`)
-    /// OR by namespaced external identity `(provider, external_user_id)` plus its mapped
-    /// OIDC identity (when `external` is `Some`, strictly excluding `actor_id` so shared
-    /// bridge relay accounts never leak across users).
-    #[must_use]
+    /// Reads the durable places, first marking `place` when supplied. External
+    /// identities use the provider namespace and mapped principal exclusively.
     pub fn opened_places_for_actor(
         &self,
         actor_id: &str,
-        provider: Option<&str>,
-        external_user_id: Option<&str>,
+        external: Option<(&str, &str)>,
         decision_id: &DecisionId,
-    ) -> BTreeSet<String> {
+        place: Option<&str>,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
         let mut keys = Vec::new();
-        if let (Some(prov), Some(ext)) = (
-            provider.map(str::trim).filter(|s| !s.is_empty()),
-            external_user_id.map(str::trim).filter(|s| !s.is_empty()),
-        ) {
+        if let Some((prov, ext)) = external {
             keys.push(format!("{prov}:{ext}"));
-            if let Ok(Some(mapped)) = self.engine.resolve_identity_mapping(prov, ext) {
+            if let Some(mapped) = self.engine.resolve_identity_mapping(prov, ext)? {
                 keys.push(mapped);
             }
         } else {
-            let trimmed_actor = actor_id.trim();
-            if !trimmed_actor.is_empty() {
-                keys.push(trimmed_actor.to_string());
-            }
+            keys.push(actor_id.trim().to_owned());
         }
         let mut out = BTreeSet::new();
         let store = self.engine.store_arc();
         for k in keys {
-            if let Ok(places) = store.opened_places_for_actor(&k, decision_id.as_str()) {
-                out.extend(places);
+            if let Some(place) = place {
+                self.record_opened_place(&k, decision_id, place)?;
             }
+            out.extend(
+                store
+                    .opened_places_for_actor(&k, decision_id.as_str())
+                    .map_err(store_err)?,
+            );
         }
-        out
+        Ok(out)
     }
 
     /// Checks whether a project-scoped `auth` context is permitted to access `decision_id`.
@@ -2731,18 +2724,16 @@ impl Dispatcher {
                 // Capture the owner while filtering the exact candidates held under
                 // the prune lock. Missing ownership never implies default access.
                 let mut owners = BTreeMap::new();
-                let res = self.engine.prune_runs_with_resolver_filtered(
+                let res = self.engine.prune_runs_with_resolver(
                     &p,
-                    |rid| self.prune_owner_for_run(rid),
+                    auth.project.as_deref(),
                     |rid| {
-                        let Some(owner) = self.resolve_run_spend_project(rid) else {
-                            return false;
-                        };
-                        if auth.project.as_ref().is_some_and(|scope| scope != &owner) {
-                            return false;
-                        }
-                        owners.insert(rid.clone(), owner);
-                        true
+                        let project = self
+                            .resolve_run_spend_project(rid)
+                            .ok_or_else(|| ProtocolError::not_found("run", rid.as_str()))?;
+                        let owner = self.prune_owner_for_project(&project);
+                        owners.insert(rid.clone(), project.clone());
+                        Ok((project, owner))
                     },
                     atomic_outbox.then_some("RunsPruned"),
                 )?;
@@ -3014,7 +3005,7 @@ impl Dispatcher {
                     "mark decision place opened",
                 )?;
                 let _decision = eng.get_decision(&p.run_id, &p.decision_id)?;
-                let places: Vec<String> = if let Some(ref delegated) = p.delegated_actor {
+                let external = if let Some(ref delegated) = p.delegated_actor {
                     if auth.role != yunta_protocol::methods::Role::BridgeRelay {
                         return Err(ProtocolError::new(
                             ErrorCode::Forbidden,
@@ -3030,10 +3021,7 @@ impl Dispatcher {
                             "`delegated_actor` requires non-empty `provider` and `external_account_id`",
                         ));
                     }
-                    self.record_opened_place_for_external(prov, ext, &p.decision_id, place);
-                    self.opened_places_for_actor("", Some(prov), Some(ext), &p.decision_id)
-                        .into_iter()
-                        .collect()
+                    Some((prov, ext))
                 } else {
                     if auth.role == yunta_protocol::methods::Role::BridgeRelay {
                         return Err(ProtocolError::invalid(
@@ -3041,12 +3029,17 @@ impl Dispatcher {
                             "`bridge_relay` callers must specify `delegated_actor` on `decision.mark_opened`",
                         ));
                     }
-                    let canonical_actor = self.canonical_actor_key(auth);
-                    self.record_opened_place(&canonical_actor, &p.decision_id, place);
-                    self.opened_places_for_actor(&canonical_actor, None, None, &p.decision_id)
-                        .into_iter()
-                        .collect()
+                    None
                 };
+                let places: Vec<_> = self
+                    .opened_places_for_actor(
+                        &self.canonical_actor_key(auth),
+                        external,
+                        &p.decision_id,
+                        Some(place),
+                    )?
+                    .into_iter()
+                    .collect();
                 to_val(AckResult {
                     ok: true,
                     detail: Some(places.join(",")),
@@ -8187,16 +8180,15 @@ impl Dispatcher {
             .map(|(eng, _)| eng)
     }
 
-    fn prune_owner_for_run(&self, run_id: &RunId) -> yunta_engine::engine::PruneRunOwner {
-        if let Some(proj) = self.resolve_run_spend_project(run_id) {
-            if proj != "default" {
-                return match self.engine_for_project(&proj) {
-                    Ok(eng) => yunta_engine::engine::PruneRunOwner::ProjectRepo(eng),
-                    Err(_) => yunta_engine::engine::PruneRunOwner::OrphanedStoreOnly,
-                };
-            }
+    fn prune_owner_for_project(&self, project: &str) -> yunta_engine::engine::PruneRunOwner {
+        use yunta_engine::engine::PruneRunOwner;
+        if project == "default" {
+            return PruneRunOwner::DefaultRepo;
         }
-        yunta_engine::engine::PruneRunOwner::DefaultRepo
+        match self.engine_for_project(project) {
+            Ok(eng) => PruneRunOwner::ProjectRepo(eng),
+            Err(_) => PruneRunOwner::OrphanedStoreOnly,
+        }
     }
 
     async fn spawn_running_initiative_stage_runs(

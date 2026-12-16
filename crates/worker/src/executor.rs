@@ -10,7 +10,9 @@ use yunta_domain::cluster::{CheckpointArtifact, WorkerWorkSpec};
 use yunta_domain::config::{parse_config, ConfigScope};
 use yunta_domain::event::EventBody;
 use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId, SessionId};
-use yunta_exec::command::{run_confined_command, DEFAULT_COMMAND_TIMEOUT_SECS};
+use yunta_exec::command::{
+    run_confined_command, CommandOutcome, ExecError, DEFAULT_COMMAND_TIMEOUT_SECS,
+};
 use yunta_exec::distill::DEFAULT_TOOL_OUTPUT_INLINE_BYTES;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::WorkerClaimResult;
@@ -315,12 +317,9 @@ pub async fn execute_claimed_run_with_steering(
     let timeout = Duration::from_secs(timeout_secs);
     let redactor = build_worker_redactor(runner.worker_token(), &[]);
 
-    let (exit_code, passed, distilled, parked, interrupted_non_repeatable) = tokio::select! {
+    let result = tokio::select! {
         biased;
-        () = lease_cancel.cancelled() => {
-            let non_rep = !work_spec.repeatable && work_spec.has_network_or_secrets;
-            (None, false, String::new(), true, non_rep)
-        }
+        () = lease_cancel.cancelled() => None,
         exec_res = run_confined_command(
             &confinement,
             &work_spec.command,
@@ -328,18 +327,18 @@ pub async fn execute_claimed_run_with_steering(
             timeout,
             DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
             &redactor,
-        ) => {
-            match exec_res {
-                Ok(out) => (out.exit_code, out.passed, redactor.redact(&out.distilled), false, false),
-                Err(err) => (
-                    None,
-                    false,
-                    redactor.redact(&format!("confined execution error: {err}")),
-                    false,
-                    false,
-                ),
-            }
-        }
+        ) => Some(exec_res),
+    };
+    let interrupted_non_repeatable = interrupted_effect(work_spec, result.as_ref());
+    let parked = result.is_none() || interrupted_non_repeatable;
+    let (exit_code, passed, distilled) = match result {
+        None => (None, false, String::new()),
+        Some(Ok(out)) => (out.exit_code, out.passed, redactor.redact(&out.distilled)),
+        Some(Err(err)) => (
+            None,
+            false,
+            redactor.redact(&format!("confined execution error: {err}")),
+        ),
     };
     if let Some(handle) = steer_writer_task {
         handle.abort();
@@ -390,6 +389,16 @@ pub async fn execute_claimed_run_with_steering(
         parked,
         interrupted_non_repeatable,
     })
+}
+
+// Cancellation, timeout and signal termination all lack a confirmed exit.
+fn interrupted_effect(
+    spec: &WorkerWorkSpec,
+    result: Option<&Result<CommandOutcome, ExecError>>,
+) -> bool {
+    !spec.repeatable
+        && spec.has_network_or_secrets
+        && !matches!(result, Some(Ok(out)) if out.exit_code.is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -682,6 +691,23 @@ fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_out_effect_requires_review_before_retry() {
+        let mut spec = WorkerWorkSpec {
+            command: "deploy".into(),
+            repeatable: false,
+            has_network_or_secrets: true,
+            warm_paths: Vec::new(),
+            timeout_secs: None,
+            max_checkpoint_bytes: None,
+        };
+        let timeout = Err(ExecError::TimedOut { secs: 1 });
+        assert!(interrupted_effect(&spec, Some(&timeout)));
+        assert!(interrupted_effect(&spec, None));
+        spec.repeatable = true;
+        assert!(!interrupted_effect(&spec, Some(&timeout)));
+    }
 
     #[test]
     fn worker_confinement_sets_resource_limits_and_protects_repo_metadata_and_judges() {

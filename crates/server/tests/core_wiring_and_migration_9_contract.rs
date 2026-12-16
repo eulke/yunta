@@ -851,6 +851,21 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
         .await;
         dec_id = decs.items[0].id.clone();
 
+        let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_place BEFORE INSERT ON opened_places BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        let failed = rpc_call(
+            &disp,
+            &local_cli,
+            "decision.mark_opened",
+            json!({"run_id":run_id, "decision_id":dec_id, "place":"changes"}),
+        )
+        .await;
+        db.execute_batch("DROP TRIGGER reject_place").unwrap();
+        assert!(
+            failed.is_err(),
+            "an explicit write must report persistence failure"
+        );
+
         let _: Value = rpc_ok(
             &disp,
             &local_cli,
@@ -864,23 +879,17 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
         )
         .await;
         // Local Web actor shares canonical local actor key with Local CLI.
-        let local_places = disp.opened_places_for_actor(
-            &disp.canonical_actor_key(&local_web),
-            None,
-            None,
-            &dec_id,
-        );
+        let local_places = disp
+            .opened_places_for_actor(&disp.canonical_actor_key(&local_web), None, &dec_id, None)
+            .unwrap();
         assert!(
             local_places.contains("changes"),
             "local web and local CLI must share canonical opened_places: {local_places:?}"
         );
         // Remote principal stays isolated.
-        let bob_places = disp.opened_places_for_actor(
-            &disp.canonical_actor_key(&remote_bob),
-            None,
-            None,
-            &dec_id,
-        );
+        let bob_places = disp
+            .opened_places_for_actor(&disp.canonical_actor_key(&remote_bob), None, &dec_id, None)
+            .unwrap();
         assert!(
             bob_places.is_empty(),
             "remote principal must not inherit local opened_places"
@@ -909,8 +918,9 @@ async fn migration_9_durable_opened_places_web_sessions_and_storage_hardening_co
         .unwrap(),
     );
     let local_cli = AuthContext::local_admin("alice".into());
-    let after_restart =
-        disp2.opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), None, None, &dec_id);
+    let after_restart = disp2
+        .opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), None, &dec_id, None)
+        .unwrap();
     assert!(
         after_restart.contains("changes"),
         "opened_places must persist across daemon restart"
@@ -8741,13 +8751,54 @@ nodes:
     let finished_run = engine
         .start_run(
             &RunRequest {
-                workflow: "wf-ok".into(),
+                workflow: "wf-gate".into(),
                 ..Default::default()
             },
             Actor::engine(),
         )
         .await
         .unwrap();
+    engine
+        .worker_claim(&WorkerClaimParams {
+            worker_id: worker_id.into(),
+            run_id: Some(finished_run.id.clone()),
+            pool: None,
+        })
+        .unwrap();
+    let gates: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(finished_run.id.clone()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: finished_run.id.clone(),
+            decision_id: gates.items[0].id.clone(),
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    let finished_run = engine.get_run(&finished_run.id).unwrap();
+    assert!(
+        engine
+            .store_arc()
+            .get_worker_lease_with_meta(finished_run.id.as_str())
+            .unwrap()
+            .is_none(),
+        "finishing the gate must revoke the live worker lease"
+    );
     assert_eq!(finished_run.status, RunStatus::Finished);
     let claim_finished = disp
         .handle_with_auth(
@@ -10752,21 +10803,47 @@ nodes:
             .iter()
             .find(|d| d.node.as_str() == "worker")
             .expect("checkpoint-free non-repeatable reap must open worker Failure decision");
-        let _: Value = rpc_ok(
-            &disp,
-            &admin,
-            "decision.resolve",
-            json!(DecisionResolveParams {
-                run_id: no_cp_run.id.clone(),
-                decision_id: no_cp_dec.id.clone(),
-                option: OptionId::parse("retry").unwrap(),
-                text: Some("approve checkpoint-free retry".into()),
-                answers: BTreeMap::new(),
-                delegated_actor: None,
-                expected_revision: None,
-            }),
+        let retry_args = json!(DecisionResolveParams {
+            run_id: no_cp_run.id.clone(),
+            decision_id: no_cp_dec.id.clone(),
+            option: OptionId::parse("retry").unwrap(),
+            text: Some("approve checkpoint-free retry".into()),
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        });
+        let db = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        let saved: String = db
+            .query_row(
+                "SELECT work_spec_json FROM worker_leases WHERE run_id=?1",
+                [no_cp_run.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let changed = serde_json::to_string(&WorkerWorkSpec {
+            command: "different-command".into(),
+            ..work_spec.clone()
+        })
+        .unwrap();
+        for spec in ["{", changed.as_str()] {
+            db.execute(
+                "UPDATE worker_leases SET work_spec_json=?1 WHERE run_id=?2",
+                [spec, no_cp_run.id.as_str()],
+            )
+            .unwrap();
+            assert!(
+                rpc_call(&disp, &admin, "decision.resolve", retry_args.clone())
+                    .await
+                    .is_err(),
+                "corrupt or substituted commands must leave the retry decision open"
+            );
+        }
+        db.execute(
+            "UPDATE worker_leases SET work_spec_json=?1 WHERE run_id=?2",
+            [saved.as_str(), no_cp_run.id.as_str()],
         )
-        .await;
+        .unwrap();
+        let _: Value = rpc_ok(&disp, &admin, "decision.resolve", retry_args).await;
         let original = engine
             .store_arc()
             .list_worker_queue(Some("retry-pool"))
@@ -11633,7 +11710,30 @@ nodes:
             }),
         )
         .await;
-        let (full_claim_2, _) = runner.claim_run_full(&parked_run.id).await.unwrap();
+        // A pause between approval and pickup keeps the exact job and its single-use grant.
+        engine
+            .stop_run(&parked_run.id, Actor::engine())
+            .await
+            .unwrap();
+        assert!(runner.claim_run_full(&parked_run.id).await.is_err());
+        assert!(runner.claim_next_wfq(Some("retry-pool")).await.is_err());
+        engine
+            .resume_run(
+                &yunta_protocol::methods::RunResumeParams {
+                    run_id: parked_run.id.clone(),
+                    grant_tokens: None,
+                    runner_override: None,
+                    delegated_actor: None,
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let full_claim_2 = runner
+            .claim_next_wfq(Some("retry-pool"))
+            .await
+            .expect("resume restores an approved queued command");
+        assert_eq!(full_claim_2.lease.run_id, parked_run.id.as_str());
         assert_eq!(full_claim_2.lease.lease_epoch, 2);
         assert_eq!(
             full_claim_2.retry_authorization,
