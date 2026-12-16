@@ -1834,9 +1834,11 @@ impl DesktopStore {
     pub fn open_file_tab(&mut self, path: String, line: Option<u32>) {
         let worktree = self.worktree_for_session(&self.active_session_id);
         let cache_key = Self::scoped_file_cache_key(worktree.as_deref(), &path);
-        if !self.cached_file_contents.contains_key(&cache_key) {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.cached_file_contents.entry(cache_key)
+        {
             if let Some(content) = read_worktree_file_preview(worktree.as_deref(), &path) {
-                self.cached_file_contents.insert(cache_key, content);
+                entry.insert(content);
             }
         }
         let session = self.active_session_mut();
