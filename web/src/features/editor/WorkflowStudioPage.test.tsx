@@ -1667,6 +1667,154 @@ describe("WorkflowStudioPage", () => {
     });
   });
 
+  it("resets destination and template when switching ?place= from an existing workflow to a missing one", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    const savedPayloads: Array<{ place?: unknown; expected?: unknown }> = [];
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "person") {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-1",
+          source: "version: 1\ndescription: Project copy\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        const p = (params ?? {}) as { place?: unknown; expected?: unknown };
+        savedPayloads.push({ place: p.place, expected: p.expected });
+        return { name: "fragua", place: p.place, revision: "rev-person-new" } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { router } = renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
+
+    // Switch ?place= on the same workflow to a missing personal workflow.
+    await act(async () => {
+      await router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "person" },
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("person");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(savedPayloads).toHaveLength(1);
+    });
+    expect(savedPayloads[0]?.place).toEqual({ kind: "person" });
+    expect(savedPayloads[0]?.expected).toEqual({ kind: "absent" });
+  });
+
+  it("evicts deleted cache and hides delayed save errors when a save fails after switching ?place=", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let rejectSave!: (err: unknown) => void;
+    const savePromise = new Promise((_, rej) => {
+      rejectSave = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "other_project") {
+          return {
+            name: "fragua",
+            place: { kind: "other_project", project: "beta" },
+            revision: "rev-beta-1",
+            source: "version: 1\ndescription: Beta\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-1",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { router } = renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    // Start deferred save on project, then switch ?place= to other:beta before save fails.
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await act(async () => {
+      await router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "other:beta" },
+      });
+      await Promise.resolve();
+    });
+
+    // Now the earlier project save fails with a deletion conflict (`found: null`).
+    await act(async () => {
+      rejectSave(
+        new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: null },
+          fix: "Deleted on project disk.",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // Deleted project cache entry must be evicted immediately, and no error banner appears on other:beta.
+    expect(qc.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeUndefined();
+    expect(screen.queryByText(/deleted on project disk/i)).toBeNull();
+    expect(screen.queryByText(/workflow changed on disk/i)).toBeNull();
+  });
+
   it("reads live query update count on deferred deletion conflict so pre-conflict refetches do not overwrite absent", async () => {
     setDomainWasmEngineForTest(makeFakeEngine());
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);

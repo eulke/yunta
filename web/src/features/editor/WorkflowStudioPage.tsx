@@ -218,6 +218,7 @@ export function WorkflowStudioPage({
   const [newNodeKind, setNewNodeKind] = useState<string>("agent");
   const [editError, setEditError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<unknown>(null);
   const [conflictSha, setConflictSha] = useState<string | null>(null);
   const [conflictPlace, setConflictPlace] = useState<WorkflowPlace | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
@@ -259,6 +260,21 @@ export function WorkflowStudioPage({
       mountedRef.current = false;
     };
   }, []);
+
+  const prevPlaceSearchRef = useRef(search.place);
+  useEffect(() => {
+    if (prevPlaceSearchRef.current !== search.place) {
+      prevPlaceSearchRef.current = search.place;
+      if (pendingPlaceNavRef.current !== search.place) {
+        setSaveError(null);
+        setReloadError(null);
+        setConflictActive(false);
+        setConflictSha(null);
+        setConflictPlace(null);
+        setOverwriteConfirmOpen(false);
+      }
+    }
+  }, [search.place]);
 
   useEffect(() => {
     return () => {
@@ -421,19 +437,28 @@ export function WorkflowStudioPage({
           : prev,
       );
       setLoadedKey(key);
-    } else if (sourceQuery.isError && loadedKey === null && !isPackWorkflow) {
-      // Allow authoring a brand-new workflow only before any version has been loaded or saved.
+    } else if (sourceQuery.isError && !isPackWorkflow) {
+      // Allow authoring a brand-new workflow before any version is loaded or after switching to a missing ?place=.
       if (isNewWorkflowNotFound(sourceQuery.error)) {
         const defaultPlace: WorkflowPlace =
           requestedPlace ??
           (activeProject ? { kind: "other_project", project: activeProject } : { kind: "project" });
-        setHistory({ yaml: NEW_WORKFLOW_TEMPLATE, undo: [], redo: [] });
-        lastEditSourceRef.current = null;
-        setLoadedSource(NEW_WORKFLOW_TEMPLATE);
-        setRevision(null);
-        setOriginPlace(null);
-        setSavePlace(defaultPlace);
-        setLoadedKey(`${workflowName}:${encodeSavePlace(defaultPlace)}:new`);
+        const targetPrefix = `${workflowName}:${encodeSavePlace(defaultPlace)}:`;
+        const switchedToMissingPlace =
+          requestedPlace !== undefined && loadedKey !== null && !loadedKey.startsWith(targetPrefix);
+        if (loadedKey === null || switchedToMissingPlace) {
+          setHistory({ yaml: NEW_WORKFLOW_TEMPLATE, undo: [], redo: [] });
+          lastEditSourceRef.current = null;
+          setLoadedSource(NEW_WORKFLOW_TEMPLATE);
+          setRevision(null);
+          setOriginPlace(null);
+          setSavePlace(defaultPlace);
+          setConflictActive(false);
+          setConflictSha(null);
+          setConflictPlace(null);
+          setOverwriteConfirmOpen(false);
+          setLoadedKey(`${targetPrefix}new`);
+        }
       }
     }
   }, [
@@ -722,6 +747,7 @@ export function WorkflowStudioPage({
       return;
     }
     setSaveNotice(null);
+    setSaveError(null);
     setReloadError(null);
     const placeAtStart = currentPlaceSearchRef.current;
     const targetSavePlace = savePlace;
@@ -766,6 +792,7 @@ export function WorkflowStudioPage({
             return;
           }
           confirmedAbsentPlaceRef.current = null;
+          setSaveError(null);
           setRevision(res.revision);
           setOriginPlace(res.place);
           setSavePlace(res.place);
@@ -802,28 +829,39 @@ export function WorkflowStudioPage({
           }
         },
         onError: (err) => {
-          if (!mountedRef.current || currentPlaceSearchRef.current !== placeAtStart) {
-            return;
-          }
+          const sameRoute = mountedRef.current && currentPlaceSearchRef.current === placeAtStart;
           if (isConflictError(err)) {
-            const liveState = qc.getQueryState(sourceQueryKey);
             const foundSha = extractConflictFoundSha(err);
+            // Process confirmed deletion cache eviction even after navigating away or switching ?place=.
+            if (foundSha === null) {
+              evictDeletedWorkflowCaches(targetSavePlace, !sameRoute);
+              if (sameRoute) {
+                confirmedAbsentPlaceRef.current = targetSavePlace;
+              }
+            }
+            if (!sameRoute) {
+              return;
+            }
+            const liveState = qc.getQueryState(sourceQueryKey);
             conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
             conflictBaselineUpdateCountRef.current =
               liveState?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
             conflictBaselineErrorCountRef.current =
               liveState?.errorUpdateCount ?? latestSourceErrorCountRef.current;
             void qc.cancelQueries({ queryKey: sourceQueryKey });
-            if (foundSha === null) {
-              confirmedAbsentPlaceRef.current = targetSavePlace;
-              evictDeletedWorkflowCaches(targetSavePlace, false);
-            } else {
+            if (foundSha !== null) {
               confirmedAbsentPlaceRef.current = null;
             }
+            setSaveError(err);
             setConflictActive(true);
             setConflictSha(foundSha);
             setConflictPlace(targetSavePlace);
+            return;
           }
+          if (!sameRoute) {
+            return;
+          }
+          setSaveError(err);
         },
       },
     );
@@ -932,6 +970,7 @@ export function WorkflowStudioPage({
       setConflictSha(null);
       setConflictPlace(null);
       setOverwriteConfirmOpen(false);
+      setSaveError(null);
       mutations.saveWorkflow.reset();
       if (currentPlaceSearchRef.current !== placeTag) {
         pendingPlaceNavRef.current = placeTag;
@@ -1230,7 +1269,14 @@ export function WorkflowStudioPage({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={mutations.saveWorkflow.isPending || conflictActive || !yamlText.trim()}
+                disabled={
+                  mutations.saveWorkflow.isPending ||
+                  conflictActive ||
+                  !yamlText.trim() ||
+                  (requestedPlace !== undefined &&
+                    loadedKey !== null &&
+                    !loadedKey.startsWith(`${workflowName}:${encodeSavePlace(requestedPlace)}:`))
+                }
                 onClick={() => performSave()}
               >
                 <Save className="h-3.5 w-3.5" />
@@ -1347,9 +1393,9 @@ export function WorkflowStudioPage({
           </div>
           {reloadError ? <ErrorBanner error={reloadError} /> : null}
         </div>
-      ) : mutations.saveWorkflow.isError ? (
+      ) : saveError ? (
         <div className="shrink-0 px-4 py-2">
-          <ErrorBanner error={mutations.saveWorkflow.error} />
+          <ErrorBanner error={saveError} />
         </div>
       ) : null}
 
@@ -1501,6 +1547,7 @@ export function WorkflowStudioPage({
         onOpenChange={(open) => {
           setOverwriteConfirmOpen(open);
           if (!open) {
+            setSaveError(null);
             mutations.saveWorkflow.reset();
           }
         }}
@@ -1532,9 +1579,7 @@ export function WorkflowStudioPage({
           performSave(expected);
         }}
       >
-        {mutations.saveWorkflow.isError ? (
-          <ErrorBanner error={mutations.saveWorkflow.error} />
-        ) : null}
+        {saveError ? <ErrorBanner error={saveError} /> : null}
         <p className="font-mono text-caption text-ink-muted">
           Target destination: {encodeSavePlace(savePlace)} · Disk revision:{" "}
           {conflictPlace && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace)
