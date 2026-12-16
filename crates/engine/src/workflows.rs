@@ -2046,4 +2046,46 @@ mod tests {
             .expect("prefix reader must return bounded prefix without failing");
         assert_eq!(prefix.len(), 32);
     }
+
+    #[test]
+    fn build_check_context_for_workflow_bounds_discovery_at_max_call_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let person = dir.path().join("person");
+        let wf_dir = project.join(".yunta/workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+
+        let mk_hop = |next: &str| {
+            format!(
+                "version: 1\ndescription: hop\ndefaults:\n  on_failure: {{ \"*\": ask }}\nnodes:\n  c:\n    kind: call\n    workflow: {next}\n"
+            )
+        };
+        std::fs::write(wf_dir.join("root.yaml"), mk_hop("h1")).unwrap();
+        std::fs::write(wf_dir.join("h1.yaml"), mk_hop("h2")).unwrap();
+        std::fs::write(wf_dir.join("h2.yaml"), mk_hop("h3")).unwrap();
+        std::fs::write(
+            wf_dir.join("h3.yaml"),
+            "version: [\n:::invalid-yaml-beyond-depth:::\n",
+        )
+        .unwrap();
+
+        let store = WorkflowStore::new(project, person);
+        let (_, root_wf, root_path) = store.get_with_path("root", None).unwrap();
+        let ctx = store.build_check_context_for_workflow(
+            &root_wf,
+            Some("root"),
+            Some(&root_path),
+            yunta_domain::check::CheckProfile::Standard,
+            true,
+            2,
+        );
+        assert!(ctx.called_workflows.contains_key("h1"));
+        assert!(ctx.called_workflows.contains_key("h2"));
+        assert!(
+            !ctx.called_workflows.contains_key("h3")
+                && !ctx.called_workflow_errors.contains_key("h3"),
+            "discovery with max_call_depth=2 must never load or parse depth-3 workflow `h3`"
+        );
+    }
 }

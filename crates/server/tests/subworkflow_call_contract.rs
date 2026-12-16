@@ -6270,4 +6270,221 @@ nodes:
         "preflight must NOT load depth-6 workflow `d-leaf`, got: {:?}",
         preflight.issues
     );
+
+    // Part 4: Hierarchical `--runner` override exceeding `limits.call_depth` must fail fast with
+    // `call_depth_exceeded` in both `run.start` and `run.preflight` before loading depth 6.
+    let mut deep_runners = BTreeMap::new();
+    deep_runners.insert(
+        "left/left/left/left/left/left/done".to_string(),
+        yunta_domain::id::RunnerName::parse("coder").unwrap(),
+    );
+    let override_err = rpc_err(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "d-root".into(),
+            runners: deep_runners.clone(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(override_err.code, yunta_protocol::error::ErrorCode::Invalid);
+    assert_eq!(override_err.rule.as_deref(), Some("call_depth_exceeded"));
+
+    let override_pf: yunta_protocol::views::PreflightReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.preflight",
+        json!(RunRequest {
+            workflow: "d-root".into(),
+            runners: deep_runners,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(!override_pf.ok);
+    assert!(
+        override_pf.issues.iter().any(|i| {
+            matches!(
+                &i.kind,
+                yunta_protocol::views::PreflightIssueKind::WorkflowInvalid { rule }
+                    if rule == "call_depth_exceeded"
+            )
+        }),
+        "preflight must report call_depth_exceeded for deep runner override, got: {:?}",
+        override_pf.issues
+    );
+}
+
+#[tokio::test]
+async fn continuation_pack_policy_isolates_recorded_call_definitions_by_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    // `limits.call_depth: 2` with active `packs_publishers_allow`:
+    // 1. `outer` (depth 1) calls `sub` (depth 2) while `sub` is a leaf.
+    // 2. `mid` gate pauses so `sub` is updated on disk to call `leaf` (valid at depth 1 -> 2,
+    //    invalid if wrongly replayed at depth 2 -> 3!).
+    // 3. `second` (depth 1) enters the updated `sub` -> `leaf` (depth 2) and pauses at `leaf`'s gate.
+    // 4. Resolving `leaf`'s gate triggers continuation pack-policy verification, which MUST
+    //    keep `outer/inner` pinned to its recorded depth-2 leaf and NOT conflate it with `second`.
+    let cfg = r#"version: 1
+limits:
+  call_depth: 2
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let leaf_wf = r#"version: 1
+description: Leaf with gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  final-gate:
+    kind: gate
+    ask: always
+    options:
+      - { id: ok, label: Ok }
+"#;
+    let sub_initial = r#"version: 1
+description: Initial leaf sub-workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  done:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "initial sub"
+    outputs:
+      note: text
+"#;
+    let sub_revised = r#"version: 1
+description: Revised sub-workflow calling leaf
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  child:
+    kind: call
+    workflow: leaf
+"#;
+    let outer_wf = r#"version: 1
+description: Outer depth-1 caller
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  inner:
+    kind: call
+    workflow: sub
+"#;
+    let root_wf = r#"version: 1
+description: Root exercising same workflow name at depth 2 then revised at depth 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  outer:
+    kind: call
+    workflow: outer
+  mid:
+    kind: gate
+    ask: always
+    after: [outer]
+    options:
+      - { id: proceed, label: Proceed }
+  second:
+    kind: call
+    after: [mid]
+    workflow: sub
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("leaf", leaf_wf),
+            ("sub", sub_initial),
+            ("outer", outer_wf),
+            ("root", root_wf),
+        ],
+    );
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let mut pol = OrgPolicy::default();
+    pol.packs_publishers_allow = vec!["acme".into()];
+    disp.engine().set_active_policy(Some(pol));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused_mid: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused_mid.status, RunStatus::Waiting);
+    let mid_dec = paused_mid
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "mid")
+        .expect("mid gate must open after depth-2 outer/inner completes");
+
+    // Revise `sub` on disk to call `leaf`, then continue into `second` (depth 1 -> leaf depth 2).
+    std::fs::write(repo.join(".yunta/workflows/sub.yaml"), sub_revised).unwrap();
+    let paused_leaf: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_mid.id.clone(),
+            decision_id: mid_dec.id.clone(),
+            option: OptionId::parse("proceed").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(paused_leaf.status, RunStatus::Waiting);
+    let leaf_dec = paused_leaf
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "second/child/final-gate")
+        .expect("second/child/final-gate must open at depth 2");
+
+    // Resolving `second/child/final-gate` triggers continuation policy validation with BOTH
+    // `outer/inner` (depth-2 leaf) and `second` (depth-1 caller of `leaf`) in history.
+    let finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused_mid.id.clone(),
+            decision_id: leaf_dec.id.clone(),
+            option: OptionId::parse("ok").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        finished.status,
+        RunStatus::Finished,
+        "continuation pack-policy check must isolate recorded definitions by path and succeed"
+    );
 }

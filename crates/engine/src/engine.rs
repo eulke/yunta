@@ -735,6 +735,7 @@ fn validate_hierarchical_runner_overrides(
     runners: &BTreeMap<String, RunnerName>,
     workflows: &WorkflowStore,
     allow_person: bool,
+    max_call_depth: u32,
 ) -> Result<(), ProtocolError> {
     for node_key in runners.keys() {
         let trimmed = node_key.trim();
@@ -748,6 +749,15 @@ fn validate_hierarchical_runner_overrides(
             )
         })?;
         let segments: Vec<&str> = path.as_str().split('/').collect();
+        let call_hops = segments.len().saturating_sub(1);
+        if call_hops > max_call_depth as usize {
+            return Err(ProtocolError::invalid(
+                "call_depth_exceeded",
+                format!(
+                    "`--runner` override `{node_key}` traverses {call_hops} `call` hops, exceeding `limits.call_depth` ({max_call_depth})"
+                ),
+            ));
+        }
         let mut cur_wf = root_wf.clone();
         for (idx, seg) in segments.iter().enumerate() {
             let nid = NodeId::parse(seg).map_err(|e| {
@@ -765,6 +775,15 @@ fn validate_hierarchical_runner_overrides(
                 ));
             };
             if idx + 1 < segments.len() {
+                let next_depth = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                if next_depth > max_call_depth {
+                    return Err(ProtocolError::invalid(
+                        "call_depth_exceeded",
+                        format!(
+                            "workflow `call` depth {next_depth} exceeds `limits.call_depth` ({max_call_depth})"
+                        ),
+                    ));
+                }
                 let NodeKind::Call(c) = &node.kind else {
                     return Err(ProtocolError::invalid(
                         "invalid_runner_override",
@@ -3967,8 +3986,11 @@ impl Engine {
             allow_person,
             policy,
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
             start_depth,
             max_call_depth,
+            true,
         )
     }
 
@@ -3982,9 +4004,12 @@ impl Engine {
         is_resume: bool,
         allow_person: bool,
         policy: Option<&OrgPolicy>,
+        recorded_calls_by_path: &BTreeMap<NodePath, (Workflow, Option<String>, Option<Digest>)>,
         recorded_calls: &BTreeMap<String, (Workflow, Option<String>, Option<Digest>)>,
+        root_call_prefix: Option<&NodePath>,
         start_depth: u32,
         max_call_depth: u32,
+        walk_children: bool,
     ) -> Result<(), ProtocolError> {
         let Some(org) = policy else {
             return Ok(());
@@ -4187,12 +4212,33 @@ impl Engine {
             }
         }
 
-        let mut wf_queue: std::collections::VecDeque<(Workflow, u32)> =
-            std::collections::VecDeque::from([(root_wf.clone(), start_depth)]);
-        let mut visited: BTreeSet<(String, u32)> = BTreeSet::new();
-        while let Some((cur_wf, cur_depth)) = wf_queue.pop_front() {
-            for node in cur_wf.nodes.values() {
+        if !walk_children {
+            return Ok(());
+        }
+        let has_recorded_path_state = |path: &NodePath| -> bool {
+            recorded_calls_by_path
+                .keys()
+                .any(|p| p == path || p.strip_prefix(path).is_some())
+        };
+        let mut wf_queue: std::collections::VecDeque<(
+            Option<NodePath>,
+            Workflow,
+            Vec<String>,
+            u32,
+        )> = std::collections::VecDeque::from([(
+            root_call_prefix.cloned(),
+            root_wf.clone(),
+            Vec::new(),
+            start_depth,
+        )]);
+        let mut visited: BTreeSet<(Option<NodePath>, String, u32)> = BTreeSet::new();
+        while let Some((cur_prefix, cur_wf, stack, cur_depth)) = wf_queue.pop_front() {
+            for (nid, node) in &cur_wf.nodes {
                 if let NodeKind::Call(c) = &node.kind {
+                    let target = c.workflow.as_str().to_string();
+                    if stack.contains(&target) {
+                        continue;
+                    }
                     let next_depth = cur_depth.saturating_add(1);
                     if next_depth > max_call_depth {
                         return Err(ProtocolError::invalid(
@@ -4202,43 +4248,72 @@ impl Engine {
                             ),
                         ));
                     }
-                    let target = c.workflow.as_str().to_string();
-                    if visited.insert((target.clone(), next_depth)) {
-                        if let Some((rec_wf, rec_origin, rec_digest)) = recorded_calls.get(&target)
-                        {
-                            if let Some(orig) = rec_origin.as_deref() {
-                                check_origin(orig, rec_digest.as_ref(), is_resume)?;
-                            } else if target.contains('/') {
-                                let rule = if org.packs_require_signature {
-                                    "packs_require_signature"
-                                } else {
-                                    "packs_publisher_denied"
-                                };
-                                return Err(ProtocolError::new(
+                    let child_path = match &cur_prefix {
+                        Some(p) => p.join(nid),
+                        None => NodePath::from_node(nid),
+                    };
+                    let state_key = if has_recorded_path_state(&child_path) {
+                        (Some(child_path.clone()), target.clone(), next_depth)
+                    } else {
+                        (None, target.clone(), next_depth)
+                    };
+                    if visited.insert(state_key) {
+                        let verify_recorded =
+                            |rec_wf: &Workflow,
+                             rec_origin: &Option<String>,
+                             rec_digest: &Option<Digest>|
+                             -> Result<Workflow, ProtocolError> {
+                                if let Some(orig) = rec_origin.as_deref() {
+                                    check_origin(orig, rec_digest.as_ref(), is_resume)?;
+                                } else if target.contains('/') {
+                                    let rule = if org.packs_require_signature {
+                                        "packs_require_signature"
+                                    } else {
+                                        "packs_publisher_denied"
+                                    };
+                                    return Err(ProtocolError::new(
                                     ErrorCode::Forbidden,
                                     Some(rule),
                                     format!(
                                         "cannot verify pack provenance for historical called pack workflow `{target}` on continuation"
                                     ),
                                 ));
-                            }
-                            wf_queue.push_back((rec_wf.clone(), next_depth));
-                            continue;
-                        }
-                        let (_, sub_wf, sub_path) = self
+                                }
+                                Ok(rec_wf.clone())
+                            };
+                        let sub_wf = if let Some((rec_wf, rec_origin, rec_digest)) =
+                            recorded_calls_by_path.get(&child_path)
+                        {
+                            verify_recorded(rec_wf, rec_origin, rec_digest)?
+                        } else if let Ok((_, disk_wf, sub_path)) = self
                             .workflows
                             .get_with_path_scoped(&target, None, allow_person)
-                            .map_err(|err| {
-                                ProtocolError::refused(
-                                    "policy_unresolved_call",
-                                    format!(
-                                        "cannot evaluate pack policy for called workflow `{target}`: {}",
-                                        err.fix
-                                    ),
-                                )
-                            })?;
-                        check_path(&sub_path)?;
-                        wf_queue.push_back((sub_wf, next_depth));
+                        {
+                            check_path(&sub_path)?;
+                            disk_wf
+                        } else if let Some((rec_wf, rec_origin, rec_digest)) =
+                            recorded_calls.get(&target)
+                        {
+                            verify_recorded(rec_wf, rec_origin, rec_digest)?
+                        } else {
+                            let (_, sub_wf, sub_path) = self
+                                .workflows
+                                .get_with_path_scoped(&target, None, allow_person)
+                                .map_err(|err| {
+                                    ProtocolError::refused(
+                                        "policy_unresolved_call",
+                                        format!(
+                                            "cannot evaluate pack policy for called workflow `{target}`: {}",
+                                            err.fix
+                                        ),
+                                    )
+                                })?;
+                            check_path(&sub_path)?;
+                            sub_wf
+                        };
+                        let mut next_stack = stack.clone();
+                        next_stack.push(target);
+                        wf_queue.push_back((Some(child_path), sub_wf, next_stack, next_depth));
                     }
                 }
             }
@@ -5373,6 +5448,7 @@ impl Engine {
                                 &req.runners,
                                 &self.workflows,
                                 allow_person,
+                                cfg.limits.call_depth,
                             )
                         },
                     )
@@ -5909,7 +5985,13 @@ impl Engine {
                 .get_with_path_scoped(&req.workflow, None, allow_person)?;
         let mut effective_gates = req.gates.clone();
         apply_run_request_overrides(&mut wf, &mut effective_gates, req, &cfg)?;
-        validate_hierarchical_runner_overrides(&wf, &req.runners, &self.workflows, allow_person)?;
+        validate_hierarchical_runner_overrides(
+            &wf,
+            &req.runners,
+            &self.workflows,
+            allow_person,
+            cfg.limits.call_depth,
+        )?;
         let inputs =
             validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())?;
         if let Some(pol) = active_pol.as_ref() {
@@ -8495,6 +8577,10 @@ impl Engine {
             .unwrap_or((None, None));
         let mut recorded_call_packs: BTreeMap<String, (Workflow, Option<String>, Option<Digest>)> =
             BTreeMap::new();
+        let mut recorded_call_packs_by_path: BTreeMap<
+            NodePath,
+            (Workflow, Option<String>, Option<Digest>),
+        > = BTreeMap::new();
         let mut recorded_call_wfs: BTreeMap<String, Workflow> = BTreeMap::new();
         let mut recorded_call_wfs_by_path: BTreeMap<NodePath, Workflow> = BTreeMap::new();
         let mut recorded_provenance: Vec<(
@@ -8550,6 +8636,16 @@ impl Engine {
                 }
                 recorded_call_packs.insert(
                     sub_name.as_str().to_string(),
+                    (
+                        sub_wf.clone(),
+                        workflow_pack.clone(),
+                        workflow_pack_digest.clone(),
+                    ),
+                );
+                recorded_call_packs_by_path
+                    .retain(|p, _| p != call_node && p.strip_prefix(call_node).is_none());
+                recorded_call_packs_by_path.insert(
+                    call_node.clone(),
                     (
                         sub_wf.clone(),
                         workflow_pack.clone(),
@@ -8637,12 +8733,18 @@ impl Engine {
             true,
             allow_person,
             Some(org),
+            &recorded_call_packs_by_path,
             &recorded_call_packs,
+            None,
             0,
             state.config.limits.call_depth,
+            true,
         )?;
         // Verify every distinct historical `CallEntered` provenance tuple independently so a
         // later invocation of the same workflow name can never overwrite an earlier pack check.
+        // Pass `walk_children = false` here so historical/evicted entries verify their own pack
+        // provenance without conflating children from other invocation paths; surviving calls are
+        // traversed path-accurately from root and active frames above/below.
         for (sub_name, _, sub_wf, workflow_pack, workflow_pack_digest, sub_depth) in
             &recorded_provenance
         {
@@ -8668,9 +8770,12 @@ impl Engine {
                 true,
                 allow_person,
                 Some(org),
+                &recorded_call_packs_by_path,
                 &recorded_call_packs,
+                None,
                 *sub_depth,
                 state.config.limits.call_depth,
+                false,
             )?;
         }
         validate_policy_for_run_with_recorded(
@@ -8737,9 +8842,12 @@ impl Engine {
                 true,
                 allow_person,
                 Some(org),
+                &recorded_call_packs_by_path,
                 &recorded_call_packs,
+                Some(call_path),
                 frame.call_depth,
                 state.config.limits.call_depth,
+                true,
             )?;
             validate_policy_for_run_with_recorded(
                 &sub_wf,
