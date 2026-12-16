@@ -2968,17 +2968,17 @@ pub(crate) fn collect_carried_notes(
                         if effective_dest != call_path {
                             continue;
                         }
-                        let exported_producer = if is_spec_proof_part {
+                        let exported_trace = if is_spec_proof_part {
                             match note_spec_binding {
                                 Some((PlanSource::NodeOutput(src_node, src_out), _))
                                     if src_node == call_path =>
                                 {
-                                    trace_exported_output_producer(
+                                    Some(trace_exported_output_producer(
                                         engine,
                                         &full_events,
                                         call_path,
                                         src_out,
-                                    )
+                                    ))
                                 }
                                 _ => None,
                             }
@@ -2987,24 +2987,34 @@ pub(crate) fn collect_carried_notes(
                                 Some((PlanSource::NodeOutput(src_node, src_out), _))
                                     if src_node == call_path =>
                                 {
-                                    trace_exported_output_producer(
+                                    Some(trace_exported_output_producer(
                                         engine,
                                         &full_events,
                                         call_path,
                                         src_out,
-                                    )
+                                    ))
                                 }
                                 _ => None,
                             }
                         } else {
                             None
                         };
-                        if let Some(exact_producer) = exported_producer {
-                            if node != &exact_producer
-                                && node.strip_prefix(&exact_producer).is_none()
-                            {
+                        match exported_trace {
+                            Some(ExportProducerTrace::InsideLeaf(exact_producer)) => {
+                                if node != &exact_producer
+                                    && node.strip_prefix(&exact_producer).is_none()
+                                {
+                                    continue;
+                                }
+                            }
+                            // A document export originating outside `call_path` (for example a
+                            // re-exported `inputs.<name>` from an ancestor) or whose leaf writer
+                            // cannot be resolved must NOT be broadcast to unrelated child writers
+                            // inside `call_path`.
+                            Some(ExportProducerTrace::ExternalOrUnresolved) => {
                                 continue;
                             }
+                            None => {}
                         }
                     }
                     NoteRouteOrigin::SameScopeContinuing
@@ -3223,17 +3233,27 @@ pub(crate) fn collect_carried_notes(
     out
 }
 
+/// Result of tracing an exported call document output (`call_path.output_name`) through
+/// recorded `CallEntered` workflow `outputs` and enclosing `CallNode.inputs` bindings.
+enum ExportProducerTrace {
+    /// Resolved to a concrete leaf producer `NodePath` inside `call_path`.
+    InsideLeaf(NodePath),
+    /// Export originates outside `call_path` (such as a forwarded ancestor `inputs.<name>`)
+    /// or could not be traced to a leaf producer inside `call_path`.
+    ExternalOrUnresolved,
+}
+
 /// Traces an exported call output (`call_path.output_name`) recursively through recorded
 /// `CallEntered` workflow `outputs` (`nodes.<child>.<out>` and forwarded `inputs.<name>`)
 /// and enclosing `CallNode.inputs` bindings down to the exact leaf producer `NodePath` inside
-/// `call_path`. Returns `None` if the export originates outside `call_path` or cannot be traced
-/// to a concrete leaf producer (never returning a pass-through `Call` node).
+/// `call_path`. Distinguishes an external/unresolved document export from a call-wide note so
+/// re-exported external documents are never broadcast to unrelated child writers.
 fn trace_exported_output_producer(
     engine: &Engine,
     full_events: &[yunta_domain::event::Event],
     call_path: &NodePath,
     output_name: &yunta_domain::id::OutputName,
-) -> Option<NodePath> {
+) -> ExportProducerTrace {
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     enum TraceTarget {
         Output(NodePath, yunta_domain::id::OutputName),
@@ -3281,9 +3301,16 @@ fn trace_exported_output_producer(
     while visited.insert(target.clone()) {
         match target {
             TraceTarget::Output(cp, out) => {
-                let wf = load_call_wf(&cp)?;
-                let (_, raw_ref) = wf.outputs.get(&out)?;
-                match parse_ref(raw_ref)? {
+                let Some(wf) = load_call_wf(&cp) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some((_, raw_ref)) = wf.outputs.get(&out) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(parsed) = parse_ref(raw_ref) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                match parsed {
                     RefTarget::NodeOut(nid, child_out) => {
                         let child_path = cp.join(&nid);
                         match wf.nodes.get(&nid).map(|n| &n.kind) {
@@ -3291,12 +3318,13 @@ fn trace_exported_output_producer(
                                 target = TraceTarget::Output(child_path, child_out);
                             }
                             Some(_) => {
-                                return child_path
-                                    .strip_prefix(call_path)
-                                    .is_some()
-                                    .then_some(child_path);
+                                return if child_path.strip_prefix(call_path).is_some() {
+                                    ExportProducerTrace::InsideLeaf(child_path)
+                                } else {
+                                    ExportProducerTrace::ExternalOrUnresolved
+                                };
                             }
-                            None => return None,
+                            None => return ExportProducerTrace::ExternalOrUnresolved,
                         }
                     }
                     RefTarget::Input(in_name) => {
@@ -3305,18 +3333,27 @@ fn trace_exported_output_producer(
                 }
             }
             TraceTarget::Input(cp, in_name) => {
-                let parent_cp = cp.parent()?;
-                if &parent_cp != call_path && parent_cp.strip_prefix(call_path).is_none() {
-                    return None;
-                }
-                let parent_wf = load_call_wf(&parent_cp)?;
-                let yunta_domain::workflow::NodeKind::Call(cnode) =
-                    &parent_wf.nodes.get(&cp.leaf())?.kind
-                else {
-                    return None;
+                let Some(parent_cp) = cp.parent() else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
                 };
-                let raw_ref = cnode.inputs.get(&in_name)?;
-                match parse_ref(raw_ref)? {
+                if &parent_cp != call_path && parent_cp.strip_prefix(call_path).is_none() {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                }
+                let Some(parent_wf) = load_call_wf(&parent_cp) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(yunta_domain::workflow::NodeKind::Call(cnode)) =
+                    parent_wf.nodes.get(&cp.leaf()).map(|n| &n.kind)
+                else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(raw_ref) = cnode.inputs.get(&in_name) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(parsed) = parse_ref(raw_ref) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                match parsed {
                     RefTarget::NodeOut(sib_nid, sib_out) => {
                         let sib_path = parent_cp.join(&sib_nid);
                         match parent_wf.nodes.get(&sib_nid).map(|n| &n.kind) {
@@ -3324,12 +3361,13 @@ fn trace_exported_output_producer(
                                 target = TraceTarget::Output(sib_path, sib_out);
                             }
                             Some(_) => {
-                                return sib_path
-                                    .strip_prefix(call_path)
-                                    .is_some()
-                                    .then_some(sib_path);
+                                return if sib_path.strip_prefix(call_path).is_some() {
+                                    ExportProducerTrace::InsideLeaf(sib_path)
+                                } else {
+                                    ExportProducerTrace::ExternalOrUnresolved
+                                };
                             }
-                            None => return None,
+                            None => return ExportProducerTrace::ExternalOrUnresolved,
                         }
                     }
                     RefTarget::Input(parent_in) => {
@@ -3339,7 +3377,7 @@ fn trace_exported_output_producer(
             }
         }
     }
-    None
+    ExportProducerTrace::ExternalOrUnresolved
 }
 
 pub(crate) fn collect_note_answers_from_log(

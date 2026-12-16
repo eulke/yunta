@@ -5570,15 +5570,21 @@ nodes:
     kind: command
     run: ok
 "#;
-    // Outer call with TWO planners: `planner-a` passes through `fwd` before export, while
-    // `planner-b` exports directly.
+    // Outer call with TWO planners + an externally forwarded parent plan re-exported on `ext-plan`:
+    // `planner-a` passes through `fwd` before export, `planner-b` exports directly, and
+    // `ext-plan` re-exports `inputs.ext-in` (originating outside `outer`, so qualified notes on
+    // `ext-plan` must NOT be broadcast to `planner-a` or `planner-b`).
     let outer_wf = r#"version: 1
-description: Outer call exporting one forwarded plan and one direct plan
+description: Outer call exporting forwarded local plan, direct local plan, and re-exported external plan
 defaults:
   on_failure: { "*": ask }
+inputs:
+  ext-in:
+    type: tasks
 outputs:
   plan-a: nodes.fwd.tasks
   plan-b: nodes.planner-b.tasks
+  ext-plan: inputs.ext-in
 nodes:
   planner-a:
     kind: agent
@@ -5603,18 +5609,28 @@ nodes:
       tasks: tasks
 "#;
     let root_wf = r#"version: 1
-description: Root gate revising dual-planner call with Risks and OutOfScope qualified notes
+description: Root gate revising dual-planner call with Risks, OutOfScope, and external-export notes
 defaults:
   on_failure: { "*": ask }
 nodes:
+  ext-planner:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "TAG_EXT_PLANNER"
+    outputs:
+      tasks: tasks
   outer:
     kind: call
+    after: [ext-planner]
     workflow: outer-wf
+    inputs:
+      ext-in: "${nodes.ext-planner.tasks}"
   review-plans:
     kind: gate
     ask: always
     after: [outer]
-    shows: [nodes.outer.plan-a, nodes.outer.plan-b]
+    shows: [nodes.outer.plan-a, nodes.outer.plan-b, nodes.outer.ext-plan]
     options:
       - { id: revise, label: Revise, to: outer }
       - { id: done, label: Done }
@@ -5631,7 +5647,22 @@ nodes:
 
     let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let on_turn: scripted_note_provider::TurnSubmitFn = Arc::new(|_tree, prompt| {
-        if prompt.contains("TAG_PLANNER_A") {
+        if prompt.contains("TAG_EXT_PLANNER") {
+            vec![(
+                "tasks".into(),
+                json!({
+                    "summary": "External Plan",
+                    "tasks": [{
+                        "id": "gamma",
+                        "title": "Gamma",
+                        "scope": ["src/gamma.rs"],
+                        "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
+                        "unproven": "test"
+                    }],
+                    "risks": ["GAMMA_EXTERNAL_RISK"]
+                }),
+            )]
+        } else if prompt.contains("TAG_PLANNER_A") {
             vec![(
                 "tasks".into(),
                 json!({
@@ -5695,6 +5726,7 @@ nodes:
 
     let note_a = "REVISE_PLANNER_A_RISKS_NOTE";
     let note_b = "REVISE_PLANNER_B_OOS_NOTE";
+    let note_ext = "EXTERNAL_PLAN_NOTE_MUST_NOT_BROADCAST_INTO_OUTER";
     let _: serde_json::Value = rpc_ok(
         &disp,
         &admin,
@@ -5729,6 +5761,23 @@ nodes:
         }),
     )
     .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 3,
+                "inner": { "kind": "risks" }
+            },
+            "passage": { "start": 1, "end": 1 },
+            "text": note_ext,
+        }),
+    )
+    .await;
 
     let paused_round_2: RunView = rpc_ok(
         &disp,
@@ -5747,27 +5796,29 @@ nodes:
     .await;
     assert_eq!(paused_round_2.status, RunStatus::Waiting);
 
-    // Prompts: 0=planner-a(visit 1), 1=planner-b(visit 1), 2=planner-a(visit 2), 3=planner-b(visit 2).
+    // Prompts: 0=ext-planner, 1=planner-a(visit 1), 2=planner-b(visit 1), 3=planner-a(visit 2), 4=planner-b(visit 2).
     let recorded = prompts.lock().unwrap();
     assert!(
-        recorded.len() >= 4,
-        "expected 4 prompts, got {}",
+        recorded.len() >= 5,
+        "expected 5 prompts, got {}",
         recorded.len()
     );
     assert!(
-        recorded[2].contains("TAG_PLANNER_A")
-            && recorded[2].contains(note_a)
-            && recorded[2].contains("ALPHA_RISK_LINE_1")
-            && !recorded[2].contains(note_b),
-        "planner-a (behind forwarded nested call export) must receive ONLY slot 1 risks note:\n{}",
-        recorded[2]
+        recorded[3].contains("TAG_PLANNER_A")
+            && recorded[3].contains(note_a)
+            && recorded[3].contains("ALPHA_RISK_LINE_1")
+            && !recorded[3].contains(note_b)
+            && !recorded[3].contains(note_ext),
+        "planner-a (behind forwarded nested call export) must receive ONLY slot 1 risks note and NOT slot 3 external export note:\n{}",
+        recorded[3]
     );
     assert!(
-        recorded[3].contains("TAG_PLANNER_B")
-            && recorded[3].contains(note_b)
-            && recorded[3].contains("BETA_OOS_LINE_1")
-            && !recorded[3].contains(note_a),
-        "planner-b must receive ONLY slot 2 out_of_scope note:\n{}",
-        recorded[3]
+        recorded[4].contains("TAG_PLANNER_B")
+            && recorded[4].contains(note_b)
+            && recorded[4].contains("BETA_OOS_LINE_1")
+            && !recorded[4].contains(note_a)
+            && !recorded[4].contains(note_ext),
+        "planner-b must receive ONLY slot 2 out_of_scope note and NOT slot 3 external export note:\n{}",
+        recorded[4]
     );
 }

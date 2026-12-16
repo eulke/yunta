@@ -2958,6 +2958,10 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         super::DocLineageId,
         BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
     > = BTreeMap::new();
+    let mut legacy_fallback_scopes_by_plan: BTreeMap<
+        super::DocLineageId,
+        BTreeSet<Option<NodePath>>,
+    > = BTreeMap::new();
     let mut evidence_errors: Vec<String> = Vec::new();
 
     for ev in events {
@@ -3093,6 +3097,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 }
                 call_input_specs_by_scope.retain(|_, v| !v.is_empty());
                 closed_bindings_by_plan.retain(|id, _| plan_alive(id));
+                legacy_fallback_scopes_by_plan.retain(|id, _| plan_alive(id));
                 // Prune any closed-task spec bindings whose spec lineage is no longer alive.
                 for task_map in closed_bindings_by_plan.values_mut() {
                     for bindings in task_map.values_mut() {
@@ -3199,9 +3204,32 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             );
                             (d.clone(), resolved)
                         });
-                    (found, ClosedTaskSpecBinding::LegacyFallback)
+                    // Preserve any spec already accepted in `scope` independently of whether the
+                    // plan lineage is exact or ambiguous so isolated ambiguous closures never drop
+                    // accepted spec tests at delivery or merge-queue judgment.
+                    let binding = if let Some(((sd, _), _)) = latest_spec_by_scope.get(&scope) {
+                        let spec_lin = super::infer_scoped_historical_doc_lineage(
+                            sd,
+                            scope.as_ref(),
+                            None,
+                            specs_by_producer
+                                .iter()
+                                .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                            scope_spec_inputs.iter(),
+                        );
+                        ClosedTaskSpecBinding::Exact(Some((sd.clone(), spec_lin)))
+                    } else {
+                        ClosedTaskSpecBinding::LegacyFallback
+                    };
+                    (found, binding)
                 };
                 if let Some(id) = target_id {
+                    if matches!(binding, ClosedTaskSpecBinding::LegacyFallback) {
+                        legacy_fallback_scopes_by_plan
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(scope.clone());
+                    }
                     closed_bindings_by_plan
                         .entry(id)
                         .or_default()
@@ -3252,6 +3280,13 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 }
                                 call_input_plans_by_scope.retain(|_, v| !v.is_empty());
                                 closed_bindings_by_plan.retain(|id, _| {
+                                    !super::doc_lineage_evicted_by_replacement(
+                                        &prev,
+                                        id,
+                                        digest_still_alive,
+                                    )
+                                });
+                                legacy_fallback_scopes_by_plan.retain(|id, _| {
                                     !super::doc_lineage_evicted_by_replacement(
                                         &prev,
                                         id,
@@ -3433,15 +3468,43 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 super::DocLineage::Ambiguous
             }
         };
+        // If a digest-less historical closure had no spec at close time (`LegacyFallback`) and
+        // originated from a single scope where a spec was later accepted, preserve that spec so
+        // delivery and merge-queue judgment never drop its tests.
+        let fallback_scope = legacy_fallback_scopes_by_plan
+            .get(&(digest.clone(), lin))
+            .filter(|scopes| scopes.len() == 1)
+            .and_then(|scopes| scopes.iter().next());
+        let (default_spec_digest, default_spec_lineage, default_spec) =
+            match fallback_scope.and_then(|sc| latest_spec_by_scope.get(sc).map(|v| (sc, v))) {
+                Some((sc, ((sd, _), sp))) => {
+                    let scope_spec_inputs = sc
+                        .as_ref()
+                        .and_then(|cp| call_input_specs_by_scope.get(cp))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let spec_lin = super::infer_scoped_historical_doc_lineage(
+                        sd,
+                        sc.as_ref(),
+                        None,
+                        specs_by_producer
+                            .iter()
+                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                        scope_spec_inputs.iter(),
+                    );
+                    (Some(sd.clone()), Some(spec_lin), Some(sp.clone()))
+                }
+                None => (None, None, None),
+            };
         plans.push(ActivePlanEntry {
             plan_digest: digest,
             plan_lineage: preserved_lineage,
             scope: None,
             plan,
             closed_task_bindings,
-            default_spec: None,
-            default_spec_digest: None,
-            default_spec_lineage: None,
+            default_spec,
+            default_spec_digest,
+            default_spec_lineage,
         });
     }
 
@@ -5095,5 +5158,110 @@ mod tests {
                     && p.closed_task_bindings.contains_key(task_id.as_str())),
             "multi-input call ambiguous closure must remain isolated in an Ambiguous entry"
         );
+
+        // Case 3: Historical digest-less `TaskClosed` (`plan_digest: None`) on two byte-identical
+        // same-scope plans MUST preserve the accepted spec binding on the isolated `Ambiguous`
+        // entry (both when the spec was accepted before closure and when accepted after).
+        let mut spec_tasks = BTreeMap::new();
+        spec_tasks.insert(
+            task_id.clone(),
+            yunta_domain::document::TaskSpec {
+                files: vec![],
+                tests: vec![yunta_domain::document::SpecTest {
+                    cmd: "false".into(),
+                    proves: "historical spec test".into(),
+                }],
+            },
+        );
+        let spec_doc = SpecDocument { tasks: spec_tasks };
+        let spec_digest = engine
+            .blobs()
+            .put(&serde_json::to_vec(&spec_doc).unwrap(), 65_536)
+            .unwrap();
+        let mut hist_before_events = root_events[..2].to_vec();
+        hist_before_events.extend([
+            mk_ev(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("write-spec").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_digest.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("ghi".into()),
+                    plan_digest: None,
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+        ]);
+        let hist_before = collect_active_plans_and_closed_tasks(&engine, &hist_before_events);
+        let ambig_before = hist_before
+            .plans
+            .iter()
+            .find(|p| p.plan_lineage == DocLineage::Ambiguous)
+            .expect("ambiguous entry for digest-less historical closure");
+        let closures_before = ambig_before
+            .closed_task_bindings
+            .get(task_id.as_str())
+            .expect("closed task preserved");
+        assert!(
+            closures_before.contains(&ClosedTaskSpecBinding::Exact(Some((
+                spec_digest.clone(),
+                DocLineage::Exact(3),
+            )))),
+            "digest-less historical closure on ambiguous plan must preserve accepted spec binding: {closures_before:?}"
+        );
+        assert!(hist_before.spec_docs.contains_key(&spec_digest));
+
+        // Also check spec accepted AFTER a digest-less `TaskClosed`.
+        let mut hist_after_events = root_events[..2].to_vec();
+        hist_after_events.extend([
+            mk_ev(
+                3,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("jkl".into()),
+                    plan_digest: None,
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("write-spec").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_digest.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+        ]);
+        let hist_after = collect_active_plans_and_closed_tasks(&engine, &hist_after_events);
+        let ambig_after = hist_after
+            .plans
+            .iter()
+            .find(|p| p.plan_lineage == DocLineage::Ambiguous)
+            .expect("ambiguous entry for digest-less closure with later spec");
+        assert_eq!(ambig_after.default_spec_digest.as_ref(), Some(&spec_digest));
+        assert_eq!(ambig_after.default_spec_lineage, Some(DocLineage::Exact(4)));
+        assert!(ambig_after.default_spec.is_some());
     }
 }
