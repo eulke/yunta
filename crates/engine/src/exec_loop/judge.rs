@@ -2550,7 +2550,7 @@ fn collect_delivery_checks(
                 .nodes
                 .get(&id)
                 .is_some_and(|node| matches!(node.kind, NodeKind::Gate(_)))
-                && yunta_domain::scheduler::precedes_edits(&id, checked)
+                && yunta_domain::scheduler::precedes_edits(&id, checked, state)
         });
     let point = if preview {
         super::tasks::Checkpoint::Edit

@@ -380,11 +380,25 @@ pub async fn execute_run_agent(
         .iter()
         .filter(|(_, ty)| matches!(ty, OutputType::Document(DocumentKind::Tasks)))
         .collect();
-    if let [(name, _)] = plan_outputs.as_slice() {
+    let binding = if let [(name, _)] = plan_outputs.as_slice() {
+        Some((node.clone(), (*name).clone()))
+    } else if agent_node
+        .outputs
+        .values()
+        .any(|kind| matches!(kind, OutputType::Document(DocumentKind::Spec)))
+    {
+        // An absent optional read cannot fall back to another producer.
+        accepted_plan = None;
+        super::tasks::proof_plan(state, checked, &node)
+            .map_err(|why| ProtocolError::invalid("proof_plan", why))?
+    } else {
+        None
+    };
+    if let Some((author, name)) = binding {
         accepted_plan = state
             .nodes
-            .get(&node)
-            .and_then(|prior| prior.outputs.get(*name))
+            .get(&author)
+            .and_then(|prior| prior.outputs.get(&name))
             .and_then(|out| out.get("digest")?.as_str())
             .and_then(|s| Digest::parse(s).ok())
             .and_then(|digest| {

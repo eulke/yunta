@@ -1724,6 +1724,75 @@ pub(super) fn uses_document(
     }
 }
 
+/// Select the plan read by a proof producer at the start of its visit.
+/// Without a declared read only a single available plan is unambiguous.
+pub(super) fn proof_plan(
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    author: &NodePath,
+) -> Result<Option<(NodePath, OutputName)>, String> {
+    use yunta_domain::expr::{eval_expr, ExprValue};
+    use yunta_domain::workflow::ReadKind;
+    let source = NodeId::parse(author.as_str())
+        .ok()
+        .and_then(|id| checked.workflow.nodes.get(&id));
+    let reads = match source.map(|node| &node.kind) {
+        Some(NodeKind::Agent(a)) => &a.context,
+        Some(NodeKind::Command(c)) => &c.context,
+        _ => return Ok(None),
+    };
+    let mut declared = false;
+    let mut choices = BTreeSet::new();
+    let env = yunta_domain::scheduler::value_env_from_state(state, checked);
+    let available = |node: &NodeId, output: &OutputName| {
+        state
+            .nodes
+            .get(&NodePath::from_node(node))
+            .is_some_and(|visit| visit.outputs.contains_key(output))
+            && !matches!(
+                env.values.get(&format!("nodes.{node}.{output}")),
+                Some(ExprValue::Absent)
+            )
+    };
+    let is_plan = |kind: &OutputType| matches!(kind, OutputType::Document(DocumentKind::Tasks));
+    for read in reads {
+        let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
+            continue;
+        };
+        if !checked
+            .workflow
+            .nodes
+            .get(node)
+            .is_some_and(|n| n.declared_outputs().get(output).is_some_and(is_plan))
+        {
+            continue;
+        }
+        declared = true;
+        if available(node, output)
+            && read.when.as_ref().is_none_or(|condition| {
+                matches!(eval_expr(condition, &env), Ok(Some(ExprValue::Bool(true))))
+            })
+        {
+            choices.insert((NodePath::from_node(node), output.clone()));
+        }
+    }
+    if !declared {
+        for (id, n) in &checked.workflow.nodes {
+            for (output, kind) in n.declared_outputs() {
+                if is_plan(&kind) && available(id, &output) {
+                    choices.insert((NodePath::from_node(id), output));
+                }
+            }
+        }
+    }
+    if choices.len() > 1 {
+        return Err(format!(
+            "Multiple plans can supply the proof at {author}. Select one plan in context."
+        ));
+    }
+    Ok(choices.pop_first())
+}
+
 fn current_document(
     state: &RunState,
     owner: &NodePath,
@@ -2036,15 +2105,19 @@ fn include_approved_plans<'a>(
         // Resolve a standalone proof against the publication available at
         // the start of its producer's visit. Do not move it to a newer plan.
         if let (None, Some((proof_seq, _, author, _))) = (plan, proof) {
-            let entry = history
+            let before = history
                 .iter()
-                .rev()
-                .find(|event| {
+                .rposition(|event| {
                     event.seq.get() < proof_seq
-                        && matches!(&event.body,
-                    EventBody::NodeStarted {node,..} if node==author)
+                        && matches!(&event.body, EventBody::NodeStarted {node,..} if node==author)
                 })
-                .map_or(proof_seq, |event| event.seq.get());
+                .unwrap_or_else(|| history.partition_point(|event| event.seq.get() < proof_seq));
+            let at_start = history
+                .get(..before)
+                .unwrap_or_default()
+                .iter()
+                .fold(RunState::default(), yunta_domain::fold::fold);
+            let binding = proof_plan(&at_start, checked, author)?;
             let source = history.iter().rev().find_map(|event| {
                 let EventBody::DocumentAccepted {
                     doc_kind: DocumentKind::Tasks,
@@ -2057,8 +2130,11 @@ fn include_approved_plans<'a>(
                     return None;
                 };
                 let seq = event.seq.get();
-                let finish = history.get(*published.get(&seq)?)?;
-                (finish.seq.get() < entry).then_some((seq, digest, node, output))
+                (*published.get(&seq)? < before
+                    && binding
+                        .as_ref()
+                        .is_some_and(|(n, o)| n == node && o == output))
+                .then_some((seq, digest, node, output))
             });
             if let Some((seq, digest, node, output)) = source {
                 if !current(node, output, digest, seq) {
@@ -3158,6 +3234,42 @@ nodes:
         excluded.changed_paths.insert("changed".into());
         let inactive = delivery_tasks(&engine, &excluded, &events, &checked, &cfg).unwrap();
         assert!(inactive.proofs.is_empty() && inactive.specs.is_empty());
+        // The proof author reads plan, even when another author publishes
+        // byte-identical tasks between that publication and the proof.
+        let other_wf = yunta_domain::workflow::parse_workflow(
+            r#"
+version: 1
+defaults: {runner: worker, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, shows: [nodes.plan.tasks], options: [{id: ok, label: Approve}]}
+  other: {kind: agent, after: [approve], prompt: Extra, when: 'count(run.changed) == 0', outputs: {tasks: tasks}}
+  proofs: {kind: agent, after: [other], context: [nodes.plan.tasks], prompt: Prove, outputs: {checks: spec}}
+  verify: {kind: gate, shows: [nodes.proofs.checks], options: [{id: ok, label: Verify}]}
+"#,
+        ).unwrap();
+        let other_checked =
+            yunta_domain::check::check_workflow(other_wf, &cfg, &Default::default()).unwrap();
+        let mut both = events.clone();
+        let mut sibling = both[..2].to_vec();
+        for event in &mut sibling {
+            match &mut event.body {
+                EventBody::DocumentAccepted { node, .. } | EventBody::NodeFinished { node, .. } => {
+                    *node = NodePath::parse("other").unwrap()
+                }
+                _ => panic!("expected plan"),
+            }
+        }
+        both.splice(2..2, sibling);
+        for (index, event) in both.iter_mut().enumerate() {
+            event.seq = Seq::new(u64::try_from(index).unwrap() + 1).unwrap();
+        }
+        let mut after = both
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        after.changed_paths.insert("changed".into());
+        let remaining = delivery_tasks(&engine, &after, &both, &other_checked, &cfg).unwrap();
+        assert!(!remaining.proofs.is_empty());
         let verify = events
             .iter()
             .find_map(|e| match &e.body {

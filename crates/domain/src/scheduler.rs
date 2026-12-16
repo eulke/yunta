@@ -131,11 +131,13 @@ pub fn expiry_option<'a>(
 
 /// A diff on the path to a writer is a preview of work so far. It must
 /// still pass project guards and invariants, but it cannot certify delivery.
-pub fn precedes_edits(gate: &NodeId, plan: &CheckedWorkflow) -> bool {
-    plan.workflow
-        .nodes
-        .iter()
-        .any(|(id, node)| node.writes_tree() && plan.ancestors(id).contains(gate))
+pub fn precedes_edits(gate: &NodeId, plan: &CheckedWorkflow, state: &RunState) -> bool {
+    let walk = resolve_walk(state, plan);
+    plan.workflow.nodes.iter().any(|(id, node)| {
+        node.writes_tree()
+            && (walk.active.contains(id) || walk.unresolved.contains(id))
+            && plan.ancestors(id).contains(gate)
+    })
 }
 
 /// Publishing a document or approving it can add checks to an unchanged tree.
@@ -180,7 +182,11 @@ fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
                 (approves && (newer(id) || plan.ancestors(id).iter().any(newer)))
                     || (newer(id)
                         && gate.shows.iter().any(|r| r.kind == ReadKind::Changes)
-                        && precedes_edits(id, plan))
+                        // The answer can exclude a previously possible writer.
+                        // Invalidate every possible preview, including that case.
+                        && plan.workflow.nodes.iter().any(|(writer, node)| {
+                            node.writes_tree() && !node.common.standby && plan.ancestors(writer).contains(id)
+                        }))
             }
             NodeKind::Agent(agent) => newer(id) && agent.outputs.values().any(obligation),
             NodeKind::Tasks(_) => newer(id),

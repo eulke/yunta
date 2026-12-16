@@ -15588,6 +15588,29 @@ nodes:
         );
     }
 
+    /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn an_excluded_writer_cannot_downgrade_a_delivery_gate() {
+        let (_tmp, engine, run) = open_approval_case(r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {extra: {type: bool, default: false}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  ship: {kind: gate, after: [approve], shows: [changes], ask: always, options: [{id: ok, label: Ship}]}
+  extra: {kind: command, after: [ship], when: inputs.extra, permissions: edit, scope: tree, script: "true"}
+"#).await;
+        let run = answer_open(&engine, &run, "ok").await;
+        assert!(!run
+            .decisions
+            .iter()
+            .any(|d| d.open && d.kind == DecisionKind::Gate));
+        assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+    }
+
     /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
     #[tokio::test]
     async fn routed_delivery_preserves_approved_checks() {
