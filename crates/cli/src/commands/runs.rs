@@ -6,10 +6,9 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use surco_cli::LiveRegion;
+use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
-use surco_term::{ColorDepth, GlyphSet};
-use surco_tokens::{Theme, Tone};
+use surco_tokens::Tone;
 use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
 use yunta_domain::event::RunStatus;
 use yunta_protocol::error::ProtocolError;
@@ -281,31 +280,26 @@ async fn follow_until_settled(
         .filter(|&c| c > 0)
         .unwrap_or(DEFAULT_LIVE_REGION_WIDTH);
     let mut live_region = interactive_live.then(|| {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let depth = if no_color || ctx.flags.color == surco_cli::ColorWhen::Never {
-            ColorDepth::Plain
-        } else {
-            ColorDepth::Ansi256
-        };
-        let glyphs = if let Some(g) = ctx.flags.glyphs {
-            g
-        } else if std::env::var("YUNTA_GLYPHS")
-            .ok()
-            .is_some_and(|g| g.eq_ignore_ascii_case("ascii"))
-        {
-            GlyphSet::Ascii
-        } else {
-            GlyphSet::Unicode
-        };
-        LiveRegion::new(
-            io::stderr(),
-            width,
-            Theme::dark(),
-            depth,
-            glyphs,
-            false,
-            true,
-        )
+        let glyphs_override = ctx.flags.glyphs;
+        let env = TerminalEnv::from_lookup(
+            |k| {
+                if k == super::YUNTA_ENV_NAMES.glyphs {
+                    if let Some(g) = glyphs_override {
+                        return Some(match g {
+                            surco_term::GlyphSet::Ascii => "ascii".to_string(),
+                            surco_term::GlyphSet::Unicode => "unicode".to_string(),
+                        });
+                    }
+                }
+                std::env::var(k).ok()
+            },
+            &super::YUNTA_ENV_NAMES,
+            ctx.stream.stdout_tty,
+            ctx.stream.stderr_tty,
+        );
+        let depth = env.color_depth(ctx.stream.stderr_tty, ctx.flags.color);
+        let glyphs = env.glyphs();
+        LiveRegion::new(io::stderr(), width, env.theme(), depth, glyphs, false, true)
     });
     if let Some(region) = &mut live_region {
         // best-effort: live progress painting is cosmetic if stderr closes.
@@ -1084,7 +1078,20 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
     };
     let run = resolved_run.as_deref();
 
-    if let Some(server) = ctx.flags.server.as_deref() {
+    let remote_server = ctx
+        .flags
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("YUNTA_SERVER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(server) = remote_server.as_deref() {
         let candidate = if server.contains("://") {
             server.trim().to_string()
         } else {

@@ -641,6 +641,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         socket: None,
         server: None,
         token: None,
+        no_tui: false,
     };
     let out_pf = format_method_output(
         Method::RunPreflight,
@@ -804,6 +805,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
         socket: None,
         server: None,
         token: None,
+        no_tui: false,
     };
     let always_flags = GlobalFlags {
         color: ColorWhen::Always,
@@ -1831,5 +1833,66 @@ async fn open_revokes_minted_web_token_via_meta_id_when_web_url_absent() {
             *m == Method::TokenRevoke && p == &json!({ "id": "tok-orphan-web" })
         }),
         "yunta open must revoke the newly issued token via meta.id when web_url is absent: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
+    let mut runner_models = std::collections::BTreeMap::new();
+    runner_models.insert(
+        "worker".to_string(),
+        yunta_domain::config::ModelSelection::FamilyAlias {
+            model: "sonnet".to_string(),
+        },
+    );
+    let payload = serde_json::to_value(vec![
+        yunta_protocol::views::ProviderStatusView {
+            id: "codex".into(),
+            binary: "codex".into(),
+            available: true,
+            hosts: vec!["api.openai.com".into()],
+            loopback_ipc: false,
+            runner_models,
+        },
+        yunta_protocol::views::ProviderStatusView {
+            id: "claude".into(),
+            binary: "claude".into(),
+            available: false,
+            hosts: vec!["api.anthropic.com".into()],
+            loopback_ipc: false,
+            runner_models: std::collections::BTreeMap::new(),
+        },
+    ])
+    .unwrap();
+    for subcmd in [
+        &["provider", "list", "--tsv"][..],
+        &["provider", "status", "--tsv"][..],
+    ] {
+        let tx = RecordingTransport::new(payload.clone());
+        let out = run_cli_with_context(&argv(subcmd), &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "codex\tcodex\tavailable\tapi.openai.com",
+                "claude\tclaude\tmissing\tapi.anthropic.com",
+            ]
+        );
+    }
+
+    // Exercise the generic TSV array formatter with sparse objects that carry different optional keys.
+    let sparse = json!({
+        "items": [
+            { "id": "a", "name": "alpha" },
+            { "id": "b", "extra": "only-on-b", "name": "beta" }
+        ]
+    });
+    let sparse_tsv = format_generic_tsv(&sparse);
+    let sparse_lines: Vec<&str> = sparse_tsv.lines().collect();
+    assert_eq!(
+        sparse_lines,
+        vec!["a\talpha\t", "b\tbeta\tonly-on-b"],
+        "generic TSV arrays must emit a consistent column union across sparse objects"
     );
 }

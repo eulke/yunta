@@ -7,7 +7,8 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use slack_blocks::Block;
 use url::Url;
-use yunta_protocol::error::ProtocolError;
+use yunta_client::bridge::parse_retry_after_header;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 
 /// Default Slack Web API base URL.
 pub const DEFAULT_SLACK_API_URL: &str = "https://slack.com/api";
@@ -23,6 +24,9 @@ const SLACK_API_RETRY_MIN_MS: u64 = 200;
 
 /// Maximum backoff delay between Slack Web API retries (`4` seconds).
 const SLACK_API_RETRY_MAX_SECS: u64 = 4;
+
+/// Maximum `Retry-After` wait respected on Slack 429 / 503 responses (`60` seconds).
+const SLACK_API_MAX_RETRY_AFTER_SECS: u64 = 60;
 
 /// Real Slack Web API client (`chat.postMessage`, `views.open`).
 #[derive(Clone)]
@@ -48,7 +52,6 @@ impl SlackApiClient {
             ));
         }
         let http = Client::builder()
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
             .build()
@@ -150,9 +153,24 @@ impl SlackApiClient {
                             .get("error")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown_error");
-                        return Err(ProtocolError::internal(format!(
-                            "Slack {endpoint} returned ok=false: {err_code}"
-                        )));
+                        let code = match err_code {
+                            "channel_not_found" | "message_not_found" | "not_in_channel" => {
+                                ErrorCode::NotFound
+                            }
+                            "invalid_auth" | "token_revoked" | "not_authed" => {
+                                ErrorCode::Unauthenticated
+                            }
+                            "missing_scope" | "restricted_action" => ErrorCode::Forbidden,
+                            "invalid_arguments" | "invalid_blocks" | "msg_too_long" => {
+                                ErrorCode::Invalid
+                            }
+                            _ => ErrorCode::Internal,
+                        };
+                        return Err(ProtocolError::new(
+                            code,
+                            Some("slack_api_error"),
+                            format!("Slack {endpoint} returned ok=false: {err_code}"),
+                        ));
                     }
                     return Ok(body);
                 }
@@ -161,29 +179,52 @@ impl SlackApiClient {
                         || r.status().is_server_error() =>
                 {
                     let status = r.status();
-                    if let Some(delay) = backoff.next() {
+                    let retry_after = parse_retry_after_header(
+                        r.headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok()),
+                        Duration::from_secs(SLACK_API_MAX_RETRY_AFTER_SECS),
+                    );
+                    if let Some(base_delay) = backoff.next() {
+                        let delay = retry_after.unwrap_or(base_delay);
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(ProtocolError::internal(format!(
-                        "Slack API request failed after retries ({status})"
-                    )));
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("slack_api_unavailable"),
+                        format!("Slack API request failed after retries ({status})"),
+                    ));
                 }
                 Ok(r) => {
                     let status = r.status();
                     let text = r.text().await.unwrap_or_default();
-                    return Err(ProtocolError::internal(format!(
-                        "Slack API request rejected ({status}): {text}"
-                    )));
+                    let code = match status {
+                        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                            ErrorCode::Invalid
+                        }
+                        StatusCode::UNAUTHORIZED => ErrorCode::Unauthenticated,
+                        StatusCode::FORBIDDEN => ErrorCode::Forbidden,
+                        StatusCode::NOT_FOUND => ErrorCode::NotFound,
+                        StatusCode::CONFLICT => ErrorCode::Conflict,
+                        _ => ErrorCode::Internal,
+                    };
+                    return Err(ProtocolError::new(
+                        code,
+                        Some("slack_api_rejected"),
+                        format!("Slack API request rejected ({status}): {text}"),
+                    ));
                 }
                 Err(err) => {
                     if let Some(delay) = backoff.next() {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(ProtocolError::internal(format!(
-                        "Slack API network error: {err}"
-                    )));
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("slack_api_network"),
+                        format!("Slack API network error: {err}"),
+                    ));
                 }
             }
         }

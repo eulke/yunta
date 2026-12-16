@@ -123,6 +123,11 @@ pub trait TuiTransport: Send + Sync {
     fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
         None
     }
+
+    /// Returns a human-readable connection target label (`None` defaults to `"local"`).
+    fn target_label(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +136,8 @@ struct WatchRequest {
     since_revision: Option<u64>,
 }
 
+type WatchedDecision = Arc<Mutex<Option<(String, String)>>>;
+
 /// Bridges [`Effect`] values to any [`TuiTransport`] and pumps live daemon push
 /// notifications into a tokio [`mpsc::UnboundedSender<News>`].
 pub struct DaemonPerformer<T: TuiTransport + 'static> {
@@ -138,6 +145,7 @@ pub struct DaemonPerformer<T: TuiTransport + 'static> {
     runtime: tokio::runtime::Handle,
     pump_started: AtomicBool,
     watched_run: Arc<Mutex<Option<String>>>,
+    watched_decision: WatchedDecision,
     watch_tx: mpsc::UnboundedSender<WatchRequest>,
     resync_needed: Arc<AtomicBool>,
     disconnect_epoch: Arc<AtomicU64>,
@@ -150,6 +158,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
     #[must_use]
     pub fn new(transport: Arc<T>, runtime: tokio::runtime::Handle) -> Self {
         let watched_run = Arc::new(Mutex::new(None));
+        let watched_decision = Arc::new(Mutex::new(None));
         let resync_needed = Arc::new(AtomicBool::new(false));
         let disconnect_epoch = Arc::new(AtomicU64::new(0));
         let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -192,6 +201,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
             runtime,
             pump_started: AtomicBool::new(false),
             watched_run,
+            watched_decision,
             watch_tx,
             resync_needed,
             disconnect_epoch,
@@ -222,6 +232,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
 
         let tx = Arc::clone(&self.transport);
         let watched = Arc::clone(&self.watched_run);
+        let watched_decision = Arc::clone(&self.watched_decision);
         let resync_needed = Arc::clone(&self.resync_needed);
         let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
         let resync_lock = Arc::clone(&self.resync_lock);
@@ -237,17 +248,33 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 loop {
                     match rx.recv().await {
                         Ok(TransportEvent::Notification(notif)) => {
-                            forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
+                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                                resync_after_lag_inner(
+                                    tx.as_ref(),
+                                    &watched,
+                                    Some(&watched_decision),
+                                    &resync_needed,
+                                    &disconnect_epoch,
+                                    &resync_lock,
+                                    &last_role,
+                                    true,
+                                    false,
+                                    &mail,
+                                )
+                                .await;
+                            }
                         }
                         Ok(TransportEvent::Lagged(_)) => {
-                            resync_after_lag(
+                            resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
+                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
+                                false,
                                 &mail,
                             )
                             .await;
@@ -266,27 +293,31 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             subscribe_global_topics(tx.as_ref()).await;
                             emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
                             resubscribe_watched_run(tx.as_ref(), &watched).await;
-                            resync_after_lag(
+                            resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
+                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
+                                false,
                                 &mail,
                             )
                             .await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            resync_after_lag(
+                            resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
+                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
+                                false,
                                 &mail,
                             )
                             .await;
@@ -308,17 +339,33 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 loop {
                     match rx.recv().await {
                         Ok(notif) => {
-                            forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
+                            if forward_notification(tx.as_ref(), &mut core, &mail, notif).await {
+                                resync_after_lag_inner(
+                                    tx.as_ref(),
+                                    &watched,
+                                    Some(&watched_decision),
+                                    &resync_needed,
+                                    &disconnect_epoch,
+                                    &resync_lock,
+                                    &last_role,
+                                    true,
+                                    false,
+                                    &mail,
+                                )
+                                .await;
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            resync_after_lag(
+                            resync_after_lag_inner(
                                 tx.as_ref(),
                                 &watched,
+                                Some(&watched_decision),
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
                                 &last_role,
                                 true,
+                                false,
                                 &mail,
                             )
                             .await;
@@ -355,6 +402,25 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         if let Some(run_id) = effect.target_run_id() {
             self.watch_run_topics(run_id.as_str().to_string(), None);
         }
+        match &effect {
+            Effect::GetDecision {
+                run_id,
+                decision_id,
+            }
+            | Effect::MarkDecisionOpened {
+                run_id,
+                decision_id,
+                ..
+            } => {
+                if let Ok(mut guard) = self.watched_decision.lock() {
+                    *guard = Some((
+                        run_id.as_str().to_string(),
+                        decision_id.as_str().to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
         if matches!(
             effect,
             Effect::ListRuns { all: true } | Effect::GetDaemonStatus
@@ -362,6 +428,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         {
             let tx = Arc::clone(&self.transport);
             let watched = Arc::clone(&self.watched_run);
+            let watched_decision = Arc::clone(&self.watched_decision);
             let resync_needed = Arc::clone(&self.resync_needed);
             let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
             let resync_lock = Arc::clone(&self.resync_lock);
@@ -371,6 +438,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                 resync_after_lag_inner(
                     tx.as_ref(),
                     &watched,
+                    Some(&watched_decision),
                     &resync_needed,
                     &disconnect_epoch,
                     &resync_lock,
@@ -446,6 +514,7 @@ fn emit_connected_role_if_changed(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn resync_after_lag(
     tx: &dyn TuiTransport,
@@ -460,6 +529,7 @@ async fn resync_after_lag(
     resync_after_lag_inner(
         tx,
         watched_run,
+        None,
         resync_needed,
         disconnect_epoch,
         resync_lock,
@@ -475,6 +545,7 @@ async fn resync_after_lag(
 async fn resync_after_lag_inner(
     tx: &dyn TuiTransport,
     watched_run: &Arc<Mutex<Option<String>>>,
+    watched_decision: Option<&WatchedDecision>,
     resync_needed: &Arc<AtomicBool>,
     disconnect_epoch: &Arc<AtomicU64>,
     resync_lock: &Arc<tokio::sync::Mutex<()>>,
@@ -500,6 +571,11 @@ async fn resync_after_lag_inner(
             detail: Some("Event stream lagged; resyncing snapshots.".to_string()),
         });
     }
+
+    // Re-attach global and watched-run topics so lag recovery or initially failed
+    // subscriptions are restored before fetching fresh snapshots.
+    subscribe_global_topics(tx).await;
+    resubscribe_watched_run(tx, watched_run).await;
 
     // Check live `daemon.status` first so Maintenance Mode stays cleanly Connected
     // and refreshes only `migration.plan` instead of hammering blocked run queries.
@@ -648,6 +724,32 @@ async fn resync_after_lag_inner(
         }
     }
 
+    match tx.invoke(Method::InitiativeList, json!({})).await {
+        Ok(val) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            let news = Effect::ListInitiatives.decode_response(val);
+            if matches!(news, News::Error(_)) {
+                all_ok = false;
+            }
+            // best-effort: refresh initiatives alongside runs and merge queue on lag recovery.
+            let _ = mail.send(news);
+        }
+        Err(err) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            if !matches!(err.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
+                all_ok = false;
+                // best-effort: surface initiative refresh failure while keeping resyncing active.
+                let _ = mail.send(News::Error(err));
+            }
+        }
+    }
+
     let watched = watched_run.lock().ok().and_then(|g| g.clone());
     if let Some(run_id_str) = watched {
         match tx
@@ -661,8 +763,18 @@ async fn resync_after_lag_inner(
                 }
                 match serde_json::from_value::<RunView>(val) {
                     Ok(run) => {
-                        let open_dec_id =
-                            run.decisions.iter().find(|d| d.open).map(|d| d.id.clone());
+                        let open_dec_id = watched_decision
+                            .and_then(|wd| wd.lock().ok().and_then(|g| g.clone()))
+                            .filter(|(wr, _)| wr == run.id.as_str())
+                            .and_then(|(_, wd)| {
+                                run.decisions
+                                    .iter()
+                                    .find(|d| d.id.as_str() == wd.as_str())
+                                    .map(|d| d.id.clone())
+                            })
+                            .or_else(|| {
+                                run.decisions.iter().find(|d| d.open).map(|d| d.id.clone())
+                            });
                         let rid = run.id.clone();
                         // best-effort: refresh active_run after lag recovery.
                         let _ = mail.send(News::RunUpdated(run));
@@ -743,19 +855,22 @@ async fn resync_after_lag_inner(
     }
 }
 
+/// Forwards one push notification; returns `true` when the server signaled `ResyncRequired`
+/// and the caller should run full `resync_after_lag`.
 async fn forward_notification(
     transport: &dyn TuiTransport,
     core: &mut ClientCore,
     news_tx: &mpsc::UnboundedSender<News>,
     notif: RpcNotification,
-) {
+) -> bool {
     let Some(outcome) = decode_push_notification(core, notif) else {
-        return;
+        return false;
     };
     match outcome {
         PushOutcome::Deliver(news) => {
             // best-effort: receiver may close during shutdown.
             let _ = news_tx.send(*news);
+            false
         }
         PushOutcome::RefreshRun { run_id, fallback } => {
             let run = match transport
@@ -773,33 +888,9 @@ async fn forward_notification(
             };
             // best-effort: receiver may close during shutdown.
             let _ = news_tx.send(News::RunUpdated(run));
+            false
         }
-        PushOutcome::ResyncAll => {
-            if let Ok(val) = transport
-                .invoke(Method::RunList, json!({ "all": true }))
-                .await
-            {
-                if let Ok(page) =
-                    serde_json::from_value::<yunta_protocol::views::Page<RunView>>(val)
-                {
-                    for run in &page.items {
-                        // best-effort: refresh revision baseline for each resynced run.
-                        let _ = core.record_revision(run.id.as_str(), run.revision);
-                    }
-                    // best-effort: receiver may close during shutdown.
-                    let _ = news_tx.send(News::RunsLoaded(page.items));
-                }
-            }
-            if let Ok(val) = transport.invoke(Method::InitiativeList, json!({})).await {
-                if let Ok(page) = serde_json::from_value::<
-                    yunta_protocol::views::Page<yunta_domain::initiative::InitiativeView>,
-                >(val)
-                {
-                    // best-effort: receiver may close during shutdown.
-                    let _ = news_tx.send(News::InitiativesLoaded(page.items));
-                }
-            }
-        }
+        PushOutcome::ResyncAll => true,
     }
 }
 
@@ -983,12 +1074,23 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             (Effect::CheckWorkflow { name, .. } | Effect::SaveWorkflow { name, .. }, _) => {
                 News::EditorSaveFailed {
                     label: format!("{name}.yaml"),
+                    scope: None,
                     error: err,
+                }
+            }
+            (Effect::MarkDecisionOpened { .. }, _) => News::DecisionPlaceMarked,
+            (Effect::ListPacks { global: true }, ErrorCode::Forbidden)
+                if err.rule.as_deref() == Some("remote_person_pack_forbidden") =>
+            {
+                News::PacksLoaded {
+                    global: true,
+                    packs: Vec::new(),
                 }
             }
             (Effect::CheckConfig { scope, .. } | Effect::SaveConfig { scope, .. }, _) => {
                 News::EditorSaveFailed {
                     label: format!("{}.config.yaml", scope.as_str()),
+                    scope: Some(*scope),
                     error: err,
                 }
             }
@@ -1043,10 +1145,30 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     })?;
 
     let backend = SurcoTtyBackend::new(&mut raw, theme.depth);
-    let mut terminal = Terminal::new(backend)?;
-    let size = terminal.size()?;
+    let mut terminal = match Terminal::new(backend) {
+        Ok(terminal) => terminal,
+        Err(err) => {
+            reader.shutdown();
+            return Err(TuiError::Io(err));
+        }
+    };
+    let size = match terminal.size() {
+        Ok(size) => size,
+        Err(err) => {
+            reader.shutdown();
+            drop(terminal);
+            drop(raw);
+            return Err(TuiError::Io(err));
+        }
+    };
 
     let mut app = TuiApp::with_initial_view(initial);
+    if let Some(label) = transport.target_label() {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            app.target_label = trimmed.to_string();
+        }
+    }
     app.on_resize(size.width, size.height);
 
     let performer = DaemonPerformer::new(transport, runtime.clone());
@@ -1055,23 +1177,24 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     let boot = app.bootstrap();
     performer.dispatch_all(boot, &news_tx);
 
-    terminal.draw(|frame| render_frame(frame, &mut app, &theme))?;
-
-    let exit = runtime.block_on(event_loop(
-        &mut terminal,
-        &reader,
-        &mut app,
-        &theme,
-        &performer,
-        &news_tx,
-        tty_rx,
-        news_rx,
-    ))?;
+    let result = match terminal.draw(|frame| render_frame(frame, &mut app, &theme)) {
+        Ok(_) => runtime.block_on(event_loop(
+            &mut terminal,
+            &reader,
+            &mut app,
+            &theme,
+            &performer,
+            &news_tx,
+            tty_rx,
+            news_rx,
+        )),
+        Err(err) => Err(TuiError::Io(err)),
+    };
 
     reader.shutdown();
     drop(terminal);
     drop(raw);
-    Ok(exit)
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2085,5 +2208,163 @@ mod tests {
         }
         assert!(saw_mig_fail);
         assert_eq!(fail_conn, Some((true, true)));
+    }
+
+    #[tokio::test]
+    async fn resync_after_lag_refreshes_watched_second_decision_instead_of_first() {
+        use yunta_domain::event::DecisionKind;
+        use yunta_domain::id::{DecisionId, NodePath, RunId};
+        use yunta_protocol::views::{DaemonStatusView, DecisionSummaryView};
+
+        let run_id = RunId::example();
+        let dec1 = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
+        let dec2 = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
+
+        struct TwoDecisionTransport {
+            run_id: RunId,
+            dec1: DecisionId,
+            dec2: DecisionId,
+            requested_decisions: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl TuiTransport for TwoDecisionTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    match method {
+                        Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                            version: "0.1.0".into(),
+                            uptime_secs: 1,
+                            sandbox_backend: "stub".into(),
+                            live_runs: 1,
+                            waiting_runs: 1,
+                            socket_path: "/tmp/test.sock".into(),
+                            build_id: None,
+                            exe_path: None,
+                            exe_fingerprint: None,
+                            instance_id: None,
+                            active_clients: 1,
+                            failed_deliveries: 0,
+                            maintenance_reason: None,
+                        })
+                        .unwrap()),
+                        Method::RunList | Method::WorkflowList => {
+                            Ok(json!({ "items": [], "next": null }))
+                        }
+                        Method::InitiativeList => Ok(json!({ "initiatives": [] })),
+                        Method::MergeQueueStatus => {
+                            Ok(serde_json::to_value(MergeQueueStatusView {
+                                mode: MergeQueueMode::default(),
+                                paused: false,
+                                items: Vec::new(),
+                            })
+                            .unwrap())
+                        }
+                        Method::RunGet => {
+                            let mut run = crate::state::seeded_app().runs[0].clone();
+                            run.id = self.run_id.clone();
+                            run.revision = 4;
+                            run.decisions = vec![
+                                DecisionSummaryView {
+                                    id: self.dec1.clone(),
+                                    kind: DecisionKind::Gate,
+                                    node: NodePath::parse("first").unwrap(),
+                                    open: true,
+                                    note_count: 0,
+                                    expires_at: None,
+                                    resolved_option: None,
+                                },
+                                DecisionSummaryView {
+                                    id: self.dec2.clone(),
+                                    kind: DecisionKind::Gate,
+                                    node: NodePath::parse("second").unwrap(),
+                                    open: true,
+                                    note_count: 0,
+                                    expires_at: None,
+                                    resolved_option: None,
+                                },
+                            ];
+                            Ok(serde_json::to_value(run).unwrap())
+                        }
+                        Method::DecisionGet => {
+                            let id_str = params
+                                .get("decision_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            self.requested_decisions
+                                .lock()
+                                .unwrap()
+                                .push(id_str.clone());
+                            let mut dec = yunta_render::stories::sample_plan_review_decision();
+                            dec.id = DecisionId::parse(&id_str).unwrap();
+                            dec.run = self.run_id.clone();
+                            Ok(serde_json::to_value(dec).unwrap())
+                        }
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let tx = TwoDecisionTransport {
+            run_id: run_id.clone(),
+            dec1: dec1.clone(),
+            dec2: dec2.clone(),
+            requested_decisions: Arc::clone(&requested),
+        };
+        let watched_run = Arc::new(Mutex::new(Some(run_id.as_str().to_string())));
+        let watched_decision: WatchedDecision = Arc::new(Mutex::new(Some((
+            run_id.as_str().to_string(),
+            dec2.as_str().to_string(),
+        ))));
+        let resync_needed = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_role = Arc::new(Mutex::new(None));
+        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
+
+        resync_after_lag_inner(
+            &tx,
+            &watched_run,
+            Some(&watched_decision),
+            &resync_needed,
+            &epoch,
+            &resync_lock,
+            &last_role,
+            true,
+            false,
+            &mail_tx,
+        )
+        .await;
+
+        assert_eq!(
+            requested.lock().unwrap().as_slice(),
+            &[dec2.as_str().to_string()],
+            "lag recovery must refresh the watched second decision rather than replacing it with the first"
+        );
+        let mut loaded_dec = None;
+        let mut last_conn = None;
+        while let Ok(news) = mail_rx.try_recv() {
+            match news {
+                News::DecisionLoaded { decision, .. } => loaded_dec = Some(decision.id),
+                News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                } => last_conn = Some((connected, resyncing)),
+                _ => {}
+            }
+        }
+        assert_eq!(loaded_dec, Some(dec2));
+        assert!(
+            !resync_needed.load(Ordering::Acquire),
+            "full resync must clear resync_needed when all snapshots succeed"
+        );
+        assert_eq!(last_conn, Some((true, false)));
     }
 }

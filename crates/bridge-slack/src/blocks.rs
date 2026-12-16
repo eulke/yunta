@@ -2,7 +2,7 @@
 //!
 //! Renders `yunta-render` documents through `surco-markdown::chat(&doc, Limits::SLACK)`
 //! into validated `slack_blocks::Block` payloads (markdown sections + option action
-//! buttons + optional single-use `gate_link` URL button) alongside stripped plain-text
+//! buttons + optional bookmarkable `review_link` URL button) alongside stripped plain-text
 //! fallback strings for Slack notifications and screen readers.
 
 use std::collections::BTreeSet;
@@ -25,6 +25,13 @@ const MAX_SLACK_BUTTONS_PER_ACTIONS_BLOCK: usize = 5;
 
 /// Strict character ceiling for Slack modal titles and action button labels (`24` characters per Slack Block Kit modal title budget).
 pub const SLACK_LABEL_MAX_CHARS: usize = 24;
+
+/// Block ID for the optional confirmation note input on the Slack confirmation modal,
+/// also used as the target key for Block Kit `view_submission` validation errors.
+pub const SLACK_CONFIRM_NOTE_BLOCK_ID: &str = "yunta_confirm_note";
+
+/// Action ID for the optional confirmation note text input on the Slack confirmation modal.
+pub const SLACK_CONFIRM_NOTE_ACTION_ID: &str = "yunta_confirm_note_input";
 
 /// Length of the ASCII ellipsis suffix (`"..."`) used when truncating Slack labels.
 const SLACK_ELLIPSIS_CHARS: usize = 3;
@@ -87,8 +94,8 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
 }
 
 /// Formats a [`DecisionView`] as a [`SlackDecisionCard`] with validated `slack-blocks`
-/// Block Kit blocks, option buttons (bounded to 24 characters), optional single-use
-/// `gate_link` URL button, and plain-text notification fallback.
+/// Block Kit blocks, option buttons (bounded to 24 characters), optional bookmarkable
+/// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
     let doc = yunta_render::plan::render_decision(decision);
@@ -291,6 +298,24 @@ pub fn build_confirmation_modal(
             }
         }));
     }
+
+    modal_blocks.push(json!({
+        "type": "input",
+        "block_id": SLACK_CONFIRM_NOTE_BLOCK_ID,
+        "optional": true,
+        "label": {
+            "type": "plain_text",
+            "text": "Optional note",
+        },
+        "element": {
+            "type": "plain_text_input",
+            "action_id": SLACK_CONFIRM_NOTE_ACTION_ID,
+            "placeholder": {
+                "type": "plain_text",
+                "text": "Add an optional comment for this decision",
+            }
+        }
+    }));
 
     let title_text = truncate_slack_label(&format!("Confirm: {option}"), SLACK_LABEL_MAX_CHARS);
     let submit_text = truncate_slack_label("Confirm decision", SLACK_LABEL_MAX_CHARS);
@@ -570,7 +595,11 @@ mod tests {
             "{}",
         );
         let blocks = modal["blocks"].as_array().expect("blocks array");
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(
+            blocks[3]["block_id"].as_str(),
+            Some(SLACK_CONFIRM_NOTE_BLOCK_ID)
+        );
         let mandatory_text = blocks[1]["text"]["text"].as_str().expect("mandatory text");
         let routing_text = blocks[2]["text"]["text"].as_str().expect("routing text");
         assert!(

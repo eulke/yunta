@@ -574,6 +574,11 @@ nodes:
             .as_str()
             .expect("step-1 confirmation_token")
             .to_string();
+        let step1_msg = step1["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            step1_msg.contains(&stale_tok) && step1_msg.contains("consequences:"),
+            "step-1 -32002 error.message must surface confirmation_token and consequences for standard MCP hosts: {step1_msg}"
+        );
         assert!(
             !step1["error"]["data"]["consequences"]
                 .as_array()
@@ -665,10 +670,10 @@ nodes:
             "step-2 commit with fresh token must succeed: {committed}"
         );
 
-        // Resolving an already-resolved decision returns -32005 (unavailable action).
-        let already_closed = mcp
+        // Re-sending the identical option on an already-resolved decision is idempotent (succeeds).
+        let idempotent_retry = mcp
             .call_tool(
-                json!(34),
+                json!("34a"),
                 "decision_resolve",
                 json!({
                     "run_id": run_id,
@@ -678,9 +683,47 @@ nodes:
             )
             .await;
         assert_eq!(
+            idempotent_retry["result"]["isError"],
+            Value::Bool(false),
+            "idempotent retry with identical option must succeed: {idempotent_retry}"
+        );
+
+        // Resolving an already-resolved decision with a conflicting option returns -32005 (unavailable action).
+        let already_closed = mcp
+            .call_tool(
+                json!(34),
+                "decision_resolve",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "option": "revise"
+                }),
+            )
+            .await;
+        assert_eq!(
             already_closed["error"]["code"],
             json!(-32005),
-            "resolving closed decision must return -32005: {already_closed}"
+            "resolving closed decision with conflicting option must return -32005: {already_closed}"
+        );
+
+        // `workflow_graph` accepts `"dot"` format and emits Graphviz DOT output.
+        let dot_graph = mcp
+            .call_tool(
+                json!("35a"),
+                "workflow_graph",
+                json!({
+                    "run_id": run_id,
+                    "format": "dot"
+                }),
+            )
+            .await;
+        assert_eq!(dot_graph["result"]["isError"], Value::Bool(false));
+        let dot_text = dot_graph["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            dot_text.contains("digraph"),
+            "workflow_graph format=dot must emit Graphviz DOT: {dot_text}"
         );
 
         // 8. `run_prune` strict boolean `execute: false` preview vs `execute: true` apply.

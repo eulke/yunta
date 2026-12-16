@@ -25,6 +25,8 @@ use crate::plan_review_state::{MIN_FULL_COLS, MIN_FULL_ROWS};
 use crate::state::{ScreenId, TuiApp, WorkTab};
 use crate::theme::TuiTheme;
 
+pub(crate) use palette::keymap_max_scroll;
+
 /// Maximum width of the floating `Space` which-key overlay box.
 const WHICH_KEY_WIDTH: u16 = 34;
 
@@ -226,13 +228,14 @@ pub(crate) fn render_cockpit_header(
         notice.clone()
     } else if let Some(daemon) = &app.daemon_status {
         format!(
-            "local {} {} live {} waiting",
+            "{} {} {} live {} waiting",
+            app.target_label,
             theme.sep(),
             daemon.live_runs,
             daemon.waiting_runs
         )
     } else {
-        format!("yunta {} cockpit", theme.sep())
+        format!("{} {} cockpit", app.target_label, theme.sep())
     };
 
     let conn_w = display_width(&conn_status);

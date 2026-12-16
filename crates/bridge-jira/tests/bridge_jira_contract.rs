@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_bridge_jira::{
-    compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, JiraApiClient, JiraApiConfig, JiraBridge,
-    JiraBridgeConfig, JiraBridgeServer, JiraJwtClaims, JiraWebhookEvent, JiraWebhookOutcome,
-    DEFAULT_JIRA_WEBHOOK_URI, JIRA_BRIDGE_MARKER, JIRA_BRIDGE_PROPERTY_KEY,
+    compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, JiraApiClient, JiraApiConfig,
+    JiraBridgeConfig, JiraBridgeServer, JiraJwtClaims, JiraWebhookEvent, DEFAULT_JIRA_WEBHOOK_URI,
+    JIRA_BRIDGE_MARKER, JIRA_BRIDGE_PROPERTY_KEY,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::event::{EventBody, Surface};
@@ -25,7 +25,6 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -131,7 +130,72 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
 
 #[tokio::test]
 async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_sync() {
-    let (_tmp, dispatcher, _server, endpoint, bridge_tok) = setup_jira_server().await;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    let (tmp, dispatcher, server, endpoint, bridge_tok) = setup_jira_server().await;
+
+    let posted_comments = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let posted_transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let comments_srv = Arc::clone(&posted_comments);
+    let comments_get = Arc::clone(&posted_comments);
+    let transitions_srv = Arc::clone(&posted_transitions);
+    let jira_api_app = axum::Router::new()
+        .route(
+            "/rest/api/3/issue/{key}/comment",
+            axum::routing::post(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let store = Arc::clone(&comments_srv);
+                    async move {
+                        store.lock().await.push((key, body));
+                        (
+                            axum::http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": "10001" })),
+                        )
+                    }
+                },
+            )
+            .get(
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let store = Arc::clone(&comments_get);
+                    async move {
+                        let items: Vec<serde_json::Value> = store
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(k, _)| k == &key)
+                            .map(|(_, body)| body.clone())
+                            .collect();
+                        let total = items.len();
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "comments": items, "total": total })),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/rest/api/3/issue/{key}/transitions",
+            axum::routing::post(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let store = Arc::clone(&transitions_srv);
+                    async move {
+                        let tid = body["transition"]["id"].as_str().unwrap_or("").to_string();
+                        store.lock().await.push((key, tid));
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+    let jira_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jira_addr = jira_listener.local_addr().unwrap();
+    let jira_task = tokio::spawn(async move {
+        let _ = axum::serve(jira_listener, jira_api_app).await;
+    });
+
     let client = HttpClient::connect(
         &endpoint,
         &bridge_tok,
@@ -142,21 +206,40 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
     .await
     .unwrap();
     let secret = "jira-webhook-secret-123";
-    let cfg = JiraBridgeConfig {
-        webhook_secret: secret.into(),
-        bot_account_id: "yunta-bot-acct".into(),
-        default_workflow: "ship".into(),
-        ..Default::default()
-    };
-    let mut bridge = JiraBridge::new(client, cfg);
+    let api = JiraApiClient::new(JiraApiConfig {
+        base_url: format!("http://{jira_addr}"),
+        email: Some("bot@acme.test".into()),
+        api_token: "jira-api-tok".into(),
+    })
+    .unwrap();
+    let bridge = JiraBridgeServer::bind(
+        JiraBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: secret.into(),
+            bot_account_id: "yunta-bot-acct".into(),
+            default_workflow: "ship".into(),
+            poll_interval: Duration::from_millis(40),
+            replay_store_path: Some(tmp.path().join("jira-replay.log")),
+            ..Default::default()
+        },
+        client,
+        Some(api),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Invalid signature / JWT must be rejected.
+    // 1. Invalid signature / JWT must be rejected 401.
     let bad_body = br#"{"webhook_event_id":"ev-0"}"#;
-    let unauth = bridge
-        .handle_webhook(bad_body, Some("sha256=deadbeef"), None)
+    let unauth = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", "sha256=deadbeef")
+        .body(bad_body.to_vec())
+        .send()
         .await
-        .unwrap_err();
-    assert_eq!(unauth.code, ErrorCode::Unauthenticated);
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
 
     // 2. Anti-loop: bot-authored webhook or comment containing marker is ignored cleanly.
     let bot_ev = JiraWebhookEvent {
@@ -178,18 +261,24 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         has_bridge_property: false,
         run_id: None,
         decision_id: None,
+        event_timestamp_ms: None,
     };
     let bot_raw = serde_json::to_vec(&bot_ev).unwrap();
     let bot_sig = sign_jira_webhook(secret, &bot_raw);
-    assert_eq!(
-        bridge
-            .handle_webhook(&bot_raw, Some(&bot_sig), None)
-            .await
-            .unwrap(),
-        JiraWebhookOutcome::IgnoredLoop
-    );
+    let bot_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", bot_sig)
+        .body(bot_raw)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bot_resp["ignored"], serde_json::json!("loop"));
 
     let marker_ev = JiraWebhookEvent {
+        webhook_event_id: "ev-marker".into(),
         actor_account_id: "acct-bob".into(),
         comment_body: Some(format!("Status update\n{JIRA_BRIDGE_MARKER}")),
         ..bot_ev.clone()
@@ -213,12 +302,19 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         },
     )
     .unwrap();
-    let no_sub_err = bridge
-        .handle_webhook(&marker_raw, None, Some(&no_sub_jwt))
+    let no_sub_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("authorization", format!("JWT {no_sub_jwt}"))
+        .body(marker_raw.clone())
+        .send()
         .await
-        .unwrap_err();
-    assert_eq!(no_sub_err.code, yunta_protocol::error::ErrorCode::Forbidden);
-    assert_eq!(no_sub_err.rule.as_deref(), Some("missing_jira_jwt_sub"));
+        .unwrap();
+    assert_eq!(no_sub_resp.status().as_u16(), 403);
+    let no_sub_json: serde_json::Value = no_sub_resp.json().await.unwrap();
+    assert_eq!(
+        no_sub_json["error"]["rule"],
+        serde_json::json!("missing_jira_jwt_sub")
+    );
 
     // Matching `sub` binds actor cleanly and lets anti-loop marker handling succeed.
     let marker_jwt = sign_jira_jwt(
@@ -234,28 +330,55 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         },
     )
     .unwrap();
-    assert_eq!(
-        bridge
-            .handle_webhook(&marker_raw, None, Some(&marker_jwt))
-            .await
-            .unwrap(),
-        JiraWebhookOutcome::IgnoredLoop
-    );
+    let marker_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("authorization", format!("JWT {marker_jwt}"))
+        .body(marker_raw)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(marker_resp["ignored"], serde_json::json!("loop"));
 
-    // Long decision summary must reserve GateLink footer length before truncating body.
+    // Non-command human discussion comment on a labeled issue MUST be ignored (`no_trigger`) and never ingest.
+    let discussion_ev = JiraWebhookEvent {
+        webhook_event_id: "ev-plain-comment".into(),
+        actor_account_id: "acct-bob".into(),
+        actor_account_type: "atlassian".into(),
+        comment_body: Some("Just checking in on this ticket.".into()),
+        ..bot_ev.clone()
+    };
+    let discussion_raw = serde_json::to_vec(&discussion_ev).unwrap();
+    let discussion_sig = sign_jira_webhook(secret, &discussion_raw);
+    let discussion_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", discussion_sig)
+        .body(discussion_raw)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(discussion_resp["ignored"], serde_json::json!("no_trigger"));
+
+    // Long decision summary must reserve bookmarkable review link footer length before truncating body.
     let mut long_dec = yunta_render::stories::sample_plan_review_decision();
     long_dec.question = "X".repeat(yunta_bridge_jira::JIRA_COMMENT_LIMIT + 500);
     let long_md = yunta_bridge_jira::format_jira_decision_markdown(
         &long_dec,
-        Some("https://yunta.example/runs/r1/decisions/d1?t=abc&place=overview"),
+        Some("https://yunta.example/runs/r1/decisions/d1?place=overview"),
     );
     assert!(long_md.len() <= yunta_bridge_jira::JIRA_COMMENT_LIMIT);
     assert!(
-        long_md.contains("[Review and decide in Yunta](https://yunta.example/runs/r1/decisions/d1?t=abc&place=overview)"),
-        "GateLink footer must survive body truncation"
+        long_md.contains("[Review and decide in Yunta](https://yunta.example/runs/r1/decisions/d1?place=overview)"),
+        "review link footer must survive body truncation"
     );
 
-    // 3. External untrusted customer labels `ai-ready` -> creates 1 gated run; duplicate deduplicates!
+    // 3. External untrusted customer labels `ai-ready` -> creates 1 gated run;
+    //    replaying exact webhook_event_id returns 409 Conflict; fresh event for same issue deduplicates!
     let ext_ev = JiraWebhookEvent {
         webhook_event_id: "ev-1".into(),
         issue_key: "PAY-100".into(),
@@ -275,42 +398,58 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         has_bridge_property: false,
         run_id: None,
         decision_id: None,
+        event_timestamp_ms: None,
     };
     let ext_raw = serde_json::to_vec(&ext_ev).unwrap();
     let ext_sig = sign_jira_webhook(secret, &ext_raw);
-    let first = bridge
-        .handle_webhook(&ext_raw, Some(&ext_sig), None)
+    let first: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", ext_sig.clone())
+        .body(ext_raw.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    let run_id = match first {
-        JiraWebhookOutcome::Ingested(res) => {
-            assert!(res.accepted);
-            assert!(!res.deduplicated);
-            assert!(
-                res.gated_untrusted,
-                "external customer must trigger gate_before_any_agent"
-            );
-            res.run_id.expect("run id")
-        }
-        other => panic!("expected Ingested, got {other:?}"),
+    assert_eq!(first["ingested"]["accepted"], true);
+    assert_eq!(first["ingested"]["deduplicated"], false);
+    assert_eq!(first["ingested"]["gated_untrusted"], true);
+    let run_id = RunId::parse(first["ingested"]["run_id"].as_str().expect("run id")).unwrap();
+
+    // Exact HMAC replay of `ev-1` is rejected 409 Conflict by durable replay cache!
+    let replay_ingest = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", ext_sig)
+        .body(ext_raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_ingest.status().as_u16(), 409);
+
+    // Distinct webhook delivery (`ev-2`) for the same issue deduplicates at ingestion.submit (`occurrence_count == 2`).
+    let ext_ev_2 = JiraWebhookEvent {
+        webhook_event_id: "ev-2".into(),
+        ..ext_ev.clone()
     };
-
-    // Duplicate delivery returns deduplicated = true with same run_id and occurrence_count == 2.
-    let dup = bridge
-        .handle_webhook(&ext_raw, Some(&ext_sig), None)
+    let ext_raw_2 = serde_json::to_vec(&ext_ev_2).unwrap();
+    let ext_sig_2 = sign_jira_webhook(secret, &ext_raw_2);
+    let dup: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", ext_sig_2)
+        .body(ext_raw_2)
+        .send()
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    match dup {
-        JiraWebhookOutcome::Ingested(res) => {
-            assert!(!res.accepted);
-            assert!(res.deduplicated);
-            assert_eq!(res.occurrence_count, 2);
-            assert_eq!(res.run_id.as_ref(), Some(&run_id));
-        }
-        other => panic!("expected deduplicated Ingested, got {other:?}"),
-    }
+    assert_eq!(dup["ingested"]["accepted"], false);
+    assert_eq!(dup["ingested"]["deduplicated"], true);
+    assert_eq!(dup["ingested"]["occurrence_count"], 2);
+    assert_eq!(dup["ingested"]["run_id"].as_str(), Some(run_id.as_str()));
 
-    // 4. Unmapped Jira user attempting `/yunta decide approve_run` is rejected (`Forbidden`).
+    // 4. Unmapped Jira user attempting `/yunta decide approve-run` is rejected (`403 Forbidden`).
     let unmapped_cmd = JiraWebhookEvent {
         webhook_event_id: "ev-unmapped".into(),
         actor_account_id: "acct-stranger".into(),
@@ -322,11 +461,14 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
     };
     let unmapped_raw = serde_json::to_vec(&unmapped_cmd).unwrap();
     let unmapped_sig = sign_jira_webhook(secret, &unmapped_raw);
-    let err = bridge
-        .handle_webhook(&unmapped_raw, Some(&unmapped_sig), None)
+    let unmapped_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", unmapped_sig)
+        .body(unmapped_raw)
+        .send()
         .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::Forbidden);
+        .unwrap();
+    assert_eq!(unmapped_resp.status().as_u16(), 403);
 
     // 5. Mapped Jira user (`acct-bob` -> `oidc:bob@acme.test`) resolves gate -> records `relayed_by`!
     let open_dec_id = dispatcher
@@ -350,15 +492,17 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
     };
     let bob_raw = serde_json::to_vec(&bob_cmd).unwrap();
     let bob_sig = sign_jira_webhook(secret, &bob_raw);
-    assert_eq!(
-        bridge
-            .handle_webhook(&bob_raw, Some(&bob_sig), None)
-            .await
-            .unwrap(),
-        JiraWebhookOutcome::CommandRelayed {
-            verb: "decide".into()
-        }
-    );
+    let bob_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", bob_sig.clone())
+        .body(bob_raw.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp["relayed"], serde_json::json!("decide"));
 
     // Verify `Actor.relayed_by` was recorded in the event log!
     let events = dispatcher.engine().events_for_run(&run_id).unwrap();
@@ -373,30 +517,43 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         Some("jira-bridge-relay")
     );
 
-    // Replay of the exact same `webhook_event_id` must be rejected with `Conflict`.
-    let replay_err = bridge
-        .handle_webhook(&bob_raw, Some(&bob_sig), None)
+    // Replay of the exact same `webhook_event_id` must be rejected with `409 Conflict`.
+    let replay_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", bob_sig)
+        .body(bob_raw)
+        .send()
         .await
-        .unwrap_err();
-    assert_eq!(replay_err.code, ErrorCode::Conflict);
+        .unwrap();
+    assert_eq!(replay_resp.status().as_u16(), 409);
 
-    // 6. Outbound `sync_once` renders real `pulldown-cmark` ADF without leaking raw HTML comments.
-    let mut issue_map = BTreeMap::<RunId, String>::new();
-    issue_map.insert(run_id.clone(), "PAY-100".into());
-    let actions = bridge.sync_once(&issue_map).await.unwrap();
-    assert!(!actions.is_empty());
+    // 6. Outbound poller delivers real `pulldown-cmark` ADF without leaking raw HTML comments.
+    let first_adf = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            let guard = posted_comments.lock().await;
+            if let Some((_, body)) = guard.first() {
+                return body.clone();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for outbound Jira ADF comment");
     assert_eq!(
-        actions[0].adf.get("type").and_then(|v| v.as_str()),
-        Some("doc")
+        first_adf["body"]["type"].as_str(),
+        Some("doc"),
+        "Jira outbound comment must be valid ADF doc: {first_adf}"
     );
-    let adf_json = serde_json::to_string(&actions[0].adf).unwrap();
+    let adf_json = serde_json::to_string(&first_adf["body"]).unwrap();
     assert!(
         !adf_json.contains("<!--") && !adf_json.contains("yunta:bridge-jira"),
         "Jira ADF must never show raw HTML comments to users: {adf_json}"
     );
-    // Second sync with acknowledged cursor emits zero duplicates.
-    let actions_after_ack = bridge.sync_once(&issue_map).await.unwrap();
-    assert!(actions_after_ack.is_empty());
+
+    bridge.stop().await;
+    jira_task.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -411,6 +568,7 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     let transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let links = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
     let comments_srv = Arc::clone(&comments);
+    let comments_get = Arc::clone(&comments);
     let transitions_srv = Arc::clone(&transitions);
     let links_srv = Arc::clone(&links);
 
@@ -426,6 +584,25 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
                         (
                             axum::http::StatusCode::CREATED,
                             axum::Json(serde_json::json!({ "id": "10001" })),
+                        )
+                    }
+                },
+            )
+            .get(
+                move |axum::extract::Path(key): axum::extract::Path<String>| {
+                    let store = Arc::clone(&comments_get);
+                    async move {
+                        let items: Vec<serde_json::Value> = store
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(k, _)| k == &key)
+                            .map(|(_, body)| body.clone())
+                            .collect();
+                        let total = items.len();
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "comments": items, "total": total })),
                         )
                     }
                 },
@@ -917,21 +1094,29 @@ fn jira_creator_untrusted_and_missing_reporter_fail_closed() {
 
 #[tokio::test]
 async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_restart() {
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
     let (_tmp, dispatcher, server, endpoint, relay_tok) = setup_jira_server().await;
     let secret = "jira-restart-secret";
-    let cfg = JiraBridgeConfig {
+    let base_cfg = JiraBridgeConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
         reader_name: "bridge-jira-restart".into(),
         site_id: "acme".into(),
         webhook_secret: secret.into(),
         default_workflow: "ship".into(),
+        poll_interval: Duration::from_secs(60),
         ..Default::default()
     };
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // Bridge instance 1 ingests untrusted PAY-55 and opens a waiting run (`approve-run` gate).
     let client1 = HttpClient::connect(&endpoint, &relay_tok, "jira-1", "0.1.0", Surface::Bridge)
         .await
         .unwrap();
-    let mut bridge1 = JiraBridge::new(client1, cfg.clone());
+    let bridge1 = JiraBridgeServer::bind(base_cfg.clone(), client1, None)
+        .await
+        .unwrap();
     let ingest_body = serde_json::to_vec(&serde_json::json!({
         "webhookEvent": "jira:issue_updated",
         "user": { "accountId": "acct-ext", "accountType": "customer" },
@@ -946,19 +1131,26 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     }))
     .unwrap();
     let ingest_sig = sign_jira_webhook(secret, &ingest_body);
-    let outcome = bridge1
-        .handle_webhook(&ingest_body, Some(&ingest_sig), None)
+    let ingest_resp = http
+        .post(format!("http://{}/webhook", bridge1.local_addr()))
+        .header("x-hub-signature", ingest_sig)
+        .body(ingest_body)
+        .send()
         .await
         .unwrap();
-    assert!(matches!(outcome, JiraWebhookOutcome::Ingested(_)));
-    drop(bridge1);
+    assert_eq!(ingest_resp.status().as_u16(), 200);
+    let ingest_json: serde_json::Value = ingest_resp.json().await.unwrap();
+    assert!(ingest_json.get("ingested").is_some());
+    bridge1.stop().await;
 
     // Bridge instance 2 starts with empty in-memory maps and relays `/yunta decide approve-run`
     // purely by recovering PAY-55 -> run_id from `run.list` (`work_item_fingerprint`).
     let client2 = HttpClient::connect(&endpoint, &relay_tok, "jira-2", "0.1.0", Surface::Bridge)
         .await
         .unwrap();
-    let mut bridge2 = JiraBridge::new(client2, cfg.clone());
+    let bridge2 = JiraBridgeServer::bind(base_cfg.clone(), client2, None)
+        .await
+        .unwrap();
     let approve_body = serde_json::to_vec(&serde_json::json!({
         "webhookEvent": "comment_created",
         "issue": { "key": "PAY-55", "fields": { "summary": "Restart recovery test" } },
@@ -970,32 +1162,94 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     }))
     .unwrap();
     let approve_sig = sign_jira_webhook(secret, &approve_body);
-    let relay_outcome = bridge2
-        .handle_webhook(&approve_body, Some(&approve_sig), None)
+    let relay_resp = http
+        .post(format!("http://{}/webhook", bridge2.local_addr()))
+        .header("x-hub-signature", approve_sig)
+        .body(approve_body)
+        .send()
         .await
         .unwrap();
-    assert_eq!(
-        relay_outcome,
-        JiraWebhookOutcome::CommandRelayed {
-            verb: "decide".into()
-        }
-    );
-    drop(bridge2);
+    assert_eq!(relay_resp.status().as_u16(), 200);
+    let relay_json: serde_json::Value = relay_resp.json().await.unwrap();
+    assert_eq!(relay_json["relayed"], serde_json::json!("decide"));
+    bridge2.stop().await;
 
-    // Bridge instance 3 starts AFTER the run is already `Finished` and STILL recovers `run_to_issue`
-    // via `run.list { all: true }` so `sync_once` emits the terminal `Done` transition for PAY-55!
+    // Bridge instance 3 starts AFTER the run is already `Finished` with a fresh reader cursor and
+    // STILL recovers `run_to_issue` via `run.list { all: true }` so the poller emits the terminal
+    // `Done` ("41") transition for PAY-55!
+    let transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let transitions_srv = Arc::clone(&transitions);
+    let jira_api_app = axum::Router::new()
+        .route(
+            "/rest/api/3/issue/{key}/comment",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "id": "10002" })),
+                )
+            })
+            .get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "comments": [], "total": 0 })),
+                )
+            }),
+        )
+        .route(
+            "/rest/api/3/issue/{key}/transitions",
+            axum::routing::post(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let store = Arc::clone(&transitions_srv);
+                    async move {
+                        let tid = body["transition"]["id"].as_str().unwrap_or("").to_string();
+                        store.lock().await.push((key, tid));
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+    let jira_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jira_addr = jira_listener.local_addr().unwrap();
+    let jira_task = tokio::spawn(async move {
+        let _ = axum::serve(jira_listener, jira_api_app).await;
+    });
+    let api3 = JiraApiClient::new(JiraApiConfig {
+        base_url: format!("http://{jira_addr}"),
+        email: Some("bot@acme.test".into()),
+        api_token: "jira-api-tok".into(),
+    })
+    .unwrap();
     let client3 = HttpClient::connect(&endpoint, &relay_tok, "jira-3", "0.1.0", Surface::Bridge)
         .await
         .unwrap();
-    let mut bridge3 = JiraBridge::new(client3, cfg);
-    let actions = bridge3.sync_once(&BTreeMap::new()).await.unwrap();
-    assert!(
-        actions.iter().any(|a| {
-            a.issue_key == "PAY-55" && a.transition_id.as_deref() == Some("41")
-        }),
-        "restarted Jira bridge must recover finished run mapping via all:true and emit Done transition: {actions:?}"
-    );
+    let bridge3 = JiraBridgeServer::bind(
+        JiraBridgeConfig {
+            reader_name: "bridge-jira-restart-poll".into(),
+            poll_interval: Duration::from_millis(40),
+            ..base_cfg
+        },
+        client3,
+        Some(api3),
+    )
+    .await
+    .unwrap();
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            let guard = transitions.lock().await;
+            if guard.iter().any(|(k, tid)| k == "PAY-55" && tid == "41") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("restarted Jira bridge must recover finished run mapping via all:true and emit Done transition");
+
+    bridge3.stop().await;
+    jira_task.abort();
     let _ = dispatcher;
     server.stop().await;
 }
@@ -1192,14 +1446,20 @@ nodes:
         HttpClient::connect(&ep_b, &relay_b, "jira-bridge", "0.1.0", Surface::Bridge)
             .await
             .unwrap();
-    let mut bridge = JiraBridge::new(
-        bridge_client,
+    let bridge = JiraBridgeServer::bind(
         JiraBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
             webhook_secret: secret.into(),
             default_workflow: "jira-parity".into(),
+            poll_interval: std::time::Duration::from_secs(60),
             ..Default::default()
         },
-    );
+        bridge_client,
+        None,
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge.local_addr());
 
     let note_ev = JiraWebhookEvent {
         webhook_event_id: "ev-jira-parity-note".into(),
@@ -1220,18 +1480,21 @@ nodes:
         has_bridge_property: false,
         run_id: Some(run_b.id.clone()),
         decision_id: Some(dec_b.clone()),
+        event_timestamp_ms: None,
     };
     let note_raw = serde_json::to_vec(&note_ev).unwrap();
     let note_sig = sign_jira_webhook(secret, &note_raw);
-    assert_eq!(
-        bridge
-            .handle_webhook(&note_raw, Some(&note_sig), None)
-            .await
-            .unwrap(),
-        JiraWebhookOutcome::CommandRelayed {
-            verb: "note".into()
-        }
-    );
+    let note_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", note_sig)
+        .body(note_raw)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(note_resp["relayed"], serde_json::json!("note"));
 
     let decide_ev = JiraWebhookEvent {
         webhook_event_id: "ev-jira-parity-decide".into(),
@@ -1240,15 +1503,18 @@ nodes:
     };
     let decide_raw = serde_json::to_vec(&decide_ev).unwrap();
     let decide_sig = sign_jira_webhook(secret, &decide_raw);
-    assert_eq!(
-        bridge
-            .handle_webhook(&decide_raw, Some(&decide_sig), None)
-            .await
-            .unwrap(),
-        JiraWebhookOutcome::CommandRelayed {
-            verb: "decide".into()
-        }
-    );
+    let decide_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", decide_sig)
+        .body(decide_raw)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decide_resp["relayed"], serde_json::json!("decide"));
+    bridge.stop().await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();

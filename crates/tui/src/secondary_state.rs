@@ -62,7 +62,7 @@ impl Default for HealthState {
             selected_metric: 0,
             inspecting: false,
             use_block_fallback: false,
-            window_label: "last 60m".to_string(),
+            window_label: "all-time summary".to_string(),
         }
     }
 }
@@ -667,6 +667,38 @@ impl EditorRecoveryState {
     #[must_use]
     pub fn first_error_line(&self) -> Option<usize> {
         self.diagnostics.first().map(|d| d.line).filter(|&l| l > 0)
+    }
+
+    /// Estimates the maximum scroll offset for `viewport` `(cols, rows)` so keyboard scroll
+    /// stays bounded while still reaching wrapped error messages and long diagnostic lists.
+    #[must_use]
+    pub fn estimated_max_scroll(&self, viewport: (u16, u16)) -> usize {
+        // Reserve 2 box border columns and 5 chrome rows (2 header + 1 status + 2 borders).
+        let inner_w = usize::from(viewport.0.saturating_sub(2)).max(1);
+        let visible_h = usize::from(viewport.1.saturating_sub(5)).max(1);
+        let mut total = 0usize;
+        if let Some(conflict) = &self.conflict_notice {
+            total += crate::geometry::hard_wrap_tokens(conflict, inner_w).len() + 2;
+        } else if let Some(err_msg) = &self.editor_error {
+            total += crate::geometry::hard_wrap_tokens(err_msg, inner_w).len() + 2;
+        } else if self.ready_to_save && self.diagnostics.is_empty() {
+            total += 2;
+        }
+        if !self.diagnostics.is_empty() {
+            total += 2;
+            for diag in &self.diagnostics {
+                total += crate::editor::format_diagnostic_snippet(&self.label, &self.source, diag)
+                    .len()
+                    + 1;
+            }
+        }
+        if self.first_error_line().is_some() {
+            total += 1;
+        }
+        if self.confirm_discard {
+            total += 2;
+        }
+        total.saturating_sub(visible_h)
     }
 }
 

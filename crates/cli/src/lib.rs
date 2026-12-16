@@ -122,7 +122,7 @@ pub fn default_person_dir() -> PathBuf {
     std::env::temp_dir().join("yunta-person")
 }
 
-/// Default local daemon data directory (`~/.yunta/data`).
+/// Default local daemon data directory (`$YUNTA_HOME/data` or `~/.yunta/data`).
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
     default_person_dir().join("data")
@@ -426,6 +426,10 @@ impl yunta_tui::TuiTransport for HttpRpcTransport {
 
     fn connected_role(&self) -> Option<Role> {
         self.connected_role()
+    }
+
+    fn target_label(&self) -> Option<String> {
+        Some(self.endpoint.clone())
     }
 }
 

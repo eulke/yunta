@@ -27,8 +27,8 @@ use yunta_render::views::ordered_runs;
 const MAX_UNVERIFIED_DECISION_RETRIES: u8 = 2;
 
 use crate::editor::{
-    enrich_workflow_daemon_diagnostics, extract_config_span_diagnostics, EditorOutcome,
-    EditorRequest, EditorSpanDiagnostic, EditorTarget,
+    enrich_config_daemon_diagnostics, enrich_workflow_daemon_diagnostics, EditorOutcome,
+    EditorRequest, EditorTarget,
 };
 use crate::intent::{fuzzy_rank, Effect, News, SettingsScope, TextEditBuffer};
 use crate::plan_review_state::{PlanPlaceKind, PlanReviewState, MIN_FULL_COLS, MIN_FULL_ROWS};
@@ -251,8 +251,18 @@ impl StartFormState {
 pub struct ScopeConfigState {
     pub loaded: bool,
     pub dirty: bool,
+    /// True while a `config.check` / `config.save` sequence is in flight for this scope,
+    /// serializing saves and blocking concurrent edits until the save settles.
+    pub saving: bool,
     pub revision: Option<String>,
     pub source: String,
+    /// Highest `Effect::GetConfig` request id issued for this scope; older responses are
+    /// dropped as obsolete regardless of network arrival order.
+    pub latest_req_id: u64,
+    /// Request id of the post-save `Effect::GetConfig` dispatched by `News::ConfigSaved`.
+    pub save_reload_req_id: Option<u64>,
+    /// Source acknowledged by the most recent `News::ConfigSaved` paired with `save_reload_req_id`.
+    pub last_saved_source: Option<String>,
 }
 
 /// Output produced by handling one input event or daemon [`News`] message.
@@ -290,6 +300,7 @@ pub struct TuiApp {
     pub initial_view: InitialView,
     pub bootstrapped: bool,
     pub viewport: (u16, u16),
+    pub target_label: String,
     pub terminal_focused: bool,
     pub focus_explicitly_lost: bool,
     pub connection: ConnectionState,
@@ -317,6 +328,9 @@ pub struct TuiApp {
     pub pending_open_decision_run: Option<RunId>,
     pub pending_open_decision: Option<DecisionId>,
     pub selected_node: usize,
+    pub dag_scroll: usize,
+    pub receipt_scroll: usize,
+    pub events_scroll: usize,
     pub runner_override: Option<String>,
 
     pub voice: VecDeque<VoiceMessage>,
@@ -347,7 +361,11 @@ pub struct TuiApp {
     pub providers_detail_scroll: usize,
     pub migrations: MigrationsState,
     pub packs: Vec<PackSummary>,
+    pub project_packs: Vec<PackSummary>,
+    pub global_packs: Vec<PackSummary>,
+    pub global_pack_keys: BTreeSet<(String, String)>,
     pub selected_pack: usize,
+    pub selected_today: usize,
     pub health: HealthState,
     pub knowledge: KnowledgeState,
     pub merge_queue: Option<MergeQueueStatusView>,
@@ -362,7 +380,14 @@ pub struct TuiApp {
     pub pending_editor: Option<EditorRequest>,
     pub pending_workflow_edit: Option<String>,
     pub pending_config_edit: Option<SettingsScope>,
+    /// Name of the workflow whose `workflow.check` / `workflow.save` pipeline is currently in flight.
+    pub saving_workflow: Option<String>,
     pub editor_recovery: Option<EditorRecoveryState>,
+    /// Monotonic request id generator for `Effect::GetConfig` so out-of-order reloads are dropped.
+    pub next_config_req_id: u64,
+    /// Exact `(scope, req_id)` armed when the operator explicitly presses `r` in conflict recovery
+    /// so an unsolicited or stale `ConfigLoaded` cannot silently clear a 409 conflict.
+    pub awaiting_conflict_reload: Option<(SettingsScope, u64)>,
     pub previous_screen_before_editor: ScreenId,
 
     pub settings_scope: SettingsScope,
@@ -407,6 +432,7 @@ impl TuiApp {
             initial_view: initial,
             bootstrapped: false,
             viewport: (DEFAULT_VIEWPORT_COLS, DEFAULT_VIEWPORT_ROWS),
+            target_label: "local".to_string(),
             terminal_focused: false,
             focus_explicitly_lost: false,
             connection: ConnectionState::default(),
@@ -431,6 +457,9 @@ impl TuiApp {
             pending_open_decision_run,
             pending_open_decision: None,
             selected_node: 0,
+            dag_scroll: 0,
+            receipt_scroll: 0,
+            events_scroll: 0,
             runner_override: None,
             voice: VecDeque::new(),
             voice_scroll: 0,
@@ -455,7 +484,11 @@ impl TuiApp {
             providers_detail_scroll: 0,
             migrations: MigrationsState::default(),
             packs: Vec::new(),
+            project_packs: Vec::new(),
+            global_packs: Vec::new(),
+            global_pack_keys: BTreeSet::new(),
             selected_pack: 0,
+            selected_today: 0,
             health: HealthState::default(),
             knowledge: KnowledgeState::default(),
             merge_queue: None,
@@ -468,7 +501,10 @@ impl TuiApp {
             pending_editor: None,
             pending_workflow_edit: None,
             pending_config_edit: None,
+            saving_workflow: None,
             editor_recovery: None,
+            next_config_req_id: 0,
+            awaiting_conflict_reload: None,
             previous_screen_before_editor: ScreenId::Runs,
             settings_scope: SettingsScope::Project,
             person_config: ScopeConfigState::default(),
@@ -801,6 +837,24 @@ impl TuiApp {
 
     /// Handles optional SGR mouse scroll / selection events (never submitting decisions).
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> UpdateOutcome {
+        if self.screen == ScreenId::PlanReview {
+            if let Some(pr) = &mut self.plan_review {
+                if pr.note_draft.is_some() {
+                    // Never mutate the active note anchor target on mouse wheel scroll.
+                    match mouse.kind {
+                        MouseKind::ScrollUp => {
+                            pr.scroll = pr.scroll.saturating_sub(1);
+                            return UpdateOutcome::handled(Vec::new());
+                        }
+                        MouseKind::ScrollDown => {
+                            pr.scroll = pr.scroll.saturating_add(1);
+                            return UpdateOutcome::handled(Vec::new());
+                        }
+                        _ => return UpdateOutcome::ignored(),
+                    }
+                }
+            }
+        }
         match mouse.kind {
             MouseKind::ScrollUp => self.handle_key(KeyEvent::plain(KeyCode::Up), false),
             MouseKind::ScrollDown => self.handle_key(KeyEvent::plain(KeyCode::Down), false),
@@ -879,6 +933,33 @@ impl TuiApp {
                     if matches!(pending.effect, Effect::InitProject { .. }) {
                         self.init_applying = true;
                     }
+                    if let Effect::GetConfig {
+                        scope: Some(ref s), ..
+                    } = pending.effect
+                    {
+                        let target_scope = match s.as_str() {
+                            "person" => SettingsScope::Person,
+                            "organization" | "org" => SettingsScope::Organization,
+                            _ => SettingsScope::Project,
+                        };
+                        if self.config_state(target_scope).saving {
+                            self.notice = Some(format!(
+                                "Save in progress for {} config; wait for it to finish before discarding.",
+                                target_scope.as_str()
+                            ));
+                            return UpdateOutcome::handled(Vec::new());
+                        }
+                        let cfg = self.config_state_mut(target_scope);
+                        cfg.dirty = false;
+                        cfg.save_reload_req_id = None;
+                        cfg.last_saved_source = None;
+                        self.notice = Some(format!(
+                            "Discarded unsaved {} edits; reloading from daemon.",
+                            target_scope.as_str()
+                        ));
+                        let fresh = self.fetch_effect_for_settings_scope(target_scope);
+                        return UpdateOutcome::handled(vec![fresh]);
+                    }
                     UpdateOutcome::handled(vec![pending.effect])
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
@@ -904,6 +985,13 @@ impl TuiApp {
             if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL)
                 || (key.code == KeyCode::Char(':') && !self.space_chord)
             {
+                if self.screen == ScreenId::EditorDiagnostics {
+                    self.notice = Some(
+                        "Resolve or discard the active editor recovery buffer before switching screens."
+                            .to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 self.space_chord = false;
                 self.pending_g_prefix = false;
                 self.palette.open = true;
@@ -1021,7 +1109,23 @@ impl TuiApp {
         false
     }
 
+    pub(crate) fn today_runs(&self) -> Vec<&RunView> {
+        let mut out: Vec<&RunView> = self
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Waiting)
+            .collect();
+        out.extend(self.runs.iter().filter(|r| r.status == RunStatus::Running));
+        out
+    }
+
     fn handle_today_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let total = self.today_runs().len();
+        if total == 0 {
+            self.selected_today = 0;
+        } else {
+            self.selected_today = self.selected_today.min(total - 1);
+        }
         match key.code {
             KeyCode::Char('q') => UpdateOutcome {
                 effects: Vec::new(),
@@ -1033,13 +1137,40 @@ impl TuiApp {
             KeyCode::Char(c @ ('2' | '3' | '4' | '5' | '6' | '7' | '8' | 'S' | 'M')) => {
                 self.jump_cockpit_screen(c)
             }
-            KeyCode::Char('d') | KeyCode::Enter => {
-                if let Some(run) = self
-                    .runs
-                    .iter()
-                    .find(|r| r.status == RunStatus::Waiting)
+            KeyCode::Char('j') | KeyCode::Down => {
+                if total > 0 {
+                    self.selected_today = (self.selected_today + 1).min(total - 1);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_today = self.selected_today.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Enter => {
+                if let Some(run) = self.today_runs().get(self.selected_today).copied().cloned() {
+                    if run.status == RunStatus::Waiting {
+                        return self.open_decision_for_run(&run);
+                    }
+                    return self.open_run_map(&run);
+                }
+                self.screen = ScreenId::Runs;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') => {
+                let target = self
+                    .today_runs()
+                    .get(self.selected_today)
+                    .copied()
+                    .filter(|r| r.status == RunStatus::Waiting)
                     .cloned()
-                {
+                    .or_else(|| {
+                        self.runs
+                            .iter()
+                            .find(|r| r.status == RunStatus::Waiting)
+                            .cloned()
+                    });
+                if let Some(run) = target {
                     return self.open_decision_for_run(&run);
                 }
                 self.screen = ScreenId::Runs;
@@ -1397,6 +1528,22 @@ impl TuiApp {
                     self.start_form.typing = false;
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match self.start_form.active_field() {
+                        StartField::Request => self.start_form.request.clear(),
+                        StartField::Input(i) => {
+                            if let Some(name) = self.start_form.custom_input_names().get(i) {
+                                self.start_form
+                                    .inputs
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .clear();
+                            }
+                        }
+                        _ => {}
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Backspace => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.backspace(),
@@ -1708,10 +1855,17 @@ impl TuiApp {
             return self.handle_steer_input_key(key);
         }
         if self.run_detail_tab == RunDetailTab::Voice
-            && matches!(
+            && (matches!(
                 key.code,
-                KeyCode::Char('j' | 'k' | 'G') | KeyCode::Up | KeyCode::Down | KeyCode::End
-            )
+                KeyCode::Char('j' | 'k' | 'G' | 'g')
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) || (matches!(key.code, KeyCode::Char('d' | 'u'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)))
         {
             return self.handle_live_session_key(key);
         }
@@ -1724,6 +1878,7 @@ impl TuiApp {
             }
             return UpdateOutcome::ignored();
         };
+        let half_page = usize::from((self.viewport.1 / 2).max(4));
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'h') => {
@@ -1734,10 +1889,14 @@ impl TuiApp {
             }
             KeyCode::Tab => {
                 self.run_detail_tab = self.run_detail_tab.next();
+                self.dag_scroll = 0;
+                self.receipt_scroll = 0;
+                self.events_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('1') => {
                 self.run_detail_tab = RunDetailTab::Dag;
+                self.dag_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('2') => {
@@ -1746,36 +1905,140 @@ impl TuiApp {
             }
             KeyCode::Char('3') => {
                 self.run_detail_tab = RunDetailTab::Receipt;
+                self.receipt_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('4') => {
                 self.run_detail_tab = RunDetailTab::Events;
+                self.events_scroll = 0;
                 UpdateOutcome::handled(self.fetch_effects_for_run_detail_tab(&run))
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                if !run.route.nodes.is_empty() {
-                    self.selected_node =
-                        (self.selected_node + 1).min(run.route.nodes.len().saturating_sub(1));
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        if !run.route.nodes.is_empty() {
+                            self.selected_node = (self.selected_node + 1)
+                                .min(run.route.nodes.len().saturating_sub(1));
+                        }
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_add(1);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_add(1);
+                    }
+                    RunDetailTab::Voice => {}
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.selected_node = self.selected_node.saturating_sub(1);
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.selected_node = self.selected_node.saturating_sub(1);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_sub(1);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_sub(1);
+                    }
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('J') if self.run_detail_tab == RunDetailTab::Dag => {
+                self.dag_scroll = self.dag_scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('K') if self.run_detail_tab == RunDetailTab::Dag => {
+                self.dag_scroll = self.dag_scroll.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.dag_scroll = self.dag_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.dag_scroll = self.dag_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home => {
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => self.dag_scroll = 0,
+                    RunDetailTab::Receipt => self.receipt_scroll = 0,
+                    RunDetailTab::Events => self.events_scroll = 0,
+                    RunDetailTab::Voice => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::End | KeyCode::Char('G')
+                if matches!(
+                    self.run_detail_tab,
+                    RunDetailTab::Receipt | RunDetailTab::Events
+                ) =>
+            {
+                match self.run_detail_tab {
+                    RunDetailTab::Receipt => self.receipt_scroll = usize::MAX,
+                    RunDetailTab::Events => self.events_scroll = usize::MAX,
+                    _ => {}
+                }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !run.route.nodes.is_empty() {
-                    let half = usize::from((self.viewport.1 / 2).max(4));
-                    self.selected_node = self
-                        .selected_node
-                        .saturating_add(half)
-                        .min(run.route.nodes.len().saturating_sub(1));
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        if !run.route.nodes.is_empty() {
+                            self.selected_node = self
+                                .selected_node
+                                .saturating_add(half_page)
+                                .min(run.route.nodes.len().saturating_sub(1));
+                        }
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_add(half_page);
+                    }
+                    RunDetailTab::Voice => {}
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half = usize::from((self.viewport.1 / 2).max(4));
-                self.selected_node = self.selected_node.saturating_sub(half);
+                match self.run_detail_tab {
+                    RunDetailTab::Dag => {
+                        self.selected_node = self.selected_node.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Receipt => {
+                        self.receipt_scroll = self.receipt_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Events => {
+                        self.events_scroll = self.events_scroll.saturating_sub(half_page);
+                    }
+                    RunDetailTab::Voice => {}
+                }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('e') => self.request_edit_workflow_by_name(&run.workflow),
@@ -1906,6 +2169,9 @@ impl TuiApp {
             self.voice_scroll = 0;
             self.voice_tailing = true;
             self.voice_unread_below = 0;
+            self.dag_scroll = 0;
+            self.receipt_scroll = 0;
+            self.events_scroll = 0;
         }
         self.active_run = run;
     }
@@ -1973,11 +2239,66 @@ impl TuiApp {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let tail = self.voice_tail_start();
-                self.voice_scroll = self.voice_scroll.saturating_add(1).min(tail);
-                if self.voice_scroll == tail {
-                    self.voice_tailing = true;
-                    self.voice_unread_below = 0;
+                if self.voice_tailing {
+                    self.voice_scroll = tail;
+                } else {
+                    self.voice_scroll = self.voice_scroll.saturating_add(1).min(tail);
+                    if self.voice_scroll == tail {
+                        self.voice_tailing = true;
+                        self.voice_unread_below = 0;
+                    }
                 }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                if self.voice_tailing {
+                    self.voice_scroll = self.voice_tail_start();
+                }
+                self.voice_tailing = false;
+                self.voice_scroll = self.voice_scroll.saturating_sub(half);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                let tail = self.voice_tail_start();
+                if self.voice_tailing {
+                    self.voice_scroll = tail;
+                } else {
+                    self.voice_scroll = self.voice_scroll.saturating_add(half).min(tail);
+                    if self.voice_scroll == tail {
+                        self.voice_tailing = true;
+                        self.voice_unread_below = 0;
+                    }
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                if self.voice_tailing {
+                    self.voice_scroll = self.voice_tail_start();
+                }
+                self.voice_tailing = false;
+                self.voice_scroll = self.voice_scroll.saturating_sub(half);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                let tail = self.voice_tail_start();
+                if self.voice_tailing {
+                    self.voice_scroll = tail;
+                } else {
+                    self.voice_scroll = self.voice_scroll.saturating_add(half).min(tail);
+                    if self.voice_scroll == tail {
+                        self.voice_tailing = true;
+                        self.voice_unread_below = 0;
+                    }
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.voice_tailing = false;
+                self.voice_scroll = 0;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::End | KeyCode::Char('G') => {
@@ -2009,6 +2330,18 @@ impl TuiApp {
                         text,
                     }]);
                 }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.steer_input.clear();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Left => {
+                self.steer_input.move_left();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Right => {
+                self.steer_input.move_right();
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Backspace => {
@@ -2062,6 +2395,12 @@ impl TuiApp {
                     pr.stretch_note_span(-1);
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(draft) = &mut pr.note_draft {
+                        draft.buffer.clear();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Left => {
                     if let Some(draft) = &mut pr.note_draft {
                         draft.buffer.move_left();
@@ -2099,6 +2438,12 @@ impl TuiApp {
                 }
                 KeyCode::Esc => {
                     pr.revert_typed_question();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(buf) = &mut pr.typing_question {
+                        buf.clear();
+                    }
                     UpdateOutcome::handled(Vec::new())
                 }
                 KeyCode::Backspace => {
@@ -2177,6 +2522,24 @@ impl TuiApp {
                     }
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(confirm) = &mut pr.confirm {
+                        confirm.answer_text.clear();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Left => {
+                    if let Some(confirm) = &mut pr.confirm {
+                        confirm.answer_text.move_left();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Right => {
+                    if let Some(confirm) = &mut pr.confirm {
+                        confirm.answer_text.move_right();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Backspace => {
                     if let Some(confirm) = &mut pr.confirm {
                         confirm.answer_text.backspace();
@@ -2211,27 +2574,39 @@ impl TuiApp {
             }
             KeyCode::Tab => {
                 pr.next_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::BackTab => {
                 pr.prev_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::Char(']') => {
                 pr.next_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::Char('[') => {
                 pr.prev_place();
-                UpdateOutcome::handled(Vec::new())
+                let eff = pr.mark_active_place_effect();
+                UpdateOutcome::handled(vec![eff])
             }
             KeyCode::Char('f') => {
-                pr.jump_to_place(PlanPlaceKind::Findings);
-                UpdateOutcome::handled(Vec::new())
+                let effs = if pr.jump_to_place(PlanPlaceKind::Findings) {
+                    vec![pr.mark_active_place_effect()]
+                } else {
+                    Vec::new()
+                };
+                UpdateOutcome::handled(effs)
             }
             KeyCode::Char('b') => {
-                pr.jump_to_place(PlanPlaceKind::TheChange);
-                UpdateOutcome::handled(Vec::new())
+                let effs = if pr.jump_to_place(PlanPlaceKind::TheChange) {
+                    vec![pr.mark_active_place_effect()]
+                } else {
+                    Vec::new()
+                };
+                UpdateOutcome::handled(effs)
             }
             KeyCode::Char('p') => {
                 pr.toggle_proof();
@@ -2368,6 +2743,18 @@ impl TuiApp {
                     cfg.dirty = true;
                     UpdateOutcome::handled(Vec::new())
                 }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.settings_edit_line.clear();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Left => {
+                    self.settings_edit_line.move_left();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Right => {
+                    self.settings_edit_line.move_right();
+                    UpdateOutcome::handled(Vec::new())
+                }
                 KeyCode::Backspace => {
                     self.settings_edit_line.backspace();
                     UpdateOutcome::handled(Vec::new())
@@ -2389,6 +2776,7 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char(c @ ('1'..='8')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('S') => UpdateOutcome::handled(Vec::new()),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
@@ -2474,6 +2862,13 @@ impl TuiApp {
                     );
                     return UpdateOutcome::handled(Vec::new());
                 }
+                if self.config_state(scope).saving {
+                    self.notice = Some(format!(
+                        "Save in progress for {} config; wait for it to finish.",
+                        scope.as_str()
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 self.editing_settings = true;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -2487,6 +2882,12 @@ impl TuiApp {
                     self.notice = Some(
                         "Admin role is required to save configuration in Settings.".to_string(),
                     );
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if let Some(owner) = self.active_editor_or_save_owner() {
+                    self.notice = Some(format!(
+                        "Finish or discard active {owner} before starting another save."
+                    ));
                     return UpdateOutcome::handled(Vec::new());
                 }
                 let cfg = self.config_state(scope);
@@ -2507,7 +2908,9 @@ impl TuiApp {
                     cfg.source.clone()
                 };
                 let expected_revision = cfg.revision.clone();
-                UpdateOutcome::handled(vec![Effect::SaveConfig {
+                self.config_state_mut(scope).saving = true;
+                self.previous_screen_before_editor = ScreenId::Settings;
+                UpdateOutcome::handled(vec![Effect::CheckConfig {
                     scope,
                     source,
                     expected_revision,
@@ -2547,8 +2950,32 @@ impl TuiApp {
                         Effect::LoadMigrationPlan,
                     ]);
                 }
+                let scope = self.settings_scope;
+                if scope != SettingsScope::Organization && self.config_state(scope).saving {
+                    self.notice = Some(format!(
+                        "Save in progress for {} config; wait for it to finish.",
+                        scope.as_str()
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if scope != SettingsScope::Organization && self.config_state(scope).dirty {
+                    self.lifecycle_confirm = Some(LifecycleConfirm {
+                        title: format!("Discard {} edits", scope.as_str()),
+                        consequence: format!(
+                            "Discards unsaved inline edits for {} configuration and reloads from the daemon. Enter confirms, Esc cancels.",
+                            scope.as_str()
+                        ),
+                        // Allocate the reload request id only on confirmation so cancelling never
+                        // marks an outstanding post-save reload obsolete.
+                        effect: Effect::GetConfig {
+                            scope: Some(scope.as_str().to_string()),
+                            req_id: 0,
+                        },
+                    });
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let mut effects = vec![
-                    self.fetch_effect_for_settings_scope(self.settings_scope),
+                    self.fetch_effect_for_settings_scope(scope),
                     Effect::LoadMigrationPlan,
                 ];
                 if self.connection.resyncing || !self.connection.connected {
@@ -2671,9 +3098,7 @@ impl TuiApp {
                     "Initialized project config ({}; test: {}).",
                     view.primary_provider, view.test_command
                 ));
-                effects.push(Effect::GetConfig {
-                    scope: Some("project".to_string()),
-                });
+                effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Project));
                 effects.push(Effect::ListWorkflows);
                 effects.push(Effect::LoadMigrationPlan);
                 if self.screen == ScreenId::StartForm {
@@ -2742,14 +3167,10 @@ impl TuiApp {
                 effects.push(Effect::LoadMigrationPlan);
                 if touched_config {
                     self.project_config.dirty = false;
-                    effects.push(Effect::GetConfig {
-                        scope: Some("project".to_string()),
-                    });
+                    effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Project));
                     if self.person_config.loaded {
                         self.person_config.dirty = false;
-                        effects.push(Effect::GetConfig {
-                            scope: Some("person".to_string()),
-                        });
+                        effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Person));
                     }
                     if !cleared {
                         effects.push(Effect::ListWorkflows);
@@ -2806,13 +3227,13 @@ impl TuiApp {
                     .retain(|rid, _| live_ids.contains(rid));
                 self.in_flight_run_graphs
                     .retain(|rid| live_ids.contains(rid));
-                if let Some(active) = self.active_run.as_ref() {
+                if let Some(active) = self.active_run.clone() {
                     if let Some(fresh) = merged.iter().find(|r| r.id == active.id) {
                         if fresh.revision >= active.revision {
-                            self.active_run = Some(fresh.clone());
+                            self.set_active_run(Some(fresh.clone()));
                         }
                     } else {
-                        self.active_run = None;
+                        self.set_active_run(None);
                         if matches!(
                             self.screen,
                             ScreenId::RunMap | ScreenId::LiveSession | ScreenId::PlanReview
@@ -2935,7 +3356,9 @@ impl TuiApp {
                 self.upsert_run(run.clone());
                 self.selected_run_id = Some(run.id.clone());
                 self.set_active_run(Some(run.clone()));
-                self.screen = ScreenId::RunMap;
+                if !self.is_editor_recovery_locked() {
+                    self.screen = ScreenId::RunMap;
+                }
                 self.selected_node = 0;
                 if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
                     effects.push(eff);
@@ -2948,7 +3371,9 @@ impl TuiApp {
                 if self.pending_open_run.as_ref() == Some(&run_id) {
                     self.pending_open_run = None;
                     self.set_active_run(Some(run.clone()));
-                    self.screen = ScreenId::RunMap;
+                    if !self.is_editor_recovery_locked() {
+                        self.screen = ScreenId::RunMap;
+                    }
                     self.selected_node = 0;
                     if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
                         effects.push(eff);
@@ -2961,15 +3386,17 @@ impl TuiApp {
                 let mut decision_requested = false;
                 if self.pending_open_decision_run.as_ref() == Some(&run_id) {
                     self.pending_open_decision_run = None;
-                    if let Some(dec) = run.decisions.iter().find(|d| d.open) {
-                        self.pending_open_decision = Some(dec.id.clone());
-                        effects.push(Effect::GetDecision {
-                            run_id: run_id.clone(),
-                            decision_id: dec.id.clone(),
-                        });
-                        decision_requested = true;
-                    } else {
-                        self.notice = Some("No open decision on this run.".to_string());
+                    if !self.is_editor_recovery_locked() {
+                        if let Some(dec) = run.decisions.iter().find(|d| d.open) {
+                            self.pending_open_decision = Some(dec.id.clone());
+                            effects.push(Effect::GetDecision {
+                                run_id: run_id.clone(),
+                                decision_id: dec.id.clone(),
+                            });
+                            decision_requested = true;
+                        } else {
+                            self.notice = Some("No open decision on this run.".to_string());
+                        }
                     }
                 }
                 if !decision_requested {
@@ -3002,6 +3429,17 @@ impl TuiApp {
                     if is_active {
                         self.set_active_run(Some(run.clone()));
                         self.clamp_selected_node();
+                        if self.screen == ScreenId::RunMap {
+                            match self.run_detail_tab {
+                                RunDetailTab::Receipt => effects.push(Effect::GetRunReceipt {
+                                    run_id: run_id.clone(),
+                                }),
+                                RunDetailTab::Events => effects.push(Effect::GetRunEvents {
+                                    run_id: run_id.clone(),
+                                }),
+                                RunDetailTab::Dag | RunDetailTab::Voice => {}
+                            }
+                        }
                     }
                     let is_selected = self.work_tab == WorkTab::Runs
                         && self.selected_run_id.as_ref() == Some(&run_id);
@@ -3051,6 +3489,27 @@ impl TuiApp {
                         self.screen = ScreenId::Runs;
                     }
                 }
+                if self
+                    .active_receipt
+                    .as_ref()
+                    .is_some_and(|(rid, _)| rid == &run_id)
+                {
+                    self.active_receipt = None;
+                }
+                if self
+                    .active_events
+                    .as_ref()
+                    .is_some_and(|(rid, _)| rid == &run_id)
+                {
+                    self.active_events = None;
+                }
+                if self
+                    .plan_review
+                    .as_ref()
+                    .is_some_and(|pr| pr.decision.run == run_id)
+                {
+                    self.plan_review = None;
+                }
                 self.sync_selected_run_after_filter();
                 self.notice = Some(format!("Deleted run {}.", run_id.short_id()));
             }
@@ -3093,12 +3552,13 @@ impl TuiApp {
                 if explicitly_requested {
                     self.pending_open_decision = None;
                 }
-                // Never let a background decision for a different run clobber active PlanReview,
-                // and never yank the operator onto PlanReview unless explicitly requested!
+                // Never let an unsolicited decision for a different decision clobber active
+                // PlanReview (and its draft), and never yank the operator onto PlanReview
+                // unless explicitly requested.
                 if let Some(existing) = &mut self.plan_review {
                     if self.screen == ScreenId::PlanReview
                         && !explicitly_requested
-                        && existing.decision.run != dec.run
+                        && existing.decision.id != dec.id
                     {
                         return effects;
                     }
@@ -3153,13 +3613,16 @@ impl TuiApp {
                                 }
                             }
                         }
-                        if explicitly_requested {
+                        if explicitly_requested && !self.is_editor_recovery_locked() {
                             self.screen = ScreenId::PlanReview;
                         }
                         return effects;
                     }
                 }
                 if !explicitly_requested && self.screen != ScreenId::PlanReview {
+                    return effects;
+                }
+                if self.is_editor_recovery_locked() {
                     return effects;
                 }
                 if self.active_run.is_none() {
@@ -3174,7 +3637,9 @@ impl TuiApp {
                         self.decision_rev_retry_count = 0;
                         self.decision_rev_retry_target = None;
                         let stale_against_live = live_run_rev.is_some_and(|live| live > snap_rev);
-                        self.plan_review = Some(PlanReviewState::new(dec, snap_rev, self.viewport));
+                        let state = PlanReviewState::new(dec, snap_rev, self.viewport);
+                        effects.push(state.mark_active_place_effect());
+                        self.plan_review = Some(state);
                         self.screen = ScreenId::PlanReview;
                         if stale_against_live {
                             effects.push(Effect::GetDecision {
@@ -3190,6 +3655,7 @@ impl TuiApp {
                             self.decision_rev_retry_count = 0;
                         }
                         let mut state = PlanReviewState::new_unverified(dec, self.viewport);
+                        effects.push(state.mark_active_place_effect());
                         if self.decision_rev_retry_count < MAX_UNVERIFIED_DECISION_RETRIES {
                             self.decision_rev_retry_count =
                                 self.decision_rev_retry_count.saturating_add(1);
@@ -3290,20 +3756,36 @@ impl TuiApp {
                 self.upsert_run(run.clone());
                 self.set_active_run(Some(run));
                 self.plan_review = None;
-                self.screen = ScreenId::RunMap;
+                if !self.is_editor_recovery_locked() {
+                    self.screen = ScreenId::RunMap;
+                }
                 self.notice = Some("Decision recorded.".to_string());
             }
+            News::DecisionPlaceMarked => {}
             News::DecisionRequested {
                 run_id,
                 revision,
-                decision_id,
+                decisions,
             } => {
                 self.connection.last_revision = self.connection.last_revision.max(revision);
+                if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
+                    if revision >= run.revision {
+                        run.decisions = decisions.clone();
+                        run.revision = revision;
+                    }
+                }
+                if let Some(active) = self.active_run.as_mut() {
+                    if active.id == run_id && revision >= active.revision {
+                        active.decisions = decisions.clone();
+                        active.revision = revision;
+                    }
+                }
                 if let Some(pr) = &mut self.plan_review {
                     if pr.decision.run == run_id {
-                        let same_id = decision_id.as_ref() == Some(&pr.decision.id);
-                        if !same_id || revision > pr.review_rev {
-                            let reason = if decision_id.is_none() {
+                        let matching = decisions.iter().find(|d| d.id == pr.decision.id);
+                        let still_open = matching.is_some_and(|d| d.open);
+                        if !still_open || revision > pr.review_rev {
+                            let reason = if !still_open {
                                 format_plan_review_message(
                                     PlanReviewMessage::GateResolvedExternally,
                                 )
@@ -3452,20 +3934,41 @@ impl TuiApp {
                 scope,
                 source,
                 revision,
+                req_id,
             } => {
                 let target_scope = scope.unwrap_or(self.settings_scope);
                 {
                     let cfg = self.config_state_mut(target_scope);
+                    if req_id < cfg.latest_req_id {
+                        // Obsolete response from an older request; drop regardless of arrival order.
+                        return effects;
+                    }
                     cfg.loaded = true;
-                    cfg.revision = revision.clone();
-                    if !cfg.dirty {
+                    let is_post_save_reload = cfg
+                        .save_reload_req_id
+                        .is_some_and(|min_req| req_id >= min_req);
+                    if is_post_save_reload {
+                        cfg.save_reload_req_id = None;
+                        let ack_source = cfg.last_saved_source.take();
+                        if !cfg.dirty {
+                            cfg.revision = revision.clone();
+                            cfg.source = source.clone();
+                        } else if ack_source.as_deref() == Some(source.as_str()) {
+                            // Server revision corresponds to our own acknowledged save while the
+                            // operator already started a new post-ack draft: advance CAS revision.
+                            cfg.revision = revision.clone();
+                        }
+                    } else if !cfg.dirty {
+                        cfg.revision = revision.clone();
                         cfg.source = source.clone();
                     }
                 }
                 if let Some(recovery) = &mut self.editor_recovery {
                     if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
                         && recovery.conflict_notice.is_some()
+                        && self.awaiting_conflict_reload == Some((target_scope, req_id))
                     {
+                        self.awaiting_conflict_reload = None;
                         recovery.expected_revision = revision.clone();
                         recovery.conflict_notice = None;
                         recovery.editor_error = None;
@@ -3518,17 +4021,35 @@ impl TuiApp {
                 self.org_config.revision = policy_status.key_id.clone();
                 self.org_config.source = summary;
             }
-            News::ConfigSaved { scope } => {
+            News::ConfigSaved {
+                scope,
+                saved_source,
+            } => {
                 self.last_error = None;
-                let cfg = self.config_state_mut(scope);
-                cfg.dirty = false;
-                if self.screen == ScreenId::EditorDiagnostics {
+                let matches_recovery = self.editor_recovery.as_ref().is_some_and(|r| {
+                    matches!(r.target, EditorTarget::Config { scope: s } if s == scope)
+                        && r.source == saved_source
+                });
+                if matches_recovery {
                     self.editor_recovery = None;
-                    self.screen = self.previous_screen_before_editor;
+                    self.awaiting_conflict_reload = None;
+                    if self.screen == ScreenId::EditorDiagnostics {
+                        self.screen = self.previous_screen_before_editor;
+                    }
+                }
+                let reload_req_id = self.alloc_config_req_id(scope);
+                {
+                    let cfg = self.config_state_mut(scope);
+                    cfg.saving = false;
+                    cfg.source = saved_source.clone();
+                    cfg.dirty = false;
+                    cfg.save_reload_req_id = Some(reload_req_id);
+                    cfg.last_saved_source = Some(saved_source);
                 }
                 self.notice = Some(format!("Saved {} configuration.", scope.as_str()));
                 effects.push(Effect::GetConfig {
                     scope: Some(scope.as_str().to_string()),
+                    req_id: reload_req_id,
                 });
                 effects.push(Effect::LoadMigrationPlan);
             }
@@ -3545,48 +4066,71 @@ impl TuiApp {
                         expected_revision,
                     });
                 } else {
-                    let mut diags = extract_config_span_diagnostics(&source, scope);
-                    if diags.is_empty() {
-                        diags = report
-                            .diagnostics
-                            .into_iter()
-                            .map(|d| EditorSpanDiagnostic {
-                                rule: d.rule,
-                                message: d.message,
-                                fix: d.fix,
-                                line: 1,
-                                column: 1,
-                                length: 1,
-                            })
-                            .collect();
+                    self.config_state_mut(scope).saving = false;
+                    let diags =
+                        enrich_config_daemon_diagnostics(&source, scope, &report.diagnostics);
+                    let can_replace = self.editor_recovery.as_ref().is_none_or(
+                        |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
+                    );
+                    if can_replace {
+                        self.editor_recovery = Some(EditorRecoveryState {
+                            target: EditorTarget::Config { scope },
+                            label: format!("{}.config.yaml", scope.as_str()),
+                            source,
+                            expected_revision,
+                            diagnostics: diags,
+                            editor_error: None,
+                            conflict_notice: None,
+                            ready_to_save: false,
+                            confirm_discard: false,
+                            scroll: 0,
+                        });
+                        if self.screen != ScreenId::EditorDiagnostics {
+                            self.previous_screen_before_editor = self.screen;
+                        }
+                        self.palette.open = false;
+                        self.screen = ScreenId::EditorDiagnostics;
+                    } else {
+                        self.notice = Some(format!(
+                            "Check failed for {} config; resolve active recovery buffer first.",
+                            scope.as_str()
+                        ));
                     }
-                    self.editor_recovery = Some(EditorRecoveryState {
-                        target: EditorTarget::Config { scope },
-                        label: format!("{}.config.yaml", scope.as_str()),
-                        source,
-                        expected_revision,
-                        diagnostics: diags,
-                        editor_error: None,
-                        conflict_notice: None,
-                        ready_to_save: false,
-                        confirm_discard: false,
-                        scroll: 0,
-                    });
-                    self.screen = ScreenId::EditorDiagnostics;
                 }
             }
             News::ConfigSaveConflict { scope, message } => {
+                self.config_state_mut(scope).saving = false;
                 self.last_error = Some(ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Conflict,
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                if let Some(existing) = self.editor_recovery.clone() {
+                let can_replace = self.editor_recovery.as_ref().is_none_or(
+                    |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
+                );
+                if !can_replace {
+                    self.notice = Some(format!(
+                        "Save conflict (409) on {} config; active recovery buffer preserved.",
+                        scope.as_str()
+                    ));
+                } else {
+                    let (source, expected_revision) = self
+                        .editor_recovery
+                        .as_ref()
+                        .filter(
+                            |r| matches!(r.target, EditorTarget::Config { scope: s } if s == scope),
+                        )
+                        .map(|r| (r.source.clone(), r.expected_revision.clone()))
+                        .unwrap_or_else(|| {
+                            let cfg = self.config_state(scope);
+                            (cfg.source.clone(), cfg.revision.clone())
+                        });
+                    self.awaiting_conflict_reload = None;
                     self.editor_recovery = Some(EditorRecoveryState {
                         target: EditorTarget::Config { scope },
                         label: format!("{}.config.yaml", scope.as_str()),
-                        source: existing.source,
-                        expected_revision: existing.expected_revision,
+                        source,
+                        expected_revision,
                         diagnostics: Vec::new(),
                         editor_error: None,
                         conflict_notice: Some(format!(
@@ -3597,6 +4141,10 @@ impl TuiApp {
                         confirm_discard: false,
                         scroll: 0,
                     });
+                    if self.screen != ScreenId::EditorDiagnostics {
+                        self.previous_screen_before_editor = self.screen;
+                    }
+                    self.palette.open = false;
                     self.screen = ScreenId::EditorDiagnostics;
                 }
             }
@@ -3615,30 +4163,51 @@ impl TuiApp {
                         expected_revision,
                     });
                 } else {
+                    if self.saving_workflow.as_deref() == Some(name.as_str()) {
+                        self.saving_workflow = None;
+                    }
                     let diags = enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
-                    self.editor_recovery = Some(EditorRecoveryState {
-                        target: EditorTarget::Workflow {
-                            name: name.clone(),
-                            place,
-                        },
-                        label: format!("{name}.yaml"),
-                        source,
-                        expected_revision,
-                        diagnostics: diags,
-                        editor_error: None,
-                        conflict_notice: None,
-                        ready_to_save: false,
-                        confirm_discard: false,
-                        scroll: 0,
+                    let can_replace = self.editor_recovery.as_ref().is_none_or(|r| {
+                        matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name)
                     });
-                    self.screen = ScreenId::EditorDiagnostics;
+                    if can_replace {
+                        self.editor_recovery = Some(EditorRecoveryState {
+                            target: EditorTarget::Workflow {
+                                name: name.clone(),
+                                place,
+                            },
+                            label: format!("{name}.yaml"),
+                            source,
+                            expected_revision,
+                            diagnostics: diags,
+                            editor_error: None,
+                            conflict_notice: None,
+                            ready_to_save: false,
+                            confirm_discard: false,
+                            scroll: 0,
+                        });
+                        self.palette.open = false;
+                        self.screen = ScreenId::EditorDiagnostics;
+                    } else {
+                        self.notice = Some(format!(
+                            "Check failed for {name}.yaml; resolve active recovery buffer first."
+                        ));
+                    }
                 }
             }
             News::WorkflowSaved(saved) => {
                 self.last_error = None;
-                self.editor_recovery = None;
-                if self.screen == ScreenId::EditorDiagnostics {
-                    self.screen = self.previous_screen_before_editor;
+                if self.saving_workflow.as_deref() == Some(saved.name.as_str()) {
+                    self.saving_workflow = None;
+                }
+                let matches_recovery = self.editor_recovery.as_ref().is_some_and(|r| {
+                    matches!(&r.target, EditorTarget::Workflow { name, .. } if name == &saved.name)
+                });
+                if matches_recovery {
+                    self.editor_recovery = None;
+                    if self.screen == ScreenId::EditorDiagnostics {
+                        self.screen = self.previous_screen_before_editor;
+                    }
                 }
                 self.notice = Some(format!(
                     "Saved {}.yaml (rev {}).",
@@ -3654,49 +4223,67 @@ impl TuiApp {
                 });
             }
             News::WorkflowSaveConflict { name, message } => {
+                if self.saving_workflow.as_deref() == Some(name.as_str()) {
+                    self.saving_workflow = None;
+                }
                 self.last_error = Some(ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Conflict,
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                let (place, source, expected_revision) = self
-                    .editor_recovery
-                    .as_ref()
-                    .map(|r| {
-                        let p = match &r.target {
-                            EditorTarget::Workflow { place, .. } => place.clone(),
-                            EditorTarget::Config { .. } => {
-                                yunta_protocol::views::WorkflowPlace::Project
-                            }
-                        };
-                        (p, r.source.clone(), r.expected_revision.clone())
-                    })
-                    .unwrap_or_else(|| {
-                        let wf = self.start_form.workflow_detail.as_ref();
-                        (
-                            wf.map_or(yunta_protocol::views::WorkflowPlace::Project, |w| {
-                                w.place.clone()
-                            }),
-                            wf.map(|w| w.source.clone()).unwrap_or_default(),
-                            wf.map(|w| w.revision.clone()),
-                        )
+                let can_replace = self.editor_recovery.as_ref().is_none_or(
+                    |r| matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name),
+                );
+                if !can_replace {
+                    self.notice = Some(format!(
+                        "Save conflict (409) on {name}.yaml; active recovery buffer preserved."
+                    ));
+                } else {
+                    let (place, source, expected_revision) = self
+                        .editor_recovery
+                        .as_ref()
+                        .filter(|r| {
+                            matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name)
+                        })
+                        .map(|r| {
+                            let p = match &r.target {
+                                EditorTarget::Workflow { place, .. } => place.clone(),
+                                EditorTarget::Config { .. } => {
+                                    yunta_protocol::views::WorkflowPlace::Project
+                                }
+                            };
+                            (p, r.source.clone(), r.expected_revision.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            let wf = self.start_form.workflow_detail.as_ref();
+                            (
+                                wf.map_or(yunta_protocol::views::WorkflowPlace::Project, |w| {
+                                    w.place.clone()
+                                }),
+                                wf.map(|w| w.source.clone()).unwrap_or_default(),
+                                wf.map(|w| w.revision.clone()),
+                            )
+                        });
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target: EditorTarget::Workflow {
+                            name: name.clone(),
+                            place,
+                        },
+                        label: format!("{name}.yaml"),
+                        source,
+                        expected_revision,
+                        diagnostics: Vec::new(),
+                        editor_error: None,
+                        conflict_notice: Some(format!(
+                            "Save conflict (409) on {name}.yaml: {message}"
+                        )),
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
                     });
-                self.editor_recovery = Some(EditorRecoveryState {
-                    target: EditorTarget::Workflow {
-                        name: name.clone(),
-                        place,
-                    },
-                    label: format!("{name}.yaml"),
-                    source,
-                    expected_revision,
-                    diagnostics: Vec::new(),
-                    editor_error: None,
-                    conflict_notice: Some(format!("Save conflict (409) on {name}.yaml: {message}")),
-                    ready_to_save: false,
-                    confirm_discard: false,
-                    scroll: 0,
-                });
-                self.screen = ScreenId::EditorDiagnostics;
+                    self.palette.open = false;
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
             }
             News::MetricsSummaryLoaded(summary) => {
                 self.health.policy_disabled = None;
@@ -3744,19 +4331,21 @@ impl TuiApp {
                 self.notice = Some(format!("Dismissed proposal {id}."));
                 effects.push(Effect::ListLearningProposals);
             }
-            News::PacksLoaded(packs) => {
-                self.packs = packs;
-                if !self.packs.is_empty() {
-                    self.selected_pack = self.selected_pack.min(self.packs.len() - 1);
+            News::PacksLoaded { global, packs } => {
+                if global {
+                    self.global_packs = packs;
                 } else {
-                    self.selected_pack = 0;
+                    self.project_packs = packs;
                 }
+                self.rebuild_merged_packs();
             }
             News::ConnectionChanged {
                 connected,
                 resyncing,
                 detail,
             } => {
+                let was_resyncing = self.connection.resyncing;
+                let was_connected = self.connection.connected;
                 self.connection.connected = connected;
                 self.connection.resyncing = resyncing;
                 self.connection.detail = detail;
@@ -3774,6 +4363,8 @@ impl TuiApp {
                         };
                         pr.disarm_confirm(Some(reason));
                     }
+                } else if (was_resyncing || !was_connected) && !self.is_in_maintenance() {
+                    effects.extend(self.refresh_effects_for_active_screen());
                 }
             }
             News::StaleRevisionIgnored {
@@ -3786,14 +4377,52 @@ impl TuiApp {
                     run_id.short_id()
                 ));
             }
-            News::EditorSaveFailed { label, error } => {
-                self.pending_workflow_edit = None;
-                self.pending_config_edit = None;
+            News::EditorSaveFailed {
+                label,
+                scope,
+                error,
+            } => {
+                if let Some(target_scope) = scope {
+                    if self.pending_config_edit == Some(target_scope) {
+                        self.pending_config_edit = None;
+                    }
+                    self.config_state_mut(target_scope).saving = false;
+                } else {
+                    if self
+                        .pending_workflow_edit
+                        .as_deref()
+                        .is_some_and(|name| format!("{name}.yaml") == label)
+                    {
+                        self.pending_workflow_edit = None;
+                    }
+                    if self
+                        .saving_workflow
+                        .as_deref()
+                        .is_some_and(|name| format!("{name}.yaml") == label)
+                    {
+                        self.saving_workflow = None;
+                    }
+                }
                 self.last_error = Some(error.clone());
                 if let Some(recovery) = &mut self.editor_recovery {
-                    recovery.editor_error = Some(format!("Save failed for {label}: {}", error.fix));
-                    recovery.ready_to_save = true;
-                    self.screen = ScreenId::EditorDiagnostics;
+                    let matches_target = match (&recovery.target, scope) {
+                        (EditorTarget::Config { scope: rec_scope }, Some(err_scope)) => {
+                            *rec_scope == err_scope
+                        }
+                        (EditorTarget::Workflow { name, .. }, None) => {
+                            recovery.label == label || format!("{name}.yaml") == label
+                        }
+                        _ => false,
+                    };
+                    if matches_target {
+                        recovery.editor_error =
+                            Some(format!("Save failed for {label}: {}", error.fix));
+                        if recovery.conflict_notice.is_none() {
+                            recovery.ready_to_save = true;
+                        }
+                        self.palette.open = false;
+                        self.screen = ScreenId::EditorDiagnostics;
+                    }
                 }
             }
             News::Error(err) => {
@@ -3991,6 +4620,10 @@ impl TuiApp {
         let Some(run) = self.selected_run().cloned() else {
             return UpdateOutcome::handled(Vec::new());
         };
+        self.open_run_map(&run)
+    }
+
+    fn open_run_map(&mut self, run: &RunView) -> UpdateOutcome {
         self.set_active_run(Some(run.clone()));
         self.pending_open_run = Some(run.id.clone());
         self.screen = ScreenId::RunMap;
@@ -4003,6 +4636,70 @@ impl TuiApp {
             effects.push(eff);
         }
         UpdateOutcome::handled(effects)
+    }
+
+    fn rebuild_merged_packs(&mut self) {
+        let mut merged = self.project_packs.clone();
+        let mut seen: BTreeSet<(String, String)> = merged
+            .iter()
+            .map(|p| (p.publisher.clone(), p.name.clone()))
+            .collect();
+        self.global_pack_keys.clear();
+        for pack in &self.global_packs {
+            let key = (pack.publisher.clone(), pack.name.clone());
+            if seen.insert(key.clone()) {
+                self.global_pack_keys.insert(key);
+                merged.push(pack.clone());
+            }
+        }
+        self.packs = merged;
+        if !self.packs.is_empty() {
+            self.selected_pack = self.selected_pack.min(self.packs.len() - 1);
+        } else {
+            self.selected_pack = 0;
+        }
+    }
+
+    fn list_packs_effects(&self) -> Vec<Effect> {
+        let mut effs = vec![Effect::ListPacks { global: false }];
+        if self.target_label == "local" {
+            effs.push(Effect::ListPacks { global: true });
+        }
+        effs
+    }
+
+    fn refresh_effects_for_active_screen(&mut self) -> Vec<Effect> {
+        match self.screen {
+            ScreenId::Health => vec![Effect::GetMetricsSummary, Effect::GetMetricsFlaky],
+            ScreenId::Knowledge => {
+                vec![Effect::ListKnowledgeSources, Effect::ListLearningProposals]
+            }
+            ScreenId::Packs => self.list_packs_effects(),
+            ScreenId::Providers => vec![Effect::GetProviderStatus, Effect::GetProviderModels],
+            ScreenId::Daemon | ScreenId::Migrations => {
+                vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan]
+            }
+            ScreenId::Settings => vec![
+                self.fetch_effect_for_settings_scope(self.settings_scope),
+                Effect::LoadMigrationPlan,
+            ],
+            ScreenId::RunMap => {
+                if let Some(run) = self.active_run.clone() {
+                    let mut effs = self.fetch_effects_for_run_detail_tab(&run);
+                    if let Some(graph_eff) = self.request_run_graph_if_idle(&run.workflow, &run.id)
+                    {
+                        if !effs.contains(&graph_eff) {
+                            effs.push(graph_eff);
+                        }
+                    }
+                    effs
+                } else {
+                    Vec::new()
+                }
+            }
+            ScreenId::StartForm => vec![Effect::ListWorkflows, self.trigger_start_preflight()],
+            _ => Vec::new(),
+        }
     }
 
     fn open_decision_for_run(&mut self, run: &RunView) -> UpdateOutcome {
@@ -4257,12 +4954,23 @@ impl TuiApp {
         }
     }
 
-    fn fetch_effect_for_settings_scope(&self, scope: SettingsScope) -> Effect {
+    fn alloc_config_req_id(&mut self, scope: SettingsScope) -> u64 {
+        self.next_config_req_id = self.next_config_req_id.saturating_add(1);
+        let req_id = self.next_config_req_id;
+        self.config_state_mut(scope).latest_req_id = req_id;
+        req_id
+    }
+
+    fn fetch_effect_for_settings_scope(&mut self, scope: SettingsScope) -> Effect {
         match scope {
             SettingsScope::Organization => Effect::GetPolicyStatus,
-            SettingsScope::Person | SettingsScope::Project => Effect::GetConfig {
-                scope: Some(scope.as_str().to_string()),
-            },
+            SettingsScope::Person | SettingsScope::Project => {
+                let req_id = self.alloc_config_req_id(scope);
+                Effect::GetConfig {
+                    scope: Some(scope.as_str().to_string()),
+                    req_id,
+                }
+            }
         }
     }
 
@@ -4346,6 +5054,22 @@ impl TuiApp {
                 expected_revision,
                 message,
             } => {
+                if self
+                    .editor_recovery
+                    .as_ref()
+                    .is_some_and(|r| r.target != target)
+                {
+                    self.notice = Some(format!(
+                        "Editor failed for {label}; active recovery buffer preserved."
+                    ));
+                    return Vec::new();
+                }
+                let conflict_notice = self
+                    .editor_recovery
+                    .as_ref()
+                    .filter(|r| r.target == target)
+                    .and_then(|r| r.conflict_notice.clone());
+                let ready_to_save = conflict_notice.is_none();
                 self.editor_recovery = Some(EditorRecoveryState {
                     target,
                     label,
@@ -4353,8 +5077,8 @@ impl TuiApp {
                     expected_revision,
                     diagnostics: Vec::new(),
                     editor_error: Some(message),
-                    conflict_notice: None,
-                    ready_to_save: true,
+                    conflict_notice,
+                    ready_to_save,
                     confirm_discard: false,
                     scroll: 0,
                 });
@@ -4368,6 +5092,26 @@ impl TuiApp {
                 expected_revision,
                 local_diagnostics,
             } => {
+                if self.project_config.saving
+                    || self.person_config.saving
+                    || self.saving_workflow.is_some()
+                {
+                    self.notice = Some(
+                        "Save already in progress; wait for it to finish before submitting edits."
+                            .to_string(),
+                    );
+                    return Vec::new();
+                }
+                if self
+                    .editor_recovery
+                    .as_ref()
+                    .is_some_and(|r| r.target != target)
+                {
+                    self.notice = Some(format!(
+                        "Active recovery buffer owns editor state; resolve or discard it before editing {label}."
+                    ));
+                    return Vec::new();
+                }
                 if !local_diagnostics.is_empty() {
                     self.editor_recovery = Some(EditorRecoveryState {
                         target,
@@ -4381,6 +5125,7 @@ impl TuiApp {
                         confirm_discard: false,
                         scroll: 0,
                     });
+                    self.palette.open = false;
                     self.screen = ScreenId::EditorDiagnostics;
                     return Vec::new();
                 }
@@ -4400,6 +5145,7 @@ impl TuiApp {
                 });
                 match target {
                     EditorTarget::Workflow { name, place } => {
+                        self.saving_workflow = Some(name.clone());
                         vec![Effect::CheckWorkflow {
                             name,
                             place,
@@ -4408,6 +5154,7 @@ impl TuiApp {
                         }]
                     }
                     EditorTarget::Config { scope } => {
+                        self.config_state_mut(scope).saving = true;
                         vec![Effect::CheckConfig {
                             scope,
                             source,
@@ -4587,7 +5334,7 @@ impl TuiApp {
             }
             '3' => {
                 self.screen = ScreenId::Packs;
-                UpdateOutcome::handled(vec![Effect::ListPacks])
+                UpdateOutcome::handled(self.list_packs_effects())
             }
             '4' => {
                 self.screen = ScreenId::Health;
@@ -4630,7 +5377,36 @@ impl TuiApp {
         }
     }
 
+    fn is_editor_recovery_locked(&self) -> bool {
+        self.screen == ScreenId::EditorDiagnostics && self.editor_recovery.is_some()
+    }
+
+    fn active_editor_or_save_owner(&self) -> Option<String> {
+        if self.project_config.saving {
+            Some("project config save".to_string())
+        } else if self.person_config.saving {
+            Some("person config save".to_string())
+        } else if let Some(workflow) = &self.saving_workflow {
+            Some(format!("workflow save for {workflow}.yaml"))
+        } else if self.pending_editor.is_some()
+            || self.pending_config_edit.is_some()
+            || self.pending_workflow_edit.is_some()
+        {
+            Some("pending external editor session".to_string())
+        } else {
+            self.editor_recovery
+                .as_ref()
+                .map(|recovery| format!("recovery for {}", recovery.label))
+        }
+    }
+
     fn request_edit_active_workflow(&mut self) -> UpdateOutcome {
+        if let Some(owner) = self.active_editor_or_save_owner() {
+            self.notice = Some(format!(
+                "Finish or discard active {owner} before opening the editor."
+            ));
+            return UpdateOutcome::handled(Vec::new());
+        }
         if let Some(wf) = self
             .workflows
             .get(self.start_form.selected_workflow)
@@ -4658,6 +5434,12 @@ impl TuiApp {
     }
 
     fn request_edit_workflow_by_name(&mut self, name: &str) -> UpdateOutcome {
+        if let Some(owner) = self.active_editor_or_save_owner() {
+            self.notice = Some(format!(
+                "Finish or discard active {owner} before opening the editor."
+            ));
+            return UpdateOutcome::handled(Vec::new());
+        }
         if let Some(detail) = self
             .start_form
             .workflow_detail
@@ -4693,6 +5475,12 @@ impl TuiApp {
         if self.connected_role.is_some() && !self.is_admin() {
             self.notice =
                 Some("Admin role is required to edit configuration in Settings.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        if let Some(owner) = self.active_editor_or_save_owner() {
+            self.notice = Some(format!(
+                "Finish or discard active {owner} before opening the editor."
+            ));
             return UpdateOutcome::handled(Vec::new());
         }
         let cfg = self.config_state(scope).clone();
@@ -4785,6 +5573,13 @@ impl TuiApp {
     }
 
     fn execute_palette_action(&mut self, action: PaletteAction) -> UpdateOutcome {
+        if self.screen == ScreenId::EditorDiagnostics && self.editor_recovery.is_some() {
+            self.notice = Some(
+                "Resolve or discard the active editor recovery buffer before switching screens."
+                    .to_string(),
+            );
+            return UpdateOutcome::handled(Vec::new());
+        }
         match action {
             PaletteAction::OpenRuns => self.jump_cockpit_screen('1'),
             PaletteAction::OpenQueue => self.jump_cockpit_screen('2'),
@@ -4843,17 +5638,36 @@ impl TuiApp {
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let max_scroll = crate::views::keymap_max_scroll(self.screen, self.viewport.1);
         match key.code {
             KeyCode::Esc | KeyCode::Char('?' | 'q') => {
                 self.show_help = false;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.help_scroll = self.help_scroll.saturating_add(1);
+                self.help_scroll = self.help_scroll.saturating_add(1).min(max_scroll);
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.help_scroll = self.help_scroll.saturating_sub(1);
+                self.help_scroll = self.help_scroll.saturating_sub(1).min(max_scroll);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                self.help_scroll = self.help_scroll.saturating_add(step).min(max_scroll);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                self.help_scroll = self.help_scroll.saturating_sub(step).min(max_scroll);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.help_scroll = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.help_scroll = max_scroll;
                 UpdateOutcome::handled(Vec::new())
             }
             _ => UpdateOutcome::handled(Vec::new()),
@@ -5043,7 +5857,7 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
-                let mut effs = vec![Effect::ListPacks];
+                let mut effs = self.list_packs_effects();
                 if self.connection.resyncing || !self.connection.connected {
                     effs.push(Effect::ListRuns { all: true });
                 }
@@ -5393,10 +6207,27 @@ impl TuiApp {
             self.screen = self.previous_screen_before_editor;
             return UpdateOutcome::handled(Vec::new());
         };
+        let saving_label = match &recovery.target {
+            EditorTarget::Config { scope } if self.config_state(*scope).saving => {
+                Some(format!("{} config", scope.as_str()))
+            }
+            EditorTarget::Workflow { name, .. }
+                if self.saving_workflow.as_deref() == Some(name.as_str()) =>
+            {
+                Some(format!("{name}.yaml"))
+            }
+            _ => None,
+        };
         if recovery.confirm_discard {
             return match key.code {
                 KeyCode::Enter => {
                     if is_repeat {
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if let Some(target_label) = saving_label {
+                        self.notice = Some(format!(
+                            "Save in progress for {target_label}; wait for it to finish before discarding."
+                        ));
                         return UpdateOutcome::handled(Vec::new());
                     }
                     if !self.terminal_focused {
@@ -5413,10 +6244,20 @@ impl TuiApp {
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
-                    self.editor_recovery = None;
+                    let discarded_target = self.editor_recovery.take().map(|r| r.target);
+                    self.awaiting_conflict_reload = None;
                     self.screen = self.previous_screen_before_editor;
                     self.notice = Some("Discarded unsaved edits.".to_string());
-                    UpdateOutcome::handled(Vec::new())
+                    let mut effects = Vec::new();
+                    if let Some(EditorTarget::Config { scope }) = discarded_target {
+                        let cfg = self.config_state_mut(scope);
+                        cfg.dirty = false;
+                        cfg.saving = false;
+                        cfg.save_reload_req_id = None;
+                        cfg.last_saved_source = None;
+                        effects.push(self.fetch_effect_for_settings_scope(scope));
+                    }
+                    UpdateOutcome::handled(effects)
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
                     if let Some(r) = &mut self.editor_recovery {
@@ -5429,6 +6270,12 @@ impl TuiApp {
         }
         match key.code {
             KeyCode::Char('e') => {
+                if let Some(target_label) = saving_label {
+                    self.notice = Some(format!(
+                        "Save in progress for {target_label}; wait for it to finish."
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let jump_line = recovery.first_error_line();
                 self.pending_editor = Some(EditorRequest {
                     target: recovery.target,
@@ -5436,11 +6283,19 @@ impl TuiApp {
                     initial_source: recovery.source,
                     expected_revision: recovery.expected_revision,
                     jump_line,
-                    save_unchanged: recovery.ready_to_save || recovery.editor_error.is_some(),
+                    save_unchanged: recovery.conflict_notice.is_none()
+                        && (recovery.ready_to_save || recovery.editor_error.is_some()),
                 });
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('w') if recovery.ready_to_save || recovery.editor_error.is_some() => {
+            KeyCode::Char('w')
+                if recovery.conflict_notice.is_none()
+                    && (recovery.ready_to_save || recovery.editor_error.is_some()) =>
+            {
+                if let Some(target_label) = saving_label {
+                    self.notice = Some(format!("Save already in progress for {target_label}."));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let local_diagnostics = match &recovery.target {
                     EditorTarget::Workflow { .. } => {
                         crate::editor::extract_workflow_syntax_diagnostics(&recovery.source)
@@ -5466,14 +6321,23 @@ impl TuiApp {
                     UpdateOutcome::handled(vec![Effect::GetWorkflow { name }])
                 }
                 EditorTarget::Config { scope } => {
+                    let effect = self.fetch_effect_for_settings_scope(scope);
+                    let req_id = self.config_state(scope).latest_req_id;
+                    self.awaiting_conflict_reload = Some((scope, req_id));
                     self.notice = Some(format!(
                         "Reloading latest revision for {} config (unsaved edits preserved)...",
                         scope.as_str()
                     ));
-                    UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)])
+                    UpdateOutcome::handled(vec![effect])
                 }
             },
             KeyCode::Char('q') | KeyCode::Esc => {
+                if let Some(target_label) = saving_label {
+                    self.notice = Some(format!(
+                        "Save in progress for {target_label}; wait for it to finish."
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 if let Some(r) = &mut self.editor_recovery {
                     r.confirm_discard = true;
                 }
@@ -5481,13 +6345,43 @@ impl TuiApp {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(r) = &mut self.editor_recovery {
-                    r.scroll = r.scroll.saturating_add(1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
+                    r.scroll = r.scroll.saturating_add(1).min(max_scroll);
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let Some(r) = &mut self.editor_recovery {
-                    r.scroll = r.scroll.saturating_sub(1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
+                    r.scroll = r.scroll.saturating_sub(1).min(max_scroll);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                if let Some(r) = &mut self.editor_recovery {
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
+                    r.scroll = r.scroll.saturating_add(step).min(max_scroll);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                let step = usize::from((self.viewport.1 / 2).max(4));
+                if let Some(r) = &mut self.editor_recovery {
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
+                    r.scroll = r.scroll.saturating_sub(step).min(max_scroll);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.scroll = 0;
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.scroll = r.estimated_max_scroll(self.viewport);
                 }
                 UpdateOutcome::handled(Vec::new())
             }
@@ -5857,5 +6751,429 @@ mod voice_tests {
         assert!(!app.voice_tailing);
         app.handle_live_session_key(KeyEvent::plain(KeyCode::Down));
         assert!(app.voice_tailing);
+    }
+
+    #[test]
+    fn settings_serializes_saves_drops_obsolete_reloads_and_guards_409_recovery() {
+        let mut app = TuiApp::new();
+        app.connected_role = Some(Role::Admin);
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+        let _ = app.fetch_effect_for_settings_scope(SettingsScope::Project);
+        let init_req = app.project_config.latest_req_id;
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n".into(),
+            revision: Some("rev-0".into()),
+            req_id: init_req,
+        });
+
+        // Start a save -> concurrent inline edit (`i`) and duplicate save (`w`) are blocked while saving,
+        // and unrelated `News::Error` must NOT unlock the in-flight save.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# first".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let save1 = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(save1.effects.len(), 1);
+        assert!(app.project_config.saving);
+        app.apply_news(News::Error(yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("unrelated_rpc"),
+            "unrelated background failure",
+        )));
+        assert!(
+            app.project_config.saving,
+            "unrelated News::Error must not unlock an in-flight config save"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        assert!(
+            !app.editing_settings,
+            "inline editing must be blocked while a config save is in flight"
+        );
+        let dup_save = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            dup_save.effects.is_empty(),
+            "overlapping save must be blocked while a save is in flight"
+        );
+
+        // Non-conflict config save failure (`EditorSaveFailed`) unlocks ONLY the failed scope.
+        app.person_config.saving = true;
+        app.apply_news(News::EditorSaveFailed {
+            label: "project.config.yaml".into(),
+            scope: Some(SettingsScope::Project),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("io"),
+                "transient write failure",
+            ),
+        });
+        assert!(!app.project_config.saving);
+        assert!(
+            app.person_config.saving,
+            "Project save failure must not unlock an unrelated Person save"
+        );
+        app.person_config.saving = false;
+
+        // Retry save -> completes and allocates post-save reload req_id.
+        let save1_retry = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(save1_retry.effects.len(), 1);
+        let post_save_effects = app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n# first\n".into(),
+        });
+        assert!(!app.project_config.saving);
+        assert!(!app.project_config.dirty);
+        let post_save_req = match post_save_effects.first() {
+            Some(Effect::GetConfig { req_id, .. }) => *req_id,
+            other => panic!("expected post-save GetConfig effect, got {other:?}"),
+        };
+        assert!(post_save_req > init_req);
+
+        // Delayed pre-save reload arriving while clean must be dropped without reverting source/revision.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n".into(),
+            revision: Some("rev-0".into()),
+            req_id: init_req,
+        });
+        assert!(app.project_config.source.contains("# first"));
+
+        // Operator starts `# second` BEFORE reload arrives, AND a reconnect supersedes with a newer req_id.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# second".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(app.project_config.dirty);
+        let reconnect_eff = app.fetch_effect_for_settings_scope(SettingsScope::Project);
+        let reconnect_req = match reconnect_eff {
+            Effect::GetConfig { req_id, .. } => req_id,
+            other => panic!("expected reconnect GetConfig, got {other:?}"),
+        };
+        assert!(reconnect_req > post_save_req);
+
+        // Superseded post-save reload is dropped; newer reconnect reload with matching source advances CAS!
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# first\n".into(),
+            revision: Some("rev-1".into()),
+            req_id: post_save_req,
+        });
+        assert_eq!(app.project_config.revision.as_deref(), Some("rev-0"));
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# first\n".into(),
+            revision: Some("rev-1".into()),
+            req_id: reconnect_req,
+        });
+        assert_eq!(app.project_config.revision.as_deref(), Some("rev-1"));
+        assert!(app.project_config.source.contains("# second"));
+        assert!(app.project_config.dirty);
+
+        // Pressing `w` submits `# second` with updated `rev-1`; simulate external-editor save & recovery guard.
+        let save2 = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(
+            save2.effects,
+            vec![Effect::CheckConfig {
+                scope: SettingsScope::Project,
+                source: "version: 1\n# first\n# second\n".into(),
+                expected_revision: Some("rev-1".into()),
+            }]
+        );
+
+        // Enter 409 Conflict recovery; arm `r`, verify stale response does NOT clear conflict, then matching clears it.
+        app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Project,
+            message: "stale revision".into(),
+        });
+        assert!(!app.project_config.saving);
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Person,
+            saved_source: "version: 1\n# person\n".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        let reload_step = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        let conflict_req = match reload_step.effects.first() {
+            Some(Effect::GetConfig { req_id, .. }) => *req_id,
+            other => panic!("expected conflict reload GetConfig, got {other:?}"),
+        };
+        // Stale response arriving after `r` was armed must NOT clear conflict.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-2".into()),
+            req_id: reconnect_req,
+        });
+        assert!(app
+            .editor_recovery
+            .as_ref()
+            .unwrap()
+            .conflict_notice
+            .is_some());
+        // Matching conflict reload refreshes expected_revision and enables saving.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-2".into()),
+            req_id: conflict_req,
+        });
+        let rec = app.editor_recovery.as_ref().unwrap();
+        assert!(rec.conflict_notice.is_none());
+        assert!(rec.ready_to_save);
+        assert_eq!(rec.expected_revision.as_deref(), Some("rev-2"));
+
+        // Saving from EditorDiagnostics sets `saving = true` and blocks `e`/`q`/`Esc`/duplicate `w`/discard `Enter` while in flight.
+        let save_from_rec = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert_eq!(save_from_rec.effects.len(), 1);
+        assert!(app.project_config.saving);
+        let dup_rec_save = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            dup_rec_save.effects.is_empty(),
+            "EditorDiagnostics must block duplicate `w` while a config save is in flight"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert!(
+            app.pending_editor.is_none(),
+            "EditorDiagnostics must block `e` while a config save is in flight"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
+        assert!(
+            !app.editor_recovery.as_ref().unwrap().confirm_discard,
+            "EditorDiagnostics must block `q` discard while a config save is in flight"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(
+            !app.editor_recovery.as_ref().unwrap().confirm_discard,
+            "EditorDiagnostics must block `Esc` discard while a config save is in flight"
+        );
+        // Even if discard confirmation was already open, `Enter` must refuse while saving.
+        app.editor_recovery.as_mut().unwrap().confirm_discard = true;
+        let discard_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(discard_enter.effects.is_empty());
+        assert!(
+            app.editor_recovery.is_some(),
+            "EditorDiagnostics discard Enter must not drop recovery while a config save is in flight"
+        );
+        app.editor_recovery.as_mut().unwrap().confirm_discard = false;
+
+        // Save completes cleanly, then cancelling Settings `r` discard must NOT invalidate the pending post-save reload.
+        let post_rec_effects = app.apply_news(News::ConfigSaved {
+            scope: SettingsScope::Project,
+            saved_source: "version: 1\n# first\n# second\n".into(),
+        });
+        assert!(!app.project_config.saving);
+        assert_eq!(app.screen, ScreenId::Settings);
+        let post_rec_req = match post_rec_effects.first() {
+            Some(Effect::GetConfig { req_id, .. }) => *req_id,
+            other => panic!("expected post-recovery GetConfig, got {other:?}"),
+        };
+        // Clean stale response (old conflict_req) must not revert clean source.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# remote\n".into(),
+            revision: Some("rev-2".into()),
+            req_id: conflict_req,
+        });
+        assert!(app.project_config.source.contains("# second"));
+        // Operator starts `# third`, presses `r` (opens discard modal), then cancels with `Esc`.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# third".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let open_discard = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        assert!(open_discard.effects.is_empty());
+        assert!(app.lifecycle_confirm.is_some());
+        let cancel_discard = app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(cancel_discard.effects.is_empty());
+        assert!(app.lifecycle_confirm.is_none());
+        // The pending post-save reload for `# first\n# second\n` must still be accepted and advance CAS to `rev-3`.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# first\n# second\n".into(),
+            revision: Some("rev-3".into()),
+            req_id: post_rec_req,
+        });
+        assert_eq!(
+            app.project_config.revision.as_deref(),
+            Some("rev-3"),
+            "cancelling Settings discard confirmation must not invalidate an outstanding post-save reload"
+        );
+        // Different remote source from another writer must not advance a dirty draft's CAS revision.
+        app.project_config.save_reload_req_id = Some(post_rec_req);
+        app.project_config.last_saved_source = Some("version: 1\n# first\n# second\n".into());
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# external-writer\n".into(),
+            revision: Some("rev-4".into()),
+            req_id: post_rec_req,
+        });
+        assert_ne!(
+            app.project_config.revision.as_deref(),
+            Some("rev-4"),
+            "different remote source from another writer must not advance dirty draft CAS revision"
+        );
+
+        // Cross-scope serialization: while Person is saving, Project cannot start `w` or `e`.
+        app.person_config.saving = true;
+        app.settings_scope = SettingsScope::Project;
+        let cross_w = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            cross_w.effects.is_empty(),
+            "Settings must serialize saves across scopes while another scope is saving"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert!(
+            app.pending_editor.is_none(),
+            "Settings must not launch external editor while another scope save is in flight"
+        );
+        app.person_config.saving = false;
+
+        // An unrelated Project save failure must not mutate Person's conflict recovery buffer or enable `w`.
+        app.project_config.saving = true;
+        app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Person,
+            message: "person stale".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        assert!(!app.editor_recovery.as_ref().unwrap().ready_to_save);
+        app.apply_news(News::EditorSaveFailed {
+            label: "project.config.yaml".into(),
+            scope: Some(SettingsScope::Project),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("timeout"),
+                "project write timed out",
+            ),
+        });
+        assert!(!app.project_config.saving);
+        let person_rec = app.editor_recovery.as_ref().unwrap();
+        assert!(
+            person_rec.editor_error.is_none(),
+            "Project EditorSaveFailed must not overwrite Person recovery editor_error"
+        );
+        assert!(
+            !person_rec.ready_to_save,
+            "Project EditorSaveFailed must not enable `w` on Person conflict recovery"
+        );
+        assert!(person_rec.conflict_notice.is_some());
+
+        // Command palette must not open or navigate away while EditorDiagnostics owns an active recovery buffer.
+        let palette_attempt = app.handle_key(KeyEvent::plain(KeyCode::Char(':')), false);
+        assert!(palette_attempt.effects.is_empty());
+        assert!(
+            !app.palette.open,
+            "EditorDiagnostics must block opening the command palette so recovery drafts cannot be stranded"
+        );
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+
+        // Delayed asynchronous navigation (RunLoaded / DecisionLoaded / RunStarted / DecisionResolved)
+        // must not leave EditorDiagnostics and strand recovery.
+        let sample = seeded_app();
+        let delayed_run = sample.runs[0].clone();
+        let mut delayed_dec = yunta_render::stories::sample_plan_review_decision();
+        delayed_dec.run = delayed_run.id.clone();
+        app.pending_open_run = Some(delayed_run.id.clone());
+        app.pending_open_decision_run = Some(delayed_run.id.clone());
+        app.pending_open_decision = Some(delayed_dec.id.clone());
+        let _ = app.apply_news(News::RunLoaded(delayed_run.clone()));
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed RunLoaded must not hijack EditorDiagnostics and strand recovery"
+        );
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: delayed_dec,
+            revision: Some(delayed_run.revision),
+        });
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed DecisionLoaded must not hijack EditorDiagnostics and strand recovery"
+        );
+        let _ = app.apply_news(News::RunStarted(delayed_run.clone()));
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed RunStarted must not hijack EditorDiagnostics and strand recovery"
+        );
+        let _ = app.apply_news(News::DecisionResolved(delayed_run));
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed DecisionResolved must not hijack EditorDiagnostics and strand recovery"
+        );
+
+        // Even if a same-scope EditorSaveFailed sets `editor_error` during conflict recovery,
+        // `w` in EditorDiagnostics must remain blocked until `r` refreshes revision, and cross-scope
+        // conflicts must not overwrite the active recovery buffer.
+        app.apply_news(News::EditorSaveFailed {
+            label: "person.config.yaml".into(),
+            scope: Some(SettingsScope::Person),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("timeout"),
+                "person transient failure",
+            ),
+        });
+        assert!(app.editor_recovery.as_ref().unwrap().editor_error.is_some());
+        let retry_during_conflict = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            retry_during_conflict.effects.is_empty(),
+            "EditorDiagnostics `w` must stay blocked while conflict_notice is present even if editor_error is set"
+        );
+        let conflict_other_scope = app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Project,
+            message: "project stale".into(),
+        });
+        assert!(conflict_other_scope.is_empty());
+        assert_eq!(
+            app.editor_recovery.as_ref().map(|r| &r.target),
+            Some(&EditorTarget::Config {
+                scope: SettingsScope::Person
+            }),
+            "cross-scope conflict must not overwrite an existing recovery buffer"
+        );
+
+        // Discard Person recovery cleanly and verify workflow save serialization in EditorDiagnostics.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(app.editor_recovery.is_none());
+
+        let wf_effects = app.apply_editor_outcome(EditorOutcome::Edited {
+            target: EditorTarget::Workflow {
+                name: "ship".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+            },
+            label: "ship.yaml".into(),
+            source: "version: 1\ndescription: ship\nnodes:\n  s:\n    kind: command\n    script: echo ok\n".into(),
+            expected_revision: Some("wf-rev-1".into()),
+            local_diagnostics: Vec::new(),
+        });
+        assert_eq!(wf_effects.len(), 1);
+        assert_eq!(app.saving_workflow.as_deref(), Some("ship"));
+        app.screen = ScreenId::EditorDiagnostics;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert!(
+            app.pending_editor.is_none(),
+            "EditorDiagnostics must block `e` while a workflow save is in flight"
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
+        assert!(
+            !app.editor_recovery.as_ref().unwrap().confirm_discard,
+            "EditorDiagnostics must block discard while a workflow save is in flight"
+        );
+        app.apply_news(News::WorkflowSaved(
+            yunta_protocol::methods::WorkflowSaveResult {
+                name: "ship".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+                revision: "wf-rev-2".into(),
+            },
+        ));
+        assert!(app.saving_workflow.is_none());
+        assert!(app.editor_recovery.is_none());
     }
 }

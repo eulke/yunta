@@ -21,25 +21,34 @@ use yunta_client::bridge::{
     BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
+use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
 use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
     WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_forge::port::ForgePort;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, RunIdParams, RunListParams,
 };
 use yunta_protocol::views::{Page, RunView};
 
 use crate::{
-    classify_github_trust, post_comment_async, prepare_github_public_event,
-    verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
+    classify_github_trust, insert_bounded, parse_github_fingerprint, post_comment_async,
+    prepare_github_public_event, verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
+    MAX_GITHUB_CORRELATION_ENTRIES,
 };
 
 /// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
 const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
+
+/// Maximum pages scanned during terminal fallback `run.list(all: true)` recovery (`20` pages = `2000` runs).
+const MAX_GITHUB_RECOVERY_PAGES: usize = 20;
+
+/// Single-request snapshot size for non-terminal `run.list(all: false)` recovery (`2000` runs)
+/// so active/stopped routing never suffers multi-page cursor drift under mutable `updated_at_ms`.
+const MAX_GITHUB_NONTERMINAL_SNAPSHOT: usize = 2_000;
 
 /// Bounded FIFO replay cache of processed `X-GitHub-Delivery` identifiers, optionally
 /// persisted to disk so duplicate deliveries stay rejected across bridge restarts.
@@ -51,29 +60,38 @@ struct DeliveryReplayCache {
 }
 
 impl DeliveryReplayCache {
-    fn load(store_path: Option<PathBuf>) -> Self {
+    fn from_lines(store_path: Option<PathBuf>, raw: Option<String>) -> Self {
         let mut cache = Self {
             order: VecDeque::new(),
             set: BTreeSet::new(),
             in_flight: BTreeSet::new(),
             store_path,
         };
-        if let Some(ref path) = cache.store_path {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                for line in raw.lines() {
-                    let id = line.trim();
-                    if !id.is_empty() && cache.set.insert(id.to_string()) {
-                        cache.order.push_back(id.to_string());
-                        if cache.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
-                            if let Some(oldest) = cache.order.pop_front() {
-                                cache.set.remove(&oldest);
-                            }
+        if let Some(raw) = raw {
+            for line in raw.lines() {
+                let id = line.trim();
+                if !id.is_empty() && cache.set.insert(id.to_string()) {
+                    cache.order.push_back(id.to_string());
+                    if cache.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+                        if let Some(oldest) = cache.order.pop_front() {
+                            cache.set.remove(&oldest);
                         }
                     }
                 }
             }
         }
         cache
+    }
+
+    async fn load_async(store_path: Option<PathBuf>) -> Self {
+        let raw = match store_path.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || std::fs::read_to_string(path).ok())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        Self::from_lines(store_path, raw)
     }
 
     /// Atomically reserves `delivery` for single-flight processing, returning `false`
@@ -91,98 +109,221 @@ impl DeliveryReplayCache {
         self.in_flight.remove(delivery);
     }
 
-    /// Atomically commits `delivery` to the FIFO set and durably flushes `store_path`
-    /// via temp-file write + `sync_all` + atomic rename.
-    fn commit(&mut self, delivery: String) -> Result<(), ProtocolError> {
-        self.in_flight.remove(&delivery);
-        if self.set.contains(&delivery) {
-            return Ok(());
+    /// Prepares the updated FIFO snapshot for async durable flushing without blocking the runtime.
+    fn stage_commit(&self, delivery: &str) -> Option<(Option<PathBuf>, Vec<String>)> {
+        if self.set.contains(delivery) {
+            return None;
         }
-        let mut next_order = self.order.clone();
-        next_order.push_back(delivery.clone());
-        while next_order.len() > MAX_SEEN_GITHUB_DELIVERIES {
-            next_order.pop_front();
+        let mut next: Vec<String> = self.order.iter().cloned().collect();
+        next.push(delivery.to_string());
+        if next.len() > MAX_SEEN_GITHUB_DELIVERIES {
+            let excess = next.len() - MAX_SEEN_GITHUB_DELIVERIES;
+            next.drain(0..excess);
         }
-        if let Some(ref path) = self.store_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ProtocolError::internal(format!(
-                        "failed to create GitHub replay store dir {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            let body = next_order
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tmp_path = path.with_extension("tmp");
-            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to create temp GitHub replay cache {}: {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            std::io::Write::write_all(&mut f, format!("{body}\n").as_bytes()).map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to write GitHub replay cache {}: {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            f.sync_all().map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to fsync GitHub replay cache {}: {e}",
-                    tmp_path.display()
-                ))
-            })?;
-            drop(f);
-            std::fs::rename(&tmp_path, path).map_err(|e| {
-                ProtocolError::internal(format!(
-                    "failed to atomically replace GitHub replay cache {}: {e}",
-                    path.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                let parent_dir = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let dir = std::fs::File::open(parent_dir).map_err(|e| {
-                    ProtocolError::internal(format!(
-                        "failed to open GitHub replay cache dir {}: {e}",
-                        parent_dir.display()
-                    ))
-                })?;
-                dir.sync_all().map_err(|e| {
-                    ProtocolError::internal(format!(
-                        "failed to fsync GitHub replay cache dir {}: {e}",
-                        parent_dir.display()
-                    ))
-                })?;
-            }
-        }
-        self.set.insert(delivery);
-        self.order = next_order;
-        self.set.retain(|id| self.order.iter().any(|x| x == id));
-        Ok(())
+        Some((self.store_path.clone(), next))
     }
+
+    /// Finalizes `delivery` in memory after durable flush has completed.
+    fn finish_commit(&mut self, delivery: String) {
+        self.in_flight.remove(&delivery);
+        if self.set.insert(delivery.clone()) {
+            self.order.push_back(delivery);
+            while self.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+fn flush_replay_store_blocking(path: &Path, entries: &[String]) -> Result<(), ProtocolError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to create GitHub replay store dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let body = entries.join("\n");
+    let tmp_path = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to create temp GitHub replay cache {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    std::io::Write::write_all(&mut f, format!("{body}\n").as_bytes()).map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to write GitHub replay cache {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    f.sync_all().map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to fsync GitHub replay cache {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(f);
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        ProtocolError::internal(format!(
+            "failed to atomically replace GitHub replay cache {}: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = std::fs::File::open(parent_dir).map_err(|e| {
+            ProtocolError::internal(format!(
+                "failed to open GitHub replay cache dir {}: {e}",
+                parent_dir.display()
+            ))
+        })?;
+        dir.sync_all().map_err(|e| {
+            ProtocolError::internal(format!(
+                "failed to fsync GitHub replay cache dir {}: {e}",
+                parent_dir.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 struct BridgeState {
     config: GitHubBridgeConfig,
-    client: Arc<Mutex<HttpClient>>,
-    /// Bidirectional correlation between `(owner/repo, issue/PR number)` and Yunta runs.
-    issue_to_run: Mutex<BTreeMap<(String, u64), RunId>>,
+    client: Arc<HttpClient>,
+    forge: Arc<dyn ForgePort>,
+    /// Bounded bidirectional correlation between `(owner/repo, issue/PR number)` and Yunta runs.
+    issue_to_run: Arc<Mutex<BTreeMap<(String, u64), RunId>>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
-    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate PR sync replays.
+    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate webhook replays.
     seen_deliveries: Mutex<DeliveryReplayCache>,
+    /// Serializes durable temp-file writes in `spawn_blocking` without holding `seen_deliveries`.
+    replay_flush_lock: Mutex<()>,
+}
+
+impl BridgeState {
+    async fn commit_delivery(&self, delivery: &str) -> Result<(), ProtocolError> {
+        let _flush_guard = self.replay_flush_lock.lock().await;
+        let staged = {
+            let mut guard = self.seen_deliveries.lock().await;
+            let s = guard.stage_commit(delivery);
+            if s.is_none() {
+                guard.finish_commit(delivery.to_string());
+                return Ok(());
+            }
+            s
+        };
+        if let Some((Some(path), entries)) = staged {
+            let flush_res =
+                tokio::task::spawn_blocking(move || flush_replay_store_blocking(&path, &entries))
+                    .await;
+            match flush_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.seen_deliveries.lock().await.abort(delivery);
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    self.seen_deliveries.lock().await.abort(delivery);
+                    return Err(ProtocolError::internal(format!(
+                        "GitHub replay flush join error: {join_err}"
+                    )));
+                }
+            }
+        }
+        self.seen_deliveries
+            .lock()
+            .await
+            .finish_commit(delivery.to_string());
+        Ok(())
+    }
+
+    async fn record_correlation(&self, repo_k: String, number: u64, run_id: RunId) {
+        insert_bounded(
+            &mut *self.issue_to_run.lock().await,
+            (repo_k, number),
+            run_id.clone(),
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+        insert_bounded(
+            &mut *self.run_to_issue.lock().await,
+            run_id,
+            number,
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+    }
+
+    /// Caches a webhook lookup `(repo_k, lookup_number) -> run.id` without letting a PR number
+    /// or foreign-repo fingerprint overwrite the originating issue stored in `run_to_issue`, and
+    /// ranking `(Active > Stopped > Terminal, RunId)` so resumable stopped runs supersede terminal
+    /// history while preserving concurrent newer mappings not observed in the scan.
+    async fn record_lookup_correlation(
+        &self,
+        repo_k: String,
+        lookup_number: u64,
+        run: &RunView,
+        observed_priorities: &BTreeMap<RunId, RunPriority>,
+    ) -> RunId {
+        if let Some((fp_repo, fp_issue)) = run
+            .work_item_fingerprint
+            .as_deref()
+            .and_then(parse_github_fingerprint)
+        {
+            if fp_repo.eq_ignore_ascii_case(&repo_k) {
+                let mut r2i = self.run_to_issue.lock().await;
+                if !r2i.contains_key(&run.id) {
+                    insert_bounded(
+                        &mut r2i,
+                        run.id.clone(),
+                        fp_issue,
+                        MAX_GITHUB_CORRELATION_ENTRIES,
+                    );
+                }
+            }
+        }
+        let cand_prio = run_priority(run.status);
+        let key = (repo_k, lookup_number);
+        let mut i2r = self.issue_to_run.lock().await;
+        if let Some(existing) = i2r.get(&key).cloned() {
+            let should_replace = match observed_priorities.get(&existing) {
+                Some(&existing_prio) => (cand_prio, &run.id) > (existing_prio, &existing),
+                None => cand_prio == RunPriority::Active && existing < run.id,
+            };
+            if should_replace {
+                insert_bounded(
+                    &mut i2r,
+                    key,
+                    run.id.clone(),
+                    MAX_GITHUB_CORRELATION_ENTRIES,
+                );
+                return run.id.clone();
+            }
+            return existing;
+        }
+        insert_bounded(
+            &mut i2r,
+            key,
+            run.id.clone(),
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+        run.id.clone()
+    }
 }
 
 /// Running GitHub bridge server (webhook listener + background `events.since` poller).
 pub struct GitHubBridgeServer {
     addr: SocketAddr,
+    issue_to_run: Arc<Mutex<BTreeMap<(String, u64), RunId>>>,
+    run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
     shutdown_tx: watch::Sender<bool>,
     http_task: Option<JoinHandle<()>>,
     poll_task: Option<JoinHandle<()>>,
@@ -214,16 +355,18 @@ impl GitHubBridgeServer {
             ProtocolError::internal(format!("failed to read GitHub bridge local addr: {e}"))
         })?;
 
-        let client_arc = Arc::new(Mutex::new(client));
+        let client_arc = Arc::new(client);
+        let issue_to_run = Arc::new(Mutex::new(BTreeMap::new()));
         let run_to_issue = Arc::new(Mutex::new(BTreeMap::new()));
+        let replay_cache = DeliveryReplayCache::load_async(config.replay_store_path.clone()).await;
         let state = Arc::new(BridgeState {
             config: config.clone(),
             client: Arc::clone(&client_arc),
-            issue_to_run: Mutex::new(BTreeMap::new()),
+            forge: Arc::clone(&forge),
+            issue_to_run: Arc::clone(&issue_to_run),
             run_to_issue: Arc::clone(&run_to_issue),
-            seen_deliveries: Mutex::new(DeliveryReplayCache::load(
-                config.replay_store_path.clone(),
-            )),
+            seen_deliveries: Mutex::new(replay_cache),
+            replay_flush_lock: Mutex::new(()),
         });
 
         let app = Router::new()
@@ -254,8 +397,9 @@ impl GitHubBridgeServer {
         let poll_reader = config.reader_name.clone();
         let poll_interval = config.poll_interval;
         let poll_public_url = config.public_url.clone();
-        let poll_project_id = config.default_project_id.clone();
+        let poll_configured_repo = config.configured_repo.clone();
 
+        let poll_run_to_issue = Arc::clone(&run_to_issue);
         let poll_task = tokio::spawn(async move {
             run_event_poller(
                 Arc::clone(&poll_client),
@@ -265,27 +409,31 @@ impl GitHubBridgeServer {
                 move |ev| {
                     let c = Arc::clone(&poll_client);
                     let f = Arc::clone(&poll_forge);
-                    let map = Arc::clone(&run_to_issue);
+                    let map = Arc::clone(&poll_run_to_issue);
                     let pub_url = poll_public_url.clone();
-                    let proj = poll_project_id.clone();
+                    let cfg_repo = poll_configured_repo.clone();
                     async move {
-                        let prepared = {
-                            let mut client_guard = c.lock().await;
-                            let mut map_guard = map.lock().await;
-                            prepare_github_public_event(
-                                &mut client_guard,
-                                &ev,
-                                &mut map_guard,
-                                pub_url.as_deref(),
-                                &proj,
-                            )
-                            .await?
-                        };
+                        let prepared = prepare_github_public_event(
+                            &c,
+                            &ev,
+                            &map,
+                            pub_url.as_deref(),
+                            cfg_repo.as_deref(),
+                        )
+                        .await?;
                         if let Some((number, comment)) = prepared {
                             post_comment_async(&f, number, comment).await?;
                         }
                         Ok(())
                     }
+                },
+                |stage, pos, err| {
+                    tracing::warn!(
+                        stage = ?stage,
+                        position = ?pos,
+                        error = %err,
+                        "github bridge event poller error"
+                    );
                 },
             )
             .await;
@@ -293,10 +441,30 @@ impl GitHubBridgeServer {
 
         Ok(Self {
             addr,
+            issue_to_run,
+            run_to_issue,
             shutdown_tx,
             http_task: Some(http_task),
             poll_task: Some(poll_task),
         })
+    }
+
+    /// Associates `repo_full_name` (`owner/repo`) and issue/PR `number` with `run_id`
+    /// in the bounded correlation maps.
+    pub async fn associate_issue(&self, repo_full_name: &str, number: u64, run_id: RunId) {
+        let rk = repo_full_name.trim().to_ascii_lowercase();
+        insert_bounded(
+            &mut *self.issue_to_run.lock().await,
+            (rk, number),
+            run_id.clone(),
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
+        insert_bounded(
+            &mut *self.run_to_issue.lock().await,
+            run_id,
+            number,
+            MAX_GITHUB_CORRELATION_ENTRIES,
+        );
     }
 
     /// Returns the bound HTTP socket address.
@@ -509,27 +677,52 @@ struct GhWebhookPayload {
     pull_request: Option<GhPullRequest>,
 }
 
-fn split_owner_repo(repo: Option<&GhRepository>) -> (String, String) {
-    if let Some(r) = repo {
-        if let Some(ref full) = r.full_name {
-            if let Some((o, n)) = full.split_once('/') {
-                return (o.to_string(), n.to_string());
-            }
-        }
+fn validate_owner_repo(
+    repo: Option<&GhRepository>,
+    configured_repo: Option<&str>,
+) -> Result<(String, String), ProtocolError> {
+    let Some(r) = repo else {
+        return Err(ProtocolError::invalid(
+            "missing_repository",
+            "GitHub webhook payload missing `repository`",
+        ));
+    };
+    let parsed = if let Some(ref full) = r.full_name {
+        full.split_once('/')
+            .map(|(o, n)| (o.trim().to_string(), n.trim().to_string()))
+            .filter(|(o, n)| !o.is_empty() && !n.is_empty())
+    } else {
         let owner = r
             .owner
             .as_ref()
-            .map(|a| a.login.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "owner".to_string());
+            .map(|a| a.login.trim().to_string())
+            .filter(|s| !s.is_empty());
         let name = r
             .name
-            .clone()
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "repo".to_string());
-        return (owner, name);
+            .map(ToString::to_string);
+        owner.zip(name)
+    };
+    let Some((owner, name)) = parsed else {
+        return Err(ProtocolError::invalid(
+            "invalid_repository",
+            "GitHub webhook `repository` must include non-empty owner and name",
+        ));
+    };
+    if let Some(expected) = configured_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        if !repo_key(&owner, &name).eq_ignore_ascii_case(expected) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("repository_mismatch"),
+                format!(
+                    "GitHub webhook repository `{owner}/{name}` does not match configured `{expected}`"
+                ),
+            ));
+        }
     }
-    ("owner".to_string(), "repo".to_string())
+    Ok((owner, name))
 }
 
 fn extract_run_marker(text: &str) -> Option<RunId> {
@@ -562,82 +755,267 @@ fn pr_matches_repo_and_number(
     format!("{o}/{r}").eq_ignore_ascii_case(expected_repo_key)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RunPriority {
+    Terminal = 0,
+    Stopped = 1,
+    Active = 2,
+}
+
+fn run_priority(status: RunStatus) -> RunPriority {
+    match status {
+        RunStatus::Running | RunStatus::Waiting => RunPriority::Active,
+        RunStatus::Stopped => RunPriority::Stopped,
+        _ => RunPriority::Terminal,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupMatchMode {
+    /// Issue or PR comments may target a run correlated by recorded PR or originating fingerprint.
+    IssueOrPr,
+    /// `pull_request` synchronization requires a recorded `run.pull_request` owned by that PR.
+    RecordedPrOnly,
+}
+
+fn run_matches_mode(
+    run: &RunView,
+    expected_repo_key: &str,
+    number: u64,
+    mode: LookupMatchMode,
+) -> bool {
+    if run
+        .pull_request
+        .as_ref()
+        .is_some_and(|pr| pr_matches_repo_and_number(pr, expected_repo_key, number))
+    {
+        return true;
+    }
+    if mode == LookupMatchMode::RecordedPrOnly {
+        return false;
+    }
+    run.work_item_fingerprint
+        .as_deref()
+        .and_then(parse_github_fingerprint)
+        .is_some_and(|(rk, n)| n == number && rk.eq_ignore_ascii_case(expected_repo_key))
+}
+
+fn record_run_observation(obs: &mut BTreeMap<RunId, RunView>, run: RunView) {
+    match obs.get(&run.id) {
+        Some(prev) if prev.revision > run.revision => {}
+        _ => {
+            obs.insert(run.id.clone(), run);
+        }
+    }
+}
+
 async fn resolve_run_for_issue_or_pr(
     state: &BridgeState,
     owner: &str,
     repo: &str,
     number: u64,
     body_hint: Option<&str>,
+    mode: LookupMatchMode,
 ) -> Result<Option<RunId>, ProtocolError> {
     let rk = repo_key(owner, repo);
-    if let Some(id) = state
+    let mut obs: BTreeMap<RunId, RunView> = BTreeMap::new();
+    let mut explicit_cache_id: Option<RunId> = None;
+    let cached = state
         .issue_to_run
         .lock()
         .await
         .get(&(rk.clone(), number))
-        .cloned()
-    {
-        return Ok(Some(id));
+        .cloned();
+    if let Some(id) = cached {
+        match state
+            .client
+            .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
+            .await
+        {
+            Ok(run) => {
+                let cache_matches = match mode {
+                    LookupMatchMode::IssueOrPr => {
+                        explicit_cache_id = Some(run.id.clone());
+                        true
+                    }
+                    LookupMatchMode::RecordedPrOnly => run_matches_mode(&run, &rk, number, mode),
+                };
+                if cache_matches {
+                    record_run_observation(&mut obs, run);
+                }
+            }
+            Err(err) if err.code == ErrorCode::NotFound => {
+                let mut i2r = state.issue_to_run.lock().await;
+                if i2r.get(&(rk.clone(), number)) == Some(&id) {
+                    i2r.remove(&(rk.clone(), number));
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
     if let Some(hint) = body_hint {
         if let Some(id) = extract_run_marker(hint) {
-            // Verify ownership on the daemon before trusting an untrusted HTML marker.
-            let verified = {
-                let client = state.client.lock().await;
-                client
-                    .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
-                    .await
-                    .ok()
-            };
-            if verified.is_some_and(|run| {
-                run.pull_request
-                    .as_ref()
-                    .is_some_and(|pr| pr_matches_repo_and_number(pr, &rk, number))
-            }) {
-                state
-                    .issue_to_run
-                    .lock()
-                    .await
-                    .insert((rk, number), id.clone());
-                state.run_to_issue.lock().await.insert(id.clone(), number);
-                return Ok(Some(id));
+            let verified = state
+                .client
+                .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
+                .await
+                .ok();
+            if let Some(run) = verified.filter(|run| run_matches_mode(run, &rk, number, mode)) {
+                record_run_observation(&mut obs, run);
             }
         }
     }
-    let page: Page<RunView> = {
-        let client = state.client.lock().await;
-        client
-            .call(
-                "run.list",
-                &RunListParams {
-                    cursor: None,
-                    limit: Some(100),
-                    all: false,
-                    project: None,
+
+    // Fetch all non-terminal runs (`Running`, `Waiting`, `Stopped`) in one atomic snapshot so
+    // mutable `updated_at_ms` ordering cannot drop a run across pagination cursors and large
+    // terminal history never blocks active routing.
+    let nonterminal_page: Page<RunView> = state
+        .client
+        .call(
+            "run.list",
+            &RunListParams {
+                cursor: None,
+                limit: Some(MAX_GITHUB_NONTERMINAL_SNAPSHOT),
+                all: false,
+                project: None,
+            },
+        )
+        .await?;
+    if nonterminal_page.next_cursor.is_some() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("github_recovery_truncated"),
+            format!(
+                "GitHub non-terminal run snapshot exceeded {MAX_GITHUB_NONTERMINAL_SNAPSHOT} live runs"
+            ),
+        ));
+    }
+    let mut nonterminal_ids = BTreeSet::new();
+    for run in nonterminal_page.items {
+        nonterminal_ids.insert(run.id.clone());
+        record_run_observation(&mut obs, run);
+    }
+
+    // If an initially non-terminal run from `run.get` disappeared from the complete non-terminal
+    // snapshot, it transitioned to a terminal state between calls; re-fetch so stale active
+    // status never outranks a genuinely active run.
+    let stale_nonterminal_ids: Vec<RunId> = obs
+        .values()
+        .filter(|run| {
+            run_priority(run.status) != RunPriority::Terminal && !nonterminal_ids.contains(&run.id)
+        })
+        .map(|run| run.id.clone())
+        .collect();
+    for rid in stale_nonterminal_ids {
+        match state
+            .client
+            .call::<_, RunView>(
+                "run.get",
+                &RunIdParams {
+                    run_id: rid.clone(),
                 },
             )
-            .await?
-    };
-    for run in page.items {
-        if run
-            .pull_request
-            .as_ref()
-            .is_some_and(|pr| pr_matches_repo_and_number(pr, &rk, number))
+            .await
         {
-            state
-                .issue_to_run
-                .lock()
-                .await
-                .insert((rk, number), run.id.clone());
-            state
-                .run_to_issue
-                .lock()
-                .await
-                .insert(run.id.clone(), number);
-            return Ok(Some(run.id));
+            Ok(fresh) => record_run_observation(&mut obs, fresh),
+            Err(err) if err.code == ErrorCode::NotFound => {
+                obs.remove(&rid);
+                let mut i2r = state.issue_to_run.lock().await;
+                if i2r.get(&(rk.clone(), number)) == Some(&rid) {
+                    i2r.remove(&(rk.clone(), number));
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
+
+    let select_best = |obs: &BTreeMap<RunId, RunView>| -> Option<RunView> {
+        let mut best: Option<&RunView> = None;
+        for run in obs.values() {
+            let matches = run_matches_mode(run, &rk, number, mode)
+                || (mode == LookupMatchMode::IssueOrPr
+                    && explicit_cache_id.as_ref() == Some(&run.id));
+            if !matches {
+                continue;
+            }
+            let prio = run_priority(run.status);
+            let better = match best {
+                None => true,
+                Some(cur) => (prio, &run.id) > (run_priority(cur.status), &cur.id),
+            };
+            if better {
+                best = Some(run);
+            }
+        }
+        best.cloned()
+    };
+
+    let mut best_match = select_best(&obs);
+
+    // Consult terminal history only when no active or stopped run matched in the non-terminal snapshot.
+    if best_match
+        .as_ref()
+        .is_none_or(|run| run_priority(run.status) == RunPriority::Terminal)
+    {
+        let mut cursor: Option<String> = None;
+        let mut exhausted = false;
+        for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
+            let page: Page<RunView> = state
+                .client
+                .call(
+                    "run.list",
+                    &RunListParams {
+                        cursor: cursor.clone(),
+                        limit: Some(100),
+                        all: true,
+                        project: None,
+                    },
+                )
+                .await?;
+            for run in page.items {
+                record_run_observation(&mut obs, run);
+            }
+            if page.next_cursor.is_none() {
+                exhausted = true;
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        if !exhausted {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("github_recovery_truncated"),
+                format!(
+                    "GitHub run recovery exceeded {MAX_GITHUB_RECOVERY_PAGES} pages before scanning all runs"
+                ),
+            ));
+        }
+        best_match = select_best(&obs);
+    }
+
+    let observed_priorities: BTreeMap<RunId, RunPriority> = obs
+        .iter()
+        .map(|(rid, run)| (rid.clone(), run_priority(run.status)))
+        .collect();
+    if let Some(run) = best_match {
+        if mode == LookupMatchMode::RecordedPrOnly {
+            return Ok(Some(run.id));
+        }
+        let selected = state
+            .record_lookup_correlation(rk, number, &run, &observed_priorities)
+            .await;
+        return Ok(Some(selected));
+    }
     Ok(None)
+}
+
+async fn pr_is_from_fork(forge: &Arc<dyn ForgePort>, pr_number: u64) -> bool {
+    let f = Arc::clone(forge);
+    match tokio::task::spawn_blocking(move || f.get_pull_request(pr_number)).await {
+        Ok(Ok(pr)) => pr.is_fork,
+        // Fail closed as ExternalUntrusted when the forge cannot verify PR head/base repo.
+        _ => true,
+    }
 }
 
 async fn dispatch_github_webhook(
@@ -653,12 +1031,8 @@ async fn dispatch_github_webhook(
         )
     })?;
 
-    if matches!(event_type, "pull_request" | "pull_request_review")
-        && delivery_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-    {
+    let delivery = delivery_id.map(str::trim).filter(|s| !s.is_empty());
+    if matches!(event_type, "pull_request" | "pull_request_review") && delivery.is_none() {
         return Err(ProtocolError::invalid(
             "missing_delivery_id",
             "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
@@ -673,8 +1047,52 @@ async fn dispatch_github_webhook(
         return Ok(json!({ "ok": true, "ignored": "bot_sender" }));
     }
 
-    let (owner, repo) = split_owner_repo(payload.repository.as_ref());
+    let (owner, repo) = validate_owner_repo(
+        payload.repository.as_ref(),
+        state.config.configured_repo.as_deref(),
+    )?;
 
+    let tracked_delivery = matches!(
+        event_type,
+        "issues" | "issue_comment" | "pull_request" | "pull_request_review"
+    )
+    .then_some(delivery)
+    .flatten();
+
+    if let Some(deliv) = tracked_delivery {
+        if !state.seen_deliveries.lock().await.try_begin(deliv) {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("duplicate_webhook_delivery"),
+                format!("GitHub delivery `{deliv}` was already processed or is in flight"),
+            ));
+        }
+    }
+
+    let result =
+        dispatch_github_event_inner(state, event_type, delivery, &owner, &repo, payload).await;
+
+    match (tracked_delivery, result) {
+        (Some(deliv), Ok(val)) => {
+            state.commit_delivery(deliv).await?;
+            Ok(val)
+        }
+        (Some(deliv), Err(err)) => {
+            state.seen_deliveries.lock().await.abort(deliv);
+            Err(err)
+        }
+        (None, res) => res,
+    }
+}
+
+async fn dispatch_github_event_inner(
+    state: &BridgeState,
+    event_type: &str,
+    delivery_id: Option<&str>,
+    owner: &str,
+    repo: &str,
+    payload: GhWebhookPayload,
+) -> Result<Value, ProtocolError> {
     match event_type {
         "issues" => {
             let Some(issue) = payload.issue else {
@@ -710,7 +1128,7 @@ async fn dispatch_github_webhook(
             let envelope = WorkItemEnvelope {
                 source: WorkItemSource::Github,
                 external_id: external_id.clone(),
-                fingerprint: WorkItemEnvelope::github_fingerprint(&owner, &repo, issue.number),
+                fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                 idempotency_key: format!("github:{external_id}:{delivery_suffix}"),
                 target: WorkItemTarget {
                     project_id: state.config.default_project_id.clone(),
@@ -734,31 +1152,21 @@ async fn dispatch_github_webhook(
                     thread_ref: external_id,
                 }),
             };
-            let res: IngestionSubmitResult = {
-                let client = state.client.lock().await;
-                let res: IngestionSubmitResult = client
-                    .call(
-                        "ingestion.submit",
-                        &IngestionSubmitParams {
-                            envelope,
-                            cooldown_ms: None,
-                        },
-                    )
-                    .await?;
-                if let Some(ref run_id) = res.run_id {
-                    state
-                        .run_to_issue
-                        .lock()
-                        .await
-                        .insert(run_id.clone(), issue.number);
-                    state
-                        .issue_to_run
-                        .lock()
-                        .await
-                        .insert((repo_key(&owner, &repo), issue.number), run_id.clone());
-                }
-                res
-            };
+            let res: IngestionSubmitResult = state
+                .client
+                .call(
+                    "ingestion.submit",
+                    &IngestionSubmitParams {
+                        envelope,
+                        cooldown_ms: None,
+                    },
+                )
+                .await?;
+            if let Some(ref run_id) = res.run_id {
+                state
+                    .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+                    .await;
+            }
             Ok(json!({ "ok": true, "ingested": res }))
         }
         "issue_comment" => {
@@ -788,9 +1196,13 @@ async fn dispatch_github_webhook(
                 .or(payload.sender.as_ref())
                 .map_or_else(|| "unknown".to_string(), GhActor::account_id);
             if let BridgeCommand::Run { workflow, prompt } = cmd {
-                let is_pr = issue.pull_request.is_some();
-                let issue_trust = classify_github_trust(&issue.author_association, is_pr);
-                let comment_trust = classify_github_trust(&comment.author_association, is_pr);
+                let from_fork = if issue.pull_request.is_some() {
+                    pr_is_from_fork(&state.forge, issue.number).await
+                } else {
+                    false
+                };
+                let issue_trust = classify_github_trust(&issue.author_association, from_fork);
+                let comment_trust = classify_github_trust(&comment.author_association, from_fork);
                 let content_trust = if issue_trust == ContentTrust::Internal
                     && comment_trust == ContentTrust::Internal
                 {
@@ -810,7 +1222,7 @@ async fn dispatch_github_webhook(
                 let envelope = WorkItemEnvelope {
                     source: WorkItemSource::Github,
                     external_id: external_id.clone(),
-                    fingerprint: WorkItemEnvelope::github_fingerprint(&owner, &repo, issue.number),
+                    fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue.number),
                     idempotency_key: format!("github:{external_id}:{event_suffix}"),
                     target: WorkItemTarget {
                         project_id: state.config.default_project_id.clone(),
@@ -841,40 +1253,31 @@ async fn dispatch_github_webhook(
                         thread_ref: external_id,
                     }),
                 };
-                let res: IngestionSubmitResult = {
-                    let client = state.client.lock().await;
-                    let res: IngestionSubmitResult = client
-                        .call(
-                            "ingestion.submit",
-                            &IngestionSubmitParams {
-                                envelope,
-                                cooldown_ms: None,
-                            },
-                        )
-                        .await?;
-                    if let Some(ref run_id) = res.run_id {
-                        state
-                            .run_to_issue
-                            .lock()
-                            .await
-                            .insert(run_id.clone(), issue.number);
-                        state
-                            .issue_to_run
-                            .lock()
-                            .await
-                            .insert((repo_key(&owner, &repo), issue.number), run_id.clone());
-                    }
-                    res
-                };
+                let res: IngestionSubmitResult = state
+                    .client
+                    .call(
+                        "ingestion.submit",
+                        &IngestionSubmitParams {
+                            envelope,
+                            cooldown_ms: None,
+                        },
+                    )
+                    .await?;
+                if let Some(ref run_id) = res.run_id {
+                    state
+                        .record_correlation(repo_key(owner, repo), issue.number, run_id.clone())
+                        .await;
+                }
                 return Ok(json!({ "ok": true, "ingested": res }));
             }
 
             let Some(run_id) = resolve_run_for_issue_or_pr(
                 state,
-                &owner,
-                &repo,
+                owner,
+                repo,
                 issue.number,
                 issue.body.as_deref(),
+                LookupMatchMode::IssueOrPr,
             )
             .await?
             else {
@@ -897,36 +1300,14 @@ async fn dispatch_github_webhook(
                 external_account_id: actor,
                 webhook_event_id: event_id,
             };
-            let client = state.client.lock().await;
-            execute_bridge_command(&client, &run_id, cmd, Some(delegated), None).await?;
+            execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await?;
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
-            let delivery = delivery_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ProtocolError::invalid(
-                        "missing_delivery_id",
-                        "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
-                    )
-                })?;
-            if !state.seen_deliveries.lock().await.try_begin(delivery) {
-                return Err(ProtocolError::new(
-                    yunta_protocol::error::ErrorCode::Conflict,
-                    Some("duplicate_webhook_delivery"),
-                    format!("GitHub delivery `{delivery}` was already processed or is in flight"),
-                ));
-            }
             let Some(pr) = payload.pull_request else {
-                state
-                    .seen_deliveries
-                    .lock()
-                    .await
-                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };
-            let expected_repo = repo_key(&owner, &repo);
+            let expected_repo = repo_key(owner, repo);
             let is_fork = match pr.head.as_ref().and_then(|h| h.repo.as_ref()) {
                 // Deleted fork repositories omit `head.repo`; fail closed as a fork PR.
                 None => true,
@@ -952,59 +1333,472 @@ async fn dispatch_github_webhook(
                 },
             };
             if is_fork {
-                state
-                    .seen_deliveries
-                    .lock()
-                    .await
-                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
-            let resolved = match resolve_run_for_issue_or_pr(
+            let Some(run_id) = resolve_run_for_issue_or_pr(
                 state,
-                &owner,
-                &repo,
+                owner,
+                repo,
                 pr.number,
                 pr.body.as_deref(),
+                LookupMatchMode::RecordedPrOnly,
             )
-            .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    state.seen_deliveries.lock().await.abort(delivery);
-                    return Err(err);
-                }
-            };
-            let Some(run_id) = resolved else {
-                state
-                    .seen_deliveries
-                    .lock()
-                    .await
-                    .commit(delivery.to_string())?;
+            .await?
+            else {
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
-            let sync_res: Result<RunView, ProtocolError> = {
-                let client = state.client.lock().await;
-                client
-                    .call(
-                        "run.sync",
-                        &RunIdParams {
-                            run_id: run_id.clone(),
-                        },
-                    )
-                    .await
-            };
-            if let Err(err) = sync_res {
-                state.seen_deliveries.lock().await.abort(delivery);
-                return Err(err);
-            }
-            // Commit durably ONLY after run.sync succeeds so transient failures remain retryable.
-            state
-                .seen_deliveries
-                .lock()
-                .await
-                .commit(delivery.to_string())?;
+            let _: RunView = state
+                .client
+                .call(
+                    "run.sync",
+                    &RunIdParams {
+                        run_id: run_id.clone(),
+                    },
+                )
+                .await?;
             Ok(json!({ "ok": true, "synced": true, "run_id": run_id }))
         }
         _ => Ok(json!({ "ok": true, "ignored": "unsupported_event" })),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use yunta_forge::port::InMemoryForge;
+
+    fn make_github_run_view(id: &RunId, status: RunStatus, issue: u64) -> RunView {
+        RunView {
+            id: id.clone(),
+            revision: 1,
+            workflow: "fix".into(),
+            status,
+            stop_reason: None,
+            outcome: None,
+            request: None,
+            base_sha: "abc1234".into(),
+            head_commit: "def5678".into(),
+            branch: None,
+            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            tasks: Vec::new(),
+            decisions: Vec::new(),
+            findings: Vec::new(),
+            sessions: Vec::new(),
+            usage: yunta_protocol::views::UsageView {
+                tokens: Default::default(),
+                weighted_tokens: 0,
+                cap: 0,
+                cache_hit_rate: 0.0,
+            },
+            trees: Vec::new(),
+            delivery: Vec::new(),
+            pull_request: None,
+            receipt: None,
+            worker_recovery: None,
+            work_item_fingerprint: Some(format!("github:acme/app#{issue}")),
+            project: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn github_recovery_preserves_concurrent_ingestion_and_revalidates_inactive_cache() {
+        let old_finished_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH1").unwrap();
+        let newer_active_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH2").unwrap();
+        let run_a_json = serde_json::to_value(make_github_run_view(
+            &old_finished_a,
+            RunStatus::Finished,
+            42,
+        ))
+        .unwrap();
+        let run_b_json = serde_json::to_value(make_github_run_view(
+            &newer_active_b,
+            RunStatus::Running,
+            42,
+        ))
+        .unwrap();
+        let a_str = old_finished_a.to_string();
+
+        let list_entered = Arc::new(tokio::sync::Notify::new());
+        let list_release = Arc::new(tokio::sync::Notify::new());
+        let pause_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let truncate_all_true = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let list_items = Arc::new(Mutex::new(vec![run_a_json.clone()]));
+        let run_a_view = Arc::new(Mutex::new(run_a_json));
+        let list_entered_srv = Arc::clone(&list_entered);
+        let list_release_srv = Arc::clone(&list_release);
+        let pause_list_srv = Arc::clone(&pause_list);
+        let truncate_all_true_srv = Arc::clone(&truncate_all_true);
+        let list_items_srv = Arc::clone(&list_items);
+        let run_a_view_srv = Arc::clone(&run_a_view);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post(move |Json(body): Json<Value>| {
+                let run_a_view_srv = Arc::clone(&run_a_view_srv);
+                let run_b_json = run_b_json.clone();
+                let a_str = a_str.clone();
+                let list_entered_srv = Arc::clone(&list_entered_srv);
+                let list_release_srv = Arc::clone(&list_release_srv);
+                let pause_list_srv = Arc::clone(&pause_list_srv);
+                let truncate_all_true_srv = Arc::clone(&truncate_all_true_srv);
+                let list_items_srv = Arc::clone(&list_items_srv);
+                async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0",
+                                    "capabilities": [],
+                                    "actor_id": "gh-test",
+                                    "role": "admin"
+                                }
+                            })),
+                        )
+                            .into_response(),
+                        "run.get" => {
+                            let rid = body
+                                .pointer("/params/run_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let view = if rid == a_str {
+                                run_a_view_srv.lock().await.clone()
+                            } else {
+                                run_b_json
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "jsonrpc": "2.0", "id": id, "result": view })),
+                            )
+                                .into_response()
+                        }
+                        "run.list" => {
+                            let include_all = body
+                                .pointer("/params/all")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if pause_list_srv.load(std::sync::atomic::Ordering::SeqCst)
+                                && include_all
+                            {
+                                list_entered_srv.notify_one();
+                                list_release_srv.notified().await;
+                            }
+                            let mut items = list_items_srv.lock().await.clone();
+                            if !include_all {
+                                items.retain(|v| {
+                                    !matches!(
+                                        v.get("status").and_then(Value::as_str),
+                                        Some("finished" | "closed" | "failed" | "cancelled")
+                                    )
+                                });
+                            }
+                            let next_cursor = if include_all
+                                && truncate_all_true_srv.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                Some("page-overflow")
+                            } else {
+                                None
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "items": items, "next_cursor": next_cursor }
+                                })),
+                            )
+                                .into_response()
+                        }
+                        other => {
+                            (StatusCode::BAD_REQUEST, format!("unexpected {other}")).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{addr}"),
+                "test-token",
+                "gh-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+        let state = Arc::new(BridgeState {
+            config: GitHubBridgeConfig::default(),
+            client,
+            forge: Arc::new(InMemoryForge::new()),
+            issue_to_run: Arc::new(Mutex::new(BTreeMap::new())),
+            run_to_issue: Arc::new(Mutex::new(BTreeMap::new())),
+            seen_deliveries: Mutex::new(DeliveryReplayCache::from_lines(None, None)),
+            replay_flush_lock: Mutex::new(()),
+        });
+
+        // 1. Concurrent ingestion establishes newer run B while recovery scans only historical finished A.
+        let rec_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                resolve_run_for_issue_or_pr(
+                    &state,
+                    "acme",
+                    "app",
+                    42,
+                    None,
+                    LookupMatchMode::IssueOrPr,
+                )
+                .await
+            }
+        });
+        list_entered.notified().await;
+        state
+            .record_correlation("acme/app".into(), 42, newer_active_b.clone())
+            .await;
+        list_release.notify_one();
+        let resolved = rec_task.await.unwrap().unwrap();
+        pause_list.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            resolved,
+            Some(newer_active_b.clone()),
+            "historical fallback recovery must not displace a concurrent newer ingestion"
+        );
+        assert_eq!(
+            state
+                .issue_to_run
+                .lock()
+                .await
+                .get(&("acme/app".into(), 42))
+                .cloned(),
+            Some(newer_active_b.clone()),
+            "issue_to_run must keep concurrent newer run B"
+        );
+
+        // 2. Inactive cached run A revalidates via `run.get`, scans `run.list`, and upgrades to active B.
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), old_finished_a.clone());
+        list_items.lock().await.push(
+            serde_json::to_value(make_github_run_view(
+                &newer_active_b,
+                RunStatus::Running,
+                42,
+            ))
+            .unwrap(),
+        );
+        list_release.notify_one();
+        let upgraded = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            upgraded,
+            Some(newer_active_b.clone()),
+            "inactive cached run A must revalidate and upgrade to newer active run B"
+        );
+        assert_eq!(
+            state
+                .issue_to_run
+                .lock()
+                .await
+                .get(&("acme/app".into(), 42))
+                .cloned(),
+            Some(newer_active_b.clone()),
+            "issue_to_run cache must be updated to newer active run B"
+        );
+
+        // 3. Cached finished run A upgrades to newer stopped run C so `/yunta resume` targets C.
+        let newer_stopped_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH3").unwrap();
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), old_finished_a.clone());
+        *list_items.lock().await = vec![
+            serde_json::to_value(make_github_run_view(
+                &old_finished_a,
+                RunStatus::Finished,
+                42,
+            ))
+            .unwrap(),
+            serde_json::to_value(make_github_run_view(
+                &newer_stopped_c,
+                RunStatus::Stopped,
+                42,
+            ))
+            .unwrap(),
+        ];
+        list_release.notify_one();
+        let stopped_target = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stopped_target,
+            Some(newer_stopped_c),
+            "newer resumable stopped run C must supersede cached finished run A"
+        );
+
+        // 4. RecordedPrOnly (used by `pull_request` sync) must ignore active comment-originated run B
+        // that has no recorded PR, and select ONLY the run that owns PR #42.
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), newer_active_b.clone());
+        let mut pr_owner_a = make_github_run_view(&old_finished_a, RunStatus::Running, 10);
+        pr_owner_a.pull_request = Some(yunta_protocol::views::PullRequestView {
+            number: 42,
+            url: "https://github.com/acme/app/pull/42".into(),
+            head_branch: "yunta/pr-42".into(),
+            base_branch: "main".into(),
+            state: "open".into(),
+        });
+        *list_items.lock().await = vec![
+            serde_json::to_value(make_github_run_view(
+                &newer_active_b,
+                RunStatus::Running,
+                42,
+            ))
+            .unwrap(),
+            serde_json::to_value(&pr_owner_a).unwrap(),
+        ];
+        list_release.notify_one();
+        let pr_sync_target = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::RecordedPrOnly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pr_sync_target,
+            Some(old_finished_a.clone()),
+            "PR synchronization must target the run that owns PR #42, never a comment run without a PR"
+        );
+
+        // 5. Cached active PR-owning run A (issue #10 -> PR #42) vs newer active comment run B (#42):
+        // `IssueOrPr` must not short-circuit on cached active A and must select newer active B,
+        // while `RecordedPrOnly` still selects PR-owning run A.
+        *run_a_view.lock().await = serde_json::to_value(&pr_owner_a).unwrap();
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), old_finished_a.clone());
+        let marker_hint = format!("<!-- yunta:run={old_finished_a} -->");
+        list_release.notify_one();
+        let newest_active_target = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            Some(&marker_hint),
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            newest_active_target,
+            Some(newer_active_b.clone()),
+            "IssueOrPr must select newer active run B over cached/marked active run A"
+        );
+        list_release.notify_one();
+        let pr_sync_still_a = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            Some(&marker_hint),
+            LookupMatchMode::RecordedPrOnly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pr_sync_still_a,
+            Some(old_finished_a.clone()),
+            "RecordedPrOnly must still target PR-owning run A after IssueOrPr upgraded cache to B"
+        );
+
+        // 6. Stale `run.get` active snapshot consolidated against fresher `run.list` status:
+        // cached run B (`rev 1`, Running) transitions to `rev 2` Stopped in `run.list`, so older
+        // genuinely active run A (`rev 1`, Running) wins over stale B.
+        let mut stale_b_stopped = make_github_run_view(&newer_active_b, RunStatus::Stopped, 42);
+        stale_b_stopped.revision = 2;
+        let active_a = make_github_run_view(&old_finished_a, RunStatus::Running, 42);
+        *list_items.lock().await = vec![
+            serde_json::to_value(&stale_b_stopped).unwrap(),
+            serde_json::to_value(&active_a).unwrap(),
+        ];
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), newer_active_b.clone());
+        let consolidated = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            consolidated,
+            Some(old_finished_a.clone()),
+            "fresher Stopped revision in run.list must replace stale Active status from run.get"
+        );
+
+        // 7. Huge terminal history (`all: true` truncated) must NOT break active routing because
+        // the single non-terminal snapshot (`all: false`) resolves active runs without scanning history.
+        truncate_all_true.store(true, std::sync::atomic::Ordering::SeqCst);
+        let active_under_large_history = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            active_under_large_history,
+            Some(old_finished_a),
+            "active routing must succeed from non-terminal snapshot even when terminal history exceeds 2000 runs"
+        );
+        server.abort();
     }
 }

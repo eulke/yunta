@@ -428,6 +428,41 @@ impl PlanReviewState {
             .map_or(PlanPlaceKind::TheChange, |p| p.kind)
     }
 
+    /// Maps `kind` to the canonical cross-surface `opened_places` identifier
+    /// (`overview`, `questions`, `task:<id>`, `choices`, `out_of_scope`, `risks`, `findings`, `notes`).
+    #[must_use]
+    pub fn canonical_place_id(&self, kind: PlanPlaceKind) -> String {
+        match kind {
+            PlanPlaceKind::TheChange => "overview".to_string(),
+            PlanPlaceKind::Questions => "questions".to_string(),
+            PlanPlaceKind::Task(idx) => self
+                .decision
+                .plan
+                .as_ref()
+                .and_then(|p| p.tasks.get(idx))
+                .map_or_else(
+                    || format!("task:{idx}"),
+                    |t| format!("task:{}", t.id.as_str()),
+                ),
+            PlanPlaceKind::DecidedForYou => "choices".to_string(),
+            PlanPlaceKind::OutOfScope => "out_of_scope".to_string(),
+            PlanPlaceKind::Risks => "risks".to_string(),
+            PlanPlaceKind::Findings => "findings".to_string(),
+            PlanPlaceKind::YourNotes => "notes".to_string(),
+        }
+    }
+
+    /// Emits a [`Effect::MarkDecisionOpened`] recording the currently active place on the daemon.
+    #[must_use]
+    pub fn mark_active_place_effect(&self) -> Effect {
+        let kind = self.active_place_kind();
+        Effect::MarkDecisionOpened {
+            run_id: self.decision.run.clone(),
+            decision_id: self.decision.id.clone(),
+            place: self.canonical_place_id(kind),
+        }
+    }
+
     /// Selects a place by index, marking it opened and resetting local view offsets.
     pub fn select_place(&mut self, index: usize) {
         let places = self.places();

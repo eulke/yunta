@@ -14,59 +14,10 @@ use crate::theme::TuiTheme;
 use crate::views::{render_canonical_dag_lines, render_status_bar};
 
 /// Renders the `RunDetail` / `RunMap` screen with DAG, Voice, Receipt, and Events tabs.
-pub(crate) fn render_run_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(5),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let Some(&header_area) = chunks.first() else {
-        return;
-    };
-    let Some(&body_area) = chunks.get(1) else {
-        return;
-    };
-    let Some(&status_area) = chunks.get(2) else {
-        return;
-    };
-
-    let Some(run) = app.active_run.as_ref() else {
-        let block = Block::default()
-            .title(" Run Detail ")
-            .borders(Borders::ALL)
-            .border_set(theme.border_set())
-            .style(theme.surface());
-        frame.render_widget(Paragraph::new("Loading run...").block(block), body_area);
-        render_status_bar(frame, status_area, "NORMAL", "Run", "Esc back", theme);
-        return;
-    };
-
-    render_run_header(frame, header_area, run, app, theme);
-
-    match app.run_detail_tab {
-        RunDetailTab::Dag => render_dag_tab(frame, body_area, run, app, theme),
-        RunDetailTab::Voice => render_voice_pane(frame, body_area, app, theme),
-        RunDetailTab::Receipt => render_receipt_tab(frame, body_area, run, app, theme),
-        RunDetailTab::Events => render_events_tab(frame, body_area, run, app, theme),
-    }
-
-    let mode = if app.steering { "STEER" } else { "NORMAL" };
-    let hints = if app.steering {
-        "Enter send steering  Esc cancel"
-    } else {
-        "1 DAG 2 Voice 3 Receipt 4 Events  d decide  v live  m steer  ! interrupt  x stop  u resume  c close  Esc back"
-    };
-    render_status_bar(frame, status_area, mode, "RunMap", hints, theme);
-}
-
-/// Renders the fullscreen `LiveSession` voice stream view.
-pub(crate) fn render_live_session(
+pub(crate) fn render_run_map(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
     let chunks = Layout::default()
@@ -87,8 +38,62 @@ pub(crate) fn render_live_session(
         return;
     };
 
-    if let Some(run) = &app.active_run {
-        render_run_header(frame, header_area, run, app, theme);
+    let Some(run) = app.active_run.clone() else {
+        let block = Block::default()
+            .title(" Run Detail ")
+            .borders(Borders::ALL)
+            .border_set(theme.border_set())
+            .style(theme.surface());
+        frame.render_widget(Paragraph::new("Loading run...").block(block), body_area);
+        render_status_bar(frame, status_area, "NORMAL", "Run", "Esc back", theme);
+        return;
+    };
+
+    render_run_header(frame, header_area, &run, app, theme);
+
+    match app.run_detail_tab {
+        RunDetailTab::Dag => render_dag_tab(frame, body_area, &run, app, theme),
+        RunDetailTab::Voice => render_voice_pane(frame, body_area, app, theme),
+        RunDetailTab::Receipt => render_receipt_tab(frame, body_area, &run, app, theme),
+        RunDetailTab::Events => render_events_tab(frame, body_area, &run, app, theme),
+    }
+
+    let mode = if app.steering { "STEER" } else { "NORMAL" };
+    let hints = if app.steering {
+        "Enter send steering  Esc cancel"
+    } else {
+        "1 DAG 2 Voice 3 Receipt 4 Events  j/k scroll  d decide  v live  m steer  ! interrupt  Esc back"
+    };
+    render_status_bar(frame, status_area, mode, "RunMap", hints, theme);
+}
+
+/// Renders the fullscreen `LiveSession` voice stream view.
+pub(crate) fn render_live_session(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    theme: &TuiTheme,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    if let Some(run) = app.active_run.clone() {
+        render_run_header(frame, header_area, &run, app, theme);
     }
     render_voice_pane(frame, body_area, app, theme);
 
@@ -165,7 +170,7 @@ fn render_dag_tab(
     frame: &mut Frame<'_>,
     area: Rect,
     run: &RunView,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
     let mut constraints = Vec::new();
@@ -258,13 +263,29 @@ fn render_dag_tab(
             dag_lines.push(Line::from(Span::styled(wline, theme.muted())));
         }
     }
+    let dag_inner_h = usize::from(dag_area.height.saturating_sub(2)).max(1);
+    let dag_total = dag_lines.len();
+    let dag_max_scroll = dag_total.saturating_sub(dag_inner_h);
+    app.dag_scroll = app.dag_scroll.min(dag_max_scroll);
+    let dag_scroll_tag = if dag_total > dag_inner_h {
+        let first_row = app.dag_scroll + 1;
+        let last_row = (app.dag_scroll + dag_inner_h).min(dag_total);
+        format!(" ({first_row}-{last_row}/{dag_total})")
+    } else {
+        String::new()
+    };
+    let dag_visible: Vec<Line<'static>> = dag_lines
+        .into_iter()
+        .skip(app.dag_scroll)
+        .take(dag_inner_h)
+        .collect();
     let dag_block = Block::default()
-        .title(" Workflow DAG ")
+        .title(format!(" Workflow DAG{dag_scroll_tag} "))
         .borders(Borders::ALL)
         .border_set(theme.border_set())
         .border_style(theme.border(false))
         .style(theme.surface());
-    frame.render_widget(Paragraph::new(dag_lines).block(dag_block), dag_area);
+    frame.render_widget(Paragraph::new(dag_visible).block(dag_block), dag_area);
 
     let node_inner_w = usize::from(nodes_area.width.saturating_sub(2)).max(1);
     let node_inner_h = usize::from(nodes_area.height.saturating_sub(2)).max(1);
@@ -324,7 +345,7 @@ fn render_dag_tab(
     frame.render_widget(Paragraph::new(node_lines).block(nodes_block), nodes_area);
 }
 
-fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
     let (stream_area, steer_area) = if app.steering {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -339,6 +360,7 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &Tu
     let inner_h = usize::from(stream_area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if app.voice.is_empty() {
+        app.voice_scroll = 0;
         lines.push(Line::from(Span::styled(
             "No live voice messages yet. Press m to steer or ! to interrupt.",
             theme.muted(),
@@ -347,9 +369,11 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &Tu
         let wrapped = app.voice_lines(inner_w);
         let tail = wrapped.len().saturating_sub(inner_h);
         let start = if app.voice_tailing {
+            app.voice_scroll = tail;
             tail
         } else {
-            app.voice_scroll.min(tail)
+            app.voice_scroll = app.voice_scroll.min(tail);
+            app.voice_scroll
         };
         for line in wrapped.into_iter().skip(start).take(inner_h) {
             lines.push(Line::from(Span::styled(line, theme.body())));
@@ -381,7 +405,8 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &Tu
 
     if let Some(s_area) = steer_area {
         let s_inner = usize::from(s_area.width.saturating_sub(2)).max(1);
-        let prompt = format!("Steer > {}|", app.steer_input.as_str());
+        let (before, after) = app.steer_input.split_at_cursor();
+        let prompt = format!("Steer > {before}|{after}");
         let s_block = Block::default()
             .title(" Steer Live Session ")
             .borders(Borders::ALL)
@@ -401,10 +426,11 @@ fn render_receipt_tab(
     frame: &mut Frame<'_>,
     area: Rect,
     run: &RunView,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
     match &app.active_receipt {
         Some((rid, receipt)) if rid == &run.id => {
@@ -444,6 +470,16 @@ fn render_receipt_tab(
                 ),
                 theme.muted(),
             )));
+            if !receipt.sessions.is_empty() {
+                lines.push(Line::default());
+                for s in &receipt.sessions {
+                    let row = format!("  {}  {}  sandbox: {}", s.provider, s.model, s.sandbox);
+                    lines.push(Line::from(Span::styled(
+                        truncate_to_width(&row, inner_w, theme.ellipsis()),
+                        theme.body(),
+                    )));
+                }
+            }
         }
         _ => {
             lines.push(Line::from(Span::styled(
@@ -452,23 +488,39 @@ fn render_receipt_tab(
             )));
         }
     }
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(inner_h);
+    app.receipt_scroll = app.receipt_scroll.min(max_scroll);
+    let scroll_tag = if total > inner_h {
+        let first_row = app.receipt_scroll + 1;
+        let last_row = (app.receipt_scroll + inner_h).min(total);
+        format!(" ({first_row}-{last_row}/{total})")
+    } else {
+        String::new()
+    };
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(app.receipt_scroll)
+        .take(inner_h)
+        .collect();
     let block = Block::default()
-        .title(" Receipt ")
+        .title(format!(" Receipt{scroll_tag} "))
         .borders(Borders::ALL)
         .border_set(theme.border_set())
         .border_style(theme.border(true))
         .style(theme.surface());
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
 fn render_events_tab(
     frame: &mut Frame<'_>,
     area: Rect,
     run: &RunView,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
     match &app.active_events {
         Some((rid, events)) if rid == &run.id && !events.is_empty() => {
@@ -492,11 +544,26 @@ fn render_events_tab(
             )));
         }
     }
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(inner_h);
+    app.events_scroll = app.events_scroll.min(max_scroll);
+    let scroll_tag = if total > inner_h {
+        let first_row = app.events_scroll + 1;
+        let last_row = (app.events_scroll + inner_h).min(total);
+        format!(" ({first_row}-{last_row}/{total})")
+    } else {
+        String::new()
+    };
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(app.events_scroll)
+        .take(inner_h)
+        .collect();
     let block = Block::default()
-        .title(" Events ")
+        .title(format!(" Events{scroll_tag} "))
         .borders(Borders::ALL)
         .border_set(theme.border_set())
         .border_style(theme.border(true))
         .style(theme.surface());
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    frame.render_widget(Paragraph::new(visible).block(block), area);
 }

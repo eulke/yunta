@@ -23,7 +23,7 @@ Assume the team connects the project, installs the starter pack and authorizes y
 
 On GitHub and Jira, an explicit prompt **replaces** the body or description for this request. Omit it to reuse the original. The default workflow request combines title and body. Labels can guide routing. The bridges do not copy the entire comment history.
 
-In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog. An authorized reply in the linked thread can steer a live session. Use a decision card or the slash command's confirmation dialog for a decision. A plain thread message cannot approve a change.
+In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog. An authorized reply in the linked thread can steer a live session. Channel-level slash commands target the latest active run in that channel or an explicit `--run <id>` reference. Use a decision card button, a thread message shortcut, or the slash command's confirmation dialog for a decision. A plain thread message cannot approve a change.
 
 ## Continue a run
 
@@ -43,7 +43,7 @@ yunta token create issue-bridge --role bridge_relay --project default
 
 The default bridge workflow is `yunta/bugfix-repro`. [Install its pack](writing-packs.md) or choose an installed workflow with `--workflow`. The examples below use the starter fix. Check `--project` if the repository uses a different project ID.
 
-The relay identifies the service. Human actions also need a verified mapping to the person. With trusted identity mapping, the daemon checks delegated actions for replay and enforces approval policy. Otherwise configure `--public-url` for single-use review links. A viewer link gives access to inspect the decision. Answering still requires the appropriate permissions.
+The relay identifies the service. Human actions also need a verified mapping to the person. With trusted identity mapping, the daemon checks delegated actions for replay and enforces approval policy. Configure `--public-url` to attach bookmarkable `/runs/<run>/decisions/<decision>` review links authenticated through browser OIDC login, so teammates inspect and resolve the gate with their own permissions.
 
 [GitHub setup](#connect-github) · [Jira setup](#connect-jira) · [Slack setup](#connect-slack) · [Trust and deduplication](ingestion-and-adoption.md)
 

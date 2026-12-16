@@ -14,11 +14,11 @@ use clap::{Parser, Subcommand};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 use url::Url;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::id::{DecisionId, OptionId, RunId, RunnerName, SessionId};
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, DecisionNoteParams, DecisionResolveParams, DelegatedActor, EventsAckParams,
     EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams, RunGrantParams,
@@ -41,8 +41,19 @@ const POLL_RETRY_MIN_MS: u64 = 500;
 /// Maximum backoff delay between transient bridge polling errors (`30` seconds).
 const POLL_RETRY_MAX_SECS: u64 = 30;
 
+/// Maximum consecutive transient delivery attempts before an event is dead-lettered (`5`).
+pub const MAX_EVENT_DELIVERY_RETRIES: u32 = 5;
+
 /// Maximum webhook HTTP request body size accepted by bridge listeners (`4` MiB).
 pub const MAX_BRIDGE_WEBHOOK_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Parses an HTTP `Retry-After` delta-seconds header value, clamped to `max_wait`.
+#[must_use]
+pub fn parse_retry_after_header(value: Option<&str>, max_wait: Duration) -> Option<Duration> {
+    let raw = value?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(max_wait))
+}
 
 /// Maps a [`yunta_protocol::error::ErrorCode`] to the corresponding HTTP status code
 /// returned by bridge webhook handlers.
@@ -173,6 +184,8 @@ pub enum BridgeCommand {
     disable_version_flag = true
 )]
 struct RawBridgeCli {
+    #[arg(long, global = true)]
+    run: Option<String>,
     #[command(subcommand)]
     cmd: RawBridgeSubcommand,
 }
@@ -252,9 +265,25 @@ pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, Protoco
     Ok(None)
 }
 
-/// Parses the argument string following `/yunta` (for example Slack's `text` form field)
-/// using `shlex` tokenization and `clap` (`no_binary_name = true`).
+/// Parses the argument string following `/yunta` for surfaces already bound to a
+/// specific conversation (GitHub issue/PR, Jira issue, or Slack thread), rejecting
+/// explicit `--run <ref>` overrides so a command cannot silently hit the wrong run.
 pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, ProtocolError> {
+    let (explicit_run, cmd) = parse_bridge_command_args_with_run(args_str)?;
+    if explicit_run.is_some() {
+        return Err(ProtocolError::invalid(
+            "unsupported_run_flag",
+            "`--run` is only supported in channel-level Slack `/yunta` slash commands; reply directly in the target issue, PR, or thread instead",
+        ));
+    }
+    Ok(cmd)
+}
+
+/// Parses the argument string following `/yunta` alongside an optional global `--run <ref>`
+/// selector (used by channel-level Slack slash commands where Slack omits `thread_ts`).
+pub fn parse_bridge_command_args_with_run(
+    args_str: &str,
+) -> Result<(Option<String>, BridgeCommand), ProtocolError> {
     let trimmed = args_str.trim();
     if trimmed.is_empty() {
         return Err(ProtocolError::invalid(
@@ -280,8 +309,21 @@ pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, Protoc
             err.render().to_string().trim().to_string(),
         )
     })?;
+    let explicit_run = match parsed.run {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ProtocolError::invalid(
+                    "invalid_run_ref",
+                    "`--run` requires a non-empty run reference",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
 
-    match parsed.cmd {
+    let cmd = match parsed.cmd {
         RawBridgeSubcommand::Run {
             workflow,
             prompt,
@@ -434,7 +476,8 @@ pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, Protoc
                 cap: cap_norm,
             })
         }
-    }
+    }?;
+    Ok((explicit_run, cmd))
 }
 
 /// Outcome returned after executing a live-run [`BridgeCommand`] against a Yunta server.
@@ -776,6 +819,50 @@ pub fn primary_decision_anchor(decision: &DecisionView) -> (Option<String>, Opti
     (None, None)
 }
 
+/// Builds a bookmarkable, OIDC-authenticated decision deep-link URL targeting
+/// `run_id` and `decision_id` on `public_url` with optional `place` and `lines`
+/// query anchors (omitting single-use query tokens).
+pub fn build_decision_link(
+    public_url: &str,
+    run_id: &RunId,
+    decision_id: &DecisionId,
+    place: Option<&str>,
+    lines: Option<&str>,
+) -> Result<String, ProtocolError> {
+    let mut url = Url::parse(public_url.trim()).map_err(|e| {
+        ProtocolError::invalid(
+            "invalid_public_url",
+            format!("invalid bridge public_url `{public_url}`: {e}"),
+        )
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ProtocolError::invalid(
+            "invalid_public_url",
+            "bridge public_url must use http:// or https://",
+        ));
+    }
+    let next_path = format!(
+        "/runs/{}/decisions/{}",
+        run_id.as_str(),
+        decision_id.as_str()
+    );
+    url.set_path(&next_path);
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        if let Some(p) = place.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("place", p);
+        }
+        if let Some(l) = lines.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("lines", l);
+        }
+    }
+    if url.query().is_some_and(str::is_empty) {
+        url.set_query(None);
+    }
+    Ok(url.to_string())
+}
+
 /// Mints a short-lived single-use `gate_link` token (`Role::Viewer`, 15m TTL) and
 /// builds an encoded deep-link URL targeting `run_id` and `decision_id` on `public_url`.
 pub async fn mint_gate_link(
@@ -843,24 +930,49 @@ pub async fn mint_gate_link_with_anchor(
     Ok(url.to_string())
 }
 
+/// Stage reported when [`run_event_poller`] encounters a fetch, delivery, dead-letter, or ack error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollErrorStage {
+    Fetch,
+    Deliver,
+    DeadLetter,
+    Ack,
+}
+
+fn is_permanent_delivery_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Invalid
+            | ErrorCode::NotFound
+            | ErrorCode::Forbidden
+            | ErrorCode::Refused
+            | ErrorCode::Conflict
+            | ErrorCode::Incompatible
+    )
+}
+
 /// Runs a resilient `events.since` / `events.ack` polling loop until `shutdown_rx`
 /// signals `true`.
 ///
 /// Discards already-handled positions to keep redeliveries idempotent across restarts,
-/// only acknowledges positions after `on_event` succeeds, and backs off with jittered
-/// exponential retries via `backon` when transient errors occur.
-pub async fn run_event_poller<F, Fut>(
-    client: Arc<Mutex<HttpClient>>,
+/// dead-letters permanent 4xx/`NotFound` or repeatedly failing poison-pill events after
+/// [`MAX_EVENT_DELIVERY_RETRIES`] attempts so delivery never stalls indefinitely,
+/// reports every failure via `on_error`, and backs off with jittered exponential retries.
+pub async fn run_event_poller<F, Fut, E>(
+    client: Arc<HttpClient>,
     reader: String,
     poll_interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
     mut on_event: F,
+    mut on_error: E,
 ) where
     F: FnMut(PublicEventRecord) -> Fut,
     Fut: Future<Output = Result<(), ProtocolError>>,
+    E: FnMut(PollErrorStage, Option<u64>, &ProtocolError),
 {
     let mut cursor: Option<u64> = None;
     let mut last_handled: u64 = 0;
+    let mut failing_event: Option<(u64, u32)> = None;
     let mut backoff = ExponentialBuilder::default()
         .with_min_delay(Duration::from_millis(POLL_RETRY_MIN_MS))
         .with_max_delay(Duration::from_secs(POLL_RETRY_MAX_SECS))
@@ -872,19 +984,16 @@ pub async fn run_event_poller<F, Fut>(
         if *shutdown_rx.borrow() {
             return;
         }
-        let page_res: Result<EventsSincePage, ProtocolError> = {
-            let guard = client.lock().await;
-            guard
-                .call(
-                    "events.since",
-                    &EventsSinceParams {
-                        since: cursor,
-                        reader: Some(reader.clone()),
-                        limit: Some(DEFAULT_BRIDGE_POLL_LIMIT),
-                    },
-                )
-                .await
-        };
+        let page_res: Result<EventsSincePage, ProtocolError> = client
+            .call(
+                "events.since",
+                &EventsSinceParams {
+                    since: cursor,
+                    reader: Some(reader.clone()),
+                    limit: Some(DEFAULT_BRIDGE_POLL_LIMIT),
+                },
+            )
+            .await;
 
         let mut had_error = false;
         match page_res {
@@ -894,12 +1003,36 @@ pub async fn run_event_poller<F, Fut>(
                     if ev.position <= last_handled {
                         continue;
                     }
-                    if on_event(ev.clone()).await.is_ok() {
-                        last_handled = ev.position;
-                    } else {
-                        batch_failed = true;
-                        had_error = true;
-                        break;
+                    match on_event(ev.clone()).await {
+                        Ok(()) => {
+                            last_handled = ev.position;
+                            if failing_event.is_some_and(|(p, _)| p == ev.position) {
+                                failing_event = None;
+                            }
+                        }
+                        Err(err) => {
+                            if is_permanent_delivery_error(err.code) {
+                                on_error(PollErrorStage::DeadLetter, Some(ev.position), &err);
+                                last_handled = ev.position;
+                                failing_event = None;
+                                continue;
+                            }
+                            let attempts = match failing_event {
+                                Some((p, count)) if p == ev.position => count.saturating_add(1),
+                                _ => 1,
+                            };
+                            if attempts >= MAX_EVENT_DELIVERY_RETRIES {
+                                on_error(PollErrorStage::DeadLetter, Some(ev.position), &err);
+                                last_handled = ev.position;
+                                failing_event = None;
+                                continue;
+                            }
+                            failing_event = Some((ev.position, attempts));
+                            on_error(PollErrorStage::Deliver, Some(ev.position), &err);
+                            batch_failed = true;
+                            had_error = true;
+                            break;
+                        }
                     }
                 }
                 let ack_target = if batch_failed {
@@ -908,22 +1041,23 @@ pub async fn run_event_poller<F, Fut>(
                     page.next_cursor.max(last_handled)
                 };
                 if ack_target > cursor.unwrap_or(0) {
-                    let ack_res: Result<AckResult, ProtocolError> = {
-                        let guard = client.lock().await;
-                        guard
-                            .call(
-                                "events.ack",
-                                &EventsAckParams {
-                                    reader: reader.clone(),
-                                    cursor: ack_target,
-                                },
-                            )
-                            .await
-                    };
-                    if ack_res.is_ok() {
-                        cursor = Some(ack_target);
-                    } else {
-                        had_error = true;
+                    let ack_res: Result<AckResult, ProtocolError> = client
+                        .call(
+                            "events.ack",
+                            &EventsAckParams {
+                                reader: reader.clone(),
+                                cursor: ack_target,
+                            },
+                        )
+                        .await;
+                    match ack_res {
+                        Ok(_) => {
+                            cursor = Some(ack_target);
+                        }
+                        Err(err) => {
+                            on_error(PollErrorStage::Ack, Some(ack_target), &err);
+                            had_error = true;
+                        }
                     }
                 }
                 if !had_error {
@@ -935,7 +1069,8 @@ pub async fn run_event_poller<F, Fut>(
                         .build();
                 }
             }
-            Err(_) => {
+            Err(err) => {
+                on_error(PollErrorStage::Fetch, cursor, &err);
                 had_error = true;
             }
         }
@@ -1092,6 +1227,14 @@ mod tests {
         assert!(parse_bridge_command("/yunta grant 10 --cap time").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap bananas").is_err());
         assert!(parse_bridge_command("/yunta note plan").is_err());
+        assert!(
+            parse_bridge_command("/yunta --run 01ARZ3NDEKTSV4RRFFQ69G5FAV stop").is_err(),
+            "conversation-scoped surfaces must reject explicit --run overrides instead of silently discarding them"
+        );
+        let (run_ref, cmd) =
+            parse_bridge_command_args_with_run("--run 01ARZ3NDEKTSV4RRFFQ69G5FAV stop").unwrap();
+        assert_eq!(run_ref.as_deref(), Some("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert_eq!(cmd, BridgeCommand::Stop);
     }
 
     #[test]

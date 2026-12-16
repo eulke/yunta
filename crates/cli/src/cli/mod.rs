@@ -64,6 +64,10 @@ pub struct Cli {
     /// Bearer token for authenticating to a remote server (overrides `YUNTA_TOKEN`).
     #[arg(long, global = true, value_name = "TOKEN")]
     pub token: Option<String>,
+
+    /// Stay in non-interactive CLI output instead of auto-opening the TUI.
+    #[arg(long = "no-tui", global = true)]
+    pub no_tui: bool,
 }
 
 impl Cli {
@@ -78,6 +82,7 @@ impl Cli {
             socket: self.socket.clone(),
             server: self.server.clone(),
             token: self.token.clone(),
+            no_tui: self.no_tui,
         }
     }
 }
@@ -92,6 +97,7 @@ pub struct GlobalFlags {
     pub socket: Option<String>,
     pub server: Option<String>,
     pub token: Option<String>,
+    pub no_tui: bool,
 }
 
 /// All top-level commands of the `yunta` CLI.
@@ -508,6 +514,9 @@ pub enum Command {
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
     },
+
+    /// Clear saved credentials for a remote server.
+    Logout,
 
     /// Run a forge or chat bridge daemon.
     #[cfg(unix)]

@@ -22,23 +22,23 @@ use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionNoteParams,
-    DecisionResolveParams, InitiativeIdParams, InitiativeListResult, KnowledgeSearchHit,
-    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
-    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
-    MergeQueueItemIdParams, MergeQueueStatusView, Method, MetricsFlakyResult, PackParams,
-    PolicyStatusView, ProjectInitParams, Role, RunDeleteParams, RunGrantParams, RunListParams,
-    RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
-    WorkflowSaveResult,
+    ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
+    DecisionNoteParams, DecisionResolveParams, InitiativeIdParams, InitiativeListResult,
+    KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
+    KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
+    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, Role, RunDeleteParams,
+    RunGrantParams, RunListParams, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, MigrationApplyParams,
-    MigrationApplyResult, MigrationPlanParams, MigrationPlanView, PackSummary, Page,
-    PreflightReport, ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView,
-    SubscriptionEvent, VoiceMessage, WorkflowCheckView, WorkflowGraphView, WorkflowPlace,
-    WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
+    MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
+    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Configuration layer edited in the TUI Settings view.
@@ -170,6 +170,11 @@ pub enum Effect {
         run_id: RunId,
         decision_id: DecisionId,
     },
+    MarkDecisionOpened {
+        run_id: RunId,
+        decision_id: DecisionId,
+        place: String,
+    },
     AddNote {
         run_id: RunId,
         decision_id: DecisionId,
@@ -214,6 +219,7 @@ pub enum Effect {
     },
     GetConfig {
         scope: Option<String>,
+        req_id: u64,
     },
     GetPolicyStatus,
     CheckConfig {
@@ -251,7 +257,9 @@ pub enum Effect {
     DismissLearningProposal {
         proposal_id: String,
     },
-    ListPacks,
+    ListPacks {
+        global: bool,
+    },
 }
 
 impl Effect {
@@ -280,6 +288,7 @@ impl Effect {
             Self::PruneRuns { .. } => Method::RunPrune,
             Self::SyncRun { .. } => Method::RunSync,
             Self::GetDecision { .. } => Method::DecisionGet,
+            Self::MarkDecisionOpened { .. } => Method::DecisionMarkOpened,
             Self::AddNote { .. } => Method::DecisionNote,
             Self::ResolveDecision { .. } => Method::DecisionResolve,
             Self::SteerSession { .. } => Method::SessionSteer,
@@ -306,7 +315,7 @@ impl Effect {
             Self::SyncKnowledge { .. } => Method::KnowledgeSync,
             Self::ListLearningProposals => Method::LearningProposals,
             Self::DismissLearningProposal { .. } => Method::LearningDismiss,
-            Self::ListPacks => Method::PackList,
+            Self::ListPacks { .. } => Method::PackList,
         }
     }
 
@@ -323,6 +332,7 @@ impl Effect {
             | Self::CloseRun { run_id }
             | Self::SyncRun { run_id }
             | Self::GetDecision { run_id, .. }
+            | Self::MarkDecisionOpened { run_id, .. }
             | Self::AddNote { run_id, .. }
             | Self::ResolveDecision { run_id, .. }
             | Self::SteerSession { run_id, .. }
@@ -434,6 +444,16 @@ impl Effect {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
             }),
+            Self::MarkDecisionOpened {
+                run_id,
+                decision_id,
+                place,
+            } => to_json(DecisionMarkOpenedParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                place: place.clone(),
+                delegated_actor: None,
+            }),
             Self::AddNote {
                 run_id,
                 decision_id,
@@ -494,7 +514,10 @@ impl Effect {
                 proposal_id: proposal_id.clone(),
                 cooldown_ms: None,
             }),
-            Self::ListPacks => to_json(PackParams::default()),
+            Self::ListPacks { global } => to_json(PackParams {
+                global: *global,
+                ..PackParams::default()
+            }),
             Self::MergeQueuePause { item_id } | Self::MergeQueueResume { item_id } => {
                 to_json(MergeQueueItemIdParams {
                     item_id: item_id.clone(),
@@ -507,7 +530,7 @@ impl Effect {
             Self::InitiativePause { id } | Self::InitiativeResume { id } => {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
-            Self::GetConfig { scope } => json!({ "scope": scope }),
+            Self::GetConfig { scope, .. } => json!({ "scope": scope }),
             Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
                 path: None,
                 source: Some(source.clone()),
@@ -651,6 +674,7 @@ impl Effect {
                     revision: None,
                 })
             }
+            Self::MarkDecisionOpened { .. } => News::DecisionPlaceMarked,
             Self::AddNote { submission_id, .. } => {
                 let sub_id = *submission_id;
                 decode_or_err::<DecisionView>(val, |decision| News::NoteSaved {
@@ -678,7 +702,8 @@ impl Effect {
             Self::InitiativePause { .. } | Self::InitiativeResume { .. } => {
                 decode_or_err::<InitiativeView>(val, News::InitiativeUpdated)
             }
-            Self::GetConfig { scope } => {
+            Self::GetConfig { scope, req_id } => {
+                let req_id = *req_id;
                 if let Ok(src) = serde_json::from_value::<ConfigSourceView>(val.clone()) {
                     let parsed_scope = match src.scope.as_str() {
                         "project" => Some(SettingsScope::Project),
@@ -689,6 +714,7 @@ impl Effect {
                         scope: parsed_scope,
                         source: src.source,
                         revision: src.revision,
+                        req_id,
                     }
                 } else {
                     let fallback_scope = scope.as_deref().map(|s| match s {
@@ -700,6 +726,7 @@ impl Effect {
                         scope: fallback_scope,
                         source: serde_json::to_string_pretty(&val).unwrap_or_default(),
                         revision: None,
+                        req_id,
                     }
                 }
             }
@@ -714,14 +741,28 @@ impl Effect {
                 let s = *scope;
                 let src = source.clone();
                 let exp = expected_revision.clone();
-                decode_or_err::<WorkflowCheckView>(val, |report| News::ConfigChecked {
-                    scope: s,
-                    source: src,
-                    expected_revision: exp,
-                    report,
-                })
+                match serde_json::from_value::<WorkflowCheckView>(val) {
+                    Ok(report) => News::ConfigChecked {
+                        scope: s,
+                        source: src,
+                        expected_revision: exp,
+                        report,
+                    },
+                    Err(err) => News::EditorSaveFailed {
+                        label: format!("{}.config.yaml", s.as_str()),
+                        scope: Some(s),
+                        error: ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode_response"),
+                            format!("failed to decode daemon response: {err}"),
+                        ),
+                    },
+                }
             }
-            Self::SaveConfig { scope, .. } => News::ConfigSaved { scope: *scope },
+            Self::SaveConfig { scope, source, .. } => News::ConfigSaved {
+                scope: *scope,
+                saved_source: source.clone(),
+            },
             Self::CheckWorkflow {
                 name,
                 place,
@@ -729,19 +770,35 @@ impl Effect {
                 expected_revision,
             } => {
                 let n = name.clone();
+                let label = format!("{name}.yaml");
                 let pl = place.clone();
                 let src = source.clone();
                 let exp = expected_revision.clone();
-                decode_or_err::<WorkflowCheckView>(val, |report| News::WorkflowChecked {
-                    name: n,
-                    place: pl,
-                    source: src,
-                    expected_revision: exp,
-                    report,
-                })
+                decode_or_map::<WorkflowCheckView>(
+                    val,
+                    |report| News::WorkflowChecked {
+                        name: n,
+                        place: pl,
+                        source: src,
+                        expected_revision: exp,
+                        report,
+                    },
+                    |error| News::EditorSaveFailed {
+                        label,
+                        scope: None,
+                        error,
+                    },
+                )
             }
-            Self::SaveWorkflow { .. } => {
-                decode_or_err::<WorkflowSaveResult>(val, News::WorkflowSaved)
+            Self::SaveWorkflow { name, .. } => {
+                let label = format!("{name}.yaml");
+                decode_or_map::<WorkflowSaveResult>(val, News::WorkflowSaved, |error| {
+                    News::EditorSaveFailed {
+                        label,
+                        scope: None,
+                        error,
+                    }
+                })
             }
             Self::GetMetricsSummary => decode_or_err::<MetricsSummaryView>(val, |m| {
                 News::MetricsSummaryLoaded(Box::new(m))
@@ -768,8 +825,12 @@ impl Effect {
             Self::DismissLearningProposal { proposal_id } => {
                 News::LearningProposalDismissed(proposal_id.clone())
             }
-            Self::ListPacks => {
-                decode_or_err::<Page<PackSummary>>(val, |p| News::PacksLoaded(p.items))
+            Self::ListPacks { global } => {
+                let is_global = *global;
+                decode_or_err::<Page<PackSummary>>(val, |p| News::PacksLoaded {
+                    global: is_global,
+                    packs: p.items,
+                })
             }
         }
     }
@@ -876,13 +937,15 @@ pub enum News {
     },
     EditorSaveFailed {
         label: String,
+        scope: Option<SettingsScope>,
         error: ProtocolError,
     },
     DecisionResolved(RunView),
+    DecisionPlaceMarked,
     DecisionRequested {
         run_id: RunId,
         revision: u64,
-        decision_id: Option<DecisionId>,
+        decisions: Vec<DecisionSummaryView>,
     },
     VoiceReceived(VoiceMessage),
     SessionSteered,
@@ -898,6 +961,7 @@ pub enum News {
         scope: Option<SettingsScope>,
         source: String,
         revision: Option<String>,
+        req_id: u64,
     },
     PolicyStatusLoaded(Box<PolicyStatusView>),
     ConfigChecked {
@@ -908,6 +972,7 @@ pub enum News {
     },
     ConfigSaved {
         scope: SettingsScope,
+        saved_source: String,
     },
     ConfigSaveConflict {
         scope: SettingsScope,
@@ -936,7 +1001,10 @@ pub enum News {
     KnowledgeSynced(usize),
     LearningProposalsLoaded(Vec<LearningProposal>),
     LearningProposalDismissed(String),
-    PacksLoaded(Vec<PackSummary>),
+    PacksLoaded {
+        global: bool,
+        packs: Vec<PackSummary>,
+    },
     ConnectionChanged {
         connected: bool,
         resyncing: bool,
@@ -1008,14 +1076,11 @@ pub fn decode_push_notification(
             revision,
             decisions,
             ..
-        } => {
-            let open_id = decisions.into_iter().find(|d| d.open).map(|d| d.id);
-            Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
-                run_id,
-                revision,
-                decision_id: open_id,
-            })))
-        }
+        } => Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
+            run_id,
+            revision,
+            decisions,
+        }))),
         SubscriptionEvent::MergeQueueChanged { status, .. } => Some(PushOutcome::Deliver(
             Box::new(News::MergeQueueLoaded(status)),
         )),
@@ -1314,7 +1379,10 @@ mod tests {
             Effect::ListInitiatives,
             Effect::InitiativePause { id: "in1".into() },
             Effect::InitiativeResume { id: "in1".into() },
-            Effect::GetConfig { scope: None },
+            Effect::GetConfig {
+                scope: None,
+                req_id: 0,
+            },
             Effect::GetPolicyStatus,
             Effect::CheckConfig {
                 scope: SettingsScope::Project,
@@ -1347,7 +1415,12 @@ mod tests {
             Effect::DismissLearningProposal {
                 proposal_id: "p1".into(),
             },
-            Effect::ListPacks,
+            Effect::ListPacks { global: false },
+            Effect::MarkDecisionOpened {
+                run_id: RunId::example(),
+                decision_id: DecisionId::example(),
+                place: "overview".into(),
+            },
         ];
 
         for effect in &all_effects {
