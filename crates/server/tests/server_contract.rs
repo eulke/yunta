@@ -1702,7 +1702,10 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
 
     // The late receipt replaces the partial counters exactly once.
     append(4, receipt(475, false));
-    assert_eq!(disp.engine().persisted_run_tokens(live_run.as_str()), 975);
+    assert_eq!(
+        disp.engine().live_gateway_usage(live_run.as_str()).unwrap(),
+        Some(975)
+    );
 
     // Opening a decision transitions the run to `Waiting` — gateway MUST STILL treat the run
     // as live (in-flight tool-call turns & parallel sibling tasks finish while a gate is open).
@@ -1726,10 +1729,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             },
         })
         .unwrap();
+    // The initial balance admits 40 but the final receipt leaves only 25.
     let waiting_cap = http
         .post(format!("http://{endpoint}/gateway/v1/messages"))
         .bearer_auth(&run_jwt)
-        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 100 }))
+        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 40 }))
         .send()
         .await
         .unwrap();

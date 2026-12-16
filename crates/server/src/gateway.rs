@@ -690,32 +690,41 @@ impl GatewayState {
         local.max(durable)
     }
 
-    /// Returns whether `usage_by_run` already tracks an entry for `run_id`.
-    #[must_use]
-    pub fn has_run_usage_entry(&self, run_id: &str) -> bool {
-        self.usage_by_run
-            .lock()
-            .ok()
-            .is_some_and(|g| g.contains_key(run_id))
-    }
-
-    /// Seeds `usage_by_run` (and the durable control store floor when attached) for `run_id`
-    /// from durable persisted run spend on first access after startup so daemon restarts never
-    /// reset per-run token caps.
-    pub fn seed_run_usage_if_absent(&self, run_id: &str, persisted_used: u64) {
-        if persisted_used > 0 {
-            if let Some(db) = self.attached_store() {
-                let now_ms = jiff::Timestamp::now().as_millisecond();
-                // best-effort: lift durable floor atomically to cover prior non-gateway event spend.
-                let _ = db.seed_gateway_run_usage_floor(run_id, persisted_used, now_ms);
-            }
+    /// Refresh the observed floor before admission. A late turn receipt can
+    /// arrive between requests, even when this daemon already tracks the run.
+    pub(crate) fn reconcile_run_usage(
+        &self,
+        run_id: &str,
+        observed: u64,
+    ) -> Result<(), ProtocolError> {
+        if observed == 0 {
+            return Ok(());
         }
-        if let Ok(mut guard) = self.usage_by_run.lock() {
-            guard.entry(run_id.to_string()).or_insert(RunTokenBudget {
-                used: persisted_used,
-                in_flight: 0,
-            });
+        if let Some(db) = self.attached_store() {
+            db.seed_gateway_run_usage_floor(
+                run_id,
+                observed,
+                jiff::Timestamp::now().as_millisecond(),
+            )
+            .map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("gateway_budget_store_unavailable"),
+                    err.to_string(),
+                )
+            })?;
+        } else {
+            let mut guard = self.usage_by_run.lock().map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("lock"),
+                    "gateway token budget mutex poisoned",
+                )
+            })?;
+            let budget = guard.entry(run_id.to_string()).or_default();
+            budget.used = budget.used.max(observed);
         }
+        Ok(())
     }
 
     /// Evicts a finished, closed, or deleted run's in-memory token-budget tracker entry
@@ -1400,6 +1409,29 @@ mod tests {
             expires_at_ms: 1_700_000_060_000,
             key_id: "kid-1".into(),
         }
+    }
+
+    #[test]
+    fn gateway_late_receipts_preserve_in_flight_capacity() {
+        let gateway = GatewayState::new();
+        let mut claims = test_claims();
+        claims.allowed_models.clear();
+        let run = &claims.run_id;
+        gateway.reconcile_run_usage(run, 950).unwrap();
+        let first = gateway
+            .validate_and_reserve_budget(&claims, br#"{"max_tokens":20}"#)
+            .unwrap();
+        gateway.reconcile_run_usage(run, 975).unwrap();
+        gateway.reconcile_run_usage(run, 950).unwrap();
+        assert!(gateway
+            .validate_and_reserve_budget(&claims, br#"{"max_tokens":6}"#)
+            .is_err());
+        let second = gateway
+            .validate_and_reserve_budget(&claims, br#"{"max_tokens":5}"#)
+            .unwrap();
+        first.settle_checked(8).unwrap();
+        second.cancel();
+        assert_eq!(gateway.recorded_tokens(run), 983);
     }
 
     #[test]

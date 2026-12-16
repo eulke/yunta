@@ -8985,41 +8985,29 @@ impl Engine {
         self.run_counts.snapshot()
     }
 
-    /// Returns `true` only when `run_id` exists in durable storage and is still active
-    /// (`Running` or `Waiting`, since in-flight tool-call turns and parallel task waves
-    /// continue finishing their active provider turn while a decision is open). Rejects
-    /// `Stopped`, `Finished`, `Closed`, and missing runs immediately.
-    #[must_use]
-    pub fn is_run_live(&self, run_id: &str) -> bool {
-        matches!(
-            self.store.get_run_status(run_id),
-            Ok(Some(ref s))
-                if s == yunta_domain::event::RunStatus::Running.as_str()
-                    || s == yunta_domain::event::RunStatus::Waiting.as_str()
-        )
-    }
-
-    /// Returns cumulative tokens already recorded in the durable event log for `run_id`
-    /// (`TurnFinished` events), so gateway run-token caps survive daemon restarts.
-    #[must_use]
-    pub fn persisted_run_tokens(&self, run_id: &str) -> u64 {
+    /// Returns the observed raw token floor and liveness at one log revision.
+    /// A waiting run can have sibling turns in flight. Storage failure cannot
+    /// authorize an empty budget.
+    pub fn live_gateway_usage(&self, run_id: &str) -> Result<Option<u64>, ProtocolError> {
         let Ok(parsed) = RunId::parse(run_id) else {
-            return 0;
+            return Ok(None);
         };
-        let Ok(events) = self.store.events_for_run(&parsed) else {
-            return 0;
-        };
-        let state = events.iter().fold(RunState::default(), fold);
+        let state = self.fold_run_state(&parsed)?;
+        if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+            return Ok(None);
+        }
         let mut t = state.tokens;
         // Gateway quotas count raw observed tokens. A final receipt removes the
         // partial observation in the same fold that adds its settled counters.
         for reported in state.partial_usage.values() {
             t.add_assign(*reported);
         }
-        t.uncached_input
-            .saturating_add(t.cache_write)
-            .saturating_add(t.cache_read)
-            .saturating_add(t.output)
+        Ok(Some(
+            t.uncached_input
+                .saturating_add(t.cache_write)
+                .saturating_add(t.cache_read)
+                .saturating_add(t.output),
+        ))
     }
 
     /// Lists all runs in the store as [`RunView`] snapshots.

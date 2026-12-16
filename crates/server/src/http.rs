@@ -1416,7 +1416,21 @@ async fn handle_gateway_messages(
             return json_vec_response(StatusCode::UNAUTHORIZED, payload);
         }
     };
-    if !disp.engine().is_run_live(&claims.run_id) {
+    let unavailable = || {
+        let error = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("gateway_budget_store_unavailable"),
+            "Cannot verify the current gateway token budget",
+        );
+        json_vec_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::to_vec(&error).unwrap_or_default(),
+        )
+    };
+    let Ok(usage) = disp.engine().live_gateway_usage(&claims.run_id) else {
+        return unavailable();
+    };
+    let Some(persisted) = usage else {
         let err = ProtocolError::new(
             ErrorCode::Unauthenticated,
             Some("gateway_run_not_live"),
@@ -1427,7 +1441,7 @@ async fn handle_gateway_messages(
         );
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::UNAUTHORIZED, payload);
-    }
+    };
     let gateway_rate_actor = if claims.actor_id.trim().is_empty() {
         claims.run_id.as_str()
     } else {
@@ -1436,10 +1450,12 @@ async fn handle_gateway_messages(
     if let Some(resp) = check_http_rate_limit(&disp, gateway_rate_actor, now_ms) {
         return resp;
     }
-    if !disp.gateway().has_run_usage_entry(&claims.run_id) {
-        let persisted = disp.engine().persisted_run_tokens(&claims.run_id);
-        disp.gateway()
-            .seed_run_usage_if_absent(&claims.run_id, persisted);
+    if disp
+        .gateway()
+        .reconcile_run_usage(&claims.run_id, persisted)
+        .is_err()
+    {
+        return unavailable();
     }
     match disp
         .gateway()

@@ -1530,3 +1530,67 @@ fn postgres_competing_turns_survive_restart() {
         .unwrap()
     });
 }
+
+fn gateway_reservations(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    let run = "gateway-balance";
+    let first = open();
+    let second = open();
+    assert_eq!(
+        first.seed_gateway_run_usage_floor(run, 950, 1).unwrap(),
+        950
+    );
+    assert_eq!(
+        first.add_gateway_run_usage(run, 20, 2, Some(1000)).unwrap(),
+        (970, true)
+    );
+    // A late provider receipt raises the usage floor while a gateway call is open.
+    assert_eq!(
+        second.seed_gateway_run_usage_floor(run, 975, 3).unwrap(),
+        995
+    );
+    assert_eq!(
+        second.seed_gateway_run_usage_floor(run, 950, 4).unwrap(),
+        995
+    );
+    assert_eq!(
+        second.add_gateway_run_usage(run, 6, 5, Some(1000)).unwrap(),
+        (995, false)
+    );
+    assert_eq!(
+        second.add_gateway_run_usage(run, 5, 6, Some(1000)).unwrap(),
+        (1000, true)
+    );
+    assert_eq!(first.settle_gateway_run_usage(run, 20, 8, 7).unwrap(), 988);
+    assert_eq!(
+        second.seed_gateway_run_usage_floor(run, 983, 8).unwrap(),
+        988
+    );
+    assert_eq!(second.settle_gateway_run_usage(run, 5, 0, 9).unwrap(), 983);
+    assert_eq!(open().get_gateway_run_usage(run).unwrap(), 983);
+}
+
+/// Reached by: `crates/store/src/server_state.rs`, `crates/server/src/gateway.rs`
+#[test]
+fn sqlite_gateway_reservations_survive_late_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    gateway_reservations(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("usage.db")).unwrap()
+    });
+}
+
+/// Reached by: `crates/store/src/postgres/server_state.rs`, `crates/server/src/gateway.rs`
+#[test]
+fn postgres_gateway_reservations_survive_late_receipts() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("gateway");
+    gateway_reservations(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}
