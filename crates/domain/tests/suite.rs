@@ -446,9 +446,7 @@ mod fragua_guided {
                         "unexpected concurrent work at {node}: {steps:?}"
                     );
                     if node.as_str() == "ship" {
-                        assert!(replay
-                            .delivered_judged_commits
-                            .contains(&replay.head_commit));
+                        assert!(replay.delivery_judgments.contains_key(&replay.head_commit));
                     }
                     started.push(node.as_str());
                 }
@@ -649,8 +647,8 @@ mod fragua_guided {
                     };
                     let blocked = fold(replay.clone(), &judged);
                     assert!(!blocked
-                        .delivered_judged_commits
-                        .contains(&blocked.head_commit));
+                        .delivery_judgments
+                        .contains_key(&blocked.head_commit));
                     let steps = next(&blocked, &checked);
                     assert!(
                         steps.iter().all(|s| matches!(

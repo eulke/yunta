@@ -1724,6 +1724,20 @@ pub(super) fn uses_document(
     }
 }
 
+fn current_document(
+    state: &RunState,
+    owner: &NodePath,
+    output: &OutputName,
+    digest: &yunta_domain::id::Digest,
+) -> bool {
+    state
+        .nodes
+        .get(owner)
+        .and_then(|n| n.outputs.get(output))
+        .and_then(|v| v.as_str().or_else(|| v.get("digest")?.as_str()))
+        == Some(digest.as_str())
+}
+
 fn task_contract<'a>(
     engine: &Engine,
     state: &RunState,
@@ -1738,14 +1752,6 @@ fn task_contract<'a>(
         .ok_or_else(|| format!("Missing workflow node {path}"))?;
     let NodeKind::Tasks(tasks) = &wf_node.kind else {
         return Err(format!("Missing task contract for {path}"));
-    };
-    let published = |owner: &NodePath, output: &OutputName, digest: &yunta_domain::id::Digest| {
-        state
-            .nodes
-            .get(owner)
-            .and_then(|n| n.outputs.get(output))
-            .and_then(|v| v.as_str().or_else(|| v.get("digest")?.as_str()))
-            == Some(digest.as_str())
     };
     let selected_documents = super::published_documents(events);
     let (plan_seq, plan_digest, published_at) = events
@@ -1764,7 +1770,7 @@ fn task_contract<'a>(
             };
             let index = selected_documents.get(&event.seq.get())?;
             (uses_document(wf_node, path, node, output, DocumentKind::Tasks)
-                && published(node, output, digest))
+                && current_document(state, node, output, digest))
             .then_some((event.seq.get(), digest, *index))
         })
         .ok_or_else(|| format!("Missing published plan for {path}"))?;
@@ -1871,7 +1877,7 @@ fn task_contract<'a>(
                 continue;
             }
             spec_selected = true;
-            if !published(node, output, digest) {
+            if !current_document(state, node, output, digest) {
                 continue;
             }
             spec = Some(task_document(engine, digest)?);
@@ -1942,11 +1948,14 @@ fn include_approved_plans<'a>(
                 let Some((node, menu, kind, opened)) = pending.remove(decision) else {
                     continue;
                 };
-                if (*kind == DecisionKind::Reopen && option.as_str() == "keep")
-                    || menu
-                        .iter()
-                        .any(|item| item.id == *option && item.to.is_some())
+                if *kind == DecisionKind::Reopen && option.as_str() == "keep" {
+                    continue;
+                }
+                if menu
+                    .iter()
+                    .any(|item| item.id == *option && item.to.is_some())
                 {
+                    approvals.remove(node);
                     continue;
                 }
                 approvals.insert(node, opened);
@@ -1954,12 +1963,21 @@ fn include_approved_plans<'a>(
             _ => {}
         }
     }
+    if approvals.is_empty() {
+        return Ok(());
+    }
+    let excluded = yunta_domain::scheduler::excluded_reasons(state, checked);
+    let mut plans: BTreeSet<_> = contracts.iter().map(|(_, c)| c.plan_sequence).collect();
+    let mut proofs: BTreeSet<_> = contracts.iter().map(|(_, c)| c.spec_sequence).collect();
     for (gate, opened) in approvals {
-        let sources = super::gate_outputs(&checked.workflow, gate);
-        if sources.is_empty() {
+        if excluded.contains_key(gate) {
             continue;
         }
         let history = events.get(..opened).unwrap_or_default();
+        let Some(sources) = super::gate_outputs(&checked.workflow, gate, history, Some(checked))?
+        else {
+            continue;
+        };
         let mut plan = None;
         let mut proof = None;
         for event in history {
@@ -1980,25 +1998,52 @@ fn include_approved_plans<'a>(
                 continue;
             }
             match doc_kind {
-                DocumentKind::Tasks => plan = Some((seq, digest)),
-                DocumentKind::Spec => proof = Some((seq, digest)),
+                DocumentKind::Tasks => plan = Some((seq, digest, node, output)),
+                DocumentKind::Spec => proof = Some((seq, digest, node, output)),
                 _ => {}
             }
         }
-        let Some((plan_sequence, digest)) = plan else {
-            continue;
-        };
-        let mut matching = contracts
-            .iter()
-            .map(|(_, contract)| contract)
-            .filter(|contract| contract.plan_sequence == plan_sequence)
-            .peekable();
-        let covered = matching.peek().is_some();
-        if covered
-            && proof.is_none_or(|(seq, _)| matching.any(|contract| contract.spec_sequence == seq))
+        // A replacement needs its own decision. Never transfer the old
+        // approval or attach its proofs to a different plan.
+        if plan
+            .is_some_and(|(_, digest, node, output)| !current_document(state, node, output, digest))
         {
             continue;
         }
+        let mut plan = plan.map(|(seq, digest, ..)| (seq, digest));
+        let include_plan = plan.is_some_and(|(seq, _)| plans.insert(seq));
+        let proof = proof.and_then(|(seq, digest, node, output)| {
+            (current_document(state, node, output, digest) && proofs.insert(seq))
+                .then_some((seq, digest))
+        });
+        if !include_plan && proof.is_none() {
+            continue;
+        }
+        // A separately approved proof is validated against the plan available
+        // to its producer. It does not grant approval to that plan's commands.
+        if plan.is_none() {
+            if let Some((proof_seq, _)) = proof {
+                plan = history.iter().enumerate().rev().find_map(|(index, event)| {
+                    let EventBody::DocumentAccepted {
+                        doc_kind: DocumentKind::Tasks,
+                        digest,
+                        ..
+                    } = &event.body
+                    else {
+                        return None;
+                    };
+                    let seq = event.seq.get();
+                    let at = *published.get(&seq)?;
+                    (index < at
+                        && history
+                            .get(at)
+                            .is_some_and(|finish| finish.seq.get() < proof_seq))
+                    .then_some((seq, digest))
+                });
+            }
+        }
+        let (plan_sequence, digest) =
+            plan.ok_or_else(|| format!("Missing plan for the proof shown at {gate}"))?;
         let mut plan = task_document(engine, digest)?;
         let spec = if let Some((_, digest)) = proof {
             let document = task_document(engine, digest)?;
@@ -2014,7 +2059,7 @@ fn include_approved_plans<'a>(
         } else {
             None
         };
-        if covered {
+        if !include_plan {
             // This gate adds only proof obligations. Keep assignment identities
             // for their tests without reinstating waived task criteria.
             for task in &mut plan.tasks {
@@ -2807,10 +2852,127 @@ nodes:
         );
     }
 
+    fn gate_answer(engine: &Engine, append: &mut impl FnMut(EventBody), name: &str, route: bool) {
+        use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
+        use yunta_domain::id::OptionId;
+        let id = OptionId::parse(if route { "revise" } else { "ok" }).unwrap();
+        let (batch, _) = crate::exec_loop::judge::build_open_gate_events(
+            engine.next_decision_id(),
+            &Actor::engine(),
+            NodePath::parse(name).unwrap(),
+            1,
+            "base".into(),
+            None,
+            vec![DecisionOption {
+                id: id.clone(),
+                label: "Check".into(),
+                offered: true,
+                withheld_reason: None,
+                to: route.then(|| NodePath::parse("plan").unwrap()),
+            }],
+            None,
+            Some((id, DecisionResolutionHow::Person)),
+            None,
+            None,
+        );
+        for (_, body) in batch {
+            append(body);
+        }
+    }
+
+    #[test]
+    fn revised_approvals_drop_excluded_plans_and_optional_proofs() {
+        use yunta_domain::id::{Seq, Timestamp};
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            tmp.path().to_owned(),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            std::sync::Arc::new(yunta_forge::port::InMemoryForge::new()),
+            std::sync::Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        let cfg = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners: {worker: {provider: claude}}\n",
+        )
+        .unwrap();
+        let wf = yunta_domain::workflow::parse_workflow(r#"
+version: 1
+defaults: {runner: worker, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  proofs: {kind: agent, when: 'count(run.changed) == 0', prompt: Prove, context: [nodes.plan.tasks], outputs: {checks: spec}}
+  approve: {kind: gate, when: 'count(run.changed) == 0', shows: [nodes.plan.tasks], options: [{id: ok, label: Approve}]}
+  verify: {kind: gate, shows: [nodes.plan.tasks, "nodes.proofs.checks?"], options: [{id: ok, label: Verify}]}
+"#).unwrap();
+        let checked = yunta_domain::check::check_workflow(wf, &cfg, &Default::default()).unwrap();
+        let mut events = Vec::new();
+        let mut append = |body| {
+            events.push(Event {
+                run: RunId::example(),
+                actor: Actor::engine(),
+                body,
+                seq: Seq::new(u64::try_from(events.len()).unwrap() + 1).unwrap(),
+                at: Timestamp::from_millis(1),
+            });
+        };
+        publish_plan_and_proofs(
+            &engine,
+            &mut append,
+            &TasksDocument::example(),
+            &SpecDocument::example(),
+        );
+        gate_answer(&engine, &mut append, "approve", false);
+        append(EventBody::TreeAudited {
+            node: NodePath::parse("plan").unwrap(),
+            changed_paths: vec!["changed".into()],
+            out_of_scope: vec![],
+            silencers: vec![],
+        });
+        let mut revised = TasksDocument::example();
+        let TaskCriterion::Cmd { cmd, .. } = &mut revised.tasks[0].criteria[0] else {
+            panic!("command")
+        };
+        *cmd = "echo replacement".into();
+        let digest = engine
+            .blobs()
+            .put(&serde_json::to_vec(&revised).unwrap(), 1_000_000)
+            .unwrap();
+        let node = NodePath::parse("plan").unwrap();
+        let output = OutputName::parse("tasks").unwrap();
+        append(EventBody::DocumentAccepted {
+            node: node.clone(),
+            visit: 2,
+            output: output.clone(),
+            doc_kind: DocumentKind::Tasks,
+            digest: digest.clone(),
+            session: None,
+        });
+        append(EventBody::NodeFinished {
+            node,
+            visit: 2,
+            outputs: BTreeMap::from([(output, serde_json::json!({"digest": digest}))]),
+        });
+        gate_answer(&engine, &mut append, "verify", false);
+        let state = events
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        let checks = delivery_tasks(&engine, &state, &events, &checked, &cfg).unwrap();
+        assert_eq!(
+            checks
+                .specs
+                .iter()
+                .map(|c| c.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["echo replacement"]
+        );
+        assert!(checks.proofs.is_empty());
+    }
+
     #[test]
     fn repeated_approval_keeps_additional_proofs_without_repeating_the_plan() {
-        use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
-        use yunta_domain::id::{OptionId, Seq, Timestamp};
+        use yunta_domain::id::{Seq, Timestamp};
         let tmp = tempfile::tempdir().unwrap();
         let engine = Engine::open(
             tmp.path().to_owned(),
@@ -2831,8 +2993,8 @@ defaults: {runner: worker, on_failure: {"*": ask}}
 nodes:
   plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
   approve: {kind: gate, shows: [nodes.plan.tasks], options: [{id: ok, label: Approve}]}
-  proofs: {kind: agent, prompt: Prove, after: [approve], outputs: {checks: spec}}
-  verify: {kind: gate, shows: [nodes.plan.tasks, nodes.proofs.checks], options: [{id: ok, label: Verify}]}
+  proofs: {kind: agent, prompt: Prove, after: [approve], context: [nodes.plan.tasks], outputs: {checks: spec}}
+  verify: {kind: gate, shows: [nodes.proofs.checks], options: [{id: ok, label: Verify}]}
 "#).unwrap();
         let checked = yunta_domain::check::check_workflow(wf, &cfg, &Default::default()).unwrap();
         let mut events = Vec::new();
@@ -2852,29 +3014,7 @@ nodes:
             &SpecDocument::example(),
         );
         for name in ["approve", "verify"] {
-            let id = OptionId::parse("ok").unwrap();
-            let (batch, _) = crate::exec_loop::judge::build_open_gate_events(
-                engine.next_decision_id(),
-                &Actor::engine(),
-                NodePath::parse(name).unwrap(),
-                1,
-                "base".into(),
-                None,
-                vec![DecisionOption {
-                    id: id.clone(),
-                    label: "Check".into(),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                }],
-                None,
-                Some((id, DecisionResolutionHow::Person)),
-                None,
-                None,
-            );
-            for (_, body) in batch {
-                append(body);
-            }
+            gate_answer(&engine, &mut append, name, false);
         }
         let state = events
             .iter()
@@ -2882,11 +3022,36 @@ nodes:
         let checks = delivery_tasks(&engine, &state, &events, &checked, &cfg).unwrap();
         assert!(!checks.proofs.is_empty());
         assert_eq!(checks.specs.len(), 2);
+        let mut joined = checked.clone();
+        let approve = joined.workflow.nodes[&NodeId::parse("approve").unwrap()].clone();
+        let NodeKind::Gate(first) = approve.kind else {
+            panic!("approve")
+        };
+        let NodeKind::Gate(second) =
+            &mut joined.workflow.nodes[&NodeId::parse("verify").unwrap()].kind
+        else {
+            panic!("verify")
+        };
+        second.shows.extend(first.shows);
+        let together = delivery_tasks(&engine, &state, &events, &joined, &cfg).unwrap();
+        assert!(!together.proofs.is_empty());
+        assert_eq!(together.specs.len(), 2);
         let mut routed = events.clone();
-        for event in &mut routed {
-            if let EventBody::DecisionOpened { menu, .. } = &mut event.body {
-                menu[0].to = Some(NodePath::parse("plan").unwrap());
-            }
+        for name in ["approve", "verify"] {
+            gate_answer(
+                &engine,
+                &mut |body| {
+                    routed.push(Event {
+                        run: RunId::example(),
+                        actor: Actor::engine(),
+                        body,
+                        seq: Seq::new(u64::try_from(routed.len()).unwrap() + 1).unwrap(),
+                        at: Timestamp::from_millis(1),
+                    });
+                },
+                name,
+                true,
+            );
         }
         let state = routed
             .iter()

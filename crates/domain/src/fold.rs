@@ -102,7 +102,10 @@ pub struct RunState {
     pub tokens: TokenTotals,
     pub grants: BTreeMap<String, u64>,
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
-    pub delivered_judged_commits: BTreeSet<String>,
+    /// Sequence of the last passing judgment for each candidate. A snapshot
+    /// without that evidence must recheck the commit before delivery.
+    #[serde(default)]
+    pub delivery_judgments: BTreeMap<String, Seq>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -166,7 +169,7 @@ impl Default for RunState {
             tokens: TokenTotals::default(),
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
-            delivered_judged_commits: BTreeSet::new(),
+            delivery_judgments: BTreeMap::new(),
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
@@ -493,16 +496,6 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             digest,
             ..
         } => {
-            if matches!(
-                &event.body,
-                EventBody::DocumentAccepted {
-                    doc_kind: crate::document::DocumentKind::Tasks
-                        | crate::document::DocumentKind::Spec,
-                    ..
-                }
-            ) {
-                state.delivered_judged_commits.clear();
-            }
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.documents.insert(output.clone(), digest.clone());
         }
@@ -518,10 +511,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
                 )
             }) {
-                state.delivered_judged_commits.insert(commit.clone());
+                state.delivery_judgments.insert(commit.clone(), event.seq);
+            } else {
+                state.delivery_judgments.remove(commit);
             }
         }
-        EventBody::TaskClosed { commit, .. } => {
+        EventBody::TaskClosed { commit, passed, .. } => {
+            if *passed {
+                state.delivery_judgments.clear();
+            }
             if let Some(sha) = commit {
                 state.head_commit = sha.clone();
             }

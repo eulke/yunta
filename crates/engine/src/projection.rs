@@ -622,10 +622,6 @@ pub fn project_decision_view<B: BlobStore>(
         } if decision == decision_id => Some((node, *decision_kind)),
         _ => None,
     });
-    let sources = target
-        .zip(workflow)
-        .map(|((path, _), workflow)| crate::exec_loop::gate_outputs(workflow, path))
-        .unwrap_or_default();
     let until_decision = events
         .iter()
         .position(|e| {
@@ -634,8 +630,15 @@ pub fn project_decision_view<B: BlobStore>(
             )
         })
         .unwrap_or(events.len());
-    let published =
-        crate::exec_loop::published_documents(events.get(..until_decision).unwrap_or_default());
+    let history = events.get(..until_decision).unwrap_or_default();
+    let sources = match target.zip(workflow) {
+        Some(((path, _), workflow)) => {
+            crate::exec_loop::gate_outputs(workflow, path, history, None)
+                .map_err(|detail| ProtocolError::refused("gate_inputs", &detail))?
+        }
+        None => None,
+    };
+    let published = crate::exec_loop::published_documents(history);
     let mut prior = None;
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
@@ -739,8 +742,9 @@ pub fn project_decision_view<B: BlobStore>(
                 {
                     continue;
                 }
-                let shown =
-                    sources.is_empty() || sources.contains(&(node.as_str(), output.as_str()));
+                let shown = sources
+                    .as_ref()
+                    .is_none_or(|sources| sources.contains(&(node.as_str(), output.as_str())));
                 if *doc_kind == DocumentKind::Tasks && shown {
                     latest_plan_digest = Some(digest.clone());
                 } else if *doc_kind == DocumentKind::Spec && shown {

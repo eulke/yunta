@@ -15493,6 +15493,114 @@ nodes:
         (tmp, engine, forge)
     }
 
+    /// An approval can bind a new check without changing the candidate commit.
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn a_conditional_plan_approval_rechecks_the_same_commit_only_when_shown() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+        for required in [false, true] {
+            let (_temp, engine, _) = open_test_engine();
+            std::fs::write(
+                engine.project_root.join(".yunta/config.yaml"),
+                "version: 1\nrunners: {builder: {provider: codex}}\n",
+            )
+            .unwrap();
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                ProtocolTestMode::AutoFulfillWithPlanGuard {
+                    command: "grep -q base README.md".into(),
+                },
+                TestProviderTrace::new(),
+            ));
+            engine
+                .workflows()
+                .save(
+                    "check-plan",
+                    &WorkflowPlace::Project,
+                    r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {consult: {type: bool, default: false}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  apply:
+    kind: command
+    after: [plan]
+    permissions: edit
+    scope: tree
+    script: "echo updated > README.md"
+  approve:
+    kind: gate
+    after: [apply]
+    shows: [{read: nodes.plan.tasks, when: 'inputs.consult'}, changes]
+    ask: always
+    options: [{id: approve, label: Approve}]
+  publish: {kind: pull_request, after: [approve]}
+"#,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+            let actor = Actor::person("alice", Surface::Cli);
+            let before = engine
+                .start_run(
+                    &RunRequest {
+                        workflow: "check-plan".into(),
+                        inputs: BTreeMap::from([("consult".into(), required.to_string())]),
+                        ..Default::default()
+                    },
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+            let gate = before
+                .decisions
+                .iter()
+                .find(|d| d.open && d.node.as_str() == "approve")
+                .unwrap();
+            let shown = engine.get_decision(&before.id, &gate.id).unwrap();
+            assert_eq!(shown.plan.is_some(), required);
+            let after = engine
+                .resolve_decision(
+                    &DecisionResolveParams {
+                        run_id: before.id.clone(),
+                        decision_id: gate.id.clone(),
+                        option: OptionId::parse("approve").unwrap(),
+                        text: None,
+                        answers: BTreeMap::new(),
+                        delegated_actor: None,
+                        expected_revision: None,
+                    },
+                    actor,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                after.pull_request.is_some(),
+                !required,
+                "consult={required}"
+            );
+            let events = engine.events_for_run(&before.id).unwrap();
+            let results: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::DeliveryJudged {
+                        commit, results, ..
+                    } => Some((commit, results)),
+                    _ => None,
+                })
+                .collect();
+            if required {
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0].0, results[1].0);
+                assert!(results[1]
+                    .1
+                    .iter()
+                    .any(|c| c.name == "task:implement-change:c1"
+                        && matches!(c.verdict, yunta_domain::event::CriterionVerdict::Red { .. })));
+            }
+        }
+    }
+
     #[test]
     fn frozen_runner_choices_replay_but_cannot_replace_new_review_groups() {
         let config = yunta_domain::config::parse_single_config(

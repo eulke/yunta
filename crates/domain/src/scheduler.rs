@@ -129,6 +129,48 @@ pub fn expiry_option<'a>(
         .then_some(option)
 }
 
+/// Publishing a document or approving it can add checks to an unchanged tree.
+/// A gate showing only the diff can reuse the judgment that precedes it.
+fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
+    if !state.has_changes() {
+        return false;
+    }
+    let Some(at) = state.delivery_judgments.get(&state.head_commit) else {
+        return true;
+    };
+    let obligation = |kind: &OutputType| {
+        matches!(
+            kind,
+            OutputType::Document(DocumentKind::Tasks | DocumentKind::Spec)
+        )
+    };
+    plan.workflow.nodes.iter().any(|(id, node)| {
+        let completed = state
+            .nodes
+            .get(&NodePath::from_node(id))
+            .and_then(|visit| visit.last_finished_seq);
+        if completed.is_none_or(|seq| seq <= at.get()) {
+            return false;
+        }
+        match &node.kind {
+            NodeKind::Gate(gate) => gate.shows.iter().any(|read| {
+                let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
+                    return false;
+                };
+                plan.workflow.nodes.get(node).is_some_and(|source| {
+                    source
+                        .declared_outputs()
+                        .get(output)
+                        .is_some_and(obligation)
+                })
+            }),
+            NodeKind::Agent(agent) => agent.outputs.values().any(obligation),
+            NodeKind::Tasks(_) => true,
+            _ => false,
+        }
+    })
+}
+
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     if state.status.is_final() || state.status == RunStatus::Stopped || state.has_unknown_event {
@@ -394,14 +436,10 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             continue;
         }
 
-        // Delivery judgment before a delivery point (`pull_request` or gate showing `changes`)
-        // when the commit changed and has not yet been judged.
+        // Check both the candidate and the obligations in force at this point.
         let is_delivery_point = matches!(&node.kind, NodeKind::PullRequest(_))
             || matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-        if is_delivery_point
-            && state.has_changes()
-            && !state.delivered_judged_commits.contains(&state.head_commit)
-        {
+        if is_delivery_point && needs_delivery_judgment(state, plan) {
             return vec![Step::DeliveryJudge {
                 step: StepId::derive(
                     &path,
@@ -483,7 +521,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 8. Final delivery judgment at `end` when changes exist and have not been judged.
-    if state.has_changes() && !state.delivered_judged_commits.contains(&state.head_commit) {
+    if needs_delivery_judgment(state, plan) {
         return vec![Step::DeliveryJudge {
             step: StepId::run_level(StepKind::DeliveryJudge, 1),
             commit: state.head_commit.clone(),

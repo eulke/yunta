@@ -99,25 +99,85 @@ pub(crate) fn published_documents(events: &[Event]) -> BTreeMap<u64, usize> {
     selected
 }
 
-/// Projection and delivery identify a gate's declared outputs by both producer and name.
+/// No list means there are no explicit output reads. An empty list means
+/// all the declared reads are excluded, so no fallback document can appear.
+pub(crate) type GateOutputs<'a> = Vec<(&'a str, &'a str)>;
+
+/// Resolve the same reads for presentation and delivery against the facts
+/// available when the decision opens, even after the candidate changes.
 pub(crate) fn gate_outputs<'a>(
     workflow: &'a yunta_domain::workflow::Workflow,
     path: &yunta_domain::id::NodePath,
-) -> Vec<(&'a str, &'a str)> {
+    history: &[Event],
+    checked: Option<&yunta_domain::check::CheckedWorkflow>,
+) -> Result<Option<GateOutputs<'a>>, String> {
+    use yunta_domain::expr::{eval_expr, ExprValue};
     use yunta_domain::workflow::{NodeKind, ReadKind};
     let gate = yunta_domain::id::NodeId::parse(path.as_str())
         .ok()
         .and_then(|id| workflow.nodes.get(&id));
     let Some(NodeKind::Gate(gate)) = gate.map(|node| &node.kind) else {
-        return Vec::new();
+        return Ok(None);
     };
-    gate.shows
-        .iter()
-        .filter_map(|read| match &read.kind {
-            ReadKind::NodeOutput { node, output, .. } => Some((node.as_str(), output.as_str())),
-            _ => None,
-        })
-        .collect()
+    let conditional = gate.shows.iter().any(|read| {
+        matches!(read.kind, ReadKind::NodeOutput { optional: true, .. })
+            || read.when.is_some() && matches!(read.kind, ReadKind::NodeOutput { .. })
+    });
+    let env = if conditional {
+        let state = history.iter().fold(
+            yunta_domain::fold::RunState::default(),
+            yunta_domain::fold::fold,
+        );
+        let reconstructed;
+        let plan = if let Some(plan) = checked {
+            plan
+        } else {
+            reconstructed = yunta_domain::check::check_workflow(
+                workflow.clone(),
+                &state.config,
+                &Default::default(),
+            )
+            .map_err(|_| format!("Cannot reconstruct gate inputs for {path}"))?;
+            &reconstructed
+        };
+        Some(yunta_domain::scheduler::value_env_from_state(&state, plan))
+    } else {
+        None
+    };
+    let mut sources = None;
+    for read in &gate.shows {
+        let ReadKind::NodeOutput {
+            node,
+            output,
+            optional,
+        } = &read.kind
+        else {
+            continue;
+        };
+        let selected = sources.get_or_insert_with(Vec::new);
+        if let Some(values) = &env {
+            // An earlier visit can leave a digest behind after the producer
+            // drops out of the walk. Consult the scheduler's current values.
+            if *optional
+                && matches!(
+                    values.values.get(&format!("nodes.{node}.{output}")),
+                    None | Some(ExprValue::Absent)
+                )
+            {
+                continue;
+            }
+            if read.when.as_ref().is_some_and(|condition| {
+                !matches!(
+                    eval_expr(condition, values),
+                    Ok(Some(ExprValue::Bool(true)))
+                )
+            }) {
+                continue;
+            }
+        }
+        selected.push((node.as_str(), output.as_str()));
+    }
+    Ok(sources)
 }
 
 /// Criterion names are local to the executing node and the documents it uses.
