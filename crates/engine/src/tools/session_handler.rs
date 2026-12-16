@@ -23,7 +23,7 @@ use crate::knowledge::KnowledgeRegistry;
 use crate::tools::validate::{
     self, apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
     is_safe_tree_relative_path, path_matches_pattern_list, validate_adoption_level_0_tasks,
-    validate_recommendation, validate_spec_against_plan, validate_tasks_static,
+    validate_recommendation, validate_spec_for_run, validate_tasks_static,
 };
 use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
 
@@ -486,7 +486,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         Some("no accepted `tasks` plan available to validate `spec` against"),
                     ));
                 };
-                validate_spec_against_plan(&doc, plan)?;
+                validate_spec_for_run(&doc, plan, &self.rt.config, &self.rt.approved_judge_paths)?;
                 self.validate_spec_red_at_base(&doc)?;
 
                 let digest = self.put_blob(&raw_bytes)?;

@@ -387,6 +387,7 @@ pub(crate) async fn evaluate_closing_judgment(
             inv.current_task.as_ref(),
             inv.accepted_spec.as_ref(),
             &inv.spec_protected_files,
+            &inv.closed_task_guards,
             &inv.approved_judge_paths,
         )
         .await
@@ -1336,10 +1337,14 @@ async fn audit_tree_against_policy(
     current_task: Option<&TaskItem>,
     accepted_spec: Option<&SpecDocument>,
     spec_protected_files: &[PathBuf],
+    closed_tasks: &super::tasks::ClosedTasks,
     approved_judge_paths: &BTreeSet<String>,
 ) -> Option<AuditedTree> {
-    let (unchanged_spec_files, tampered_spec_files) =
+    let (unchanged_spec_files, mut tampered_spec_files) =
         classify_spec_files(tree, current_task, accepted_spec).await;
+    if let Some(path) = closed_tasks.changed_proof(tree, accepted_spec) {
+        tampered_spec_files.push(path);
+    }
 
     let mut uncond_patterns = hard_unconditional_protected_patterns(config);
     for sp in spec_protected_files {
@@ -1566,6 +1571,7 @@ pub(crate) async fn run_live_check(
             current_task,
             accepted_spec,
             spec_protected_files,
+            closed_task_guards,
             approved_judge_paths,
         )
         .await
@@ -1582,7 +1588,7 @@ pub(crate) async fn run_live_check(
     let mut verdicts = Vec::new();
     let mut passed =
         out_of_scope.is_empty() && touched_protected.is_empty() && silencers.is_empty();
-    if !specs.is_empty() {
+    if !specs.is_empty() && touched_protected.is_empty() {
         let short_run = short_run_id(run_id);
         let nonce = next_temp_nonce();
         let sess_dir = engine

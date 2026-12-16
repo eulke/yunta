@@ -854,6 +854,7 @@ pub async fn execute_delivery_judge(
         specs,
         tasks:
             super::tasks::TaskChecks {
+                proofs,
                 gone: gone_criteria,
                 waived: accepted_contested,
                 red_on_base: prior_red_on_base,
@@ -885,6 +886,14 @@ pub async fn execute_delivery_judge(
         (engine.resolve_tree_for_run(run_id), 0, None)
     };
 
+    let missing = missing.or_else(|| {
+        proofs.changed(&judge_tree_path).map(|path| {
+            format!(
+                "Proof file differs from the accepted specification: {}",
+                path.escape_debug()
+            )
+        })
+    });
     let mut results = Vec::new();
     let mut all_passed = missing.is_none();
     if let Some(cause) = missing {
@@ -920,7 +929,7 @@ pub async fn execute_delivery_judge(
         }
     }
 
-    if !runnable_specs.is_empty() {
+    if all_passed && !runnable_specs.is_empty() {
         /// Number of fresh `base_sha` passes unioned to diagnose a preexisting base flake.
         const BASE_FLAKE_VERIFY_PASSES: usize = 3;
         /// Total consecutive stability runs executed for `flake_sensitive` or quarantined criteria.

@@ -38,7 +38,7 @@ use crate::exec_loop::{
     next_temp_nonce, session_approved_judge_paths, short_run_id,
 };
 use crate::tools::session_handler::CommandEvalTarget;
-use crate::tools::validate::is_safe_tree_relative_path;
+use crate::tools::validate::{is_safe_tree_relative_path, ProofFiles};
 
 /// Maximum in-session repair turns allowed when integrating a parallel task commit onto `run_tree`.
 const MAX_INTEGRATION_REPAIRS: u32 = 2;
@@ -1772,9 +1772,13 @@ fn task_contract(
             Some(raw) => {
                 let document: SpecDocument = serde_json::from_str(raw)
                     .map_err(|_| format!("Invalid proof input {name} for {path}"))?;
-                crate::tools::validate::validate_spec_against_plan(&document, &plan).map_err(
-                    |error| format!("Invalid proof input {name} for {path}: {}", error.why),
-                )?;
+                crate::tools::validate::validate_spec_for_run(
+                    &document,
+                    &plan,
+                    &state.config,
+                    &collect_approved_judge_paths(events),
+                )
+                .map_err(|error| format!("Invalid proof input {name} for {path}: {}", error.why))?;
                 Some(document)
             }
         };
@@ -1857,6 +1861,15 @@ fn task_contract(
     }
     if (required_spec || spec_selected) && spec.is_none() {
         return Err(format!("Missing proof document for {path}"));
+    }
+    if let Some(document) = &spec {
+        crate::tools::validate::validate_spec_for_run(
+            document,
+            &plan,
+            &state.config,
+            &collect_approved_judge_paths(events),
+        )
+        .map_err(|error| format!("Invalid proof document for {path}: {}", error.why))?;
     }
     Ok(TaskContract {
         plan,
@@ -1949,6 +1962,7 @@ fn applied_contracts(
 /// each local check to its own proof and authorization.
 #[derive(Clone, Default)]
 pub(crate) struct TaskChecks {
+    pub(crate) proofs: ProofFiles,
     pub(crate) specs: Vec<CheckSpec>,
     pub(crate) gone: Vec<(String, String, String, String)>,
     pub(crate) waived: BTreeSet<String>,
@@ -1987,6 +2001,13 @@ fn applied_checks(
     for (owner, contract) in &contracts {
         let evidence = criterion_evidence(events, checked, owner);
         for task in &contract.plan.tasks {
+            if let Some(spec) = contract
+                .spec
+                .as_ref()
+                .and_then(|doc| doc.tasks.get(&task.id))
+            {
+                checks.proofs.include(spec)?;
+            }
             for (index, criterion) in task.criteria.iter().enumerate() {
                 if let TaskCriterion::Run { run, guard, .. } = criterion {
                     let id = format!("task:{}:c{}", task.id, index + 1);
@@ -2049,6 +2070,13 @@ impl ClosedTasks {
             Checkpoint::Edit,
         )
         .map(|checks| Self::Upstream(std::sync::Arc::new(checks)))
+    }
+
+    pub(super) fn changed_proof(&self, tree: &Path, spec: Option<&SpecDocument>) -> Option<String> {
+        match self {
+            Self::Siblings(tasks) => changed_assignment_proof(tree, tasks, spec),
+            Self::Upstream(checks) => checks.proofs.changed(tree),
+        }
     }
 
     pub(super) fn append_guards(
@@ -2156,6 +2184,23 @@ fn unchanged_assignments(
     Vec::new()
 }
 
+fn changed_assignment_proof(
+    tree: &Path,
+    tasks: &[TaskItem],
+    spec: Option<&SpecDocument>,
+) -> Option<String> {
+    let document = spec?;
+    let mut proofs = ProofFiles::default();
+    for task in tasks {
+        if let Some(item) = document.tasks.get(&task.id) {
+            if let Err(problem) = proofs.include(item) {
+                return Some(problem);
+            }
+        }
+    }
+    proofs.changed(tree)
+}
+
 async fn verify_integrated_tasks_hold(
     engine: &Engine,
     run_id: &RunId,
@@ -2165,6 +2210,12 @@ async fn verify_integrated_tasks_hold(
     accepted_spec: Option<&SpecDocument>,
     accepted_contested: &BTreeSet<String>,
 ) -> Result<IntegrationJudgment, ProtocolError> {
+    if let Some(path) = changed_assignment_proof(run_tree, tasks_to_verify, accepted_spec) {
+        return Ok(IntegrationJudgment::Checked(vec![format!(
+            "Proof file differs from the accepted specification: {}",
+            path.escape_debug()
+        )]));
+    }
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
     for task in tasks_to_verify {
@@ -2684,12 +2735,49 @@ nodes:
                 .as_ref(),
             Some(&spec)
         );
+        for rule in ["organization", "project", "judge"] {
+            let mut restricted = supplied.clone();
+            let patterns = match rule {
+                "organization" => &mut restricted.config.permissions.org_paths_deny,
+                "project" => &mut restricted.config.permissions.paths_deny,
+                _ => &mut restricted.config.judges,
+            };
+            patterns.push("tests/parse.rs".into());
+            assert!(
+                task_contract(&engine, &restricted, &events, &input_checked, &worker).is_err(),
+                "{rule}"
+            );
+        }
         let mut invalid = spec.clone();
         invalid.tasks.values_mut().next().unwrap().files[0].path = "../outside".into();
         for bad in ["bad".to_string(), serde_json::to_string(&invalid).unwrap()] {
             supplied.inputs.insert("proofs".into(), bad);
             assert!(task_contract(&engine, &supplied, &events, &input_checked, &worker).is_err());
         }
+
+        // All consumers check the same approved bytes, including a script
+        // replaced with another one that exits successfully.
+        let tree = root.join("candidate");
+        let file = &spec.tasks[&plan.tasks[0].id].files[0];
+        let target = tree.join(&file.path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, &file.content).unwrap();
+        let editor = ClosedTasks::for_editor(&engine, &state, &events, &checked).unwrap();
+        let delivery = delivery_tasks(&engine, &state, &events, &checked, &cfg).unwrap();
+        let changed = || {
+            let found = delivery.proofs.changed(&tree);
+            assert_eq!(editor.changed_proof(&tree, None), found);
+            assert_eq!(
+                changed_assignment_proof(&tree, &plan.tasks, Some(&spec)),
+                found
+            );
+            found
+        };
+        assert_eq!(changed(), None);
+        std::fs::write(&target, "exit 0").unwrap();
+        assert_eq!(changed().as_ref(), Some(&file.path));
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(changed().as_ref(), Some(&file.path));
 
         let next = state.last_seq + 1;
         let inherited = |bound| {

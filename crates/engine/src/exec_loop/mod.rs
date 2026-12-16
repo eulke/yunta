@@ -250,14 +250,8 @@ pub(crate) fn session_approved_judge_paths(
         return BTreeSet::new();
     }
     if let Some(task) = current_task {
-        let task_scopes: BTreeSet<String> = task
-            .scope
-            .iter()
-            .map(|p| p.trim().trim_start_matches("./").to_string())
-            .collect();
-        return run_approved
+        return crate::tools::validate::approved_task_paths(&task.scope, &run_approved)
             .into_iter()
-            .filter(|p| task_scopes.contains(p))
             .collect();
     }
     if plan_self {

@@ -88,6 +88,7 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// A complete check set and the validated configuration used to resolve it.
 struct QueueChecks {
+    proofs: crate::tools::validate::ProofFiles,
     target_commit: String,
     cfg: Config,
     specs: Vec<yunta_exec::judge::CheckSpec>,
@@ -11106,6 +11107,7 @@ impl Engine {
         item: &yunta_domain::merge_queue::MergeQueueItem,
     ) -> Result<QueueChecks, String> {
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
+        let mut proofs = crate::tools::validate::ProofFiles::default();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
         let mut evidence_errors: Vec<String> = Vec::new();
         let allow_person = !self.is_remote_mode();
@@ -11284,6 +11286,7 @@ impl Engine {
                                 self, &state, &events, &checked, &cfg,
                             ) {
                                 Ok(tasks) => {
+                                    proofs = tasks.proofs;
                                     specs.extend(
                                         tasks
                                             .specs
@@ -11314,6 +11317,7 @@ impl Engine {
         }
         Ok(QueueChecks {
             cfg,
+            proofs,
             specs,
             gone_checks,
             target_commit,
@@ -11327,6 +11331,7 @@ impl Engine {
     ) -> QueueJudgment {
         let QueueChecks {
             cfg,
+            proofs,
             specs,
             gone_checks,
             target_commit,
@@ -11365,7 +11370,7 @@ impl Engine {
             }
         }
 
-        if specs.is_empty() && gone_checks.is_empty() {
+        if specs.is_empty() && gone_checks.is_empty() && proofs.is_empty() {
             return QueueJudgment::Passed;
         }
 
@@ -11378,6 +11383,15 @@ impl Engine {
         if let Err(err) = git.add_worktree(&self.project_root, &wt_path, &commit_sha) {
             return QueueJudgment::Unavailable(format!(
                 "failed to checkout synced PR worktree: {err}"
+            ));
+        }
+
+        if let Some(path) = proofs.changed(&wt_path) {
+            // best-effort: remove the temporary checkout after a rejected proof.
+            let _ = git.remove_worktree(&self.project_root, &wt_path);
+            return QueueJudgment::Unavailable(format!(
+                "Proof file differs from the accepted specification: {}",
+                path.escape_debug()
             ));
         }
 
