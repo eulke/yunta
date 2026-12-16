@@ -94,9 +94,15 @@ pub async fn run_confined_command(
     let distilled = distill_output(&combined, cap);
     let duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let exit_code = if child.backend == yunta_sandbox::confinement::SandboxBackend::Bubblewrap {
+        yunta_sandbox::bwrap::command_exit_code(confinement, status.code())
+    } else {
+        status.code()
+    };
+
     Ok(CommandOutcome {
         command: shell_cmd.to_string(),
-        exit_code: status.code(),
+        exit_code,
         passed: status.success(),
         duration_ms,
         stdout: raw_stdout,

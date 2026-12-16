@@ -657,11 +657,37 @@ nodes:
         .stdout
         .trim()
         .to_string();
+    // Exercise policy on a real red check. An unavailable checkout must pause.
+    let policy_config = repo.join(".yunta/config.yaml");
+    let initial = std::fs::read_to_string(&policy_config).unwrap();
+    std::fs::write(
+        policy_config,
+        format!("{initial}\nguards: [reject]\ncommands:\n  reject:\n    cmd: 'exit 1'\n"),
+    )
+    .unwrap();
     let mq_cfg = yunta_domain::merge_queue::MergeQueueConfig {
         max_repairs: 2,
         ..yunta_domain::merge_queue::MergeQueueConfig::default()
     };
     let _ = engine.set_merge_queue_config(mq_cfg);
+    use yunta_forge::port::{ForgePort, PullRequestSpec};
+    let open = |head: &str| {
+        forge
+            .open_pull_request(
+                &PullRequestSpec {
+                    head_branch: head.into(),
+                    base_branch: "main".into(),
+                    title: "Check policy".into(),
+                    body: String::new(),
+                    draft: false,
+                },
+                &head_sha,
+            )
+            .unwrap()
+            .number
+    };
+    let missing = open("missing-branch");
+    let existing = open("main");
     let _enqueued = call_rpc(
         &disp,
         &local_admin(),
@@ -669,8 +695,8 @@ nodes:
         json!({
             "project_id": "default",
             "run_id": good_run_id,
-            "pr_number": 42,
-            "branch_name": "nonexistent-mq-policy-branch",
+            "pr_number": missing,
+            "branch_name": "missing-branch",
             "target_branch": "main",
             "pr_head_sha": head_sha,
             "approval_basis_sha": head_sha,
@@ -680,6 +706,31 @@ nodes:
     .await
     .unwrap();
     let runs_before_mq = engine.list_runs().unwrap().len();
+    let unavailable = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unavailable.state, MergeQueueItemState::Paused);
+    assert_eq!(unavailable.repair_count, 0);
+    assert_eq!(engine.list_runs().unwrap().len(), runs_before_mq);
+    call_rpc(
+        &disp,
+        &local_admin(),
+        "merge_queue.enqueue",
+        json!({
+            "project_id": "default",
+            "run_id": good_run_id,
+            "pr_number": existing,
+            "branch_name": "main",
+            "target_branch": "main",
+            "pr_head_sha": head_sha,
+            "approval_basis_sha": head_sha,
+            "priority": "normal"
+        }),
+    )
+    .await
+    .unwrap();
     let mq_evicted = engine
         .merge_queue_reconcile_next(Some("default"))
         .await

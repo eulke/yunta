@@ -22,6 +22,7 @@ pub(super) struct PrivateCopy {
 
 fn allocate(scratch: &Path, templates: &Path, checkout: Option<&Path>) -> io::Result<PrivateCopy> {
     let private = fs::Permissions::from_mode(0o700);
+    let mut parent = scratch;
     if let Some(tree) = checkout {
         let tree = tree.canonicalize()?;
         let key = Digest::of_bytes(tree.as_os_str().as_encoded_bytes());
@@ -55,14 +56,14 @@ fn allocate(scratch: &Path, templates: &Path, checkout: Option<&Path>) -> io::Re
                 return Ok(PrivateCopy { owner, root });
             }
             // Never open, reuse or remove a busy or abandoned path.
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => parent = data,
             Err(err) => return Err(err),
         }
     }
     let owner = tempfile::Builder::new()
         .permissions(private)
         .prefix("cache-")
-        .tempdir_in(scratch)?;
+        .tempdir_in(parent)?;
     let root = owner.path().canonicalize()?;
     Ok(PrivateCopy { owner, root })
 }

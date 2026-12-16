@@ -101,8 +101,8 @@ pub struct JudgeOptions<'a> {
 /// Evaluates `specs` for `phase` inside `confinement`.
 ///
 /// In `Work` and `Delivery` phases, any `is_compile_fast_fail` check runs first;
-/// if it fails, remaining heavier checks are short-circuited and marked `Skipped`
-/// so agents get fast feedback without wasting minutes running broken test binaries.
+/// a definitive failure skips heavier checks. A red delivery guard with a JUnit
+/// report remains provisional until the base comparison finishes.
 pub async fn judge_phase(
     phase: JudgmentPhase,
     specs: &[CheckSpec],
@@ -296,7 +296,14 @@ pub async fn judge_phase(
 
         if !check_ok {
             all_ok = false;
+            // A JUnit guard may be cleared by base evidence. Never skip
+            // mandatory delivery checks on the strength of a provisional red.
+            let provisional = phase == JudgmentPhase::Delivery
+                && spec.is_guard
+                && spec.report_junit
+                && status == CheckStatus::Red;
             if spec.is_compile_fast_fail
+                && !provisional
                 && matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery)
             {
                 fast_failed = true;
@@ -501,6 +508,26 @@ mod tests {
         assert_eq!(report.verdicts[0].status, CheckStatus::Red);
         assert_eq!(report.verdicts[1].id, "slow-test");
         assert_eq!(report.verdicts[1].status, CheckStatus::Skipped);
+
+        let mut delivery = specs;
+        delivery[1].report_junit = true;
+        delivery[1].command = r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit 1"#.into();
+        delivery[0].command = "exit 7".into();
+        let report = judge_phase(
+            JudgmentPhase::Delivery,
+            &delivery,
+            &conf,
+            &JudgeOptions {
+                session_mark: "judge-test",
+                timeout: Duration::from_secs(10),
+                inline_limit: 4096,
+                redactor: &redactor,
+                clone_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.verdicts[1].exit_code, Some(7));
     }
 
     #[tokio::test]

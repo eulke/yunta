@@ -556,7 +556,7 @@ pub fn wrap_command(
             CacheTemplates::Command(source) => (source, Some(confinement.tree.as_path())),
         };
         let cache = crate::cache::configure(&mut prepared.env, scratch, source, checkout)?;
-        if let Some(copy) = &cache {
+        if let Some(copy) = cache.as_ref().filter(|_| checkout.is_some()) {
             prepared.writable.push(copy.root.clone());
             prepared.readable.push(copy.root.clone());
         }

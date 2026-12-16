@@ -7684,6 +7684,15 @@ impl Engine {
             now,
         ) {
             Ok(sha) => sha,
+            Err(sync_err) if sync_err.code != ErrorCode::Conflict => {
+                return crate::merge_queue::pause_with_reason(
+                    store,
+                    item,
+                    now,
+                    "Cannot synchronize the pull request with the forge",
+                )
+                .map(Some);
+            }
             Err(sync_err) => {
                 let handled = self
                     .handle_merge_queue_repair_or_evict(
@@ -7862,7 +7871,7 @@ impl Engine {
         let commit_sha = match checkout_ref {
             Ok(sha) => sha,
             Err(reason) => {
-                return QueueJudgment::Failed(format!(
+                return QueueJudgment::Unavailable(format!(
                     "failed to resolve synced PR commit `{synced_sha}`: {reason}"
                 ));
             }
