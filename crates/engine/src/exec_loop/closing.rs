@@ -19,7 +19,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{CommandName, NodeId, NodePath, RunId, SessionId, StepId, StepKind};
+use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -1068,14 +1068,24 @@ pub(crate) async fn evaluate_closing_judgment(
     for ev in &fresh_events {
         fresh_state = fold(fresh_state, ev);
     }
-    let node_id = NodeId::parse(inv.node.as_str()).ok();
-    let env = value_env_for_node(&fresh_state, &inv.checked, node_id.as_ref());
+    let scoped_state = inv
+        .node
+        .parent()
+        .and_then(|cp| {
+            fresh_state
+                .active_calls
+                .get(&cp)
+                .map(|f| yunta_domain::scheduler::project_call_state(&fresh_state, &cp, f))
+        })
+        .unwrap_or(fresh_state);
+    let node_id = Some(inv.node.leaf());
+    let env = value_env_for_node(&scoped_state, &inv.checked, node_id.as_ref());
     for nc in &inv.node_criteria {
         if let NodeCriterion::Expect { expr, raw, .. } = nc {
             let passed = matches!(eval_expr(expr, &env), Ok(Some(ExprValue::Bool(true))));
             if !passed {
                 if expr_calls_open(expr) {
-                    let sev = if fresh_state
+                    let sev = if scoped_state
                         .open_findings
                         .values()
                         .any(|s| *s == FindingSeverity::Blocking)
@@ -1084,7 +1094,7 @@ pub(crate) async fn evaluate_closing_judgment(
                     } else {
                         FindingSeverity::Major
                     };
-                    let open_count = u32::try_from(fresh_state.open_findings.len()).unwrap_or(1);
+                    let open_count = u32::try_from(scoped_state.open_findings.len()).unwrap_or(1);
                     return Ok(ClosingVerdict::Terminal(Failure::Findings {
                         severity: sev,
                         open_count,
@@ -1640,8 +1650,17 @@ pub(crate) async fn run_live_check(
         for ev in &run_events {
             fresh_state = fold(fresh_state, ev);
         }
-        let node_id = NodeId::parse(node.as_str()).ok();
-        let env = value_env_for_node(&fresh_state, checked, node_id.as_ref());
+        let scoped_state = node
+            .parent()
+            .and_then(|cp| {
+                fresh_state
+                    .active_calls
+                    .get(&cp)
+                    .map(|f| yunta_domain::scheduler::project_call_state(&fresh_state, &cp, f))
+            })
+            .unwrap_or(fresh_state);
+        let node_id = Some(node.leaf());
+        let env = value_env_for_node(&scoped_state, checked, node_id.as_ref());
         for (id, expr, raw, proves) in expect_checks {
             let ok = matches!(eval_expr(&expr, &env), Ok(Some(ExprValue::Bool(true))));
             if ok {

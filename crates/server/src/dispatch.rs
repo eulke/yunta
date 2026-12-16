@@ -2240,15 +2240,15 @@ impl Dispatcher {
                         self.resolve_request_project_engine(auth, local_ctx, false)?
                     };
                 let cfg = target_engine.load_config();
-                let (source, wf_path) = if let Some(src) = p.source {
-                    (src, None)
+                let (source, wf_name, wf_path) = if let Some(src) = p.source {
+                    (src, None, None)
                 } else if let Some(name) = p.name {
                     let (view, _, path) = target_engine.workflows().get_with_path_scoped(
                         &name,
                         None,
                         !auth.remote,
                     )?;
-                    (view.source, Some(path))
+                    (view.source, Some(name), Some(path))
                 } else {
                     return Err(ProtocolError::invalid(
                         "missing_workflow",
@@ -2267,13 +2267,16 @@ impl Dispatcher {
                         ));
                     }
                 };
-                let report = target_engine.workflows().check_source_with_context_scoped(
-                    &source,
-                    &cfg,
-                    wf_path.as_deref(),
-                    profile,
-                    !auth.remote,
-                );
+                let report = target_engine
+                    .workflows()
+                    .check_source_with_name_and_context_scoped(
+                        &source,
+                        &cfg,
+                        wf_name.as_deref(),
+                        wf_path.as_deref(),
+                        profile,
+                        !auth.remote,
+                    );
                 to_val(report)
             }
             "workflow.graph" => {

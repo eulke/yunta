@@ -14,8 +14,8 @@ use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    DecisionId, GateId, NodeId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName,
-    SessionId, TaskId,
+    DecisionId, GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName, SessionId,
+    TaskId,
 };
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
@@ -180,7 +180,7 @@ fn value_env_for_task(
     node: Option<&NodePath>,
     current_task: Option<&TaskItem>,
 ) -> MapValueEnv {
-    let node_id = node.and_then(|p| NodeId::parse(p.as_str()).ok());
+    let node_id = node.map(NodePath::leaf);
     let mut env = value_env_for_node(state, checked, node_id.as_ref());
     if let Some(task) = current_task {
         env.values
@@ -204,15 +204,23 @@ pub(crate) fn load_and_render_prompt(
 ) -> Result<String, String> {
     let raw = match prompt {
         Some((_, PromptSource::Inline(s))) => s.clone(),
-        Some((_, PromptSource::File(rel))) => load_prompt_file(engine, run_id, rel)
+        Some((_, PromptSource::File(rel))) => load_prompt_file(engine, run_id, node, rel)
             .unwrap_or_else(|| format!("Complete node instructions from `{rel}`.")),
         None => "Complete the requested work according to the session contract.".to_string(),
     };
     render_prompt_templates_strict(&raw, state, checked, node, current_task)
 }
 
-fn load_prompt_file(engine: &Engine, run_id: &RunId, rel: &str) -> Option<String> {
-    let wf_path = engine.run_workflow_path(run_id);
+fn load_prompt_file(
+    engine: &Engine,
+    run_id: &RunId,
+    node: Option<&NodePath>,
+    rel: &str,
+) -> Option<String> {
+    let wf_path = node
+        .and_then(NodePath::parent)
+        .and_then(|call_path| engine.call_workflow_path(run_id, &call_path))
+        .or_else(|| engine.run_workflow_path(run_id));
     load_prompt_file_for_workflow(engine, wf_path.as_deref(), rel)
 }
 
@@ -907,7 +915,7 @@ pub(crate) fn latest_plan_and_spec(
     engine: &Engine,
     events: &[Event],
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
-    latest_plan_and_spec_for_refs(engine, events, None, None)
+    latest_plan_and_spec_for_refs(engine, events, None, None, None)
 }
 
 /// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
@@ -916,15 +924,25 @@ pub(crate) fn latest_plan_and_spec(
 pub(crate) fn latest_plan_and_spec_for_refs(
     engine: &Engine,
     events: &[Event],
+    call_prefix: Option<&NodePath>,
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> (Option<TasksDocument>, Option<SpecDocument>) {
+    let qualify = |ref_node: &str| -> String {
+        match call_prefix {
+            Some(prefix) => format!("{}/{ref_node}", prefix.as_str()),
+            None => ref_node.to_string(),
+        }
+    };
     let target_node_out = plan_ref.and_then(|r| {
         let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
-        rest.split_once('.')
+        let (n, o) = rest.split_once('.')?;
+        Some((qualify(n), o))
     });
     let target_spec_out = match spec_ref {
-        Some(ReadKind::NodeOutput { node, output, .. }) => Some((node.as_str(), output.as_str())),
+        Some(ReadKind::NodeOutput { node, output, .. }) => {
+            Some((qualify(node.as_str()), output.as_str()))
+        }
         _ => None,
     };
     let mut matched_plan = None;
@@ -944,7 +962,7 @@ pub(crate) fn latest_plan_and_spec_for_refs(
                 DocumentKind::Tasks => {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                            if let Some((ref_node, ref_out)) = target_node_out {
+                            if let Some((ref ref_node, ref_out)) = target_node_out {
                                 if node.as_str() == ref_node && output.as_str() == ref_out {
                                     matched_plan = Some(p.clone());
                                 }
@@ -956,7 +974,7 @@ pub(crate) fn latest_plan_and_spec_for_refs(
                 DocumentKind::Spec => {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                            if let Some((ref_node, ref_out)) = target_spec_out {
+                            if let Some((ref ref_node, ref_out)) = target_spec_out {
                                 if node.as_str() == ref_node && output.as_str() == ref_out {
                                     matched_spec = Some(s.clone());
                                 }
@@ -2757,7 +2775,13 @@ nodes:
 
         // Absolute prompt path must fail (return None, never read outside secret).
         assert!(
-            load_prompt_file(&engine, &run_id, &outside_secret.display().to_string()).is_none(),
+            load_prompt_file(
+                &engine,
+                &run_id,
+                None,
+                &outside_secret.display().to_string()
+            )
+            .is_none(),
             "absolute prompt file path must be rejected"
         );
 
@@ -2835,7 +2859,7 @@ nodes:
 
         // Symlinked prompt file must fail.
         assert!(
-            load_prompt_file(&engine, &run_id, ".yunta/prompts/evil.md").is_none(),
+            load_prompt_file(&engine, &run_id, None, ".yunta/prompts/evil.md").is_none(),
             "symlinked prompt file must be rejected"
         );
 

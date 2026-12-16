@@ -18,8 +18,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, NodeId, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind,
-    Timestamp,
+    Digest, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind, Timestamp,
 };
 use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
@@ -265,9 +264,7 @@ pub async fn execute_run_command(
 ) -> Result<(), ProtocolError> {
     let base_commit = state.head_commit.clone();
 
-    let wf_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid));
+    let wf_node = checked.workflow.nodes.get(&node.leaf());
     let cmd_node = wf_node.and_then(|n| match &n.kind {
         NodeKind::Command(c) => Some(c),
         _ => None,
@@ -1363,9 +1360,10 @@ pub async fn execute_open_pull_request(
         .or_else(|| engine.run_branch_name(run_id))
         .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
 
-    let pr_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let pr_node = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .and_then(|n| match &n.kind {
             NodeKind::PullRequest(pr) => Some(pr),
             _ => None,

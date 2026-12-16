@@ -66,6 +66,23 @@ pub struct OpenDecision {
     pub allowed_approvers: Option<Vec<String>>,
 }
 
+/// Active `kind: call` sub-workflow frame tracked in folded state until the call finishes or fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallFrame {
+    pub workflow: WorkflowName,
+    pub workflow_digest: Digest,
+    pub visit: u32,
+    pub call_depth: u32,
+    pub entered_seq: u64,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub given_gates: BTreeMap<GateId, OptionId>,
+    /// Standing gate answers resolved inside this sub-workflow invocation.
+    #[serde(default)]
+    pub gates: BTreeMap<GateId, OptionId>,
+}
+
 /// Complete deterministic run state derived purely by folding recorded events.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +145,9 @@ pub struct RunState {
     /// Explicit Control-Plane worker interruption bindings keyed by opened decision ID.
     #[serde(default)]
     pub worker_interruptions: BTreeMap<DecisionId, WorkerInterruptionBinding>,
+    /// Active `kind: call` sub-workflow frames keyed by the call node's [`NodePath`].
+    #[serde(default)]
+    pub active_calls: BTreeMap<NodePath, ActiveCallFrame>,
 }
 
 impl Default for RunState {
@@ -173,6 +193,7 @@ impl Default for RunState {
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
+            active_calls: BTreeMap::new(),
         }
     }
 }
@@ -264,8 +285,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         }
         EventBody::RunResumed { .. } => {
             state.stop_reason = None;
-            for ns in state.nodes.values_mut() {
-                ns.in_flight = false;
+            for (path, ns) in &mut state.nodes {
+                ns.in_flight = state.active_calls.contains_key(path);
             }
             state.status = if state.open_decisions.is_empty() {
                 RunStatus::Running
@@ -285,6 +306,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_sessions.clear();
             state.parked_sessions.clear();
             state.active_environments.clear();
+            state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::RunClosed => {
@@ -298,6 +320,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_sessions.clear();
             state.parked_sessions.clear();
             state.active_environments.clear();
+            state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::GrantRecorded { cap, amount } => {
@@ -338,6 +361,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
         }
         EventBody::NodeFailed {
             node,
@@ -357,6 +383,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
         }
         EventBody::NodeRouted {
             from, to, round, ..
@@ -369,6 +398,38 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             sender.owed_by_route = true;
             sender.last_failed = None;
             sender.consecutive_failures = 0;
+        }
+        EventBody::CallEntered {
+            node,
+            visit,
+            workflow,
+            workflow_digest,
+            inputs,
+            given_gates,
+            call_depth,
+        } => {
+            // Reset any prior descendant node/call states under `node/` so repeatable or
+            // re-routed call visits start cleanly without inheriting an earlier visit's state.
+            state.nodes.retain(|p, _| p.strip_prefix(node).is_none());
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.visits = (*visit).max(entry.visits);
+            entry.in_flight = true;
+            state.active_calls.insert(
+                node.clone(),
+                ActiveCallFrame {
+                    workflow: workflow.clone(),
+                    workflow_digest: workflow_digest.clone(),
+                    visit: *visit,
+                    call_depth: *call_depth,
+                    entered_seq: event.seq.get(),
+                    inputs: inputs.clone(),
+                    given_gates: given_gates.clone(),
+                    gates: BTreeMap::new(),
+                },
+            );
         }
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
@@ -518,12 +579,18 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 }
                 match closed.kind {
                     DecisionKind::Gate => {
-                        if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                            let chosen_is_route = closed
-                                .menu
-                                .iter()
-                                .any(|m| m.id == *option && m.to.is_some());
-                            if !chosen_is_route {
+                        let chosen_is_route = closed
+                            .menu
+                            .iter()
+                            .any(|m| m.id == *option && m.to.is_some());
+                        if !chosen_is_route {
+                            if let Some(call_path) = closed.node.parent() {
+                                if let Ok(gid) = GateId::parse(closed.node.leaf().as_str()) {
+                                    if let Some(frame) = state.active_calls.get_mut(&call_path) {
+                                        frame.gates.insert(gid, option.clone());
+                                    }
+                                }
+                            } else if let Ok(gid) = GateId::parse(closed.node.as_str()) {
                                 state.gates.insert(gid, option.clone());
                             }
                         }
@@ -534,12 +601,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     }
                     DecisionKind::Reopen => {
                         if option.as_str() != "keep" {
-                            if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                                let chosen_is_route = closed
-                                    .menu
-                                    .iter()
-                                    .any(|m| m.id == *option && m.to.is_some());
-                                if !chosen_is_route {
+                            let chosen_is_route = closed
+                                .menu
+                                .iter()
+                                .any(|m| m.id == *option && m.to.is_some());
+                            if !chosen_is_route {
+                                if let Some(call_path) = closed.node.parent() {
+                                    if let Ok(gid) = GateId::parse(closed.node.leaf().as_str()) {
+                                        if let Some(frame) = state.active_calls.get_mut(&call_path)
+                                        {
+                                            frame.gates.insert(gid, option.clone());
+                                        }
+                                    }
+                                } else if let Ok(gid) = GateId::parse(closed.node.as_str()) {
                                     state.gates.insert(gid, option.clone());
                                 }
                             }
@@ -551,8 +625,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         // If a live session parked to request gate reopening, release its
                         // in-flight marker so the scheduler can re-enter or recompute the walk.
                         if had_parked {
-                            for ns in state.nodes.values_mut() {
-                                ns.in_flight = false;
+                            for (path, ns) in &mut state.nodes {
+                                ns.in_flight = state.active_calls.contains_key(path);
                             }
                             state.writer_lease_held_by = None;
                         }

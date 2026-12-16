@@ -641,26 +641,39 @@ impl WorkflowStore {
         profile: yunta_domain::check::CheckProfile,
         allow_person: bool,
     ) -> CheckContext {
+        self.build_check_context_for_workflow(wf, None, workflow_path, profile, allow_person)
+    }
+
+    /// Variant of [`Self::build_check_context_scoped`] that records `workflow_name` (or infers it
+    /// from `workflow_path`) and preloads all transitively called sub-workflows for static checking.
+    pub fn build_check_context_for_workflow(
+        &self,
+        wf: &Workflow,
+        workflow_name: Option<&str>,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+    ) -> CheckContext {
         let mut has_call = false;
-        let mut referenced_prompts: Vec<&str> = Vec::new();
         for node in wf.nodes.values() {
-            match &node.kind {
-                NodeKind::Call(_) => has_call = true,
-                NodeKind::Agent(a) => {
-                    if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &a.prompt {
-                        referenced_prompts.push(p.as_str());
-                    }
-                }
-                NodeKind::Tasks(t) => {
-                    if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &t.prompt {
-                        referenced_prompts.push(p.as_str());
-                    }
-                }
-                _ => {}
+            if matches!(&node.kind, NodeKind::Call(_)) {
+                has_call = true;
+                break;
             }
         }
 
+        let current_workflow = workflow_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                workflow_path.and_then(|p| self.infer_workflow_name_from_path(p, allow_person))
+            });
+
         let mut known_workflows = BTreeSet::new();
+        let mut called_workflows = BTreeMap::new();
+        let mut called_workflow_prompts = BTreeMap::new();
+        let mut called_workflow_errors = BTreeMap::new();
         if has_call {
             let mut dirs = Vec::new();
             if let Ok(proj_wf_dir) =
@@ -713,11 +726,102 @@ impl WorkflowStore {
                     }
                 }
             }
+
+            let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let mut queued: BTreeSet<String> = BTreeSet::new();
+            for node in wf.nodes.values() {
+                if let NodeKind::Call(c) = &node.kind {
+                    let target = c.workflow.as_str().to_string();
+                    if queued.insert(target.clone()) {
+                        queue.push_back(target);
+                    }
+                }
+            }
+            while let Some(target) = queue.pop_front() {
+                if !known_workflows.contains(&target) {
+                    continue;
+                }
+                match self.get_with_path_scoped(&target, None, allow_person) {
+                    Ok((_, sub_wf, sub_path)) => {
+                        for node in sub_wf.nodes.values() {
+                            if let NodeKind::Call(c) = &node.kind {
+                                let next_target = c.workflow.as_str().to_string();
+                                if queued.insert(next_target.clone()) {
+                                    queue.push_back(next_target);
+                                }
+                            }
+                        }
+                        let sub_prompts = self.collect_prompt_files_for_workflow(
+                            &sub_wf,
+                            Some(&sub_path),
+                            allow_person,
+                        );
+                        called_workflow_prompts.insert(target.clone(), sub_prompts);
+                        called_workflows.insert(target, sub_wf);
+                    }
+                    Err(err) => {
+                        called_workflow_errors.insert(target, err.fix);
+                    }
+                }
+            }
+        }
+
+        let (known_prompt_files, prompt_file_contents) =
+            self.collect_prompt_files_for_workflow(wf, workflow_path, allow_person);
+
+        CheckContext {
+            profile,
+            known_workflows,
+            known_workflows_authoritative: has_call,
+            known_prompt_files,
+            prompt_file_contents,
+            call_depth: 0,
+            current_workflow,
+            call_stack: Vec::new(),
+            called_workflows,
+            called_workflow_prompts,
+            called_workflow_errors,
+        }
+    }
+
+    fn infer_workflow_name_from_path(&self, wf_path: &Path, allow_person: bool) -> Option<String> {
+        let stem = wf_path.file_stem()?.to_str()?;
+        for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+            if let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) {
+                if wf_path.parent() == Some(wf_dir.as_path()) {
+                    return Some(format!("{publisher}/{stem}"));
+                }
+            }
+        }
+        Some(stem.to_string())
+    }
+
+    fn collect_prompt_files_for_workflow(
+        &self,
+        wf: &Workflow,
+        workflow_path: Option<&Path>,
+        allow_person: bool,
+    ) -> (Option<BTreeSet<String>>, BTreeMap<String, String>) {
+        let mut referenced_prompts: Vec<&str> = Vec::new();
+        for node in wf.nodes.values() {
+            match &node.kind {
+                NodeKind::Agent(a) => {
+                    if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &a.prompt {
+                        referenced_prompts.push(p.as_str());
+                    }
+                }
+                NodeKind::Tasks(t) => {
+                    if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &t.prompt {
+                        referenced_prompts.push(p.as_str());
+                    }
+                }
+                _ => {}
+            }
         }
 
         /// Maximum prompt file size read during static `${...}` template validation (1 MiB).
         const MAX_CHECK_PROMPT_BYTES: u64 = 1024 * 1024;
-        let mut prompt_file_contents = std::collections::BTreeMap::new();
+        let mut prompt_file_contents = BTreeMap::new();
         let known_prompt_files = if referenced_prompts.is_empty() {
             None
         } else {
@@ -766,14 +870,7 @@ impl WorkflowStore {
                 found
             })
         };
-
-        CheckContext {
-            profile,
-            known_workflows,
-            known_prompt_files,
-            prompt_file_contents,
-            call_depth: 0,
-        }
+        (known_prompt_files, prompt_file_contents)
     }
 
     /// Reads workflow `name` from `place` (or project-first, then person layer, then bundled packs),
@@ -1000,6 +1097,27 @@ impl WorkflowStore {
         profile: yunta_domain::check::CheckProfile,
         allow_person: bool,
     ) -> WorkflowCheckView {
+        self.check_source_with_name_and_context_scoped(
+            source,
+            config,
+            None,
+            workflow_path,
+            profile,
+            allow_person,
+        )
+    }
+
+    /// Variant of [`Self::check_source_with_context_scoped`] that carries an explicit workflow
+    /// name for static `call` cycle detection.
+    pub fn check_source_with_name_and_context_scoped(
+        &self,
+        source: &str,
+        config: &Config,
+        workflow_name: Option<&str>,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+    ) -> WorkflowCheckView {
         let wf = match parse_workflow(source) {
             Ok(w) => w,
             Err(err) => {
@@ -1017,7 +1135,13 @@ impl WorkflowStore {
                 };
             }
         };
-        let ctx = self.build_check_context_scoped(&wf, workflow_path, profile, allow_person);
+        let ctx = self.build_check_context_for_workflow(
+            &wf,
+            workflow_name,
+            workflow_path,
+            profile,
+            allow_person,
+        );
         match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {
                 ok: true,

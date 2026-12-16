@@ -653,6 +653,20 @@ pub enum EventBody {
         round: u32,
         rule: String,
     },
+    /// Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,
+    /// resolved typed inputs, bound gates, and nesting depth for deterministic replay.
+    CallEntered {
+        node: NodePath,
+        visit: u32,
+        workflow: WorkflowName,
+        workflow_digest: Digest,
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        given_gates: BTreeMap<GateId, OptionId>,
+        #[serde(default)]
+        call_depth: u32,
+    },
     SessionOpened {
         session: SessionId,
         /// Task identity is explicit because concurrent sessions share the same node and visit.
@@ -1007,6 +1021,7 @@ impl EventBody {
             Self::NodeFinished { .. } => "node_finished",
             Self::NodeFailed { .. } => "node_failed",
             Self::NodeRouted { .. } => "node_routed",
+            Self::CallEntered { .. } => "call_entered",
             Self::SessionOpened { .. } => "session_opened",
             Self::SessionModelResolved { .. } => "session_model_resolved",
             Self::TurnStarted { .. } => "turn_started",

@@ -446,10 +446,18 @@ pub fn project_decision_view<B: BlobStore>(
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
+    let mut call_workflow_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
     let mut run_finished = false;
 
     for ev in events {
         match &ev.body {
+            EventBody::CallEntered {
+                node,
+                workflow_digest,
+                ..
+            } => {
+                call_workflow_digests.insert(node.clone(), workflow_digest.clone());
+            }
             EventBody::NodeRouted { to, round, .. } => {
                 route_rounds_by_node.insert(to.clone(), *round);
             }
@@ -759,19 +767,23 @@ pub fn project_decision_view<B: BlobStore>(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
 
+    let owned_call_workflow: Option<Workflow> = node
+        .parent()
+        .and_then(|cp| call_workflow_digests.get(&cp))
+        .and_then(|d| blobs.get(d).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
+    let effective_workflow = owned_call_workflow.as_ref().or(workflow);
+
     let recommendation_doc: Option<RecommendationDocument> = latest_recommendation_digest
         .as_ref()
         .and_then(|d| blobs.get(d).ok())
         .and_then(|b| serde_json::from_slice(&b).ok());
-    let gate_rec = GateId::parse(node.as_str())
+    let gate_rec = GateId::parse(node.leaf().as_str())
         .ok()
         .and_then(|gid| recommendation_doc.as_ref().and_then(|r| r.gates.get(&gid)));
-    let rec_by = workflow
-        .and_then(|w| {
-            yunta_domain::id::NodeId::parse(node.as_str())
-                .ok()
-                .and_then(|nid| w.nodes.get(&nid))
-        })
+    let rec_by = effective_workflow
+        .and_then(|w| w.nodes.get(&node.leaf()))
         .and_then(|n| match &n.kind {
             NodeKind::Gate(g) => g.recommended_by.as_ref().map(|(_, id)| id.to_string()),
             _ => None,
@@ -799,27 +811,23 @@ pub fn project_decision_view<B: BlobStore>(
         .cloned()
         .unwrap_or_default();
 
-    let gate_node_def = workflow
-        .and_then(|w| {
-            yunta_domain::id::NodeId::parse(node.as_str())
-                .ok()
-                .and_then(|nid| w.nodes.get(&nid))
-        })
+    let gate_node_def = effective_workflow
+        .and_then(|w| w.nodes.get(&node.leaf()))
         .and_then(|n| match &n.kind {
             NodeKind::Gate(g) => Some(g),
             _ => None,
         });
-    let downstream_next_nodes: Vec<NodePath> = workflow
+    let call_parent = node.parent();
+    let leaf_str = node.leaf();
+    let downstream_next_nodes: Vec<NodePath> = effective_workflow
         .map(|w| {
             w.nodes
                 .iter()
-                .filter(|(_, n)| {
-                    n.common
-                        .after
-                        .iter()
-                        .any(|dep| dep.1.as_str() == node.as_str())
+                .filter(|(_, n)| n.common.after.iter().any(|dep| dep.1 == leaf_str))
+                .map(|(nid, _)| match &call_parent {
+                    Some(cp) => cp.join(nid),
+                    None => NodePath::from_node(nid),
                 })
-                .filter_map(|(nid, _)| NodePath::parse(nid.as_str()).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -848,7 +856,7 @@ pub fn project_decision_view<B: BlobStore>(
 
     let mut menu_entries = Vec::new();
     for opt in &raw_menu {
-        let routing: Vec<_> = if let Some(wf) = workflow {
+        let routing: Vec<_> = if let Some(wf) = effective_workflow {
             raw_notes
                 .keys()
                 .map(|k| {

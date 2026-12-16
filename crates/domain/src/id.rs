@@ -643,6 +643,32 @@ impl NodePath {
         Self(format!("{}/{}", self.0, child.as_str()))
     }
 
+    /// Appends a child [`NodePath`] beneath this `call` node path.
+    pub fn join_path(&self, suffix: &NodePath) -> Self {
+        Self(format!("{}/{}", self.0, suffix.0))
+    }
+
+    /// Returns the final [`NodeId`] segment of this path.
+    pub fn leaf(&self) -> NodeId {
+        let seg = self.0.rsplit('/').next().unwrap_or(self.0.as_str());
+        NodeId::parse(seg).unwrap_or_else(|_| NodeId::example())
+    }
+
+    /// Returns the enclosing `call` node path, or `None` for a top-level node.
+    pub fn parent(&self) -> Option<Self> {
+        let (prefix, _) = self.0.rsplit_once('/')?;
+        Some(Self(prefix.to_string()))
+    }
+
+    /// Strips `prefix` and its `/` separator when this path is a strict descendant of `prefix`.
+    pub fn strip_prefix(&self, prefix: &Self) -> Option<Self> {
+        let rest = self.0.strip_prefix(prefix.0.as_str())?.strip_prefix('/')?;
+        if rest.is_empty() {
+            return None;
+        }
+        Some(Self(rest.to_string()))
+    }
+
     /// Number of segments in the path (1 for top-level nodes).
     pub fn depth(&self) -> usize {
         self.0.matches('/').count() + 1
@@ -1059,6 +1085,7 @@ pub enum StepKind {
     Commit,
     Decision,
     Command,
+    Call,
     Hook,
     PullRequest,
     Finish,
@@ -1080,6 +1107,7 @@ impl StepKind {
             Self::Commit => "commit",
             Self::Decision => "decision",
             Self::Command => "command",
+            Self::Call => "call",
             Self::Hook => "hook",
             Self::PullRequest => "pr",
             Self::Finish => "finish",

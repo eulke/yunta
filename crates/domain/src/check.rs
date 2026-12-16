@@ -145,9 +145,22 @@ pub struct CheckedWorkflow {
     /// `RunState.given_gates` answers and fit-based auto-reopenings are ignored so every
     /// gate requires fresh human confirmation.
     pub ignore_given_gates: bool,
+    /// Resolved outputs for `NodeKind::Call` nodes inferred from their target workflows.
+    pub call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>>,
 }
 
 impl CheckedWorkflow {
+    /// Returns declared outputs for `node`, including resolved outputs of `NodeKind::Call` nodes.
+    pub fn declared_outputs_for(&self, id: &NodeId) -> IndexMap<OutputName, OutputType> {
+        if let Some(call_outs) = self.call_outputs.get(id) {
+            return call_outs.clone();
+        }
+        self.workflow
+            .nodes
+            .get(id)
+            .map(Node::declared_outputs)
+            .unwrap_or_default()
+    }
     /// Returns all transitive forward ancestors of `node`.
     pub fn ancestors(&self, node: &NodeId) -> BTreeSet<NodeId> {
         let mut seen = BTreeSet::new();
@@ -185,12 +198,25 @@ pub struct CheckContext {
     pub profile: CheckProfile,
     /// Known workflow names available for `call` nodes.
     pub known_workflows: BTreeSet<String>,
+    /// When `true`, `known_workflows` is exhaustive even if empty (unknown called workflows fail closed).
+    pub known_workflows_authoritative: bool,
     /// Known prompt files relative to the workflow directory (when checked on disk).
     pub known_prompt_files: Option<BTreeSet<String>>,
     /// Loaded contents of prompt files relative to the workflow directory for `${...}` checking.
     pub prompt_file_contents: BTreeMap<String, String>,
     /// Current nested `call` depth (0 for top-level workflow).
     pub call_depth: u32,
+    /// Name of the workflow currently being checked (when known), used for static cycle rejection.
+    pub current_workflow: Option<String>,
+    /// Active workflow names along the static `call` stack leading to this check.
+    pub call_stack: Vec<String>,
+    /// Preloaded workflows reachable via `NodeKind::Call`, keyed by workflow name.
+    pub called_workflows: BTreeMap<String, Workflow>,
+    /// Prompt file validation metadata per called workflow name: `(known_prompt_files, prompt_file_contents)`.
+    pub called_workflow_prompts:
+        BTreeMap<String, (Option<BTreeSet<String>>, BTreeMap<String, String>)>,
+    /// Parse errors for reachable called workflows that exist on disk but failed YAML parsing.
+    pub called_workflow_errors: BTreeMap<String, String>,
 }
 
 /// Validates `workflow` against `config` and `ctx`, returning a [`CheckedWorkflow`]
@@ -320,6 +346,16 @@ pub fn check_workflow(
         }
     };
 
+    let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
+    for (id, node) in &workflow.nodes {
+        if matches!(node.kind, NodeKind::Call(_)) {
+            call_outputs.insert(
+                id.clone(),
+                resolve_node_outputs(node, &ctx.called_workflows),
+            );
+        }
+    }
+
     let checked_stub = CheckedWorkflow {
         workflow: workflow.clone(),
         forward_deps: forward_deps.clone(),
@@ -327,15 +363,16 @@ pub fn check_workflow(
         invariants: invariants.clone(),
         required_reads: required_reads.clone(),
         ignore_given_gates: false,
+        call_outputs: call_outputs.clone(),
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
-    let type_env = WorkflowTypeEnv::new(&workflow);
+    let type_env = WorkflowTypeEnv::new(&workflow, &ctx.called_workflows);
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
         check_known_names(id, node, &workflow, config, ctx, &mut diags);
-        check_gate_rules(id, node, &workflow, &checked_stub, &mut diags);
+        check_gate_rules(id, node, &workflow, &checked_stub, ctx, &mut diags);
         check_failure_routed(id, node, &workflow, &mut diags);
     }
 
@@ -347,6 +384,7 @@ pub fn check_workflow(
         invariants: invariants.clone(),
         required_reads,
         ignore_given_gates: false,
+        call_outputs,
     };
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {
@@ -529,15 +567,87 @@ fn topo_sort(
     Ok(order)
 }
 
+/// Resolves declared outputs of `node`, inferring `NodeKind::Call` outputs from preloaded
+/// called workflows while guarding against static cycles via `visited`.
+pub(crate) fn resolve_node_outputs(
+    node: &Node,
+    called_workflows: &BTreeMap<String, Workflow>,
+) -> IndexMap<OutputName, OutputType> {
+    let mut visited = BTreeSet::new();
+    resolve_node_outputs_inner(node, called_workflows, &mut visited)
+}
+
+fn resolve_node_outputs_inner(
+    node: &Node,
+    called_workflows: &BTreeMap<String, Workflow>,
+    visited: &mut BTreeSet<String>,
+) -> IndexMap<OutputName, OutputType> {
+    match &node.kind {
+        NodeKind::Call(c) => {
+            let mut out = IndexMap::new();
+            let wf_name = c.workflow.as_str().to_string();
+            if !visited.insert(wf_name.clone()) {
+                return out;
+            }
+            if let Some(callee) = called_workflows.get(&wf_name) {
+                for (out_name, (_, target_ref)) in &callee.outputs {
+                    let ty =
+                        infer_workflow_output_type(callee, target_ref, called_workflows, visited);
+                    out.insert(out_name.clone(), ty);
+                }
+            }
+            visited.remove(&wf_name);
+            out
+        }
+        _ => node.declared_outputs(),
+    }
+}
+
+fn infer_workflow_output_type(
+    wf: &Workflow,
+    target_ref: &str,
+    called_workflows: &BTreeMap<String, Workflow>,
+    visited: &mut BTreeSet<String>,
+) -> OutputType {
+    let trimmed = target_ref.trim().trim_end_matches('?');
+    if let Some(rest) = trimmed.strip_prefix("nodes.") {
+        if let Some((nid_s, out_s)) = rest.split_once('.') {
+            if let (Ok(nid), Ok(on)) = (NodeId::parse(nid_s), OutputName::parse(out_s)) {
+                if let Some(child_node) = wf.nodes.get(&nid) {
+                    let child_outs =
+                        resolve_node_outputs_inner(child_node, called_workflows, visited);
+                    if let Some(ty) = child_outs.get(&on).copied() {
+                        return ty;
+                    }
+                }
+            }
+        }
+    } else if let Some(in_s) = trimmed.strip_prefix("inputs.") {
+        if let Ok(in_id) = crate::id::InputName::parse(in_s) {
+            if let Some(inp) = wf.inputs.get(&in_id) {
+                return match inp.kind {
+                    InputType::Text | InputType::Enum => OutputType::Text,
+                    InputType::Bool => OutputType::Bool,
+                    InputType::Int => OutputType::Int,
+                    InputType::Document(dk) => OutputType::Document(dk),
+                };
+            }
+        }
+    }
+    OutputType::Text
+}
+
 struct WorkflowTypeEnv<'a> {
     workflow: &'a Workflow,
+    called_workflows: &'a BTreeMap<String, Workflow>,
     in_tasks_node: bool,
 }
 
 impl<'a> WorkflowTypeEnv<'a> {
-    fn new(workflow: &'a Workflow) -> Self {
+    fn new(workflow: &'a Workflow, called_workflows: &'a BTreeMap<String, Workflow>) -> Self {
         Self {
             workflow,
+            called_workflows,
             in_tasks_node: false,
         }
     }
@@ -545,6 +655,7 @@ impl<'a> WorkflowTypeEnv<'a> {
     fn with_tasks(&self) -> Self {
         Self {
             workflow: self.workflow,
+            called_workflows: self.called_workflows,
             in_tasks_node: true,
         }
     }
@@ -577,7 +688,7 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
                 let id = NodeId::parse(nid).ok()?;
                 let out_name = OutputName::parse(out).ok()?;
                 let node = self.workflow.nodes.get(&id)?;
-                let outputs = node.declared_outputs();
+                let outputs = resolve_node_outputs(node, self.called_workflows);
                 let ty = outputs.get(&out_name)?;
                 Some(match ty {
                     OutputType::Text => ExprType::Text,
@@ -628,7 +739,7 @@ fn check_node_expressions(
     let env = if matches!(node.kind, NodeKind::Tasks(_)) {
         base_env.with_tasks()
     } else {
-        WorkflowTypeEnv::new(base_env.workflow)
+        WorkflowTypeEnv::new(base_env.workflow, base_env.called_workflows)
     };
 
     match &node.kind {
@@ -729,7 +840,14 @@ fn check_node_expressions(
                 check_prompt_templates(title, &env, node.common.span, id, diags);
             }
         }
-        NodeKind::Call(_) => {}
+        NodeKind::Call(c) => {
+            for val in c.inputs.values() {
+                check_prompt_templates(val, &env, node.common.span, id, diags);
+            }
+            for val in c.gates.values() {
+                check_prompt_templates(val, &env, node.common.span, id, diags);
+            }
+        }
     }
 }
 
@@ -1194,11 +1312,11 @@ fn check_known_names(
                         output,
                         ..
                     } => {
-                        let valid = workflow
-                            .nodes
-                            .get(snode)
-                            .and_then(|n| n.declared_outputs().get(output).copied())
-                            == Some(OutputType::Document(DocumentKind::Spec));
+                        let valid = workflow.nodes.get(snode).and_then(|n| {
+                            resolve_node_outputs(n, &ctx.called_workflows)
+                                .get(output)
+                                .copied()
+                        }) == Some(OutputType::Document(DocumentKind::Spec));
                         if !valid {
                             diags.push(CheckDiagnostic {
                                 rule: CheckRule::ReadsResolve,
@@ -1259,11 +1377,11 @@ fn check_known_names(
                         output,
                         ..
                     }) => {
-                        let valid = workflow
-                            .nodes
-                            .get(&pnode)
-                            .and_then(|n| n.declared_outputs().get(&output).copied())
-                            == Some(OutputType::Document(DocumentKind::Tasks));
+                        let valid = workflow.nodes.get(&pnode).and_then(|n| {
+                            resolve_node_outputs(n, &ctx.called_workflows)
+                                .get(&output)
+                                .copied()
+                        }) == Some(OutputType::Document(DocumentKind::Tasks));
                         if !valid {
                             diags.push(CheckDiagnostic {
                                 rule: CheckRule::ReadsResolve,
@@ -1300,26 +1418,183 @@ fn check_known_names(
             }
         }
         NodeKind::Call(c) => {
-            if !ctx.known_workflows.is_empty() && !ctx.known_workflows.contains(c.workflow.as_str())
+            let target = c.workflow.as_str();
+            if (ctx.known_workflows_authoritative || !ctx.known_workflows.is_empty())
+                && !ctx.known_workflows.contains(target)
             {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span: node.common.span,
                     node: Some(id.clone()),
-                    message: format!("unknown called workflow `{}`", c.workflow),
+                    message: format!("unknown called workflow `{target}`"),
                     fix: "declare the workflow or install the pack that provides it".to_string(),
                 });
+                return;
             }
-            diags.push(CheckDiagnostic {
-                rule: CheckRule::KnownNames,
-                span: node.common.span,
-                node: Some(id.clone()),
-                message: format!(
-                    "node `{id}` uses `kind: call` (workflow `{}`), which is not executed by the engine and is rejected fail-closed",
-                    c.workflow
-                ),
-                fix: "inline the child steps into this workflow until sub-workflow `call` execution is enabled".to_string(),
-            });
+            let mut active_stack = ctx.call_stack.clone();
+            if let Some(cur) = &ctx.current_workflow {
+                if !active_stack.iter().any(|w| w == cur) {
+                    active_stack.push(cur.clone());
+                }
+            }
+            if active_stack.iter().any(|w| w == target) {
+                let mut chain = active_stack.clone();
+                chain.push(target.to_string());
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ForwardAcyclic,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("workflow `call` cycle detected: {}", chain.join(" -> ")),
+                    fix: "remove the recursive `call` edge so sub-workflows form an acyclic graph"
+                        .to_string(),
+                });
+                return;
+            }
+            let next_depth = ctx.call_depth.saturating_add(1);
+            if next_depth > config.limits.call_depth {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::CapsDeclared,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!(
+                        "workflow `call` depth {next_depth} exceeds `limits.call_depth` ({})",
+                        config.limits.call_depth
+                    ),
+                    fix: "flatten nested `call` workflows or raise `limits.call_depth`".to_string(),
+                });
+                return;
+            }
+            if let Some(parse_err) = ctx.called_workflow_errors.get(target) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("called workflow `{target}` failed to parse: {parse_err}"),
+                    fix: format!("fix YAML syntax or schema errors in workflow `{target}`"),
+                });
+                return;
+            }
+            if let Some(callee) = ctx.called_workflows.get(target) {
+                for (in_name, raw_val) in &c.inputs {
+                    let Some(in_def) = callee.inputs.get(in_name) else {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "called workflow `{target}` does not declare input `{in_name}`"
+                            ),
+                            fix: format!(
+                                "declare `{in_name}` under `inputs:` in `{target}` or remove it from `call.inputs`"
+                            ),
+                        });
+                        continue;
+                    };
+                    if !raw_val.contains("${") {
+                        if let Err(expected) = crate::scheduler::input_value(in_def, raw_val) {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ExprType,
+                                span: node.common.span,
+                                node: Some(id.clone()),
+                                message: format!(
+                                    "call input `{in_name}` for workflow `{target}` expects {expected}, got `{raw_val}`"
+                                ),
+                                fix: format!("supply a valid value for input `{in_name}`"),
+                            });
+                        }
+                    }
+                }
+                for (req_name, req_def) in &callee.inputs {
+                    if req_def.required
+                        && req_def.default.is_none()
+                        && !c.inputs.contains_key(req_name)
+                    {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::ReadsResolve,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "call node `{id}` is missing required input `{req_name}` for workflow `{target}`"
+                            ),
+                            fix: format!("provide `{req_name}` under `inputs:` on `{id}`"),
+                        });
+                    }
+                }
+                for (gate_id, raw_opt) in &c.gates {
+                    let Some(gate_node) = callee.nodes.get(gate_id) else {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "called workflow `{target}` does not declare gate `{gate_id}`"
+                            ),
+                            fix: format!("remove `{gate_id}` from `gates:` on `{id}`"),
+                        });
+                        continue;
+                    };
+                    let NodeKind::Gate(g) = &gate_node.kind else {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "node `{gate_id}` in called workflow `{target}` is not a gate"
+                            ),
+                            fix: format!("bind only `kind: gate` nodes under `gates:` on `{id}`"),
+                        });
+                        continue;
+                    };
+                    if !raw_opt.contains("${")
+                        && !g.options.iter().any(|o| o.id.as_str() == raw_opt)
+                    {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "gate `{gate_id}` in called workflow `{target}` has no option `{raw_opt}`"
+                            ),
+                            fix: format!("choose one of the declared options for gate `{gate_id}`"),
+                        });
+                    }
+                }
+
+                let (child_known_prompts, child_prompt_contents) = ctx
+                    .called_workflow_prompts
+                    .get(target)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut child_stack = active_stack;
+                child_stack.push(target.to_string());
+                let child_ctx = CheckContext {
+                    profile: ctx.profile,
+                    known_workflows: ctx.known_workflows.clone(),
+                    known_workflows_authoritative: ctx.known_workflows_authoritative,
+                    known_prompt_files: child_known_prompts,
+                    prompt_file_contents: child_prompt_contents,
+                    call_depth: next_depth,
+                    current_workflow: Some(target.to_string()),
+                    call_stack: child_stack,
+                    called_workflows: ctx.called_workflows.clone(),
+                    called_workflow_prompts: ctx.called_workflow_prompts.clone(),
+                    called_workflow_errors: ctx.called_workflow_errors.clone(),
+                };
+                if let Err(child_diags) = check_workflow(callee.clone(), config, &child_ctx) {
+                    for cd in child_diags {
+                        diags.push(CheckDiagnostic {
+                            rule: cd.rule,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "in called workflow `{target}` (via `{id}`): {}",
+                                cd.message
+                            ),
+                            fix: cd.fix,
+                        });
+                    }
+                }
+            }
         }
         NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
     }
@@ -1330,6 +1605,7 @@ fn check_gate_rules(
     node: &Node,
     workflow: &Workflow,
     checked: &CheckedWorkflow,
+    ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     let NodeKind::Gate(g) = &node.kind else {
@@ -1395,8 +1671,7 @@ fn check_gate_rules(
     // `recommender-matches`
     if let Some((span, rec_id)) = &g.recommended_by {
         if let Some(rec_node) = workflow.nodes.get(rec_id) {
-            let has_rec_output = rec_node
-                .declared_outputs()
+            let has_rec_output = resolve_node_outputs(rec_node, &ctx.called_workflows)
                 .values()
                 .any(|ty| *ty == OutputType::Document(DocumentKind::Recommendation));
             let is_earlier = checked.ancestors(id).contains(rec_id);
@@ -2503,7 +2778,14 @@ fn referenced_node_reads(
                 collect_template_node_reads(title, node.common.span, &mut out);
             }
         }
-        NodeKind::Call(_) => {}
+        NodeKind::Call(c) => {
+            for val in c.inputs.values() {
+                collect_template_node_reads(val, node.common.span, &mut out);
+            }
+            for val in c.gates.values() {
+                collect_template_node_reads(val, node.common.span, &mut out);
+            }
+        }
     }
     out
 }

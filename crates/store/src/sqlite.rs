@@ -4734,6 +4734,9 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
     match body {
         EventBody::RunCreated {
             workflow_digest, ..
+        }
+        | EventBody::CallEntered {
+            workflow_digest, ..
         } => out.push(workflow_digest),
         EventBody::RunFinished { receipt, .. } | EventBody::PullRequestOpened { receipt, .. } => {
             out.push(receipt);

@@ -54,6 +54,11 @@ pub enum Step {
         node: NodePath,
         visit: u32,
     },
+    RunCall {
+        step: StepId,
+        node: NodePath,
+        visit: u32,
+    },
     RunTasks {
         step: StepId,
         node: NodePath,
@@ -118,7 +123,7 @@ pub fn expiry_option<'a>(
     if !open.notes.is_empty() || open.kind != DecisionKind::Gate {
         return None;
     }
-    let id = NodeId::parse(open.node.as_str()).ok()?;
+    let id = open.node.leaf();
     let NodeKind::Gate(gate) = &plan.workflow.nodes.get(&id)?.kind else {
         return None;
     };
@@ -131,6 +136,247 @@ pub fn expiry_option<'a>(
 
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
+    next_inner(state, plan, false)
+}
+
+/// Pure scheduler for an active `kind: call` sub-workflow frame.
+///
+/// Defers releasing run-wide ephemeral environments to the enclosing root workflow and runs
+/// end-of-call delivery judgment only when the called workflow declares its own invariants.
+pub fn next_for_call(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
+    next_inner(state, plan, true)
+}
+
+/// Projects a parent [`RunState`] into the child-relative view for an active `call` frame
+/// at `call_path` so the same deterministic scheduler can drive nested sub-workflows.
+pub fn project_call_state(
+    root_state: &RunState,
+    call_path: &NodePath,
+    frame: &crate::fold::ActiveCallFrame,
+) -> RunState {
+    let mut nodes = BTreeMap::new();
+    for (path, ns) in &root_state.nodes {
+        if let Some(rel) = path.strip_prefix(call_path) {
+            if rel.depth() == 1 {
+                nodes.insert(rel, ns.clone());
+            }
+        }
+    }
+
+    let mut open_decisions = BTreeMap::new();
+    let mut expired_decisions = BTreeSet::new();
+    for (did, od) in &root_state.open_decisions {
+        if let Some(rel) = od.node.strip_prefix(call_path) {
+            if rel.depth() == 1 {
+                let mut child_od = od.clone();
+                child_od.node = rel;
+                open_decisions.insert(did.clone(), child_od);
+                if root_state.expired_decisions.contains(did) {
+                    expired_decisions.insert(did.clone());
+                }
+                continue;
+            }
+        }
+        // Keep non-local open decisions visible so the child scheduler waits instead of advancing.
+        open_decisions.insert(did.clone(), od.clone());
+    }
+
+    let mut active_sessions = BTreeMap::new();
+    for (sid, path) in &root_state.active_sessions {
+        if let Some(rel) = path.strip_prefix(call_path) {
+            active_sessions.insert(sid.clone(), rel);
+        }
+    }
+
+    let writer_lease_held_by = root_state
+        .writer_lease_held_by
+        .as_ref()
+        .and_then(|p| p.strip_prefix(call_path));
+
+    RunState {
+        run_id: root_state.run_id.clone(),
+        project: root_state.project.clone(),
+        workflow: Some(frame.workflow.clone()),
+        workflow_digest: Some(frame.workflow_digest.clone()),
+        config: root_state.config.clone(),
+        status: root_state.status,
+        stop_reason: root_state.stop_reason.clone(),
+        outcome: root_state.outcome,
+        receipt: root_state.receipt.clone(),
+        base_sha: root_state.base_sha.clone(),
+        head_commit: root_state.head_commit.clone(),
+        last_seq: root_state.last_seq,
+        has_unknown_event: root_state.has_unknown_event,
+        inputs: frame.inputs.clone(),
+        given_gates: frame.given_gates.clone(),
+        gates: frame.gates.clone(),
+        nodes,
+        open_decisions,
+        parked_sessions: root_state.parked_sessions.clone(),
+        active_sessions,
+        active_leases: root_state.active_leases.clone(),
+        deadlines: root_state.deadlines.clone(),
+        tokens: root_state.tokens,
+        grants: root_state.grants.clone(),
+        open_findings: root_state.open_findings.clone(),
+        delivered_judged_commits: root_state.delivered_judged_commits.clone(),
+        expired_decisions,
+        total_node_visits: root_state.total_node_visits,
+        writer_lease_held_by,
+        bound_branch: root_state.bound_branch.clone(),
+        knowledge_pins: root_state.knowledge_pins.clone(),
+        work_item_fingerprint: root_state.work_item_fingerprint.clone(),
+        effective_level: root_state.effective_level,
+        active_environments: root_state.active_environments.clone(),
+        spend_project: root_state.spend_project.clone(),
+        changed_paths: root_state.changed_paths.clone(),
+        ask_always: root_state.ask_always,
+        runner_overrides: root_state.runner_overrides.clone(),
+        merge_repair_item_id: root_state.merge_repair_item_id.clone(),
+        worker_interruptions: root_state.worker_interruptions.clone(),
+        active_calls: BTreeMap::new(),
+    }
+}
+
+/// Qualifies every child-relative [`NodePath`] inside `step` beneath `call_path`.
+pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
+    let prefix_menu = |menu: Vec<DecisionOption>| -> Vec<DecisionOption> {
+        menu.into_iter()
+            .map(|mut opt| {
+                if let Some(target) = opt.to {
+                    opt.to = Some(call_path.join_path(&target));
+                }
+                opt
+            })
+            .collect()
+    };
+    match step {
+        Step::LeaseTree {
+            step,
+            node,
+            writable,
+        } => Step::LeaseTree {
+            step,
+            node: call_path.join_path(&node),
+            writable,
+        },
+        Step::ReleaseTree { step } => Step::ReleaseTree { step },
+        Step::ProvisionEnv {
+            step,
+            node,
+            env_name,
+        } => Step::ProvisionEnv {
+            step,
+            node: call_path.join_path(&node),
+            env_name,
+        },
+        Step::ReleaseEnv { step, env_name } => Step::ReleaseEnv { step, env_name },
+        Step::CheckpointToBlob { step, node } => Step::CheckpointToBlob {
+            step,
+            node: call_path.join_path(&node),
+        },
+        Step::RunAgent { step, node, visit } => Step::RunAgent {
+            step,
+            node: call_path.join_path(&node),
+            visit,
+        },
+        Step::RunCommand { step, node, visit } => Step::RunCommand {
+            step,
+            node: call_path.join_path(&node),
+            visit,
+        },
+        Step::RunCall { step, node, visit } => Step::RunCall {
+            step,
+            node: call_path.join_path(&node),
+            visit,
+        },
+        Step::RunTasks { step, node, visit } => Step::RunTasks {
+            step,
+            node: call_path.join_path(&node),
+            visit,
+        },
+        Step::OpenGate {
+            step,
+            node,
+            visit,
+            menu,
+            auto_answer,
+            discarded_auto,
+        } => Step::OpenGate {
+            step,
+            node: call_path.join_path(&node),
+            visit,
+            menu: prefix_menu(menu),
+            auto_answer,
+            discarded_auto,
+        },
+        Step::ReopenGate {
+            step,
+            gate,
+            from,
+            to,
+            menu,
+            auto_by_fit,
+        } => Step::ReopenGate {
+            step,
+            gate,
+            from,
+            to,
+            menu: prefix_menu(menu),
+            auto_by_fit,
+        },
+        Step::RouteFailure {
+            step,
+            from,
+            to,
+            round,
+            rule,
+        } => Step::RouteFailure {
+            step,
+            from: call_path.join_path(&from),
+            to: call_path.join_path(&to),
+            round,
+            rule,
+        },
+        Step::OpenFailureDecision {
+            step,
+            node,
+            failure,
+            menu,
+        } => Step::OpenFailureDecision {
+            step,
+            node: call_path.join_path(&node),
+            failure,
+            menu: prefix_menu(menu),
+        },
+        Step::ResolveExpiredDecision {
+            step,
+            decision,
+            option,
+        } => Step::ResolveExpiredDecision {
+            step,
+            decision,
+            option,
+        },
+        Step::DeliveryJudge {
+            step,
+            commit,
+            delivery_point,
+        } => Step::DeliveryJudge {
+            step,
+            commit,
+            delivery_point: format!("{}/{delivery_point}", call_path.as_str()),
+        },
+        Step::OpenPullRequest { step, node, visit } => Step::OpenPullRequest {
+            step,
+            node: call_path.join_path(&node),
+            visit,
+        },
+        Step::Finish { step, outcome } => Step::Finish { step, outcome },
+    }
+}
+
+fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) -> Vec<Step> {
     if state.status.is_final() || state.status == RunStatus::Stopped || state.has_unknown_event {
         return Vec::new();
     }
@@ -415,7 +661,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             }];
         }
 
-        if node.writes_tree() {
+        if node.writes_tree() || matches!(node.kind, NodeKind::Call(_)) {
             if writer_scheduled || !ready_steps.is_empty() {
                 continue;
             }
@@ -483,7 +729,11 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 8. Final delivery judgment at `end` when changes exist and have not been judged.
-    if state.has_changes() && !state.delivered_judged_commits.contains(&state.head_commit) {
+    // Sub-workflows without their own invariants defer end-of-run delivery judgment to the root.
+    if (!is_subworkflow || !plan.invariants.is_empty())
+        && state.has_changes()
+        && !state.delivered_judged_commits.contains(&state.head_commit)
+    {
         return vec![Step::DeliveryJudge {
             step: StepId::run_level(StepKind::DeliveryJudge, 1),
             commit: state.head_commit.clone(),
@@ -491,8 +741,8 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         }];
     }
 
-    // 8b. Release any provisioned ephemeral environments before finishing the run.
-    if !state.active_environments.is_empty() {
+    // 8b. Release any provisioned ephemeral environments before finishing the root run.
+    if !is_subworkflow && !state.active_environments.is_empty() {
         return state
             .active_environments
             .keys()
@@ -696,8 +946,7 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         }
         let declared = NodeId::parse(path.as_str())
             .ok()
-            .and_then(|id| plan.workflow.nodes.get(&id))
-            .map(|node| node.declared_outputs());
+            .map(|id| plan.declared_outputs_for(&id));
         for (out_name, val) in &ns.outputs {
             let key = format!("nodes.{}.{}", path.as_str(), out_name.as_str());
             let kind = declared
@@ -747,7 +996,7 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         }
         // Previous visits stay in the log, but cannot authorize a different branch.
         let gate = matches!(node.kind, NodeKind::Gate(_)).then(|| format!("gates.{nid}"));
-        let outputs = node.declared_outputs();
+        let outputs = plan.declared_outputs_for(nid);
         for key in gate
             .into_iter()
             .chain(outputs.keys().map(|out| format!("nodes.{nid}.{out}")))
@@ -1292,8 +1541,8 @@ fn step_for_node(
                 discarded_auto,
             }
         }
-        NodeKind::Call(_) => Step::RunCommand {
-            step: StepId::derive(&path, visit, None, StepKind::Command, 1),
+        NodeKind::Call(_) => Step::RunCall {
+            step: StepId::derive(&path, visit, None, StepKind::Call, 1),
             node: path,
             visit,
         },
@@ -1397,6 +1646,7 @@ pub fn run_pure_driver(
         match step {
             Step::RunAgent { node, visit, .. }
             | Step::RunCommand { node, visit, .. }
+            | Step::RunCall { node, visit, .. }
             | Step::RunTasks { node, visit, .. }
             | Step::OpenPullRequest { node, visit, .. } => {
                 push(

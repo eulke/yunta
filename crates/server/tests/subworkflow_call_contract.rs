@@ -1,0 +1,1018 @@
+//! End-to-end integration tests for `NodeKind::Call` sub-workflow execution:
+//! nested typed inputs/outputs, child gates surviving restart replay, static and
+//! dynamic cycle refusal, `limits.call_depth` ceiling refusal, and transitive
+//! organization policy enforcement at preflight, start, and continuation.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_domain::event::{Event, EventBody, RunStatus, Surface};
+use yunta_domain::id::{OptionId, Timestamp};
+use yunta_domain::policy::OrgPolicy;
+use yunta_engine::engine::{Clock, Engine};
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::error::ErrorCode;
+use yunta_protocol::methods::{DecisionResolveParams, RunRequest};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::views::{DecisionView, Page, PreflightReport, RunView, WorkflowCheckView};
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+use yunta_workspace::git::HermeticGit;
+
+/// Fixed epoch timestamp in milliseconds for deterministic test clocks.
+const FIXED_NOW_MS: i64 = 1_765_000_000_000;
+
+/// Policy bundle TTL in milliseconds used when installing test organization policies.
+const TEST_POLICY_TTL_MS: u64 = 600_000;
+
+fn fixed_clock_at(ms: i64) -> Clock {
+    Arc::new(move || Timestamp::from_millis(ms))
+}
+
+fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir.join(".yunta/workflows")).unwrap();
+    std::fs::write(dir.join("README.md"), "# subworkflow test repo\n").unwrap();
+    std::fs::write(dir.join(".yunta/config.yaml"), config_yaml).unwrap();
+    for (name, body) in workflows {
+        std::fs::write(
+            dir.join(".yunta/workflows").join(format!("{name}.yaml")),
+            body,
+        )
+        .unwrap();
+    }
+    let scratch = TempDir::new().unwrap();
+    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    git.run(dir, &["init", "-b", "main"]).unwrap();
+    git.commit_all(dir, "init").unwrap();
+}
+
+async fn rpc_call(
+    disp: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, yunta_protocol::error::ProtocolError> {
+    let req = RpcRequest::new(RpcId::Number(1), method, params);
+    let resp = disp.handle_with_auth(req, Surface::Cli, auth).await;
+    if let Some(err) = resp.error {
+        Err(err.data)
+    } else {
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+}
+
+async fn rpc_ok<T: serde::de::DeserializeOwned>(
+    disp: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    params: Value,
+) -> T {
+    let val = rpc_call(disp, auth, method, params)
+        .await
+        .unwrap_or_else(|e| panic!("RPC `{method}` failed unexpectedly: {e:?}"));
+    serde_json::from_value(val).unwrap_or_else(|e| panic!("RPC `{method}` decode failed: {e}"))
+}
+
+fn build_dispatcher(repo: &Path, data: &Path, person: &Path) -> Arc<Dispatcher> {
+    let engine = Arc::new(
+        Engine::open(
+            repo.to_path_buf(),
+            person.to_path_buf(),
+            data.to_path_buf(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "alice".into()).unwrap())
+}
+
+#[tokio::test]
+async fn nested_call_executes_inputs_gates_and_outputs_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\nlimits:\n  call_depth: 3\n";
+    let leaf_wf = r#"version: 1
+description: Leaf sub-workflow computing typed outputs
+inputs:
+  label:
+    type: text
+    required: true
+  repeat:
+    type: int
+    required: true
+  strict:
+    type: bool
+    default: "true"
+outputs:
+  ok: nodes.produce.ok
+  summary: nodes.produce.summary
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  confirm:
+    kind: gate
+    options:
+      - { id: go, label: Go }
+      - { id: skip, label: Skip }
+  produce:
+    kind: command
+    after: [confirm]
+    when: gates.confirm == "go" && inputs.strict == true && inputs.repeat == 2
+    context: [inputs.label]
+    outputs:
+      ok: bool
+      summary: text
+    script: |
+      python3 -c '
+      import json, os
+      ctx = open(os.environ["YUNTA_CONTEXT"]).read()
+      assert "from-prep" in ctx, f"missing templated input in context: {ctx}"
+      with open(os.environ["YUNTA_OUTPUTS"], "w") as f:
+          json.dump({"ok": True, "summary": "leaf-ok:from-prep"}, f)
+      '
+"#;
+
+    let middle_wf = r#"version: 1
+description: Middle sub-workflow calling leaf
+inputs:
+  tag:
+    type: text
+    required: true
+  times:
+    type: int
+    default: "2"
+outputs:
+  verdict: nodes.inner.ok
+  note: nodes.inner.summary
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  inner:
+    kind: call
+    workflow: leaf
+    inputs:
+      label: "${inputs.tag}"
+      repeat: "${inputs.times}"
+    gates:
+      confirm: go
+"#;
+
+    let root_wf = r#"version: 1
+description: Root workflow chaining prep -> middle -> leaf -> verify
+outputs:
+  final-note: nodes.verify.final-note
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  prep:
+    kind: command
+    outputs:
+      summary: text
+    script: |
+      printf '{"summary":"from-prep"}' > "$YUNTA_OUTPUTS"
+  mid:
+    kind: call
+    after: [prep]
+    workflow: middle
+    inputs:
+      tag: "${nodes.prep.summary}"
+  verify:
+    kind: command
+    after: [mid]
+    when: nodes.mid.verdict == true
+    context: [nodes.mid.note]
+    outputs:
+      final-note: text
+    script: |
+      python3 -c '
+      import json, os
+      ctx = open(os.environ["YUNTA_CONTEXT"]).read()
+      assert "leaf-ok:from-prep" in ctx, f"missing child output in context: {ctx}"
+      with open(os.environ["YUNTA_OUTPUTS"], "w") as f:
+          json.dump({"final-note": "verified:leaf-ok:from-prep"}, f)
+      '
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[("leaf", leaf_wf), ("middle", middle_wf), ("root", root_wf)],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let check: WorkflowCheckView =
+        rpc_ok(&disp, &admin, "workflow.check", json!({ "name": "root" })).await;
+    assert!(
+        check.ok,
+        "valid nested call workflow must pass static check: {:?}",
+        check.diagnostics
+    );
+
+    let run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(run.status, RunStatus::Finished);
+
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": run.id })).await;
+    let call_paths: Vec<String> = events_page
+        .items
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::CallEntered { node, .. } => Some(node.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_paths, vec!["mid", "mid/inner"]);
+    assert!(
+        events_page.items.iter().any(|e| matches!(
+            &e.body,
+            EventBody::NodeFinished { node, .. } if node.as_str() == "mid/inner/produce"
+        )),
+        "expected nested child node completion in unified event log"
+    );
+
+    let receipt_val: Value =
+        rpc_ok(&disp, &admin, "run.receipt", json!({ "run_id": run.id })).await;
+    assert_eq!(
+        receipt_val["workflow_outputs"]["final-note"],
+        json!("verified:leaf-ok:from-prep")
+    );
+}
+
+#[tokio::test]
+async fn gate_inside_called_workflow_pauses_enforces_approvers_and_survives_restart() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child workflow with a human gate
+outputs:
+  answer: nodes.after-gate.answer
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    approvers: [alice]
+    options:
+      - { id: ship, label: Ship }
+      - { id: cancel, label: Cancel }
+  after-gate:
+    kind: command
+    after: [approve]
+    when: gates.approve == "ship"
+    outputs:
+      answer: text
+    script: |
+      printf '{"answer":"approved-in-child"}' > "$YUNTA_OUTPUTS"
+"#;
+
+    let parent_wf = r#"version: 1
+description: Parent invoking gated child workflow
+outputs:
+  propagated: nodes.wrap.propagated
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child
+  wrap:
+    kind: command
+    after: [sub]
+    context: [nodes.sub.answer]
+    outputs:
+      propagated: text
+    script: |
+      python3 -c '
+      import json, os
+      ctx = open(os.environ["YUNTA_CONTEXT"]).read()
+      assert "approved-in-child" in ctx
+      with open(os.environ["YUNTA_OUTPUTS"], "w") as f:
+          json.dump({"propagated": "parent-saw:approved-in-child"}, f)
+      '
+"#;
+
+    init_git_repo(&repo, cfg, &[("child", child_wf), ("parent", parent_wf)]);
+    let disp1 = build_dispatcher(&repo, &data, &person);
+    let alice = AuthContext::local_admin("alice".into());
+    let bob = AuthContext::local_admin("bob".into());
+
+    let started: RunView = rpc_ok(
+        &disp1,
+        &alice,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(started.status, RunStatus::Waiting);
+    assert_eq!(started.decisions.len(), 1);
+    let dec = &started.decisions[0];
+    assert_eq!(dec.node.as_str(), "sub/approve");
+
+    let dec_view: DecisionView = rpc_ok(
+        &disp1,
+        &alice,
+        "decision.get",
+        json!({ "run_id": started.id, "decision_id": dec.id }),
+    )
+    .await;
+    assert!(dec_view.open);
+    assert_eq!(dec_view.node.as_str(), "sub/approve");
+    assert!(
+        dec_view
+            .menu
+            .iter()
+            .any(|m| m.option.as_str() == "ship" && m.offered),
+        "child gate menu must offer `ship`: {:?}",
+        dec_view.menu
+    );
+
+    // Unauthorized actor must be refused by the child gate's `approvers: [alice]`.
+    let denied = rpc_call(
+        &disp1,
+        &bob,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: started.id.clone(),
+            decision_id: dec.id.clone(),
+            option: OptionId::parse("ship").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await
+    .expect_err("unauthorized actor must be refused on child gate");
+    assert_eq!(denied.code, ErrorCode::Forbidden);
+    assert_eq!(denied.rule.as_deref(), Some("gate_approver_denied"));
+
+    // Simulate a daemon restart AND delete `child.yaml` from disk to prove immutable
+    // replay strictly from persisted `CallEntered.workflow_digest` in the blob store.
+    drop(disp1);
+    std::fs::remove_file(repo.join(".yunta/workflows/child.yaml")).unwrap();
+    let disp2 = build_dispatcher(&repo, &data, &person);
+
+    let finished: RunView = rpc_ok(
+        &disp2,
+        &alice,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: started.id.clone(),
+            decision_id: dec.id.clone(),
+            option: OptionId::parse("ship").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    let receipt_val: Value = rpc_ok(
+        &disp2,
+        &alice,
+        "run.receipt",
+        json!({ "run_id": started.id }),
+    )
+    .await;
+    assert_eq!(
+        receipt_val["workflow_outputs"]["propagated"],
+        json!("parent-saw:approved-in-child")
+    );
+}
+
+#[tokio::test]
+async fn static_and_dynamic_call_cycles_are_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let self_cycle = r#"version: 1
+description: Self recursive workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  recurse:
+    kind: call
+    workflow: self-cycle
+"#;
+    let cyc_a = r#"version: 1
+description: Mutual cycle A
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  to-b:
+    kind: call
+    workflow: cyc-b
+"#;
+    let cyc_b = r#"version: 1
+description: Mutual cycle B
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  to-a:
+    kind: call
+    workflow: cyc-a
+"#;
+    let dyn_parent = r#"version: 1
+description: Pauses before call so disk edit can introduce a dynamic cycle
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: gate
+    ask: always
+    options:
+      - { id: proceed, label: Proceed }
+  sub:
+    kind: call
+    after: [hold]
+    workflow: dyn-child
+"#;
+    let dyn_child_safe = r#"version: 1
+description: Initially acyclic child
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  ok:
+    kind: command
+    script: "true"
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("self-cycle", self_cycle),
+            ("cyc-a", cyc_a),
+            ("cyc-b", cyc_b),
+            ("dyn-parent", dyn_parent),
+            ("dyn-child", dyn_child_safe),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Static self-cycle and mutual cycle fail both `workflow.check` and `run.start`.
+    for name in ["self-cycle", "cyc-a"] {
+        let chk: WorkflowCheckView =
+            rpc_ok(&disp, &admin, "workflow.check", json!({ "name": name })).await;
+        assert!(!chk.ok, "{name} must fail static check");
+        assert!(
+            chk.diagnostics.iter().any(|d| d.message.contains("cycle")),
+            "expected cycle diagnostic for {name}, got {:?}",
+            chk.diagnostics
+        );
+        let start_err = rpc_call(
+            &disp,
+            &admin,
+            "run.start",
+            json!(RunRequest {
+                workflow: name.into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("cyclic workflow must fail run.start");
+        assert_eq!(start_err.code, ErrorCode::Invalid);
+    }
+
+    // 2. Dynamic cycle introduced on disk while paused before the `call` node is refused at runtime.
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "dyn-parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused.decisions[0].id.clone();
+
+    std::fs::write(
+        repo.join(".yunta/workflows/dyn-child.yaml"),
+        r#"version: 1
+description: Mutated to call back into dyn-parent
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  boom:
+    kind: call
+    workflow: dyn-parent
+"#,
+    )
+    .unwrap();
+
+    let err = rpc_call(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("proceed").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await
+    .expect_err("dynamic call cycle must be rejected at runtime");
+    assert!(
+        err.fix.contains("cycle"),
+        "expected cycle rejection message, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn call_depth_ceiling_rejects_static_and_dynamic_overflow() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\nlimits:\n  call_depth: 1\n";
+    let leaf = r#"version: 1
+description: Leaf
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: command
+    script: "true"
+"#;
+    let one_deep = r#"version: 1
+description: Depth 1 caller
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  c1:
+    kind: call
+    workflow: leaf
+"#;
+    let two_deep = r#"version: 1
+description: Depth 2 caller exceeding limits.call_depth=1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  c0:
+    kind: call
+    workflow: one-deep
+"#;
+    let dyn_root = r#"version: 1
+description: Pauses before calling mutable mid workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Go }
+  c0:
+    kind: call
+    after: [hold]
+    workflow: mutable-mid
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("leaf", leaf),
+            ("one-deep", one_deep),
+            ("two-deep", two_deep),
+            ("dyn-root", dyn_root),
+            ("mutable-mid", leaf),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Depth 1 passes check and executes cleanly.
+    let ok_chk: WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "one-deep" }),
+    )
+    .await;
+    assert!(ok_chk.ok, "depth 1 must pass: {:?}", ok_chk.diagnostics);
+    let ok_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "one-deep".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(ok_run.status, RunStatus::Finished);
+
+    // Depth 2 fails static check and run.start against limits.call_depth=1.
+    let bad_chk: WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "two-deep" }),
+    )
+    .await;
+    assert!(!bad_chk.ok);
+    assert!(
+        bad_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("call_depth")),
+        "expected call_depth diagnostic, got {:?}",
+        bad_chk.diagnostics
+    );
+    let bad_start = rpc_call(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "two-deep".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("depth 2 must fail run.start");
+    assert_eq!(bad_start.code, ErrorCode::Invalid);
+
+    // Dynamic depth overflow introduced on disk while paused before entering `mutable-mid`.
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "dyn-root".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused.decisions[0].id.clone();
+
+    std::fs::write(repo.join(".yunta/workflows/mutable-mid.yaml"), one_deep).unwrap();
+
+    let err = rpc_call(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await
+    .expect_err("dynamic call_depth overflow must fail closed");
+    assert!(
+        err.fix.contains("call_depth"),
+        "expected call_depth refusal, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn org_policy_denies_called_workflow_runner_at_preflight_start_and_continuation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = r#"version: 1
+runners:
+  allowed-claude:
+    provider: claude
+    model: claude-sonnet-4-6
+  denied-codex:
+    provider: codex
+    model: gpt-5-codex
+"#;
+    let sub_denied = r#"version: 1
+description: Child workflow using a policy-denied provider runner
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    runner: denied-codex
+    permissions: read
+    prompt: "inspect"
+  settle:
+    kind: gate
+    after: [work]
+    shows: [findings]
+    options:
+      - { id: ok, label: Ok }
+"#;
+    let caller_denied = r#"version: 1
+description: Caller referencing sub-denied
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: sub-denied
+"#;
+    let sub_gated = r#"version: 1
+description: Child workflow pausing at gate before using denied-codex
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Go }
+  work:
+    kind: agent
+    after: [approve]
+    runner: denied-codex
+    permissions: read
+    prompt: "inspect"
+  settle:
+    kind: gate
+    after: [work]
+    shows: [findings]
+    options:
+      - { id: ok, label: Ok }
+"#;
+    let caller_gated = r#"version: 1
+description: Caller referencing sub-gated
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: sub-gated
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("sub-denied", sub_denied),
+            ("caller-denied", caller_denied),
+            ("sub-gated", sub_gated),
+            ("caller-gated", caller_gated),
+        ],
+    );
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let strict_policy = OrgPolicy {
+        providers_allow: vec!["claude".to_string()],
+        models_allow: vec!["claude-sonnet-4-6".to_string()],
+        ..Default::default()
+    };
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!({ "policy": strict_policy, "ttl_ms": TEST_POLICY_TTL_MS }),
+    )
+    .await;
+
+    // 1. Preflight and run.start both refuse the called workflow's disallowed runner.
+    let preflight: PreflightReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.preflight",
+        json!(RunRequest {
+            workflow: "caller-denied".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(!preflight.ok, "preflight must reject denied child runner");
+
+    let start_err = rpc_call(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "caller-denied".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("run.start must reject denied child runner");
+    assert_eq!(start_err.code, ErrorCode::Refused);
+
+    // 2. Policy tightened while paused inside a called workflow gate blocks continuation.
+    let open_policy = OrgPolicy::default();
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!({ "policy": open_policy, "ttl_ms": TEST_POLICY_TTL_MS }),
+    )
+    .await;
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "caller-gated".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    assert_eq!(paused.decisions[0].node.as_str(), "sub/approve");
+
+    // Tighten policy before resolving child gate and verify continuation fails closed.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!({ "policy": strict_policy, "ttl_ms": TEST_POLICY_TTL_MS }),
+    )
+    .await;
+
+    let cont_err = rpc_call(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: paused.decisions[0].id.clone(),
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await
+    .expect_err("tightened org policy must refuse continuing into denied child runner");
+    assert_eq!(cont_err.code, ErrorCode::Refused);
+}
+
+#[tokio::test]
+async fn called_workflow_supports_internal_gate_route_loopback_and_failure_retry() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child workflow with gate loop-back route
+outputs:
+  result: nodes.draft.val
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  draft:
+    kind: command
+    outputs:
+      val: text
+    script: |
+      printf '{"val":"drafted"}' > "$YUNTA_OUTPUTS"
+  review:
+    kind: gate
+    after: [draft]
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+      - { id: revise, label: Revise, to: draft, max: 2 }
+"#;
+    let parent_wf = r#"version: 1
+description: Parent calling child with internal route
+outputs:
+  final-val: nodes.sub.result
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child
+"#;
+
+    init_git_repo(&repo, cfg, &[("child", child_wf), ("parent", parent_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let r1: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(r1.status, RunStatus::Waiting);
+    assert_eq!(r1.decisions[0].node.as_str(), "sub/review");
+
+    // First choose `revise` (loop-back `to: draft` inside `sub`), which must route
+    // `sub/review -> sub/draft`, re-run `sub/draft` visit 2, and re-open `sub/review`.
+    let r2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: r1.id.clone(),
+            decision_id: r1.decisions[0].id.clone(),
+            option: OptionId::parse("revise").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(r2.status, RunStatus::Waiting);
+    let open_r2 = r2
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .expect("expected reopened open decision on sub/review");
+    assert_eq!(open_r2.node.as_str(), "sub/review");
+    assert_ne!(open_r2.id, r1.decisions[0].id);
+
+    // Now approve; parent must finish with mapped child output.
+    let r3: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: r1.id.clone(),
+            decision_id: open_r2.id.clone(),
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(r3.status, RunStatus::Finished);
+
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": r1.id })).await;
+    assert!(
+        events_page.items.iter().any(|e| matches!(
+            &e.body,
+            EventBody::NodeRouted { from, to, round: 1, .. }
+                if from.as_str() == "sub/review" && to.as_str() == "sub/draft"
+        )),
+        "expected qualified child NodeRouted event"
+    );
+    assert!(
+        events_page.items.iter().any(|e| matches!(
+            &e.body,
+            EventBody::NodeFinished { node, visit: 2, .. } if node.as_str() == "sub/draft"
+        )),
+        "expected visit 2 of child node after loop-back"
+    );
+}

@@ -19,7 +19,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
+    Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::workflow::{NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
@@ -123,9 +123,10 @@ pub async fn execute_run_agent(
     node: NodePath,
     visit: u32,
 ) -> Result<bool, ProtocolError> {
-    let wf_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let wf_node = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .ok_or_else(|| ProtocolError::not_found("node", node.as_str()))?;
     let NodeKind::Agent(agent_node) = &wf_node.kind else {
         return Err(ProtocolError::invalid(

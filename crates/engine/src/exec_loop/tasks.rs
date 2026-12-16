@@ -14,7 +14,7 @@ use yunta_domain::event::{
     StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodeId, NodePath, OutputName, RunId, StepId, StepKind, TaskId};
+use yunta_domain::id::{NodePath, OutputName, RunId, StepId, StepKind, TaskId};
 use yunta_domain::workflow::{Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource};
 use yunta_exec::judge::{CheckSpec, CheckStatus, JudgmentPhase};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -55,9 +55,10 @@ pub async fn execute_run_tasks(
     node: NodePath,
     visit: u32,
 ) -> Result<bool, ProtocolError> {
-    let wf_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let wf_node = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .ok_or_else(|| ProtocolError::not_found("node", node.as_str()))?;
     let NodeKind::Tasks(tasks_node) = &wf_node.kind else {
         return Err(ProtocolError::invalid(
@@ -319,6 +320,7 @@ pub async fn execute_run_tasks(
             let (maybe_plan, accepted_spec) = latest_plan_and_spec_for_refs(
                 engine,
                 events,
+                node.parent().as_ref(),
                 Some(plan_ref),
                 tasks_node.spec.as_ref().map(|(_, r)| r),
             );
@@ -1338,9 +1340,10 @@ async fn run_single_plan_task(
             }));
         }
     };
-    let node_timeout = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let node_timeout = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .and_then(|n| n.common.timeout)
         .map(|d| Duration::from_secs(d.0.max(1)));
     let carried_notes = collect_carried_notes(engine, &fresh_events, node, Some(&task.id));

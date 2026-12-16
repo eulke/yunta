@@ -29,11 +29,18 @@ An option with `requires` is available only when the expression evaluates to tru
 
 An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling. Gates can restrict who can resolve them with `approvers` (`gate_approver_denied`) and set a deadline with `expires`. At the deadline, Yunta selects `on_expiry` only when the option is still offered and the gate has no outstanding notes. An outstanding note cancels the automatic answer for that deadline, even if the author later retracts the note. If all running slots are occupied, the gate stays open until a later check can apply the answer.
 
-## Unsupported configuration and workflow features (fail-closed)
+## Sub-workflow calls (`kind: call`)
 
-To prevent silent no-ops, Yunta rejects unwired configuration and workflow declarations fail-closed at parse or static-check time:
+A `kind: call` node invokes another workflow (`workflow: <name>`) inside the same run under a hierarchical node path (`<call>/<child>`), preserving one unified event log, worktree, token budget, and receipt:
 
-- `kind: call` nodes fail static checking and run start until sub-workflow execution is enabled.
+- **Typed inputs and gates:** `inputs:` and `gates:` accept literal values or `${...}` templates evaluated against the caller's environment, validated against the called workflow's declared `inputs:` and `kind: gate` options.
+- **Outputs and child decisions:** Declared `outputs:` on the called workflow map back onto `nodes.<call>.<output>` (including document outputs for downstream `context:` and `plan:` reads). Gates, criteria, failure routes, and approvals inside the called workflow pause and resolve through the same `decision.*` protocol.
+- **Cycles, depth, and policy:** Static checking and runtime execution both reject recursive `call` cycles and nesting beyond `limits.call_depth`. Organization policy (`providers_allow`, `models_allow`, `network_ceiling`, pack signatures/publishers, and `ask` floors) applies transitively across all called workflows and on continuation after resume.
+
+## Unsupported configuration features (fail-closed)
+
+To prevent silent no-ops, Yunta rejects unwired configuration declarations fail-closed at parse time:
+
 - `hooks:`, `mcp:`, YAML `knowledge.sources` objects, and unimplemented top-level keys (`packs`, `client`, `daemon`, `retention`, `learning`, `flaky`, `project.attributes`, and non-routing `server.*`) fail configuration parsing with explicit diagnostics.
 - Configuration layers merge across `machine`, `organization` (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`), `person`, and `project` scopes, auto-discovering skills on disk into `available_skills`, honoring `pricing:` from trusted non-project layers, and enforcing `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, and `disk`) alongside `permissions.commands` on `yunta doctor --box`.
 - Starts, resumes, new incidents, and answers that return a waiting run to execution share `limits.parallel_runs` across pods. Waiting runs use no slot. Duplicate incidents still update the occurrence count when every slot is in use.

@@ -597,6 +597,15 @@ export type EventBody = {
   rule: string;
   to: NodePath;
 } | {
+  call_depth?: number | undefined;
+  given_gates?: Record<string, OptionId> | undefined;
+  inputs?: Record<string, string> | undefined;
+  kind: "call_entered";
+  node: NodePath;
+  visit: number;
+  workflow: WorkflowName;
+  workflow_digest: Digest;
+} | {
   kind: "session_opened";
   model: string;
   node: NodePath;

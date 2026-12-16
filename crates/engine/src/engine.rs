@@ -17,10 +17,10 @@ use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
     RunStatus, StopReason,
 };
-use yunta_domain::fold::{fold, RunState};
+use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, RunRef, RunRefMatch,
-    RunnerName, Seq, SessionId, Timestamp, WorkflowName,
+    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, ProjectId, RunId,
+    RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -35,7 +35,7 @@ use yunta_domain::metrics::MetricsSummaryView;
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
-use yunta_domain::scheduler::{next, Step};
+use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
@@ -775,6 +775,63 @@ fn apply_run_request_overrides_raw(
     Ok(())
 }
 
+fn apply_call_overrides_raw(
+    wf: &mut Workflow,
+    given_gates: &mut BTreeMap<GateId, OptionId>,
+    call_path: &NodePath,
+    ask_always: bool,
+    runner_overrides: &BTreeMap<String, RunnerName>,
+    cfg: &Config,
+) -> Result<(), ProtocolError> {
+    if ask_always {
+        wf.defaults.ask = Some(yunta_domain::config::AskPolicy::Always);
+        for node in wf.nodes.values_mut() {
+            if let NodeKind::Gate(g) = &mut node.kind {
+                g.ask = Some(yunta_domain::config::AskPolicy::Always);
+            }
+        }
+        given_gates.clear();
+    }
+    let prefix = format!("{}/", call_path.as_str());
+    for (node_key, runner_name) in runner_overrides {
+        if !cfg.runners.contains_key(runner_name) {
+            return Err(ProtocolError::invalid(
+                "unknown_runner",
+                format!(
+                    "runner override `{runner_name}` is not declared under `runners:` in config"
+                ),
+            ));
+        }
+        if node_key == "*" || node_key == "default" {
+            wf.defaults.runner = Some(runner_name.clone());
+            continue;
+        }
+        let Some(child_key) = node_key.trim().strip_prefix(&prefix) else {
+            continue;
+        };
+        if child_key.contains('/') {
+            continue;
+        }
+        let Ok(nid) = NodeId::parse(child_key) else {
+            continue;
+        };
+        let Some(node) = wf.nodes.get_mut(&nid) else {
+            continue;
+        };
+        match &mut node.kind {
+            NodeKind::Agent(a) => {
+                a.runner = Some(runner_name.clone());
+                a.runners.clear();
+            }
+            NodeKind::Tasks(t) => {
+                t.runner = Some(runner_name.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn validate_and_resolve_workflow_inputs(
     wf: &Workflow,
     raw_inputs: &BTreeMap<String, String>,
@@ -844,8 +901,7 @@ fn compute_gate_expires_at(
     node: &NodePath,
     now: Timestamp,
 ) -> Option<Timestamp> {
-    let nid = NodeId::parse(node.as_str()).ok()?;
-    let wf_node = checked.workflow.nodes.get(&nid)?;
+    let wf_node = checked.workflow.nodes.get(&node.leaf())?;
     let NodeKind::Gate(gate) = &wf_node.kind else {
         return None;
     };
@@ -890,14 +946,24 @@ fn actor_matches_gate_approvers(
 }
 
 fn gate_approvers_for_node(wf: &Workflow, node: &NodePath) -> Vec<String> {
-    NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| wf.nodes.get(&nid))
+    wf.nodes
+        .get(&node.leaf())
         .and_then(|wf_node| match &wf_node.kind {
             NodeKind::Gate(g) => Some(g.approvers.clone()),
             _ => None,
         })
         .unwrap_or_default()
+}
+
+fn expr_value_to_json(val: &yunta_domain::expr::ExprValue) -> Option<serde_json::Value> {
+    use yunta_domain::expr::ExprValue;
+    match val {
+        ExprValue::Text(s) => Some(serde_json::json!(s)),
+        ExprValue::Int(i) | ExprValue::DocumentCount(i) => Some(serde_json::json!(i)),
+        ExprValue::Bool(b) => Some(serde_json::json!(b)),
+        ExprValue::Paths(items) | ExprValue::ListText(items) => Some(serde_json::json!(items)),
+        ExprValue::Absent => None,
+    }
 }
 
 /// Callback invoked by the engine to record per-turn weighted tokens (`delta > 0`) and/or
@@ -1080,6 +1146,7 @@ pub struct Engine {
     requests: Arc<Mutex<BTreeMap<RunId, String>>>,
     run_workflows: Arc<Mutex<BTreeMap<RunId, (u64, CheckedWorkflow)>>>,
     run_workflow_paths: Arc<Mutex<BTreeMap<RunId, PathBuf>>>,
+    run_call_workflow_paths: Arc<Mutex<BTreeMap<(RunId, NodePath), PathBuf>>>,
     run_worktrees: Arc<Mutex<BTreeMap<RunId, (PathBuf, String)>>>,
     active_leases: ActiveLeaseMap,
     live_sessions: Arc<Mutex<BTreeMap<SessionId, LiveSessionHandle>>>,
@@ -1211,6 +1278,7 @@ impl Engine {
             requests: Arc::new(Mutex::new(BTreeMap::new())),
             run_workflows: Arc::new(Mutex::new(BTreeMap::new())),
             run_workflow_paths: Arc::new(Mutex::new(BTreeMap::new())),
+            run_call_workflow_paths: Arc::new(Mutex::new(BTreeMap::new())),
             run_worktrees: Arc::new(Mutex::new(BTreeMap::new())),
             active_leases: Arc::new(Mutex::new(BTreeMap::new())),
             live_sessions: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1306,6 +1374,7 @@ impl Engine {
             requests: Arc::clone(&self.requests),
             run_workflows: Arc::clone(&self.run_workflows),
             run_workflow_paths: Arc::clone(&self.run_workflow_paths),
+            run_call_workflow_paths: Arc::clone(&self.run_call_workflow_paths),
             run_worktrees: Arc::clone(&self.run_worktrees),
             active_leases: Arc::clone(&self.active_leases),
             live_sessions: Arc::clone(&self.live_sessions),
@@ -1750,6 +1819,38 @@ impl Engine {
             .ok()?;
         if let Ok(mut m) = self.run_workflow_paths.lock() {
             m.insert(run_id.clone(), path.clone());
+        }
+        Some(path)
+    }
+
+    /// Returns the on-disk workflow source path for a `kind: call` invocation at `call_path`,
+    /// rehydrating from `CallEntered.workflow` across daemon restarts so relative prompt files resolve.
+    pub(crate) fn call_workflow_path(
+        &self,
+        run_id: &RunId,
+        call_path: &NodePath,
+    ) -> Option<PathBuf> {
+        if let Some(p) = self
+            .run_call_workflow_paths
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(run_id.clone(), call_path.clone())).cloned())
+        {
+            return Some(p);
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        let wf_name = events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::CallEntered { node, workflow, .. } if node == call_path => {
+                Some(workflow.clone())
+            }
+            _ => None,
+        })?;
+        let (_, path) = self
+            .workflows
+            .resolve_path_scoped(wf_name.as_str(), None, !self.is_remote_mode())
+            .ok()?;
+        if let Ok(mut m) = self.run_call_workflow_paths.lock() {
+            m.insert((run_id.clone(), call_path.clone()), path.clone());
         }
         Some(path)
     }
@@ -5234,9 +5335,10 @@ impl Engine {
                     });
                 }
 
-                let check = self.workflows.check_source_with_context_scoped(
+                let check = self.workflows.check_source_with_name_and_context_scoped(
                     &src_view.source,
                     &cfg,
+                    Some(&req.workflow),
                     Some(&wf_path),
                     CheckProfile::Standard,
                     allow_person,
@@ -5555,8 +5657,9 @@ impl Engine {
         } else {
             None
         };
-        let check_ctx = self.workflows.build_check_context_scoped(
+        let check_ctx = self.workflows.build_check_context_for_workflow(
             &wf,
+            Some(&req.workflow),
             Some(&wf_path),
             CheckProfile::Standard,
             allow_person,
@@ -5934,12 +6037,41 @@ impl Engine {
                 break;
             }
 
-            let steps = next(&state, &checked);
+            let active_call = state
+                .active_calls
+                .iter()
+                .max_by_key(|(_, f)| f.call_depth)
+                .map(|(p, f)| (p.clone(), f.clone()));
+            let (active_call_frame, active_call_depth, mut active_state, active_checked, steps) =
+                if let Some((call_path, frame)) = active_call {
+                    let Some(child_checked) =
+                        self.checked_workflow_for_call(run_id, &state, &call_path, &frame)
+                    else {
+                        return Ok(());
+                    };
+                    let child_state = project_call_state(&state, &call_path, &frame);
+                    let child_steps: Vec<Step> = next_for_call(&child_state, &child_checked)
+                        .into_iter()
+                        .map(|s| prefix_step(&call_path, s))
+                        .collect();
+                    let depth = frame.call_depth;
+                    (
+                        Some((call_path, frame)),
+                        depth,
+                        child_state,
+                        child_checked,
+                        child_steps,
+                    )
+                } else {
+                    let root_steps = next(&state, &checked);
+                    (None, 0, state.clone(), checked.clone(), root_steps)
+                };
             if steps.is_empty() {
                 break;
             }
 
             let mut waited = false;
+            let mut break_to_outer = false;
             for (index, step) in steps.into_iter().enumerate() {
                 if self.is_shutting_down() {
                     return Ok(());
@@ -5955,15 +6087,42 @@ impl Engine {
                     // A completed visit can fail, change routing or park the run even
                     // when its executor returns success. Only execute still-ready work.
                     state = self.fold_run_state(run_id)?;
-                    if state.status != RunStatus::Running || !next(&state, &checked).contains(&step)
-                    {
+                    if state.status != RunStatus::Running {
+                        break;
+                    }
+                    let still_ready = match &active_call_frame {
+                        Some((call_path, frame)) => {
+                            if state.active_calls.get(call_path) != Some(frame) {
+                                false
+                            } else {
+                                active_state = project_call_state(&state, call_path, frame);
+                                next_for_call(&active_state, &active_checked)
+                                    .into_iter()
+                                    .map(|s| prefix_step(call_path, s))
+                                    .any(|s| s == step)
+                            }
+                        }
+                        None => {
+                            if !state.active_calls.is_empty() {
+                                false
+                            } else {
+                                active_state = state.clone();
+                                next(&state, &checked).contains(&step)
+                            }
+                        }
+                    };
+                    if !still_ready {
                         break;
                     }
                 }
                 match step {
                     Step::LeaseTree { node, writable, .. } => {
                         crate::exec_loop::judge::execute_lease_tree(
-                            self, run_id, &state, &node, writable,
+                            self,
+                            run_id,
+                            &active_state,
+                            &node,
+                            writable,
                         )?;
                     }
                     Step::ReleaseTree { .. } => {
@@ -5971,14 +6130,38 @@ impl Engine {
                     }
                     Step::RunCommand { node, visit, .. } => {
                         crate::exec_loop::judge::execute_run_command(
-                            self, run_id, &state, &checked, node, visit,
+                            self,
+                            run_id,
+                            &active_state,
+                            &active_checked,
+                            node,
+                            visit,
                         )
                         .await?;
+                    }
+                    Step::RunCall { node, visit, .. } => {
+                        self.execute_run_call(
+                            run_id,
+                            &state,
+                            &active_state,
+                            &active_checked,
+                            active_call_depth,
+                            node,
+                            visit,
+                        )
+                        .await?;
+                        break_to_outer = true;
                     }
                     Step::RunAgent { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
                         if crate::exec_loop::session::execute_run_agent(
-                            self, run_id, &state, &events, &checked, node, visit,
+                            self,
+                            run_id,
+                            &active_state,
+                            &events,
+                            &active_checked,
+                            node,
+                            visit,
                         )
                         .await?
                         {
@@ -5988,7 +6171,13 @@ impl Engine {
                     Step::RunTasks { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
                         match crate::exec_loop::tasks::execute_run_tasks(
-                            self, run_id, &state, &events, &checked, node, visit,
+                            self,
+                            run_id,
+                            &active_state,
+                            &events,
+                            &active_checked,
+                            node,
+                            visit,
                         )
                         .await
                         {
@@ -6015,13 +6204,15 @@ impl Engine {
                         discarded_auto,
                         ..
                     } => {
-                        let expires_at = compute_gate_expires_at(&checked, &node, (self.clock)());
-                        let gate_approvers = gate_approvers_for_node(&checked.workflow, &node);
+                        let expires_at =
+                            compute_gate_expires_at(&active_checked, &node, (self.clock)());
+                        let gate_approvers =
+                            gate_approvers_for_node(&active_checked.workflow, &node);
                         if crate::exec_loop::judge::execute_open_gate(
                             self,
                             crate::exec_loop::judge::OpenGateRequest {
                                 run_id,
-                                state: &state,
+                                state: &active_state,
                                 actor: &actor,
                                 node,
                                 visit,
@@ -6053,9 +6244,14 @@ impl Engine {
                         ..
                     } => {
                         let dec_id = self.next_decision_id();
-                        let np =
-                            NodePath::parse(gate.as_str()).unwrap_or_else(|_| NodePath::example());
-                        let gate_approvers = gate_approvers_for_node(&checked.workflow, &np);
+                        let np = match &active_call_frame {
+                            Some((call_path, _)) => NodeId::parse(gate.as_str())
+                                .map(|gid| call_path.join(&gid))
+                                .unwrap_or_else(|_| NodePath::example()),
+                            None => NodePath::parse(gate.as_str())
+                                .unwrap_or_else(|_| NodePath::example()),
+                        };
+                        let gate_approvers = gate_approvers_for_node(&active_checked.workflow, &np);
                         let mut batch = vec![(
                             Actor::engine(),
                             EventBody::DecisionOpened {
@@ -6164,9 +6360,9 @@ impl Engine {
                             self,
                             crate::exec_loop::judge::DeliveryJudgeRequest {
                                 run_id,
-                                state: &state,
+                                state: &active_state,
                                 events: &events,
-                                checked: &checked,
+                                checked: &active_checked,
                                 step,
                                 commit,
                                 delivery_point,
@@ -6179,14 +6375,32 @@ impl Engine {
                     }
                     Step::OpenPullRequest { node, visit, .. } => {
                         crate::exec_loop::judge::execute_open_pull_request(
-                            self, run_id, &state, &checked, node, visit,
+                            self,
+                            run_id,
+                            &active_state,
+                            &active_checked,
+                            node,
+                            visit,
                         )
                         .await?;
                     }
                     Step::Finish { outcome, .. } => {
-                        crate::exec_loop::judge::execute_finish_run(self, run_id, &state, outcome)?;
-                        finished = true;
-                        waited = true;
+                        if let Some((ref call_path, ref frame)) = active_call_frame {
+                            self.finish_active_call(
+                                run_id,
+                                call_path,
+                                frame,
+                                &active_state,
+                                &active_checked,
+                            )?;
+                            break_to_outer = true;
+                        } else {
+                            crate::exec_loop::judge::execute_finish_run(
+                                self, run_id, &state, outcome,
+                            )?;
+                            finished = true;
+                            waited = true;
+                        }
                     }
                     Step::ProvisionEnv { step, env_name, .. } => {
                         let tree = self.resolve_tree_for_run(run_id);
@@ -6211,7 +6425,7 @@ impl Engine {
                     }
                     Step::CheckpointToBlob { .. } => {}
                 }
-                if waited {
+                if waited || break_to_outer {
                     break;
                 }
             }
@@ -6380,20 +6594,18 @@ impl Engine {
                 "notes are accepted only on `gate` decisions",
             ));
         }
-        let wf = self.workflow_for_run(&first.run_id);
+        let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
         let mut shown_count: usize = 0;
         if let Some(w) = &wf {
-            if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
-                if let Some(n) = w.nodes.get(&nid) {
-                    if let NodeKind::Gate(g) = &n.kind {
-                        if g.external.is_some() {
-                            return Err(ProtocolError::refused(
-                                "external_gate_no_notes",
-                                "external gates do not accept notes; comment on the pull request instead",
-                            ));
-                        }
-                        shown_count = g.shows.len();
+            if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
+                if let NodeKind::Gate(g) = &n.kind {
+                    if g.external.is_some() {
+                        return Err(ProtocolError::refused(
+                            "external_gate_no_notes",
+                            "external gates do not accept notes; comment on the pull request instead",
+                        ));
                     }
+                    shown_count = g.shows.len();
                 }
             }
         }
@@ -6493,20 +6705,18 @@ impl Engine {
                     "notes are accepted only on `gate` decisions",
                 ));
             }
-            let wf = self.workflow_for_run(&first.run_id);
+            let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
             let mut shown_count: usize = 0;
             if let Some(w) = &wf {
-                if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
-                    if let Some(n) = w.nodes.get(&nid) {
-                        if let NodeKind::Gate(g) = &n.kind {
-                            if g.external.is_some() {
-                                return Err(ProtocolError::refused(
-                                    "external_gate_no_notes",
-                                    "external gates do not accept notes; comment on the pull request instead",
-                                ));
-                            }
-                            shown_count = g.shows.len();
+                if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
+                    if let NodeKind::Gate(g) = &n.kind {
+                        if g.external.is_some() {
+                            return Err(ProtocolError::refused(
+                                "external_gate_no_notes",
+                                "external gates do not accept notes; comment on the pull request instead",
+                            ));
                         }
+                        shown_count = g.shows.len();
                     }
                 }
             }
@@ -6637,7 +6847,8 @@ impl Engine {
         let approvers: Vec<String> = if let Some(ref persisted) = open_dec.allowed_approvers {
             persisted.clone()
         } else {
-            let Some(wf) = self.workflow_for_run(run_id) else {
+            let events = self.events_for_run(run_id)?;
+            let Some(wf) = self.workflow_for_node_path(run_id, &events, &open_dec.node) else {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("gate_approver_metadata_unavailable"),
@@ -6647,17 +6858,7 @@ impl Engine {
                     ),
                 ));
             };
-            let Ok(nid) = NodeId::parse(open_dec.node.as_str()) else {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("gate_approver_metadata_unavailable"),
-                    format!(
-                        "cannot verify approvers for gate `{}`: invalid node identifier",
-                        open_dec.node
-                    ),
-                ));
-            };
-            match wf.nodes.get(&nid).map(|n| &n.kind) {
+            match wf.nodes.get(&open_dec.node.leaf()).map(|n| &n.kind) {
                 Some(NodeKind::Gate(gate)) => gate.approvers.clone(),
                 _ if open_dec.node.as_str()
                     == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH =>
@@ -6939,12 +7140,8 @@ impl Engine {
                 // settle every currently open finding cleanly in the event log.
                 if !chosen_routes_back && !state.open_findings.is_empty() {
                     let shows_findings = self
-                        .checked_workflow_for_run(&params.run_id)
-                        .and_then(|checked| {
-                            NodeId::parse(open_dec.node.as_str())
-                                .ok()
-                                .and_then(|nid| checked.workflow.nodes.get(&nid).cloned())
-                        })
+                        .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
+                        .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
                         .is_some_and(|wf_node| match wf_node.kind {
                             yunta_domain::workflow::NodeKind::Gate(g) => g
                                 .shows
@@ -7256,18 +7453,13 @@ impl Engine {
                     for ev in &events {
                         state = fold(state, ev);
                     }
-                    let wf = self.workflow_for_run(run_id);
                     let matching_gate = state.open_decisions.values().find_map(|d| {
                         if d.kind != DecisionKind::Gate {
                             return None;
                         }
-                        let is_external = wf
-                            .as_ref()
-                            .and_then(|w| {
-                                NodeId::parse(d.node.as_str())
-                                    .ok()
-                                    .and_then(|nid| w.nodes.get(&nid))
-                            })
+                        let is_external = self
+                            .workflow_for_node_path(run_id, &events, &d.node)
+                            .and_then(|w| w.nodes.get(&d.node.leaf()).cloned())
                             .is_some_and(
                                 |n| matches!(&n.kind, NodeKind::Gate(g) if g.external.is_some()),
                             );
@@ -7525,6 +7717,9 @@ impl Engine {
         if let Ok(mut m) = self.run_workflow_paths.lock() {
             m.remove(run_id);
         }
+        if let Ok(mut m) = self.run_call_workflow_paths.lock() {
+            m.retain(|(rid, _), _| rid != run_id);
+        }
         if let Ok(mut m) = self.run_worktrees.lock() {
             m.remove(run_id);
         }
@@ -7657,7 +7852,37 @@ impl Engine {
             allow_person,
             self.external_sandbox,
             org,
-        )
+        )?;
+        for frame in state.active_calls.values() {
+            let bytes = self.blobs.get(&frame.workflow_digest).map_err(store_err)?;
+            let src = String::from_utf8(bytes).map_err(|e| {
+                ProtocolError::invalid(
+                    "utf8",
+                    format!(
+                        "recorded sub-workflow `{}` is not valid UTF-8: {e}",
+                        frame.workflow
+                    ),
+                )
+            })?;
+            let sub_wf = parse_workflow(&src).map_err(|e| {
+                ProtocolError::invalid(
+                    "workflow_parse",
+                    format!(
+                        "recorded sub-workflow `{}` failed to parse: {e}",
+                        frame.workflow
+                    ),
+                )
+            })?;
+            validate_policy_for_run(
+                &sub_wf,
+                &state.config,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                org,
+            )?;
+        }
+        Ok(())
     }
 
     /// Validates policy, pack signatures, runner override, and token cap ceilings before
@@ -13818,48 +14043,72 @@ impl Engine {
                 }
             }
         }
-        let events = self.events_for_run(run_id).ok()?;
-        for ev in events {
+        let events_copy = self.events_for_run(run_id).ok()?;
+        for ev in &events_copy {
             if let EventBody::RunCreated {
+                workflow,
                 workflow_digest,
                 config,
                 effective_level,
                 ask_always,
                 runner_overrides,
                 ..
-            } = ev.body
+            } = &ev.body
             {
-                let bytes = self.blobs.get(&workflow_digest).ok()?;
+                let bytes = self.blobs.get(workflow_digest).ok()?;
                 let src = String::from_utf8(bytes).ok()?;
                 let mut wf = parse_workflow(&src).ok()?;
                 let mut dummy_gates = BTreeMap::new();
                 apply_run_request_overrides_raw(
                     &mut wf,
                     &mut dummy_gates,
-                    ask_always,
-                    &runner_overrides,
-                    &config,
+                    *ask_always,
+                    runner_overrides,
+                    config,
                 )
                 .ok()?;
                 if let Some(ref pol) = active_pol {
                     enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
                 }
-                if let Some(lvl) = effective_level {
+                if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
                         &mut wf,
                         &mut dummy_gates,
-                        &config,
+                        config,
                         AdoptionLevel::from_u8(lvl),
                     )
                     .ok()?;
                 }
                 let wf_path = self.run_workflow_path(run_id);
-                let ctx = self.workflows.build_check_context_scoped(
+                let mut ctx = self.workflows.build_check_context_for_workflow(
                     &wf,
+                    Some(workflow.as_str()),
                     wf_path.as_deref(),
                     CheckProfile::Standard,
                     !self.is_remote_mode(),
                 );
+                // Rehydrate any already-entered called workflow blobs so replay continues even
+                // if an on-disk called workflow moved after the call began.
+                for ev_call in &events_copy {
+                    if let EventBody::CallEntered {
+                        workflow: sub_name,
+                        workflow_digest: sub_digest,
+                        ..
+                    } = &ev_call.body
+                    {
+                        if !ctx.called_workflows.contains_key(sub_name.as_str()) {
+                            if let Ok(sub_bytes) = self.blobs.get(sub_digest) {
+                                if let Ok(sub_src) = String::from_utf8(sub_bytes) {
+                                    if let Ok(sub_wf) = parse_workflow(&sub_src) {
+                                        ctx.known_workflows.insert(sub_name.as_str().to_string());
+                                        ctx.called_workflows
+                                            .insert(sub_name.as_str().to_string(), sub_wf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut checked = check_workflow(wf, &config, &ctx).ok()?;
                 checked.ignore_given_gates =
                     active_pol.as_ref().is_some_and(|p| p.no_self_approval);
@@ -13896,6 +14145,404 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// Returns the immutable workflow definition owning `node_path` (either the root workflow
+    /// or the enclosing `CallEntered` sub-workflow recorded in `events`).
+    fn workflow_for_node_path(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        node_path: &NodePath,
+    ) -> Option<Workflow> {
+        if let Some(call_path) = node_path.parent() {
+            let digest = events.iter().rev().find_map(|ev| match &ev.body {
+                EventBody::CallEntered {
+                    node,
+                    workflow_digest,
+                    ..
+                } if node == &call_path => Some(workflow_digest.clone()),
+                _ => None,
+            })?;
+            let bytes = self.blobs.get(&digest).ok()?;
+            let src = String::from_utf8(bytes).ok()?;
+            return parse_workflow(&src).ok();
+        }
+        self.workflow_for_run(run_id)
+    }
+
+    /// Rehydrates a [`CheckedWorkflow`] for an active `kind: call` invocation from its immutable
+    /// recorded `workflow_digest` blob, applying the run's overrides, active policy, and adoption level.
+    fn checked_workflow_for_call(
+        &self,
+        run_id: &RunId,
+        root_state: &RunState,
+        call_path: &NodePath,
+        frame: &ActiveCallFrame,
+    ) -> Option<CheckedWorkflow> {
+        let (active_pol, _) = self.active_policy_snapshot();
+        let bytes = self.blobs.get(&frame.workflow_digest).ok()?;
+        let src = String::from_utf8(bytes).ok()?;
+        let mut wf = parse_workflow(&src).ok()?;
+        let mut dummy_gates = BTreeMap::new();
+        apply_call_overrides_raw(
+            &mut wf,
+            &mut dummy_gates,
+            call_path,
+            root_state.ask_always,
+            &root_state.runner_overrides,
+            &root_state.config,
+        )
+        .ok()?;
+        if let Some(ref pol) = active_pol {
+            enforce_ask_floor(&mut wf, &mut dummy_gates, pol);
+        }
+        if let Some(lvl) = root_state.effective_level {
+            enforce_adoption_level_on_workflow(
+                &mut wf,
+                &mut dummy_gates,
+                &root_state.config,
+                AdoptionLevel::from_u8(lvl),
+            )
+            .ok()?;
+        }
+        let wf_path = self.call_workflow_path(run_id, call_path);
+        let mut ctx = self.workflows.build_check_context_for_workflow(
+            &wf,
+            Some(frame.workflow.as_str()),
+            wf_path.as_deref(),
+            CheckProfile::Standard,
+            !self.is_remote_mode(),
+        );
+        ctx.call_depth = frame.call_depth;
+        if let Some(root_wf) = &root_state.workflow {
+            ctx.call_stack.push(root_wf.as_str().to_string());
+        }
+        let mut ancestors: Vec<&ActiveCallFrame> = root_state
+            .active_calls
+            .values()
+            .filter(|f| f.call_depth < frame.call_depth)
+            .collect();
+        ancestors.sort_by_key(|f| f.call_depth);
+        for anc in ancestors {
+            ctx.call_stack.push(anc.workflow.as_str().to_string());
+        }
+        let mut checked = check_workflow(wf, &root_state.config, &ctx).ok()?;
+        checked.ignore_given_gates = active_pol.as_ref().is_some_and(|p| p.no_self_approval);
+        Some(checked)
+    }
+
+    /// Enters a `NodeKind::Call` sub-workflow invocation after enforcing dynamic cycle rejection,
+    /// `limits.call_depth`, typed input/gate template evaluation, and transitive `OrgPolicy`.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_run_call(
+        &self,
+        run_id: &RunId,
+        root_state: &RunState,
+        active_state: &RunState,
+        active_checked: &CheckedWorkflow,
+        active_call_depth: u32,
+        full_call_path: NodePath,
+        visit: u32,
+    ) -> Result<(), ProtocolError> {
+        let Some(wf_node) = active_checked.workflow.nodes.get(&full_call_path.leaf()) else {
+            return Err(ProtocolError::not_found("node", full_call_path.as_str()));
+        };
+        let NodeKind::Call(call_node) = &wf_node.kind else {
+            return Err(ProtocolError::invalid(
+                "node_kind",
+                format!("node `{full_call_path}` is not a call node"),
+            ));
+        };
+
+        let mut active_stack: Vec<String> = Vec::new();
+        if let Some(root_wf) = &root_state.workflow {
+            active_stack.push(root_wf.as_str().to_string());
+        }
+        let mut sorted_frames: Vec<&ActiveCallFrame> = root_state.active_calls.values().collect();
+        sorted_frames.sort_by_key(|f| f.call_depth);
+        for f in sorted_frames {
+            active_stack.push(f.workflow.as_str().to_string());
+        }
+
+        if active_stack
+            .iter()
+            .any(|w| w == call_node.workflow.as_str())
+        {
+            let chain = format!("{} -> {}", active_stack.join(" -> "), call_node.workflow);
+            crate::exec_loop::judge::emit_run_stopped(
+                self,
+                run_id,
+                StopReason::EngineFault {
+                    fault_id: "call_cycle".into(),
+                },
+            )?;
+            return Err(ProtocolError::refused(
+                "call_cycle",
+                format!("workflow `call` cycle rejected at runtime: {chain}"),
+            ));
+        }
+
+        let next_depth = active_call_depth.saturating_add(1);
+        if next_depth > root_state.config.limits.call_depth {
+            crate::exec_loop::judge::emit_run_stopped(
+                self,
+                run_id,
+                StopReason::EngineFault {
+                    fault_id: "call_depth_exceeded".into(),
+                },
+            )?;
+            return Err(ProtocolError::refused(
+                "call_depth_exceeded",
+                format!(
+                    "workflow `call` depth {next_depth} exceeds `limits.call_depth` ({})",
+                    root_state.config.limits.call_depth
+                ),
+            ));
+        }
+
+        let allow_person = !self.is_remote_mode();
+        let (callee_view, mut callee_wf, callee_path) =
+            self.workflows
+                .get_with_path_scoped(call_node.workflow.as_str(), None, allow_person)?;
+
+        let mut rendered_inputs = BTreeMap::new();
+        for (in_name, raw_val) in &call_node.inputs {
+            let rendered = crate::exec_loop::prompt::render_prompt_templates_strict(
+                raw_val,
+                active_state,
+                active_checked,
+                Some(&full_call_path),
+                None,
+            )
+            .map_err(|msg| {
+                ProtocolError::invalid(
+                    "call_input_template",
+                    format!("failed to evaluate input `{in_name}` on `{full_call_path}`: {msg}"),
+                )
+            })?;
+            rendered_inputs.insert(in_name.as_str().to_string(), rendered);
+        }
+        let resolved_inputs =
+            validate_and_resolve_workflow_inputs(&callee_wf, &rendered_inputs, None)?;
+
+        let mut callee_given_gates: BTreeMap<GateId, OptionId> = BTreeMap::new();
+        for (gate_nid, raw_opt) in &call_node.gates {
+            let rendered = crate::exec_loop::prompt::render_prompt_templates_strict(
+                raw_opt,
+                active_state,
+                active_checked,
+                Some(&full_call_path),
+                None,
+            )
+            .map_err(|msg| {
+                ProtocolError::invalid(
+                    "call_gate_template",
+                    format!("failed to evaluate gate `{gate_nid}` on `{full_call_path}`: {msg}"),
+                )
+            })?;
+            let Some(NodeKind::Gate(g)) = callee_wf.nodes.get(gate_nid).map(|n| &n.kind) else {
+                return Err(ProtocolError::invalid(
+                    "call_unknown_gate",
+                    format!(
+                        "called workflow `{}` has no gate `{gate_nid}`",
+                        call_node.workflow
+                    ),
+                ));
+            };
+            let opt_id = OptionId::parse(rendered.trim()).map_err(|e| {
+                ProtocolError::invalid(
+                    "call_invalid_gate_option",
+                    format!("invalid gate option `{rendered}` for `{gate_nid}`: {e}"),
+                )
+            })?;
+            if !g.options.iter().any(|o| o.id == opt_id) {
+                return Err(ProtocolError::invalid(
+                    "call_unknown_gate_option",
+                    format!(
+                        "gate `{gate_nid}` in `{}` has no option `{opt_id}`",
+                        call_node.workflow
+                    ),
+                ));
+            }
+            let gid = GateId::parse(gate_nid.as_str()).map_err(|e| {
+                ProtocolError::invalid("invalid_gate_id", format!("invalid gate id: {e}"))
+            })?;
+            callee_given_gates.insert(gid, opt_id);
+        }
+
+        apply_call_overrides_raw(
+            &mut callee_wf,
+            &mut callee_given_gates,
+            &full_call_path,
+            root_state.ask_always,
+            &root_state.runner_overrides,
+            &root_state.config,
+        )?;
+
+        let (active_pol, _) = self.active_policy_snapshot();
+        if let Some(pol) = active_pol.as_ref() {
+            self.enforce_packs_require_signature(Some(pol))?;
+            self.enforce_workflow_pack_policy(
+                Some(&callee_path),
+                &callee_wf,
+                None,
+                None,
+                false,
+                allow_person,
+                Some(pol),
+            )?;
+            validate_policy_for_run(
+                &callee_wf,
+                &root_state.config,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                pol,
+            )?;
+            enforce_ask_floor(&mut callee_wf, &mut callee_given_gates, pol);
+        }
+        if let Some(lvl) = root_state.effective_level {
+            enforce_adoption_level_on_workflow(
+                &mut callee_wf,
+                &mut callee_given_gates,
+                &root_state.config,
+                AdoptionLevel::from_u8(lvl),
+            )?;
+        }
+
+        let mut callee_ctx = self.workflows.build_check_context_for_workflow(
+            &callee_wf,
+            Some(call_node.workflow.as_str()),
+            Some(&callee_path),
+            CheckProfile::Standard,
+            allow_person,
+        );
+        callee_ctx.call_depth = next_depth;
+        callee_ctx.call_stack = active_stack;
+        check_workflow(callee_wf, &root_state.config, &callee_ctx).map_err(|diags| {
+            let msg = diags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            ProtocolError::invalid("workflow_check", msg)
+        })?;
+
+        let wf_blob_limit =
+            DEFAULT_MAX_OBJECT_BYTES.max(effective_object_size_limit(&root_state.config));
+        let callee_digest = self
+            .blobs
+            .put(callee_view.source.as_bytes(), wf_blob_limit)
+            .map_err(store_err)?;
+        let _pin = self.pin_in_flight_blob(callee_digest.clone());
+        if let Ok(mut map) = self.run_call_workflow_paths.lock() {
+            map.insert((run_id.clone(), full_call_path.clone()), callee_path);
+        }
+
+        let batch = vec![
+            (
+                Actor::engine(),
+                EventBody::NodeStarted {
+                    node: full_call_path.clone(),
+                    visit,
+                    base_commit: root_state.head_commit.clone(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            (
+                Actor::engine(),
+                EventBody::CallEntered {
+                    node: full_call_path,
+                    visit,
+                    workflow: call_node.workflow.clone(),
+                    workflow_digest: callee_digest,
+                    inputs: resolved_inputs,
+                    given_gates: callee_given_gates,
+                    call_depth: next_depth,
+                },
+            ),
+        ];
+        self.append_next_batch_raw(run_id, batch)?;
+        Ok(())
+    }
+
+    /// Completes an active `NodeKind::Call` sub-workflow invocation, mapping declared child
+    /// `outputs` (including document digests) onto the parent call node and emitting `NodeFinished`.
+    fn finish_active_call(
+        &self,
+        run_id: &RunId,
+        call_path: &NodePath,
+        frame: &ActiveCallFrame,
+        child_state: &RunState,
+        child_checked: &CheckedWorkflow,
+    ) -> Result<(), ProtocolError> {
+        let child_env = yunta_domain::scheduler::value_env_from_state(child_state, child_checked);
+        let mut outputs: BTreeMap<OutputName, serde_json::Value> = BTreeMap::new();
+        let mut batch: Vec<(Actor, EventBody)> = Vec::new();
+
+        for (out_name, (_, target_ref)) in &child_checked.workflow.outputs {
+            let trimmed = target_ref.trim().trim_end_matches('?');
+            if let Some(rest) = trimmed.strip_prefix("nodes.") {
+                if let Some((nid_s, child_out_s)) = rest.split_once('.') {
+                    if let (Ok(nid), Ok(child_out)) =
+                        (NodeId::parse(nid_s), OutputName::parse(child_out_s))
+                    {
+                        if let Some(ns) = child_state.nodes.get(&NodePath::from_node(&nid)) {
+                            if let Some(digest) = ns.documents.get(&child_out) {
+                                if let Some(yunta_domain::workflow::OutputType::Document(
+                                    doc_kind,
+                                )) = child_checked.declared_outputs_for(&nid).get(&child_out)
+                                {
+                                    batch.push((
+                                        Actor::engine(),
+                                        EventBody::DocumentAccepted {
+                                            node: call_path.clone(),
+                                            visit: frame.visit,
+                                            output: out_name.clone(),
+                                            doc_kind: *doc_kind,
+                                            digest: digest.clone(),
+                                            session: None,
+                                        },
+                                    ));
+                                }
+                            }
+                            if let Some(val) = ns.outputs.get(&child_out) {
+                                outputs.insert(out_name.clone(), val.clone());
+                            } else if let Some(digest) = ns.documents.get(&child_out) {
+                                outputs
+                                    .insert(out_name.clone(), serde_json::json!(digest.as_str()));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(ev) = child_env.values.get(trimmed) {
+                if let Some(jv) = expr_value_to_json(ev) {
+                    outputs.insert(out_name.clone(), jv);
+                }
+            } else if let Ok(expr) = yunta_domain::expr::parse_expr(trimmed) {
+                if let Ok(Some(ev)) = yunta_domain::expr::eval_expr(&expr, &child_env) {
+                    if let Some(jv) = expr_value_to_json(&ev) {
+                        outputs.insert(out_name.clone(), jv);
+                    }
+                }
+            }
+        }
+
+        batch.push((
+            Actor::engine(),
+            EventBody::NodeFinished {
+                node: call_path.clone(),
+                visit: frame.visit,
+                outputs,
+            },
+        ));
+        self.append_next_batch_raw(run_id, batch)?;
+        Ok(())
     }
 
     fn append_next(
@@ -15519,7 +16166,8 @@ nodes:
             assert_ne!(guard.epoch, epoch_before_gc);
         }
 
-        // Workflows referencing `call` targets are rejected fail-closed and never populate `checked_wf_cache`.
+        // Workflows referencing `call` targets succeed and bypass `checked_wf_cache` so edits
+        // to called workflows take effect immediately without stale cache hits.
         let callee_path = engine.project_root().join(".yunta/workflows/callee.yaml");
         std::fs::write(
             &callee_path,
@@ -15533,14 +16181,14 @@ nodes:
         .unwrap();
         let caller_wf = parse_workflow(&std::fs::read_to_string(&wf_path).unwrap()).unwrap();
         assert!(workflow_has_external_check_refs(&caller_wf));
-        let call_err = engine
+        let call_res = engine
             .ingest_work_item(&make_params("k6"), None, actor.clone())
             .await
-            .expect_err("kind: call must fail closed until sub-workflow execution is supported");
-        assert_eq!(call_err.code, ErrorCode::Invalid);
+            .expect("valid call workflow must ingest cleanly");
+        assert!(call_res.run_id.is_some());
         assert!(
             engine.checked_wf_cache.lock().unwrap().entries.is_empty(),
-            "rejected call workflows must never populate checked_wf_cache"
+            "call workflows must bypass checked_wf_cache"
         );
 
         // Workflows referencing prompt files also bypass `checked_wf_cache` at runtime.

@@ -315,9 +315,9 @@ pub fn route_note_for_option(
         // Row 1: ProofFile routes to the node that re-writes the spec when that node runs again.
         if is_proof_file {
             if let Some(spec_node) = spec_writer_node {
-                let is_cmd = yunta_domain::id::NodeId::parse(spec_node.as_str())
-                    .ok()
-                    .and_then(|nid| workflow.nodes.get(&nid))
+                let is_cmd = workflow
+                    .nodes
+                    .get(&spec_node.leaf())
                     .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
                 return NoteDestination {
                     part: part.clone(),
@@ -338,9 +338,9 @@ pub fn route_note_for_option(
         }
 
         // Row 2: Anything else routes to X (unless X is a `command` node, which opens no session).
-        let is_cmd = yunta_domain::id::NodeId::parse(target_path.as_str())
-            .ok()
-            .and_then(|nid| workflow.nodes.get(&nid))
+        let is_cmd = workflow
+            .nodes
+            .get(&target_path.leaf())
             .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
         return NoteDestination {
             part: part.clone(),

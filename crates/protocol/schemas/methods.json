@@ -12914,6 +12914,57 @@
                 "type": "object"
               },
               {
+                "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\nresolved typed inputs, bound gates, and nesting depth for deterministic replay.",
+                "properties": {
+                  "call_depth": {
+                    "default": 0,
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "given_gates": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/OptionId"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "inputs": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "call_entered",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "workflow": {
+                    "$ref": "#/$defs/WorkflowName"
+                  },
+                  "workflow_digest": {
+                    "$ref": "#/$defs/Digest"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "workflow",
+                  "workflow_digest"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "session_opened",
@@ -34264,6 +34315,57 @@
                   "to",
                   "round",
                   "rule"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Records entry into a `kind: call` sub-workflow invocation with its immutable source digest,\nresolved typed inputs, bound gates, and nesting depth for deterministic replay.",
+                "properties": {
+                  "call_depth": {
+                    "default": 0,
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "given_gates": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/OptionId"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "inputs": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "call_entered",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "workflow": {
+                    "$ref": "#/$defs/WorkflowName"
+                  },
+                  "workflow_digest": {
+                    "$ref": "#/$defs/Digest"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "workflow",
+                  "workflow_digest"
                 ],
                 "type": "object"
               },
