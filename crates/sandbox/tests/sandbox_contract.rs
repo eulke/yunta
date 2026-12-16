@@ -23,7 +23,8 @@ mod unix_contract {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream, UnixListener};
     use yunta_sandbox::confinement::{
-        wrap_command, Confinement, Network, ProxyEndpoint, ResourceLimits, SandboxError,
+        wrap_command, CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits,
+        SandboxError,
     };
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
     use yunta_sandbox::probe::probe_sandbox;
@@ -122,7 +123,7 @@ mod unix_contract {
             "contract-cache",
             &scratch,
         );
-        conf.cache_templates = Some(templates);
+        conf.cache_templates = Some(CacheTemplates::Session(templates));
         for _ in 0..2 {
             let (ok, out, err) = run_sh(
                 &conf,
@@ -140,6 +141,90 @@ mod unix_contract {
             assert!(!path.exists());
         }
         assert_eq!(std::fs::read_to_string(seed).unwrap(), "clean");
+    }
+
+    #[tokio::test]
+    async fn commands_reuse_only_paths_across_scratch_directories() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().canonicalize().unwrap().join("private-data");
+        let templates = data.join("cache-templates");
+        let tree = root.path().join("checkout");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir_all(templates.join("TOOL_HOME")).unwrap();
+        std::fs::write(templates.join("TOOL_HOME/index"), "seed").unwrap();
+        std::fs::write(data.join("secret"), "private").unwrap();
+        for name in ["check", "close"] {
+            let scratch = data.join(name);
+            std::fs::create_dir(&scratch).unwrap();
+            let mut conf = base_confinement(
+                &tree,
+                vec![tree.clone(), scratch.clone()],
+                vec![],
+                vec![data.clone()],
+                vec![],
+                Network::None,
+                vec![],
+                "contract-tool",
+                &scratch,
+            );
+            conf.cache_templates = Some(CacheTemplates::Command(templates.clone()));
+            conf.env
+                .insert("DATA".into(), data.to_str().unwrap().into());
+            let (ok, out, err) = run_sh(&conf, r#"
+                set -e
+                if cat "$DATA/secret" || cat "$DATA/cache-templates/TOOL_HOME/index"; then exit 1; fi
+                test "$(cat "$TOOL_HOME/index")" = seed
+                echo changed > "$TOOL_HOME/index"
+                if test -f fingerprint; then test "$(cat fingerprint)" = "$TOOL_HOME"; fi
+                printf '%s' "$TOOL_HOME" | tee fingerprint
+            "#, "contract-tool").await;
+            assert!(ok, "{err}");
+            assert!(Path::new(&out).starts_with(&data));
+            assert!(!Path::new(&out).exists());
+        }
+    }
+
+    /// The old profile must not gain access to the next copy at the same path.
+    /// Reached by: `crates/sandbox/src/cache.rs`, `crates/sandbox/src/seatbelt.rs`
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_cache_grants_do_not_follow_the_next_command() {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("data");
+        let templates = data.join("cache-templates");
+        let tree = root.path().join("checkout");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir_all(templates.join("TOOL_HOME")).unwrap();
+        std::fs::write(templates.join("TOOL_HOME/seed"), "private").unwrap();
+        let mut conf = base_confinement(
+            &tree,
+            vec![tree.clone()],
+            vec![],
+            vec![data],
+            vec![],
+            Network::None,
+            vec![],
+            "old-grant",
+            &tree,
+        );
+        conf.cache_templates = Some(CacheTemplates::Command(templates));
+        let wrap = || {
+            wrap_command(&conf, Path::new("/bin/sh"), &["-c".into(),
+            r#"if cat "$TOOL_HOME/seed" || echo changed > "$TOOL_HOME/seed"; then exit 1; fi; exit 0"#.into()]).unwrap()
+        };
+        let first = wrap();
+        let args = first.args.clone();
+        let path = first.env["TOOL_HOME"].clone();
+        drop(first);
+        let mut next = wrap();
+        assert_eq!(next.env["TOOL_HOME"], path);
+        next.args = args;
+        let mut child = ConfinedChild::spawn(next, "old-grant".into()).unwrap();
+        assert!(child.child.wait().await.unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&path).join("seed")).unwrap(),
+            "private"
+        );
     }
 
     #[tokio::test]

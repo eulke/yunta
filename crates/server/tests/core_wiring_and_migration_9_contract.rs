@@ -2753,6 +2753,60 @@ nodes:
     .expect_err("decision note exceeding limits.object_size must fail");
     assert_eq!(oversized_err.code, ErrorCode::Invalid);
 
+    // Replay a deadline that fired while a note was open. Retraction must not
+    // turn the cancelled deadline into an automatic answer on a later tick.
+    let cancelled = engine
+        .start_run(
+            &RunRequest {
+                workflow: "approver-wf".into(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let mut note = DecisionNoteParams {
+        run_id: cancelled.id.clone(),
+        decision_id: cancelled.decisions[0].id.clone(),
+        part: Part::Risks,
+        passage: None,
+        text: "review".into(),
+        delegated_actor: None,
+    };
+    engine
+        .note_decision(&note, Actor::person("alice", Surface::Cli))
+        .unwrap();
+    let source_seq = engine.fold_run_state(&cancelled.id).unwrap().open_decisions
+        [&note.decision_id]
+        .opened_at_seq;
+    yunta_store::traits::EventStore::append(
+        engine.store_arc().as_ref(),
+        &yunta_domain::event::Event {
+            run: cancelled.id.clone(),
+            seq: engine
+                .events_for_run(&cancelled.id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .seq
+                .next(),
+            at: Timestamp::from_millis(FIXED_NOW_MS + SECS_PER_MINUTE * MS_PER_SEC),
+            actor: Actor::engine(),
+            body: EventBody::DeadlineReached {
+                source_seq,
+                deadline_kind: yunta_domain::event::DeadlineKind::DecisionExpiry,
+            },
+        },
+    )
+    .unwrap();
+    note.text.clear();
+    engine
+        .note_decision(&note, Actor::person("alice", Surface::Cli))
+        .unwrap();
+    let replayed = engine.fold_run_state(&cancelled.id).unwrap();
+    assert!(replayed.open_decisions[&note.decision_id].notes.is_empty());
+    assert!(!replayed.expired_decisions.contains(&note.decision_id));
+
     // A policy change can block one due gate without blocking its peers.
     let restricted = engine
         .start_run(
@@ -2775,6 +2829,10 @@ nodes:
         .tick_expired_decisions_at(FIXED_NOW_MS + (SECS_PER_MINUTE + 5) * MS_PER_SEC)
         .await;
     assert_eq!(expired_count, 2);
+    assert_eq!(
+        engine.get_run(&cancelled.id).unwrap().status,
+        RunStatus::Waiting
+    );
     let after_exp_events = engine.events_for_run(&gate_run.id).unwrap();
     assert!(
         after_exp_events
@@ -4851,9 +4909,10 @@ async fn distributed_isolation_and_state_hardening_contract() {
         .expect("reconciled item with missing guard command");
     assert_eq!(
         bad_guard_res.state,
-        MergeQueueItemState::Evicted,
+        MergeQueueItemState::Paused,
         "missing configured guard command must fail closed during rejudgment instead of merging as empty check set"
     );
+    assert_eq!(bad_guard_res.repair_count, 0);
     assert_eq!(bad_guard_res.item_id, bad_guard_item.item_id);
 
     // 8. Repair idempotency across evict + re-enqueue cycles must NEVER reuse Cycle 1's child
@@ -5803,7 +5862,7 @@ nodes:
             pr_head_sha: base_sha.clone(),
         })
         .unwrap();
-    // Temporarily configure max_repairs: 0 so bad config evicts immediately.
+    // Unavailable evidence pauses even when there is no repair allowance.
     std::fs::write(
         project.join(".yunta/config.yaml"),
         "version: 1\nmerge_queue:\n  mode: pr_api_strict\n  max_repairs: 0\n",
@@ -5814,9 +5873,10 @@ nodes:
         .await
         .unwrap()
         .expect("reconciled bad config item");
+    assert_eq!(bad_cfg_res.repair_count, 0);
     assert_eq!(
         bad_cfg_res.state,
-        MergeQueueItemState::Evicted,
+        MergeQueueItemState::Paused,
         "invalid .yunta/config.yaml on target branch commit must fail closed during rejudgment"
     );
     assert_eq!(bad_cfg_res.item_id, bad_cfg_item.item_id);
@@ -5869,7 +5929,7 @@ nodes:
         .await
         .unwrap()
         .expect("reconciled req guard item");
-    assert_eq!(req_guard_res.state, MergeQueueItemState::Evicted);
+    assert_eq!(req_guard_res.state, MergeQueueItemState::Paused);
     engine.set_active_policy(None);
 
     // Corrupting the parent run's receipt blob fails both `merge_queue_enqueue` and rejudgment.
@@ -5970,9 +6030,10 @@ nodes:
         .await
         .unwrap()
         .expect("reconciled item with missing workflow blob");
+    assert_eq!(missing_wf_res.repair_count, 0);
     assert_eq!(
         missing_wf_res.state,
-        MergeQueueItemState::Evicted,
+        MergeQueueItemState::Paused,
         "deleted parent workflow blob must fail rejudgment even with warm run_workflows cache"
     );
     std::fs::write(&wf_blob_path, &wf_blob_backup).unwrap();
@@ -10435,7 +10496,7 @@ nodes:
         forge
             .update_pull_request(pr_unbound.number, None, None, Some(&sha_2))
             .unwrap();
-        // Make sync fail transiently so we can inspect the refreshed Queued state cleanly.
+        // A transport outage pauses the refreshed item without spending another repair.
         forge.set_sync_override(
             pr_unbound.number,
             Err(ForgeError::Transport(
@@ -10450,8 +10511,15 @@ nodes:
             .unwrap();
         assert_eq!(
             recovered_unbound.state,
-            MergeQueueItemState::Queued,
-            "unbound Repairing recovery must requeue when external PR head advanced instead of evicting on max_repairs"
+            MergeQueueItemState::Paused,
+            "sync failure must pause the refreshed PR without evicting it on max_repairs"
+        );
+        assert_eq!(
+            engine
+                .merge_queue_resume(&unbound_item.item_id)
+                .unwrap()
+                .state,
+            MergeQueueItemState::Queued
         );
         assert_eq!(
             recovered_unbound.pr_head_sha, sha_2,

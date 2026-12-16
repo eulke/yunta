@@ -15298,6 +15298,10 @@
               "inline_context": {
                 "$ref": "#/$defs/ByteSize"
               },
+              "judgment_timeout": {
+                "$ref": "#/$defs/DurationSpec",
+                "description": "Per invocation, including proof against the base, live checks and delivery."
+              },
               "knowledge_calls_per_session": {
                 "format": "uint32",
                 "minimum": 0,
@@ -23603,6 +23607,10 @@
               },
               "inline_context": {
                 "$ref": "#/$defs/ByteSize"
+              },
+              "judgment_timeout": {
+                "$ref": "#/$defs/DurationSpec",
+                "description": "Per invocation, including proof against the base, live checks and delivery."
               },
               "knowledge_calls_per_session": {
                 "format": "uint32",
@@ -36643,6 +36651,10 @@
               },
               "inline_context": {
                 "$ref": "#/$defs/ByteSize"
+              },
+              "judgment_timeout": {
+                "$ref": "#/$defs/DurationSpec",
+                "description": "Per invocation, including proof against the base, live checks and delivery."
               },
               "knowledge_calls_per_session": {
                 "format": "uint32",

@@ -10,7 +10,9 @@ use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::declaration::{
     expand_home_path as expand_provider_home_path, ProviderDeclaration,
 };
-use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint, ResourceLimits};
+use yunta_sandbox::confinement::{
+    CacheTemplates, Confinement, Network, ProxyEndpoint, ResourceLimits,
+};
 use yunta_sandbox::env::{
     build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
     SessionEnvSpec,
@@ -817,7 +819,9 @@ fn build_command_confinement_with_home(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
-        cache_templates: Some(input.data_dir.join("cache-templates")),
+        cache_templates: Some(CacheTemplates::Command(
+            input.data_dir.join("cache-templates"),
+        )),
         marker_dir: Some(
             input
                 .data_dir
@@ -1012,7 +1016,9 @@ fn build_session_confinement_with_home(
         loopback_ipc: input.declaration.loopback_ipc,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
-        cache_templates: Some(input.data_dir.join("cache-templates")),
+        cache_templates: Some(CacheTemplates::Session(
+            input.data_dir.join("cache-templates"),
+        )),
         marker_dir: Some(
             input
                 .data_dir

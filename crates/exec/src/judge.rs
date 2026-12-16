@@ -26,7 +26,7 @@ pub enum JudgmentPhase {
     Delivery,
 }
 
-/// Maximum automatic infrastructure retries for repeatable checks returning `NoResult`.
+/// Maximum automatic infrastructure retries for repeatable checks with transient `NoResult`.
 pub const MAX_INFRA_FLAKE_RETRIES: u32 = 2;
 
 /// 2 MiB upper bound on JUnit XML `$YUNTA_REPORT` files prevents oversized reports from exhausting daemon memory.
@@ -105,8 +105,8 @@ pub struct JudgeOptions<'a> {
 /// Evaluates `specs` for `phase` inside `confinement`.
 ///
 /// In `Work` and `Delivery` phases, any `is_compile_fast_fail` check runs first;
-/// if it fails, remaining heavier checks are short-circuited and marked `Skipped`
-/// so agents get fast feedback without wasting minutes running broken test binaries.
+/// a definitive failure skips heavier checks. A red delivery guard with a JUnit
+/// report remains provisional until the base comparison finishes.
 pub async fn judge_phase(
     phase: JudgmentPhase,
     specs: &[CheckSpec],
@@ -195,9 +195,13 @@ pub async fn judge_phase(
             )
             .await;
 
-            let report_xml = match report_path.as_ref() {
-                Some(p) => read_bounded_redacted_report(p, opts.redactor).await,
-                None => None,
+            // A command can emit a complete-looking report before a timeout or
+            // signal. Only a normal exit can supply evidence for flake diagnosis.
+            let report_xml = match (&exec_res, report_path.as_ref()) {
+                (Ok(outcome), Some(p)) if outcome.exit_code.is_some() => {
+                    read_bounded_redacted_report(p, opts.redactor).await
+                }
+                _ => None,
             };
             if let Some(ref p) = report_path {
                 // best-effort: clean up temporary JUnit XML report file.
@@ -245,16 +249,20 @@ pub async fn judge_phase(
                     }
                 }
                 Err(ExecError::TimedOut { secs }) => {
-                    let msg = format!("command timed out after {secs}s");
-                    (
+                    // Repeating a command with the same exhausted budget only delays the
+                    // decision. Other transient failures retain the repeatable retry policy.
+                    let elapsed = secs.saturating_mul(1000);
+                    total_command_ms = total_command_ms.saturating_add(elapsed);
+                    let msg = timeout_message(secs);
+                    break (
                         CheckStatus::NoResult,
                         None,
                         Some(msg.clone()),
-                        secs.saturating_mul(1000),
+                        elapsed,
                         msg.clone(),
                         msg,
                         report_xml,
-                    )
+                    );
                 }
                 Err(ExecError::Sandbox(err)) => {
                     let msg = format!("sandbox refused command: {err}");
@@ -292,7 +300,14 @@ pub async fn judge_phase(
 
         if !check_ok {
             all_ok = false;
+            // A JUnit guard may be cleared by base evidence. Never skip
+            // mandatory delivery checks on the strength of a provisional red.
+            let provisional = phase == JudgmentPhase::Delivery
+                && spec.is_guard
+                && spec.report_junit
+                && status == CheckStatus::Red;
             if spec.is_compile_fast_fail
+                && !provisional
                 && matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery)
             {
                 fast_failed = true;
@@ -321,6 +336,11 @@ pub async fn judge_phase(
         total_command_ms,
         clone_ms: opts.clone_ms,
     })
+}
+
+/// Explains the command deadline consistently for interactive and automatic checks.
+pub fn timeout_message(secs: u64) -> String {
+    format!("command timed out after {secs}s (limits.judgment_timeout)")
 }
 
 async fn read_bounded_redacted_report(
@@ -360,8 +380,7 @@ mod tests {
     use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn work_phase_fast_fails_after_compile_red() {
+    fn test_confinement(mark: &str) -> (TempDir, Confinement) {
         let dir = TempDir::new().unwrap();
         let tree = dir.path().join("tree");
         let sess = dir.path().join("sess");
@@ -375,7 +394,7 @@ mod tests {
             path_var: "/usr/bin:/bin",
             user: "yunta",
             shell: "/bin/sh",
-            session_mark: "judge-test",
+            session_mark: mark,
             step_id: Some("judge"),
             pass_vars: &BTreeMap::new(),
             provider_env: &BTreeMap::new(),
@@ -402,6 +421,131 @@ mod tests {
             helper_binary: None,
         };
 
+        (dir, conf)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proof_deadline_discards_partial_reports_without_red_or_retries() {
+        let mark = "judge-proof-deadline";
+        let (_dir, conf) = test_confinement(mark);
+        let spec = CheckSpec {
+            id: "proof".into(),
+            // Keep the foreground command alive inside the PID namespace.
+            command: r#"echo '<testsuite/>' > "$YUNTA_REPORT" && mkfifo pipe && exec cat pipe"#
+                .into(),
+            report_junit: true,
+            has_proof_files: true,
+            repeatable: true,
+            ..CheckSpec::default()
+        };
+        let report = tokio::time::timeout(
+            Duration::from_secs(10),
+            judge_phase(
+                JudgmentPhase::Proof,
+                &[spec],
+                &conf,
+                &JudgeOptions {
+                    session_mark: mark,
+                    timeout: Duration::from_secs(1),
+                    inline_limit: 4096,
+                    redactor: &SecretRedactor::default(),
+                    clone_ms: 0,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!report.passed);
+        let verdict = report.verdicts.first().unwrap();
+        assert_eq!(verdict.status, CheckStatus::NoResult);
+        assert_eq!(verdict.infra_retries, 0);
+        assert!(verdict.report_xml.is_none());
+        assert_eq!(verdict.cause.as_deref(), Some(timeout_message(1).as_str()));
+        assert_eq!(report.total_command_ms, 1000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_deadline_includes_pipes_held_after_shell_exit() {
+        let mark = "judge-inherited-pipe";
+        let (_dir, mut conf) = test_confinement(mark);
+        // Bubblewrap tears down the PID namespace when its foreground shell
+        // exits. Exercise the shared command runner with an inherited pipe
+        // outside that namespace, retaining Seatbelt on macOS.
+        conf.external = cfg!(target_os = "linux");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_confined_command(
+                &conf,
+                "mkfifo pipe && { trap '' TERM; cat pipe & echo $! > holder.pid; exit 0; }",
+                mark,
+                Duration::from_secs(1),
+                4096,
+                &SecretRedactor::default(),
+            ),
+        )
+        .await
+        .expect("an inherited pipe must not hang the command runner");
+        assert!(matches!(outcome, Err(ExecError::TimedOut { secs: 1 })));
+        assert!(conf.tree.join("holder.pid").is_file());
+        #[cfg(target_os = "macos")]
+        assert_holder_exited(&conf).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn successful_check_reaps_unmarked_background_group_members() {
+        let mark = "judge-detached-stdio";
+        let (_dir, conf) = test_confinement(mark);
+        let outcome = run_confined_command(
+            &conf,
+            r#"mkfifo pipe || exit 1
+               /usr/bin/env -i /bin/sh -c 'echo ready > ready; exec /bin/cat pipe' </dev/null >/dev/null 2>&1 &
+               echo $! > holder.pid
+               while [ ! -s ready ]; do :; done
+               exit 0"#,
+            mark,
+            Duration::from_secs(5),
+            4096,
+            &SecretRedactor::default(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.passed);
+        assert_holder_exited(&conf).await;
+    }
+
+    // Seatbelt shares the host PID namespace. Check the actual pipe
+    // holder independently of the session marker scan.
+    #[cfg(target_os = "macos")]
+    async fn assert_holder_exited(conf: &Confinement) {
+        let holder = std::fs::read_to_string(conf.tree.join("holder.pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while tokio::process::Command::new("/bin/kill")
+                .args(["-0", &holder.to_string()])
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the descendant must exit with the command group");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_phase_fast_fails_after_compile_red() {
+        let (_dir, conf) = test_confinement("judge-test");
         let specs = vec![
             CheckSpec {
                 id: "slow-test".into(),
@@ -444,6 +588,26 @@ mod tests {
         assert_eq!(report.verdicts[0].status, CheckStatus::Red);
         assert_eq!(report.verdicts[1].id, "slow-test");
         assert_eq!(report.verdicts[1].status, CheckStatus::Skipped);
+
+        let mut delivery = specs;
+        delivery[1].report_junit = true;
+        delivery[1].command = r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit 1"#.into();
+        delivery[0].command = "exit 7".into();
+        let report = judge_phase(
+            JudgmentPhase::Delivery,
+            &delivery,
+            &conf,
+            &JudgeOptions {
+                session_mark: "judge-test",
+                timeout: Duration::from_secs(10),
+                inline_limit: 4096,
+                redactor: &redactor,
+                clone_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.verdicts[1].exit_code, Some(7));
     }
 
     #[tokio::test]

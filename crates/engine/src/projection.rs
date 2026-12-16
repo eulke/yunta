@@ -416,6 +416,7 @@ pub fn project_decision_view<B: BlobStore>(
     blobs: &B,
 ) -> Result<DecisionView, ProtocolError> {
     let mut request_question = None;
+    let mut infrastructure = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
     let mut scope_requests = BTreeMap::new();
     let mut contests = BTreeMap::new();
@@ -485,7 +486,17 @@ pub fn project_decision_view<B: BlobStore>(
                     }
                 }
             }
-            EventBody::NodeFailed { node, visit, .. } => {
+            EventBody::NodeFailed {
+                node,
+                visit,
+                failure,
+                ..
+            } => {
+                if let yunta_domain::event::Failure::Infra { detail, .. } = failure {
+                    infrastructure.insert(node, detail);
+                } else {
+                    infrastructure.remove(node);
+                }
                 if let Some((sid, _, _)) = sessions_by_node_visit.get(&(node.clone(), *visit)) {
                     failed_sessions.insert(sid.clone());
                 }
@@ -499,10 +510,13 @@ pub fn project_decision_view<B: BlobStore>(
             }
             EventBody::NodeStarted {
                 node,
-                run_changed_digest: Some(d),
+                run_changed_digest,
                 ..
             } => {
-                node_diff_digests.insert(node.clone(), d.clone());
+                infrastructure.remove(node);
+                if let Some(d) = run_changed_digest {
+                    node_diff_digests.insert(node.clone(), d.clone());
+                }
             }
             EventBody::DocumentAccepted {
                 node,
@@ -607,6 +621,12 @@ pub fn project_decision_view<B: BlobStore>(
                         .and_then(|s| session_tasks.get(s))
                         .map_or_else(|| node.to_string(), ToString::to_string);
                     match decision_kind {
+                        DecisionKind::Failure => {
+                            if let Some(detail) = infrastructure.get(node) {
+                                request_question =
+                                    Some(format!("Check unavailable on `{node}`. {detail}"));
+                            }
+                        }
                         DecisionKind::Scope => {
                             if let Some((paths, reason)) = parked_session.as_ref().and_then(|s| {
                                 scope_requests

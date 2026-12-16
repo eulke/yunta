@@ -207,7 +207,16 @@ pub fn pause_item(
     item_id: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
-    let mut item = load_item(store, item_id)?;
+    let item = load_item(store, item_id)?;
+    pause_with_reason(store, item, now, "merge queue item paused")
+}
+
+pub(crate) fn pause_with_reason(
+    store: &ControlStore,
+    mut item: MergeQueueItem,
+    now: Timestamp,
+    reason: &str,
+) -> Result<MergeQueueItem, ProtocolError> {
     if matches!(
         item.state,
         MergeQueueItemState::Merged | MergeQueueItemState::Evicted
@@ -254,10 +263,10 @@ pub fn pause_item(
     }
     store
         .append_merge_queue_event(
-            item_id,
+            &item.item_id,
             now.as_millis(),
             MergeQueueEventKind::Paused,
-            "merge queue item paused",
+            reason,
             Some(&item.pr_head_sha),
             item.rejudgment_receipt.as_ref(),
         )
@@ -1010,6 +1019,13 @@ where
     Ok(SyncOutcome::Synced(synced_sha))
 }
 
+/// Only a failed check or a sync conflict can trigger code repair.
+pub(crate) enum QueueJudgment {
+    Passed,
+    Failed(String),
+    Unavailable(String),
+}
+
 /// Persists a content-addressed [`RejudgmentReceipt`], publishes `yunta/verified`,
 /// and either merges via `pr_api_strict` (publishing `PublicEvent::MergeQueueMerged`),
 /// transitions to `ReadyToMerge`, or transitions to `Repairing` on failure, verifying
@@ -1024,7 +1040,7 @@ pub(crate) fn finalize_rejudged_item_fenced<B, F>(
     config: &MergeQueueConfig,
     mut item: MergeQueueItem,
     synced_sha: &str,
-    rejudgment_passed: bool,
+    judgment: &QueueJudgment,
     now: Timestamp,
     fence: F,
 ) -> Result<Option<MergeQueueItem>, ProtocolError>
@@ -1033,6 +1049,7 @@ where
     F: Fn() -> Result<bool, ProtocolError>,
 {
     let expected_updated_at_ms = item.updated_at_ms;
+    let rejudgment_passed = matches!(judgment, QueueJudgment::Passed);
     let still_owned_and_current = || -> Result<bool, ProtocolError> {
         if !fence()? {
             return Ok(false);
@@ -1109,6 +1126,9 @@ where
         return Ok(None);
     }
 
+    if let QueueJudgment::Unavailable(reason) = judgment {
+        return pause_with_reason(store, item, now, reason).map(Some);
+    }
     if !rejudgment_passed {
         item.state = MergeQueueItemState::Repairing;
         item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);

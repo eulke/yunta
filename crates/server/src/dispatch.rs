@@ -2735,11 +2735,10 @@ impl Dispatcher {
                     &p,
                     auth.project.as_deref(),
                     |rid| {
-                        let project = self
-                            .resolve_run_spend_project(rid)
-                            .ok_or_else(|| ProtocolError::not_found("run", rid.as_str()))?;
-                        let owner = self.prune_owner_for_project(&project);
-                        Ok((project, owner))
+                        Ok(self.resolve_run_spend_project(rid).map(|project| {
+                            let owner = self.prune_owner_for_project(&project);
+                            (project, owner)
+                        }))
                     },
                     atomic_outbox.then_some("RunsPruned"),
                     |rid, project| self.publish_run_deleted(rid, Some(project)),

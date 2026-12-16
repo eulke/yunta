@@ -649,34 +649,52 @@ nodes:
     assert_eq!(resume_err.code, ErrorCode::Refused);
     assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
 
+    let other_parent = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({"workflow": "good-wf"}),
+    )
+    .await
+    .unwrap();
     // 5. `merge_queue` repair child run fails closed under `Engine.active_policy`.
-    let head_sha = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-head"))
-        .unwrap()
-        .run(&repo, &["rev-parse", "HEAD"])
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
+    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-head")).unwrap();
+    // Exercise policy on a real red check. An unavailable checkout must pause.
+    let policy_config = repo.join(".yunta/config.yaml");
+    let initial = std::fs::read_to_string(&policy_config).unwrap();
+    std::fs::write(
+        policy_config,
+        format!("{initial}\nguards: [reject]\ncommands:\n  reject:\n    cmd: 'exit 1'\n"),
+    )
+    .unwrap();
+    git.run(&repo, &["add", ".yunta/config.yaml"]).unwrap();
+    git.run(&repo, &["commit", "-m", "Require guard on target"])
+        .unwrap();
+    git.run(&repo, &["branch", "feature"]).unwrap();
+    let head_sha = git.rev_parse(&repo, "HEAD").unwrap();
     let mq_cfg = yunta_domain::merge_queue::MergeQueueConfig {
         max_repairs: 2,
         ..yunta_domain::merge_queue::MergeQueueConfig::default()
     };
     let _ = engine.set_merge_queue_config(mq_cfg);
-    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
-        number: 42,
-        url: "https://example.invalid/org/repo/pull/42".into(),
-        head_branch: "nonexistent-mq-policy-branch".into(),
-        base_branch: "main".into(),
-        head_sha: head_sha.clone(),
-        title: "Merge repair policy test PR".into(),
-        body: "seed".into(),
-        state: yunta_forge::port::PullRequestState::Open,
-        draft: false,
-        approved_head_sha: None,
-        approved_by: None,
-        is_fork: false,
-        merge_commit_sha: None,
-    });
+    use yunta_forge::port::{ForgePort, PullRequestSpec};
+    let open = |head: &str| {
+        forge
+            .open_pull_request(
+                &PullRequestSpec {
+                    head_branch: head.into(),
+                    base_branch: "main".into(),
+                    title: "Check policy".into(),
+                    body: String::new(),
+                    draft: false,
+                },
+                &head_sha,
+            )
+            .unwrap()
+            .number
+    };
+    let missing = open("missing-branch");
+    let existing = open("feature");
     let _enqueued = call_rpc(
         &disp,
         &local_admin(),
@@ -684,8 +702,8 @@ nodes:
         json!({
             "project_id": "default",
             "run_id": good_run_id,
-            "pr_number": 42,
-            "branch_name": "nonexistent-mq-policy-branch",
+            "pr_number": missing,
+            "branch_name": "missing-branch",
             "target_branch": "main",
             "pr_head_sha": head_sha,
             "approval_basis_sha": head_sha,
@@ -695,6 +713,31 @@ nodes:
     .await
     .unwrap();
     let runs_before_mq = engine.list_runs().unwrap().len();
+    let unavailable = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unavailable.state, MergeQueueItemState::Paused);
+    assert_eq!(unavailable.repair_count, 0);
+    assert_eq!(engine.list_runs().unwrap().len(), runs_before_mq);
+    call_rpc(
+        &disp,
+        &local_admin(),
+        "merge_queue.enqueue",
+        json!({
+            "project_id": "default",
+            "run_id": other_parent["id"],
+            "pr_number": existing,
+            "branch_name": "feature",
+            "target_branch": "main",
+            "pr_head_sha": head_sha,
+            "approval_basis_sha": head_sha,
+            "priority": "normal"
+        }),
+    )
+    .await
+    .unwrap();
     let mq_evicted = engine
         .merge_queue_reconcile_next(Some("default"))
         .await

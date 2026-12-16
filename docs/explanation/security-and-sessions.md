@@ -10,7 +10,9 @@ In the [shipping workflow](../guides/writing-workflows.md), an agent can change 
 
 The daemon operator can provide a directory of cache templates at `<data_dir>/cache-templates`. Each child directory names one environment variable. For example, empty `PIP_CACHE_DIR` and `XDG_CACHE_HOME` directories give both tools fresh writable caches. A tool that uses `CARGO_HOME` can start with a seed of its dependency databases and a link to an immutable package registry. No project markers or language detection are involved.
 
-Each agent and each check gets a separate copy under its own scratch directory. The child can update locks, indexes and files there. The daemon removes that copy when it releases the child process, even when checks reuse a session directory. Absolute symbolic links stay links, so the sandbox still controls access to their targets. A template never grants access to the host cache. An existing environment binding takes precedence.
+Each agent gets a fresh copy in its scratch directory. Each command also gets a fresh copy. Consecutive commands in the same checkout reuse the directory name and the original file timestamps so tools that track dependency paths can recognize unchanged inputs. Concurrent commands and commands that encounter an occupied path get separate directories. The child can update locks, indexes and files there. The daemon removes the copy when it releases the child process.
+
+Proof and delivery checks use independent checkouts. Yunta never seeds them with files from an agent's working directory. Absolute symbolic links stay links, so the sandbox still controls access to their targets. A template never grants access to the host cache. An existing environment binding takes precedence.
 
 Only the daemon operator should write templates. **Every project served by this daemon can read the seed files.** Use public dependency data only. Keep credentials, personal settings, executable hooks and private source code out of templates. Yunta rejects linked template roots, hard-linked files and special files.
 

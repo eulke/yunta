@@ -38,6 +38,12 @@ To prevent silent no-ops, Yunta rejects unwired configuration and workflow decla
 - Configuration layers merge across `machine`, `organization` (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`), `person`, and `project` scopes, auto-discovering skills on disk into `available_skills`, honoring `pricing:` from trusted non-project layers, and enforcing `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, and `disk`) alongside `permissions.commands` on `yunta doctor --box`.
 - Starts, resumes, new incidents, and answers that return a waiting run to execution share `limits.parallel_runs` across pods. Waiting runs use no slot. Duplicate incidents still update the occurrence count when every slot is in use.
 
+## Time limits for checks
+
+Set `limits.judgment_timeout` in configuration to budget time for one criterion or guard, including a build from a clean checkout. The default is `10m`. Use a positive duration such as `90s` or `15m`. Machine and personal settings establish the ceiling. A project can shorten it. Yunta records the effective value when a run starts.
+
+The limit covers checks on the base, proof files, live work, task integration and delivery. A timeout produces `no_result`. It cannot demonstrate a failing test on the base. During closing and integration, Yunta routes inconclusive checks through `on_failure.infra` without asking the agent to repair code. A command node has its own `timeout`.
+
 ## Runner configuration (`model` and `effort`)
 
 Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an optional `model`, an optional `effort`, and an optional `fallback` list:

@@ -47,7 +47,7 @@ pub(crate) fn effective_inline_limit(config: &yunta_domain::config::Config) -> u
         .unwrap_or(DEFAULT_INLINE_LIMIT_BYTES)
 }
 
-/// Default timeout in seconds for a single confined command or judgment check.
+/// Default for command nodes and command probes. Criteria use the run's judgment limit.
 pub(crate) const DEFAULT_CMD_TIMEOUT_SECS: u64 = 120;
 
 /// Monotonic nonce ensuring concurrent task/judgment temporary directories never collide.

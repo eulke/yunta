@@ -1385,6 +1385,7 @@ export type LimitsConfig = {
   contest_rounds: number;
   disk?: ByteSize | null | undefined;
   inline_context: ByteSize;
+  judgment_timeout?: DurationSpec | undefined;
   knowledge_calls_per_session: number;
   max_concurrent_runs_per_repo: number;
   object_size: ByteSize;

@@ -36,7 +36,6 @@ use crate::exec_loop::session::{
 use crate::exec_loop::{
     collect_accepted_contested_criteria, collect_approved_judge_paths,
     is_non_contestable_criterion, next_temp_nonce, session_approved_judge_paths, short_run_id,
-    DEFAULT_CMD_TIMEOUT_SECS,
 };
 use crate::tools::session_handler::CommandEvalTarget;
 use crate::tools::validate::is_safe_tree_relative_path;
@@ -645,6 +644,7 @@ pub async fn execute_run_tasks(
                                         };
 
                                         let mut regressed = Vec::new();
+                                        let mut infrastructure = None;
                                         if conflict_detail.is_none() {
                                             let fresh_events =
                                                 engine.events_for_run(run_id).unwrap_or_default();
@@ -663,7 +663,12 @@ pub async fn execute_run_tasks(
                                             )
                                             .await
                                             {
-                                                Ok(r) => regressed = r,
+                                                Ok(IntegrationJudgment::Checked(r)) => {
+                                                    regressed = r
+                                                }
+                                                Ok(IntegrationJudgment::Inconclusive(failure)) => {
+                                                    infrastructure = Some(failure);
+                                                }
                                                 Err(err) => {
                                                     if integrated != prev_head {
                                                         // best-effort: roll back run tree on judge error.
@@ -696,7 +701,10 @@ pub async fn execute_run_tasks(
                                             ));
                                             break;
                                         }
-                                        if conflict_detail.is_none() && regressed.is_empty() {
+                                        if conflict_detail.is_none()
+                                            && regressed.is_empty()
+                                            && infrastructure.is_none()
+                                        {
                                             if let Some(open) = live_session.take() {
                                                 if let Err(err) = open.close(engine).await {
                                                     early_return = Some(rollback_integration(
@@ -735,7 +743,9 @@ pub async fn execute_run_tasks(
                                         }
 
                                         // Attempt warm in-session repair before failing with `Failure::Merge`.
-                                        if repair_round < MAX_INTEGRATION_REPAIRS {
+                                        if infrastructure.is_none()
+                                            && repair_round < MAX_INTEGRATION_REPAIRS
+                                        {
                                             if let Some(sess) = live_session.as_mut() {
                                                 let prior_diff = engine
                                                     .workspace()
@@ -817,6 +827,14 @@ pub async fn execute_run_tasks(
                                                             .unwrap_or_else(|| prev_head.clone());
                                                         continue;
                                                     }
+                                                    Ok((
+                                                        None,
+                                                        Some(VisitOutcome::Failed(
+                                                            failure @ Failure::Infra { .. },
+                                                        )),
+                                                    )) => {
+                                                        infrastructure = Some(failure);
+                                                    }
                                                     Ok((None, Some(VisitOutcome::Parked))) => {
                                                         if let Some(open) = live_session.take() {
                                                             // best-effort: close parked repair session.
@@ -861,12 +879,14 @@ pub async fn execute_run_tasks(
                                                     EventBody::NodeFailed {
                                                         node: node.clone(),
                                                         visit,
-                                                        failure: Failure::Merge {
-                                                            conflicts: conflict_detail
-                                                                .into_iter()
-                                                                .collect(),
-                                                            broken_criteria: regressed,
-                                                        },
+                                                        failure: infrastructure.unwrap_or_else(
+                                                            || Failure::Merge {
+                                                                conflicts: conflict_detail
+                                                                    .into_iter()
+                                                                    .collect(),
+                                                                broken_criteria: regressed,
+                                                            },
+                                                        ),
                                                         retry_at: None,
                                                     },
                                                 )
@@ -1235,7 +1255,7 @@ async fn run_single_plan_task(
                 _ => None,
             };
             if let Some((command, cmd_name)) = cmd {
-                if let Ok(outcome) = eval_criterion_command(
+                let evaluation = eval_criterion_command(
                     &rt,
                     run_id,
                     &state.config,
@@ -1245,9 +1265,21 @@ async fn run_single_plan_task(
                     cmd_name.as_ref(),
                     CommandEvalTarget::Base,
                 )
-                .await
-                {
-                    if outcome.passed {
+                .await;
+                match evaluation {
+                    Ok(outcome) if outcome.exit_code.is_none() => {
+                        return Ok(TaskRunResult::Failed(Failure::Infra {
+                            detail: format!("{crit_id} on base: {}", outcome.distilled),
+                            retries: 0,
+                        }));
+                    }
+                    Err(detail) => {
+                        return Ok(TaskRunResult::Failed(Failure::Infra {
+                            detail: format!("{crit_id} on base: {detail}"),
+                            retries: 0,
+                        }))
+                    }
+                    Ok(outcome) if outcome.passed => {
                         let reason = format!(
                             "criterion `{command}` already passed on task base commit `{base_commit}` after earlier tasks"
                         );
@@ -1267,6 +1299,7 @@ async fn run_single_plan_task(
                             reason,
                         }));
                     }
+                    Ok(_) => {}
                 }
             }
         }
@@ -1436,6 +1469,11 @@ async fn run_single_plan_task(
     }
 }
 
+enum IntegrationJudgment {
+    Checked(Vec<String>),
+    Inconclusive(Failure),
+}
+
 async fn verify_integrated_tasks_hold(
     engine: &Engine,
     run_id: &RunId,
@@ -1444,7 +1482,7 @@ async fn verify_integrated_tasks_hold(
     tasks_to_verify: &[TaskItem],
     accepted_spec: Option<&SpecDocument>,
     accepted_contested: &BTreeSet<String>,
-) -> Result<Vec<String>, ProtocolError> {
+) -> Result<IntegrationJudgment, ProtocolError> {
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
     for task in tasks_to_verify {
@@ -1481,7 +1519,7 @@ async fn verify_integrated_tasks_hold(
         }
     }
     if specs.is_empty() && gone_checks.is_empty() {
-        return Ok(Vec::new());
+        return Ok(IntegrationJudgment::Checked(Vec::new()));
     }
 
     let mut regressed = Vec::new();
@@ -1503,13 +1541,16 @@ async fn verify_integrated_tasks_hold(
             Some("integrate"),
             &state.config,
             Some(&env_bindings),
-            Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+            state.config.limits.judgment_timeout(),
             0,
         )
         .await?;
 
         for v in report.verdicts {
-            if matches!(v.status, CheckStatus::Red | CheckStatus::NoResult) {
+            if let Some(failure) = super::closing::inconclusive_check(&v) {
+                return Ok(IntegrationJudgment::Inconclusive(failure));
+            }
+            if v.status == CheckStatus::Red {
                 regressed.push(format!(
                     "integrated commit broke earlier criterion `{}`: {}",
                     v.id, v.distilled_output
@@ -1526,7 +1567,7 @@ async fn verify_integrated_tasks_hold(
         }
     }
 
-    Ok(regressed)
+    Ok(IntegrationJudgment::Checked(regressed))
 }
 
 fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {

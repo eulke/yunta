@@ -76,6 +76,7 @@ use crate::exec_loop::{
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::knowledge::KnowledgeRegistry;
+use crate::merge_queue::QueueJudgment;
 use crate::notes::extract_passage;
 use crate::packs::PackManager;
 use crate::projection::{
@@ -84,6 +85,14 @@ use crate::projection::{
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::workflows::{sha256_hex, WorkflowStore};
+
+/// A complete check set and the validated configuration used to resolve it.
+struct QueueChecks {
+    target_commit: String,
+    cfg: Config,
+    specs: Vec<yunta_exec::judge::CheckSpec>,
+    gone_checks: Vec<(String, String, String)>,
+}
 
 /// Injected clock closure so tests run deterministically with zero wall-clock sleeps.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
@@ -4347,7 +4356,10 @@ impl Engine {
     /// Returns a shared [`Arc<Config>`] clamped by any active organization policy ceilings,
     /// avoiding redundant deep clones on the hot path when no policy override is active.
     pub fn load_config_arc(&self) -> Arc<Config> {
-        let (cfg_arc, _) = self.load_raw_config_with_rev_arc();
+        self.config_with_policy(self.load_config_report().effective)
+    }
+
+    fn config_with_policy(&self, cfg_arc: Arc<Config>) -> Arc<Config> {
         if let Some(pol) = self.active_policy() {
             let mut clamped = (*cfg_arc).clone();
             apply_policy_to_config(&mut clamped, &pol);
@@ -7842,7 +7854,8 @@ impl Engine {
             if !matches!(state.status, RunStatus::Waiting | RunStatus::Running)
                 || state.has_unknown_event
                 || !open.notes.is_empty()
-                || (!open.expiry_spent && !state.deadlines.contains_key(&open.opened_at_seq))
+                || !(state.expired_decisions.contains(&open.decision)
+                    || state.deadlines.contains_key(&open.opened_at_seq))
             {
                 continue;
             }
@@ -8216,7 +8229,7 @@ impl Engine {
         self.prune_runs_with_resolver(
             params,
             None,
-            |_| Ok(("default".into(), PruneRunOwner::DefaultRepo)),
+            |_| Ok(Some(("default".into(), PruneRunOwner::DefaultRepo))),
             None,
             |_, _| {},
         )
@@ -8236,7 +8249,7 @@ impl Engine {
         mut on_deleted: impl FnMut(&RunId, String),
     ) -> Result<RunPruneResult, ProtocolError>
     where
-        F: FnMut(&RunId) -> Result<(String, PruneRunOwner), ProtocolError>,
+        F: FnMut(&RunId) -> Result<Option<(String, PruneRunOwner)>, ProtocolError>,
     {
         struct RepoPrunePlan {
             owner: Option<Arc<Engine>>,
@@ -8269,7 +8282,22 @@ impl Engine {
         );
 
         for s in &summaries {
-            let (project, owner) = resolve_owner(&s.run)?;
+            let Some((project, owner)) = resolve_owner(&s.run)? else {
+                // Another pod can delete a run between enumeration and owner lookup.
+                if self
+                    .store
+                    .get_run_status(s.run.as_str())
+                    .map_err(store_err)?
+                    .is_none()
+                {
+                    continue;
+                }
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("prune_owner_unavailable"),
+                    "Cannot determine ownership for all runs",
+                ));
+            };
             let candidate = scope.is_none_or(|sc| sc == project)
                 && (s.status == RunStatus::Closed
                     || (params.include_finished && s.status == RunStatus::Finished));
@@ -9204,6 +9232,8 @@ impl Engine {
         &self,
         params: &yunta_protocol::methods::MergeQueueEnqueueParams,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        yunta_workspace::git::validate_branch_name(&params.branch_name).map_err(ws_err)?;
+        yunta_workspace::git::validate_branch_name(&params.target_branch).map_err(ws_err)?;
         if params.branch_name == params.target_branch
             || yunta_domain::merge_queue::is_protected_branch(&params.branch_name)
         {
@@ -10507,7 +10537,7 @@ impl Engine {
         let initial_head = item.pr_head_sha.clone();
         let cur_item_rev = item.updated_at_ms;
 
-        // 1. Sync PR branch via forge API (evict on ineligible/retargeted/fork PR, retry on
+        // 1. Sync PR branch via forge API (evict on ineligible/retargeted/fork PR, pause on
         //    transient transport failure, spawn merge_repair / evict on real sync conflict).
         let synced_sha = match crate::merge_queue::sync_queued_item_fenced(
             store,
@@ -10525,7 +10555,11 @@ impl Engine {
                 return Ok(None);
             }
             Err(sync_err) if sync_err.code == ErrorCode::Unavailable => {
-                return Err(sync_err);
+                if !check_lock()? {
+                    return Ok(None);
+                }
+                return crate::merge_queue::pause_with_reason(store, item, now, &sync_err.fix)
+                    .map(Some);
             }
             Err(sync_err)
                 if sync_err.code == ErrorCode::Refused || sync_err.code == ErrorCode::NotFound =>
@@ -10564,7 +10598,7 @@ impl Engine {
         };
 
         // 2. Execute real DeliveryJudge over union of target_branch guards + parent criteria.
-        let (rejudgment_passed, failure_summary) = self
+        let judgment = self
             .evaluate_merge_queue_rejudgment(&item, &synced_sha)
             .await;
 
@@ -10580,7 +10614,7 @@ impl Engine {
             &cfg,
             item,
             &synced_sha,
-            rejudgment_passed,
+            &judgment,
             now,
             check_lock,
         ) {
@@ -10620,7 +10654,7 @@ impl Engine {
             return Ok(Some(updated));
         }
 
-        if !rejudgment_passed {
+        if let QueueJudgment::Failed(failure_summary) = judgment {
             *watcher_changed_out = true;
             let handled = self
                 .handle_merge_queue_repair_or_evict(
@@ -10661,7 +10695,7 @@ impl Engine {
             {
                 let bytes = self.blobs.get(&workflow_digest).map_err(|e| {
                     format!(
-                        "missing workflow blob `{}` for parent run `{parent_id}`: {e}",
+                        "missing parent workflow blob `{}` for run `{parent_id}`: {e}",
                         workflow_digest.as_str()
                     )
                 })?;
@@ -10723,30 +10757,16 @@ impl Engine {
         ))
     }
 
-    async fn evaluate_merge_queue_rejudgment(
+    fn queue_checks(
         &self,
         item: &yunta_domain::merge_queue::MergeQueueItem,
-        synced_sha: &str,
-    ) -> (bool, String) {
+    ) -> Result<QueueChecks, String> {
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
         let mut evidence_errors: Vec<String> = Vec::new();
         let allow_person = !self.is_remote_mode();
-        let mut target_commit_opt: Option<String> = None;
-        let report = match self.resolve_target_branch_commit(&item.target_branch) {
-            Ok(target_commit) => {
-                let rep = self.load_config_report_for_target_commit(allow_person, &target_commit);
-                target_commit_opt = Some(target_commit);
-                rep
-            }
-            Err(err) => {
-                evidence_errors.push(format!(
-                    "failed resolving target branch `{}` for guard configuration: {err}",
-                    item.target_branch
-                ));
-                self.load_config_report_scoped(allow_person)
-            }
-        };
+        let target_commit = self.resolve_target_branch_commit(&item.target_branch)?;
+        let report = self.load_config_report_for_target_commit(allow_person, &target_commit);
         for (scope, state) in report.invalid_layers() {
             if let Some(sanitized) =
                 sanitize_config_layer_error(scope, state, self.is_remote_mode())
@@ -11020,68 +11040,78 @@ impl Engine {
         }
 
         if !evidence_errors.is_empty() {
-            return (
-                false,
-                format!(
-                    "merge queue rejudgment evidence reconstruction failed: {}",
-                    evidence_errors.join("; ")
-                ),
-            );
+            return Err(format!(
+                "merge queue rejudgment evidence reconstruction failed: {}",
+                evidence_errors.join("; ")
+            ));
         }
+        Ok(QueueChecks {
+            cfg,
+            specs,
+            gone_checks,
+            target_commit,
+        })
+    }
 
-        if !self.project_root.join(".git").exists() {
-            return (
-                false,
-                "merge queue rejudgment requires a Git repository at project root".to_string(),
-            );
-        }
-
+    async fn evaluate_merge_queue_rejudgment(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        synced_sha: &str,
+    ) -> QueueJudgment {
+        let QueueChecks {
+            cfg,
+            specs,
+            gone_checks,
+            target_commit,
+        } = match self.queue_checks(item) {
+            Ok(checks) => checks,
+            Err(reason) => return QueueJudgment::Unavailable(reason),
+        };
         let git = self.workspace.git();
         let commit_sha = match self.resolve_pr_head_commit(&item.branch_name, synced_sha, true) {
             Ok(sha) => sha,
             Err(reason) => {
-                return (
-                    false,
-                    format!("failed to resolve synced PR commit `{synced_sha}`: {reason}"),
-                );
+                return QueueJudgment::Unavailable(format!(
+                    "failed to resolve synced PR commit `{synced_sha}`: {reason}"
+                ));
             }
         };
         if !self.forge.uses_synthetic_sync_shas() {
-            if let Some(ref target_commit) = target_commit_opt {
-                if git
-                    .run(
-                        &self.project_root,
-                        &["merge-base", "--is-ancestor", target_commit, &commit_sha],
-                    )
-                    .is_err()
-                {
-                    return (
-                        false,
+            if let Err(err) = git.run(
+                &self.project_root,
+                &["merge-base", "--is-ancestor", &target_commit, &commit_sha],
+            ) {
+                if !matches!(
+                    err,
+                    yunta_workspace::git::WorkspaceError::GitFailed { code: Some(1), .. }
+                ) {
+                    return QueueJudgment::Unavailable(format!(
+                        "cannot check target ancestry: {err}"
+                    ));
+                }
+                return QueueJudgment::Failed(
                         format!(
                             "synced PR commit `{commit_sha}` does not incorporate target branch `{}` commit `{target_commit}`",
                             item.target_branch
                         ),
                     );
-                }
             }
         }
 
         if specs.is_empty() && gone_checks.is_empty() {
-            return (true, String::new());
+            return QueueJudgment::Passed;
         }
 
         let Ok(tmp_dir) = tempfile::TempDir::new() else {
-            return (
-                false,
+            return QueueJudgment::Unavailable(
                 "failed to create temp worktree for rejudgment".to_string(),
             );
         };
         let wt_path = tmp_dir.path().join("rejudge-tree");
         if let Err(err) = git.add_worktree(&self.project_root, &wt_path, &commit_sha) {
-            return (
-                false,
-                format!("failed to checkout synced PR worktree: {err}"),
-            );
+            return QueueJudgment::Unavailable(format!(
+                "failed to checkout synced PR worktree: {err}"
+            ));
         }
 
         // Provision virgin isolated environments via shared helper (enforces `parallel_environments` + `seed_command`).
@@ -11109,20 +11139,18 @@ impl Engine {
                 Err(err) => {
                     // best-effort: remove temporary rejudgment worktree on provisioning failure.
                     let _ = git.remove_worktree(&self.project_root, &wt_path);
-                    return (
-                        false,
-                        format!(
-                            "failed to provision virgin environments for rejudgment: {}",
-                            err.fix
-                        ),
-                    );
+                    return QueueJudgment::Unavailable(format!(
+                        "failed to provision virgin environments for rejudgment: {}",
+                        err.fix
+                    ));
                 }
             }
         } else {
             None
         };
 
-        let mut failures: Vec<String> = Vec::new();
+        let mut unavailable = None;
+        let mut failures = Vec::new();
         for (id, needle, in_glob) in &gone_checks {
             if crate::exec_loop::judge::evaluate_gone_criterion(&wt_path, needle, in_glob) {
                 failures.push(format!("{id} (gone_still_present)"));
@@ -11145,30 +11173,30 @@ impl Engine {
                 Some("merge-queue-rejudgment"),
                 &cfg,
                 env_bindings.as_ref(),
-                Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                cfg.limits.judgment_timeout(),
                 0,
             )
             .await;
             match judge_out {
-                Ok(outcome) if outcome.passed => {}
                 Ok(outcome) => {
-                    for v in &outcome.verdicts {
-                        if matches!(
-                            v.status,
-                            yunta_exec::judge::CheckStatus::Red
-                                | yunta_exec::judge::CheckStatus::NoResult
-                        ) {
-                            let status_label = match v.status {
-                                yunta_exec::judge::CheckStatus::Red => "red",
-                                yunta_exec::judge::CheckStatus::NoResult => "no_result",
-                                yunta_exec::judge::CheckStatus::Green
-                                | yunta_exec::judge::CheckStatus::Skipped => continue,
-                            };
-                            failures.push(format!("{} ({status_label})", v.id));
+                    for v in outcome.verdicts {
+                        match v.status {
+                            yunta_exec::judge::CheckStatus::NoResult => {
+                                unavailable = Some(format!(
+                                    "{}: {}",
+                                    v.id,
+                                    v.cause.unwrap_or(v.distilled_output)
+                                ));
+                            }
+                            yunta_exec::judge::CheckStatus::Red => {
+                                failures.push(format!("{} (red)", v.id))
+                            }
+                            yunta_exec::judge::CheckStatus::Green
+                            | yunta_exec::judge::CheckStatus::Skipped => {}
                         }
                     }
                 }
-                Err(err) => failures.push(format!("judge error: {}", err.fix)),
+                Err(err) => unavailable = Some(format!("judge error: {}", err.fix)),
             }
         }
 
@@ -11178,13 +11206,15 @@ impl Engine {
         // best-effort: remove temporary rejudgment worktree after verdicts are collected.
         let _ = git.remove_worktree(&self.project_root, &wt_path);
 
-        if failures.is_empty() {
-            (true, String::new())
+        if let Some(reason) = unavailable {
+            QueueJudgment::Unavailable(reason)
+        } else if failures.is_empty() {
+            QueueJudgment::Passed
         } else {
-            (
-                false,
-                format!("delivery rejudgment failed: {}", failures.join(", ")),
-            )
+            QueueJudgment::Failed(format!(
+                "delivery rejudgment failed: {}",
+                failures.join(", ")
+            ))
         }
     }
 
@@ -11203,9 +11233,19 @@ impl Engine {
         if !self.project_root.join(".git").exists() {
             return Err("project root is not a Git repository".to_string());
         }
+        yunta_workspace::git::validate_branch_name(branch_name).map_err(|e| e.to_string())?;
         let git = self.workspace.git();
         let commit_spec = format!("{pr_head_sha}^{{commit}}");
-        match git.rev_parse(&self.project_root, &commit_spec) {
+        let resolve = || {
+            let sha = git
+                .rev_parse(&self.project_root, &commit_spec)
+                .map_err(|e| e.to_string())?;
+            if sha != pr_head_sha {
+                return Err("expected an exact pull request commit ID".to_string());
+            }
+            Ok(sha)
+        };
+        match resolve() {
             Ok(sha) => Ok(sha),
             Err(err)
                 if allow_synthetic_branch_fallback
@@ -11235,10 +11275,9 @@ impl Engine {
                         &fetch_refspec,
                         &remote_auth,
                     );
-                    git.rev_parse(&self.project_root, &commit_spec)
-                        .map_err(|e| e.to_string())
+                    resolve()
                 } else {
-                    Err(err.to_string())
+                    Err(err)
                 }
             }
         }
@@ -15023,6 +15062,51 @@ nodes:
 
         let verified = engine.verify_run(&run.id).unwrap();
         assert!(verified.ok, "receipt must verify cleanly");
+
+        // An unreadable workflow after a restart cannot stand in for an empty one.
+        let sha = git.rev_parse(&proj, "HEAD").unwrap();
+        let item = engine
+            .merge_queue_enqueue(&yunta_protocol::methods::MergeQueueEnqueueParams {
+                project_id: None,
+                pr_number: 1,
+                run_id: run.id.clone(),
+                branch_name: engine.forge.get_pull_request(1).unwrap().head_branch,
+                target_branch: "main".into(),
+                pr_head_sha: sha.clone(),
+            })
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let tasks = events
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::DocumentAccepted {
+                    doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                    digest,
+                    ..
+                } => Some(digest),
+                _ => None,
+            })
+            .unwrap();
+        engine.blobs.delete(tasks).unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
+            QueueJudgment::Unavailable(reason) if reason.contains("document")
+        ));
+        let workflow = events
+            .into_iter()
+            .find_map(|event| match event.body {
+                EventBody::RunCreated {
+                    workflow_digest, ..
+                } => Some(workflow_digest),
+                _ => None,
+            })
+            .unwrap();
+        engine.run_workflows.lock().unwrap().clear();
+        engine.blobs.delete(&workflow).unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
+            QueueJudgment::Unavailable(reason) if reason.contains("parent workflow")
+        ));
     }
 
     fn open_test_engine() -> (TempDir, Engine, Arc<InMemoryForge>) {
@@ -15045,6 +15129,158 @@ nodes:
         )
         .unwrap();
         (tmp, engine, forge)
+    }
+
+    async fn start_parent_without_checks(engine: &Engine) -> RunId {
+        std::fs::write(
+            engine.project_root().join(".yunta/config.yaml"),
+            "version: 1\n",
+        )
+        .unwrap();
+        engine
+            .workflows()
+            .save(
+                "noop",
+                &WorkflowPlace::Project,
+                r#"version: 1
+description: No checks
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  task:
+    kind: command
+    script: "true"
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        engine
+            .start_run(
+                &RunRequest {
+                    workflow: "noop".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// A peer can delete a foreign run after the pruning pod lists it.
+    /// Reached by: `crates/server/src/dispatch.rs`
+    #[tokio::test]
+    async fn scoped_prune_skips_deleted_runs_but_fails_closed_on_unknown_owners() {
+        let (_dir, engine, _) = open_test_engine();
+        let run = start_parent_without_checks(&engine).await;
+        let params = RunPruneParams {
+            include_finished: true,
+            dry_run: true,
+        };
+        let err = engine
+            .prune_runs_with_resolver(
+                &params,
+                Some("other"),
+                |_| Ok(None),
+                None,
+                |_, _| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("prune_owner_unavailable"));
+        assert!(!err.fix.contains(run.as_str()));
+        let result = engine
+            .prune_runs_with_resolver(
+                &params,
+                Some("other"),
+                |rid| {
+                    assert_eq!(rid, &run);
+                    let (deleted, _) = engine
+                        .store
+                        .delete_runs_records_with_public_event(
+                            std::slice::from_ref(rid),
+                            false,
+                            None,
+                        )
+                        .unwrap();
+                    assert_eq!(deleted.as_slice(), std::slice::from_ref(&run));
+                    Ok(None)
+                },
+                None,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert!(result.deleted_runs.is_empty());
+        assert!(engine.list_runs().unwrap().is_empty());
+    }
+
+    /// A queue item with no checks still needs a real commit, even when the
+    /// forge supplies a full object ID that Git accepts without a lookup.
+    /// Reached by: `crates/workspace/src/git.rs`
+    #[tokio::test]
+    async fn queue_requires_the_exact_synced_commit_even_without_checks() {
+        let (dir, engine, _) = open_test_engine();
+        let run = start_parent_without_checks(&engine).await;
+        let git = engine.workspace.git();
+        let repo = engine.project_root();
+        let remote = dir.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        git.run(&remote, &["init", "-b", "feature"]).unwrap();
+        git.run(&remote, &["commit", "--allow-empty", "-m", "base"])
+            .unwrap();
+        git.run(&remote, &["branch", "main"]).unwrap();
+        git.run(&remote, &["commit", "--allow-empty", "-m", "synced"])
+            .unwrap();
+        let synced = git.rev_parse(&remote, "HEAD").unwrap();
+        engine
+            .forge
+            .open_pull_request(
+                &yunta_forge::port::PullRequestSpec {
+                    head_branch: "feature".into(),
+                    base_branch: "main".into(),
+                    title: "Feature".into(),
+                    body: String::new(),
+                    draft: false,
+                },
+                &synced,
+            )
+            .unwrap();
+        let item = engine
+            .merge_queue_enqueue(&yunta_protocol::methods::MergeQueueEnqueueParams {
+                project_id: None,
+                pr_number: 1,
+                run_id: run,
+                branch_name: "feature".into(),
+                target_branch: "main".into(),
+                pr_head_sha: git.rev_parse(repo, "HEAD").unwrap(),
+            })
+            .unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &synced).await,
+            QueueJudgment::Unavailable(_)
+        ));
+
+        git.run(repo, &["remote", "add", "origin", remote.to_str().unwrap()])
+            .unwrap();
+        let mut invalid = item.clone();
+        invalid.branch_name = "main:refs/heads/unrelated".into();
+        assert!(matches!(
+            engine
+                .evaluate_merge_queue_rejudgment(&invalid, &synced)
+                .await,
+            QueueJudgment::Unavailable(_)
+        ));
+        assert!(git.rev_parse(repo, "refs/heads/unrelated").is_err());
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &synced).await,
+            QueueJudgment::Passed
+        ));
+        assert_eq!(git.rev_parse(repo, "FETCH_HEAD").unwrap(), synced);
+        assert!(matches!(
+            engine
+                .evaluate_merge_queue_rejudgment(&item, &"f".repeat(synced.len()))
+                .await,
+            QueueJudgment::Unavailable(_)
+        ));
     }
 
     #[test]

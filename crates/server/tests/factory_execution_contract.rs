@@ -950,6 +950,51 @@ commands:
             pr_head_sha: broken_sha.clone(),
         })
         .unwrap();
+    // An unavailable check pauses the item without paying for a repair.
+    let config_path = project.join(".yunta/config.yaml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let blocked = config
+        .replace(
+            "guards: [junit-guard]",
+            "limits: {judgment_timeout: 1s}\nguards: [junit-guard]",
+        )
+        .replace("test -f ok.flag", "mkfifo blocked && cat blocked");
+    let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-target")).unwrap();
+    let commit_guards = |contents: String| {
+        std::fs::write(&config_path, contents).unwrap();
+        git.run(&project, &["add", ".yunta/config.yaml"]).unwrap();
+        git.run(&project, &["commit", "-m", "Update target guard"])
+            .unwrap();
+    };
+    commit_guards(blocked);
+    let before = engine.list_runs().unwrap().len();
+    let paused = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.state, MergeQueueItemState::Paused);
+    assert_eq!(paused.repair_count, 0);
+    assert!(paused.rejudgment_receipt.is_some());
+    assert_eq!(engine.list_runs().unwrap().len(), before);
+    // A bad deadline or missing command must not silently remove the guard on resume.
+    for invalid in [
+        format!("{config}\nlimits: {{judgment_timeout: 0s}}\n"),
+        config.replace("guards: [junit-guard]", "guards: [missing]"),
+    ] {
+        commit_guards(invalid);
+        engine.merge_queue_resume(&paused.item_id).unwrap();
+        let retry = engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.state, MergeQueueItemState::Paused);
+        assert_eq!(retry.repair_count, 0);
+        assert_eq!(engine.list_runs().unwrap().len(), before);
+    }
+    commit_guards(config);
+    engine.merge_queue_resume(&paused.item_id).unwrap();
     let repaired = engine
         .merge_queue_reconcile_next(Some("default"))
         .await
