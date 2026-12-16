@@ -727,6 +727,23 @@ fn insert_bounded<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: us
 /// `run.list` (`all: true`) for runs whose durable `work_item_fingerprint` starts with `jira:<site_id>:`.
 /// Populates `run_to_issue` for all matching runs (including finished/closed runs so terminal outbound
 /// events still post comments and transitions) while preferring active runs for `issue_to_run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JiraRunPriority {
+    Terminal = 0,
+    Stopped = 1,
+    Active = 2,
+}
+
+fn jira_run_priority(status: yunta_domain::event::RunStatus) -> JiraRunPriority {
+    match status {
+        yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting => {
+            JiraRunPriority::Active
+        }
+        yunta_domain::event::RunStatus::Stopped => JiraRunPriority::Stopped,
+        _ => JiraRunPriority::Terminal,
+    }
+}
+
 async fn recover_jira_issue_mappings(
     client: &HttpClient,
     config: &JiraBridgeConfig,
@@ -736,7 +753,7 @@ async fn recover_jira_issue_mappings(
     let prefix = format!("jira:{}:", config.site_id);
     let mut cursor: Option<String> = None;
     let mut exhausted = false;
-    let mut discovered: Vec<(String, RunId, bool)> = Vec::new();
+    let mut discovered: Vec<(String, RunId, JiraRunPriority)> = Vec::new();
     for _ in 0..MAX_JIRA_RECOVERY_PAGES {
         let page = client
             .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
@@ -752,12 +769,11 @@ async fn recover_jira_issue_mappings(
             if let Some(fp) = run.work_item_fingerprint.as_deref() {
                 if let Some(issue_key) = fp.strip_prefix(&prefix) {
                     if !issue_key.is_empty() {
-                        let is_active = matches!(
-                            run.status,
-                            yunta_domain::event::RunStatus::Running
-                                | yunta_domain::event::RunStatus::Waiting
-                        );
-                        discovered.push((issue_key.to_string(), run.id, is_active));
+                        discovered.push((
+                            issue_key.to_string(),
+                            run.id,
+                            jira_run_priority(run.status),
+                        ));
                     }
                 }
             }
@@ -786,16 +802,15 @@ async fn recover_jira_issue_mappings(
 }
 
 fn merge_recovered_jira_mappings(
-    discovered: Vec<(String, RunId, bool)>,
+    discovered: Vec<(String, RunId, JiraRunPriority)>,
     run_to_issue: &mut BTreeMap<RunId, String>,
     issue_to_run: &mut BTreeMap<String, RunId>,
 ) {
-    let inactive_runs: BTreeSet<RunId> = discovered
+    let observed_priorities: BTreeMap<RunId, JiraRunPriority> = discovered
         .iter()
-        .filter(|(_, _, is_active)| !*is_active)
-        .map(|(_, rid, _)| rid.clone())
+        .map(|(_, rid, prio)| (rid.clone(), *prio))
         .collect();
-    for (issue_key, run_id, is_active) in discovered {
+    for (issue_key, run_id, prio) in discovered {
         if !run_to_issue.contains_key(&run_id) {
             insert_bounded(
                 run_to_issue,
@@ -804,18 +819,16 @@ fn merge_recovered_jira_mappings(
                 MAX_JIRA_CACHE_ENTRIES,
             );
         }
-        if is_active {
-            // `run.list` orders by `updated_at_ms DESC, run_id DESC`, so an older active run may
-            // appear before a newer active run. Evaluate every active candidate and prefer the
-            // highest monotonic ULID while still replacing confirmed-inactive mappings.
-            let should_update = match issue_to_run.get(&issue_key) {
-                None => true,
-                Some(existing) => existing < &run_id || inactive_runs.contains(existing),
-            };
-            if should_update {
-                insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
-            }
-        } else if !issue_to_run.contains_key(&issue_key) {
+        // Rank `(Active > Stopped > Terminal, RunId)` so resumable stopped runs supersede
+        // terminal history, while preserving concurrent newer runs not observed in the scan.
+        let should_update = match issue_to_run.get(&issue_key) {
+            None => true,
+            Some(existing) => match observed_priorities.get(existing) {
+                Some(&existing_prio) => (prio, &run_id) > (existing_prio, existing),
+                None => prio == JiraRunPriority::Active && existing < &run_id,
+            },
+        };
+        if should_update {
             insert_bounded(issue_to_run, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
         }
     }
@@ -2045,18 +2058,42 @@ mod tests {
             "newer active run discovered during outbound recovery must supersede older stale mapping"
         );
 
-        // Paginated recovery must not overwrite a brand-new run C created concurrently during the scan,
-        // while still replacing a confirmed-inactive run A with an active run B.
+        // Paginated recovery must preserve concurrent newer run C, replace finished A with active B,
+        // and replace finished A with newer resumable stopped run D.
         let newest_concurrent_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap();
+        let stopped_run_d = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC4").unwrap();
         let mut scan_r2i = BTreeMap::new();
         let mut scan_i2r = BTreeMap::new();
         scan_i2r.insert("PAY-10".to_string(), newest_concurrent_id.clone());
         scan_i2r.insert("PAY-11".to_string(), old_run_id.clone());
+        scan_i2r.insert("PAY-12".to_string(), old_run_id.clone());
         merge_recovered_jira_mappings(
             vec![
-                ("PAY-10".to_string(), active_run_id.clone(), true),
-                ("PAY-11".to_string(), active_run_id.clone(), true),
-                ("PAY-11".to_string(), old_run_id.clone(), false),
+                (
+                    "PAY-10".to_string(),
+                    active_run_id.clone(),
+                    JiraRunPriority::Active,
+                ),
+                (
+                    "PAY-11".to_string(),
+                    active_run_id.clone(),
+                    JiraRunPriority::Active,
+                ),
+                (
+                    "PAY-11".to_string(),
+                    old_run_id.clone(),
+                    JiraRunPriority::Terminal,
+                ),
+                (
+                    "PAY-12".to_string(),
+                    old_run_id.clone(),
+                    JiraRunPriority::Terminal,
+                ),
+                (
+                    "PAY-12".to_string(),
+                    stopped_run_d.clone(),
+                    JiraRunPriority::Stopped,
+                ),
             ],
             &mut scan_r2i,
             &mut scan_i2r,
@@ -2070,6 +2107,11 @@ mod tests {
             scan_i2r.get("PAY-11"),
             Some(&active_run_id),
             "paginated recovery must replace a confirmed-inactive mapping with an active run"
+        );
+        assert_eq!(
+            scan_i2r.get("PAY-12"),
+            Some(&stopped_run_d),
+            "paginated recovery must prefer a newer resumable stopped run over terminal history"
         );
     }
 

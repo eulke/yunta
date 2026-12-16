@@ -2961,6 +2961,7 @@ mod tests {
         };
         let run_a_json = make_run_json(&slack_run_a, Some("slack:C-DEFAULT:1700000000.000100"));
         let run_b_json = make_run_json(&jira_run_b, Some("jira:acme:PAY-55"));
+        let a_str = slack_run_a.to_string();
         let b_str = jira_run_b.to_string();
         let mut dec_view = yunta_render::stories::sample_plan_review_decision();
         dec_view.id = dec_id.clone();
@@ -2979,6 +2980,7 @@ mod tests {
             post(move |Json(body): Json<Value>| {
                 let run_a_json = run_a_json.clone();
                 let run_b_json = run_b_json.clone();
+                let a_str = a_str.clone();
                 let b_str = b_str.clone();
                 let dec_json = dec_json.clone();
                 let list_entered_srv = Arc::clone(&list_entered_srv);
@@ -3023,7 +3025,15 @@ mod tests {
                                 .pointer("/params/run_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            if rid == b_str {
+                            if rid == a_str {
+                                (
+                                    StatusCode::OK,
+                                    Json(
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": run_a_json }),
+                                    ),
+                                )
+                                    .into_response()
+                            } else if rid == b_str {
                                 (
                                     StatusCode::OK,
                                     Json(
@@ -3172,6 +3182,11 @@ mod tests {
             "resolver must fail closed with Unavailable when recovery epoch changed mid-scan",
         );
         assert_eq!(resolve_err.code, ErrorCode::Unavailable);
+        assert_eq!(
+            resolve_err.rule.as_deref(),
+            Some("slack_recovery_invalidated"),
+            "resolver error must prove epoch mismatch rather than cached run.get failure"
+        );
         assert!(
             !cstate.lock().await.recovery_complete,
             "in-flight recovery scan must not overwrite a concurrent lifecycle invalidation"

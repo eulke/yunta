@@ -260,14 +260,14 @@ impl BridgeState {
 
     /// Caches a webhook lookup `(repo_k, lookup_number) -> run.id` without letting a PR number
     /// or foreign-repo fingerprint overwrite the originating issue stored in `run_to_issue`, and
-    /// without letting an inactive or older run overwrite a newer concurrent mapping in
-    /// `issue_to_run`. Returns the effective run id selected for `(repo_k, lookup_number)`.
+    /// ranking `(Active > Stopped > Terminal, RunId)` so resumable stopped runs supersede terminal
+    /// history while preserving concurrent newer mappings not observed in the scan.
     async fn record_lookup_correlation(
         &self,
         repo_k: String,
         lookup_number: u64,
         run: &RunView,
-        inactive_runs: &BTreeSet<RunId>,
+        observed_priorities: &BTreeMap<RunId, RunPriority>,
     ) -> RunId {
         if let Some((fp_repo, fp_issue)) = run
             .work_item_fingerprint
@@ -286,11 +286,15 @@ impl BridgeState {
                 }
             }
         }
-        let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+        let cand_prio = run_priority(run.status);
         let key = (repo_k, lookup_number);
         let mut i2r = self.issue_to_run.lock().await;
         if let Some(existing) = i2r.get(&key).cloned() {
-            if is_active && (existing < run.id || inactive_runs.contains(&existing)) {
+            let should_replace = match observed_priorities.get(&existing) {
+                Some(&existing_prio) => (cand_prio, &run.id) > (existing_prio, &existing),
+                None => cand_prio == RunPriority::Active && existing < run.id,
+            };
+            if should_replace {
                 insert_bounded(
                     &mut i2r,
                     key,
@@ -299,8 +303,6 @@ impl BridgeState {
                 );
                 return run.id.clone();
             }
-            // Preserve a newer or concurrently established mapping instead of clobbering it
-            // with an inactive fallback or older run from a recovery scan.
             return existing;
         }
         insert_bounded(
@@ -749,13 +751,44 @@ fn pr_matches_repo_and_number(
     format!("{o}/{r}").eq_ignore_ascii_case(expected_repo_key)
 }
 
-fn run_matches_repo_and_number(run: &RunView, expected_repo_key: &str, number: u64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RunPriority {
+    Terminal = 0,
+    Stopped = 1,
+    Active = 2,
+}
+
+fn run_priority(status: RunStatus) -> RunPriority {
+    match status {
+        RunStatus::Running | RunStatus::Waiting => RunPriority::Active,
+        RunStatus::Stopped => RunPriority::Stopped,
+        _ => RunPriority::Terminal,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupMatchMode {
+    /// Issue or PR comments may target a run correlated by recorded PR or originating fingerprint.
+    IssueOrPr,
+    /// `pull_request` synchronization requires a recorded `run.pull_request` owned by that PR.
+    RecordedPrOnly,
+}
+
+fn run_matches_mode(
+    run: &RunView,
+    expected_repo_key: &str,
+    number: u64,
+    mode: LookupMatchMode,
+) -> bool {
     if run
         .pull_request
         .as_ref()
         .is_some_and(|pr| pr_matches_repo_and_number(pr, expected_repo_key, number))
     {
         return true;
+    }
+    if mode == LookupMatchMode::RecordedPrOnly {
+        return false;
     }
     run.work_item_fingerprint
         .as_deref()
@@ -769,9 +802,11 @@ async fn resolve_run_for_issue_or_pr(
     repo: &str,
     number: u64,
     body_hint: Option<&str>,
+    mode: LookupMatchMode,
 ) -> Result<Option<RunId>, ProtocolError> {
     let rk = repo_key(owner, repo);
     let mut cached_fallback: Option<RunView> = None;
+    let mut observed_priorities: BTreeMap<RunId, RunPriority> = BTreeMap::new();
     let cached = state
         .issue_to_run
         .lock()
@@ -779,18 +814,26 @@ async fn resolve_run_for_issue_or_pr(
         .get(&(rk.clone(), number))
         .cloned();
     if let Some(id) = cached {
-        // Revalidate cached mappings before trusting them so a finished/inactive run does not
-        // mask a newer active run for the same issue or PR.
+        // Revalidate cached mappings before trusting them so a finished/stopped run does not
+        // mask a newer active/stopped run, and PR sync never targets a run without that PR.
         match state
             .client
             .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
             .await
         {
-            Ok(run) if matches!(run.status, RunStatus::Running | RunStatus::Waiting) => {
-                return Ok(Some(id));
-            }
             Ok(run) => {
-                cached_fallback = Some(run);
+                let prio = run_priority(run.status);
+                observed_priorities.insert(run.id.clone(), prio);
+                let cache_matches = match mode {
+                    LookupMatchMode::IssueOrPr => true,
+                    LookupMatchMode::RecordedPrOnly => run_matches_mode(&run, &rk, number, mode),
+                };
+                if cache_matches {
+                    if prio == RunPriority::Active {
+                        return Ok(Some(id));
+                    }
+                    cached_fallback = Some(run);
+                }
             }
             Err(err) if err.code == ErrorCode::NotFound => {
                 let mut i2r = state.issue_to_run.lock().await;
@@ -810,13 +853,15 @@ async fn resolve_run_for_issue_or_pr(
                     .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
                     .await
                     .ok();
-                if let Some(run) =
-                    verified.filter(|run| run_matches_repo_and_number(run, &rk, number))
-                {
-                    let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
-                    if is_active {
+                if let Some(run) = verified.filter(|run| run_matches_mode(run, &rk, number, mode)) {
+                    let prio = run_priority(run.status);
+                    observed_priorities.insert(run.id.clone(), prio);
+                    if prio == RunPriority::Active {
+                        if mode == LookupMatchMode::RecordedPrOnly {
+                            return Ok(Some(run.id));
+                        }
                         let selected = state
-                            .record_lookup_correlation(rk, number, &run, &BTreeSet::new())
+                            .record_lookup_correlation(rk, number, &run, &observed_priorities)
                             .await;
                         return Ok(Some(selected));
                     }
@@ -826,9 +871,7 @@ async fn resolve_run_for_issue_or_pr(
         }
     }
     let mut cursor: Option<String> = None;
-    let mut best_active: Option<RunView> = None;
-    let mut best_fallback: Option<RunView> = cached_fallback;
-    let mut inactive_runs = BTreeSet::new();
+    let mut best_match: Option<RunView> = cached_fallback;
     let mut exhausted = false;
     for _ in 0..MAX_GITHUB_RECOVERY_PAGES {
         let page: Page<RunView> = state
@@ -844,17 +887,15 @@ async fn resolve_run_for_issue_or_pr(
             )
             .await?;
         for run in page.items {
-            if run_matches_repo_and_number(&run, &rk, number) {
-                let is_active = matches!(run.status, RunStatus::Running | RunStatus::Waiting);
-                if is_active {
-                    if best_active.as_ref().is_none_or(|cur| cur.id < run.id) {
-                        best_active = Some(run);
-                    }
-                } else {
-                    inactive_runs.insert(run.id.clone());
-                    if best_fallback.as_ref().is_none_or(|cur| cur.id < run.id) {
-                        best_fallback = Some(run);
-                    }
+            let prio = run_priority(run.status);
+            observed_priorities.insert(run.id.clone(), prio);
+            if run_matches_mode(&run, &rk, number, mode) {
+                let better = match best_match.as_ref() {
+                    None => true,
+                    Some(cur) => (prio, &run.id) > (run_priority(cur.status), &cur.id),
+                };
+                if better {
+                    best_match = Some(run);
                 }
             }
         }
@@ -873,15 +914,12 @@ async fn resolve_run_for_issue_or_pr(
             ),
         ));
     }
-    if let Some(run) = best_active {
+    if let Some(run) = best_match {
+        if mode == LookupMatchMode::RecordedPrOnly {
+            return Ok(Some(run.id));
+        }
         let selected = state
-            .record_lookup_correlation(rk, number, &run, &inactive_runs)
-            .await;
-        return Ok(Some(selected));
-    }
-    if let Some(run) = best_fallback {
-        let selected = state
-            .record_lookup_correlation(rk, number, &run, &inactive_runs)
+            .record_lookup_correlation(rk, number, &run, &observed_priorities)
             .await;
         return Ok(Some(selected));
     }
@@ -1156,6 +1194,7 @@ async fn dispatch_github_event_inner(
                 repo,
                 issue.number,
                 issue.body.as_deref(),
+                LookupMatchMode::IssueOrPr,
             )
             .await?
             else {
@@ -1213,9 +1252,15 @@ async fn dispatch_github_event_inner(
             if is_fork {
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
-            let Some(run_id) =
-                resolve_run_for_issue_or_pr(state, owner, repo, pr.number, pr.body.as_deref())
-                    .await?
+            let Some(run_id) = resolve_run_for_issue_or_pr(
+                state,
+                owner,
+                repo,
+                pr.number,
+                pr.body.as_deref(),
+                LookupMatchMode::RecordedPrOnly,
+            )
+            .await?
             else {
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
@@ -1389,7 +1434,17 @@ mod tests {
         // 1. Concurrent ingestion establishes newer run B while recovery scans only historical finished A.
         let rec_task = tokio::spawn({
             let state = Arc::clone(&state);
-            async move { resolve_run_for_issue_or_pr(&state, "acme", "app", 42, None).await }
+            async move {
+                resolve_run_for_issue_or_pr(
+                    &state,
+                    "acme",
+                    "app",
+                    42,
+                    None,
+                    LookupMatchMode::IssueOrPr,
+                )
+                .await
+            }
         });
         list_entered.notified().await;
         state
@@ -1428,9 +1483,16 @@ mod tests {
             .unwrap(),
         );
         list_release.notify_one();
-        let upgraded = resolve_run_for_issue_or_pr(&state, "acme", "app", 42, None)
-            .await
-            .unwrap();
+        let upgraded = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             upgraded,
             Some(newer_active_b.clone()),
@@ -1443,8 +1505,87 @@ mod tests {
                 .await
                 .get(&("acme/app".into(), 42))
                 .cloned(),
-            Some(newer_active_b),
+            Some(newer_active_b.clone()),
             "issue_to_run cache must be updated to newer active run B"
+        );
+
+        // 3. Cached finished run A upgrades to newer stopped run C so `/yunta resume` targets C.
+        let newer_stopped_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FH3").unwrap();
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), old_finished_a.clone());
+        *list_items.lock().await = vec![
+            serde_json::to_value(make_github_run_view(
+                &old_finished_a,
+                RunStatus::Finished,
+                42,
+            ))
+            .unwrap(),
+            serde_json::to_value(make_github_run_view(
+                &newer_stopped_c,
+                RunStatus::Stopped,
+                42,
+            ))
+            .unwrap(),
+        ];
+        list_release.notify_one();
+        let stopped_target = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::IssueOrPr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stopped_target,
+            Some(newer_stopped_c),
+            "newer resumable stopped run C must supersede cached finished run A"
+        );
+
+        // 4. RecordedPrOnly (used by `pull_request` sync) must ignore active comment-originated run B
+        // that has no recorded PR, and select ONLY the run that owns PR #42.
+        state
+            .issue_to_run
+            .lock()
+            .await
+            .insert(("acme/app".into(), 42), newer_active_b.clone());
+        let mut pr_owner_a = make_github_run_view(&old_finished_a, RunStatus::Running, 10);
+        pr_owner_a.pull_request = Some(yunta_protocol::views::PullRequestView {
+            number: 42,
+            url: "https://github.com/acme/app/pull/42".into(),
+            head_branch: "yunta/pr-42".into(),
+            base_branch: "main".into(),
+            state: "open".into(),
+        });
+        *list_items.lock().await = vec![
+            serde_json::to_value(make_github_run_view(
+                &newer_active_b,
+                RunStatus::Running,
+                42,
+            ))
+            .unwrap(),
+            serde_json::to_value(&pr_owner_a).unwrap(),
+        ];
+        list_release.notify_one();
+        let pr_sync_target = resolve_run_for_issue_or_pr(
+            &state,
+            "acme",
+            "app",
+            42,
+            None,
+            LookupMatchMode::RecordedPrOnly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pr_sync_target,
+            Some(old_finished_a),
+            "PR synchronization must target the run that owns PR #42, never a comment run without a PR"
         );
         server.abort();
     }
