@@ -1155,6 +1155,12 @@ impl StepId {
         Self(format!("run:{}:{}", kind.as_str(), ordinal))
     }
 
+    /// Prefixes a child-relative node [`StepId`] with its enclosing `call_path`, preserving
+    /// its monotonically derived visit number, task id, step kind, and ordinal.
+    pub fn with_call_prefix(&self, call_path: &NodePath) -> Self {
+        Self(format!("{}/{}", call_path.as_str(), self.0))
+    }
+
     /// Returns the canonical step id string.
     pub fn as_str(&self) -> &str {
         &self.0

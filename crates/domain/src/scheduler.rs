@@ -239,8 +239,9 @@ pub fn project_call_state(
     }
 }
 
-/// Qualifies every child-relative [`NodePath`] inside `step` beneath `call_path`.
-pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
+/// Qualifies every child-relative [`NodePath`] and [`StepId`] inside `step` beneath `call_path`,
+/// preserving monotonically increasing visit numbers across repeated call invocations.
+pub fn prefix_step(call_path: &NodePath, call_visit: u32, step: Step) -> Step {
     let prefix_menu = |menu: Vec<DecisionOption>| -> Vec<DecisionOption> {
         menu.into_iter()
             .map(|mut opt| {
@@ -252,28 +253,36 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             .collect()
     };
     match step {
-        Step::LeaseTree { node, writable, .. } => {
+        Step::LeaseTree {
+            step,
+            node,
+            writable,
+        } => {
             let full = call_path.join_path(&node);
             Step::LeaseTree {
-                step: StepId::derive(&full, 1, None, StepKind::LeaseTree, 1),
+                step: step.with_call_prefix(call_path),
                 node: full,
                 writable,
             }
         }
         Step::ReleaseTree { step } => Step::ReleaseTree { step },
-        Step::ProvisionEnv { node, env_name, .. } => {
+        Step::ProvisionEnv {
+            step,
+            node,
+            env_name,
+        } => {
             let full = call_path.join_path(&node);
             Step::ProvisionEnv {
-                step: StepId::derive(&full, 1, None, StepKind::ProvisionEnv, 1),
+                step: step.with_call_prefix(call_path),
                 node: full,
                 env_name,
             }
         }
         Step::ReleaseEnv { step, env_name } => Step::ReleaseEnv { step, env_name },
-        Step::CheckpointToBlob { node, .. } => {
+        Step::CheckpointToBlob { step, node } => {
             let full = call_path.join_path(&node);
             Step::CheckpointToBlob {
-                step: StepId::derive(&full, 1, None, StepKind::Checkpoint, 1),
+                step: step.with_call_prefix(call_path),
                 node: full,
             }
         }
@@ -343,16 +352,16 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             auto_by_fit,
         },
         Step::RouteFailure {
+            step,
             from,
             to,
             round,
             rule,
-            ..
         } => {
             let full_from = call_path.join_path(&from);
             let full_to = call_path.join_path(&to);
             Step::RouteFailure {
-                step: StepId::derive(&full_from, round.max(1), None, StepKind::Decision, 1),
+                step: step.with_call_prefix(call_path),
                 from: full_from,
                 to: full_to,
                 round,
@@ -360,14 +369,14 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             }
         }
         Step::OpenFailureDecision {
+            step,
             node,
             failure,
             menu,
-            ..
         } => {
             let full = call_path.join_path(&node);
             Step::OpenFailureDecision {
-                step: StepId::derive(&full, 1, None, StepKind::Decision, 1),
+                step: step.with_call_prefix(call_path),
                 node: full,
                 failure,
                 menu: prefix_menu(menu),
@@ -383,14 +392,25 @@ pub fn prefix_step(call_path: &NodePath, step: Step) -> Step {
             option,
         },
         Step::DeliveryJudge {
+            step,
             commit,
             delivery_point,
-            ..
         } => {
             let dp = format!("{}/{delivery_point}", call_path.as_str());
             let dp_node = NodePath::parse(&dp).unwrap_or_else(|_| call_path.clone());
+            let prefixed_step = if step.as_str().starts_with("run:") {
+                StepId::derive(
+                    &dp_node,
+                    call_visit.max(1),
+                    None,
+                    StepKind::DeliveryJudge,
+                    1,
+                )
+            } else {
+                step.with_call_prefix(call_path)
+            };
             Step::DeliveryJudge {
-                step: StepId::derive(&dp_node, 1, None, StepKind::DeliveryJudge, 1),
+                step: prefixed_step,
                 commit,
                 delivery_point: dp,
             }

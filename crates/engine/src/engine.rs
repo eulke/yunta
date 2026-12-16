@@ -6343,7 +6343,7 @@ impl Engine {
                     let child_state = project_call_state(&state, &call_path, &frame);
                     let child_steps: Vec<Step> = next_for_call(&child_state, &child_checked)
                         .into_iter()
-                        .map(|s| prefix_step(&call_path, s))
+                        .map(|s| prefix_step(&call_path, frame.visit, s))
                         .collect();
                     let depth = frame.call_depth;
                     (
@@ -6389,7 +6389,7 @@ impl Engine {
                                 active_state = project_call_state(&state, call_path, frame);
                                 next_for_call(&active_state, &active_checked)
                                     .into_iter()
-                                    .map(|s| prefix_step(call_path, s))
+                                    .map(|s| prefix_step(call_path, frame.visit, s))
                                     .any(|s| s == step)
                             }
                         }

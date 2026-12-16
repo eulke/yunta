@@ -244,7 +244,7 @@ pub async fn execute_run_agent(
         &node,
         None,
         accepted_plan_digest.as_ref().zip(accepted_plan.as_ref()),
-        accepted_spec.as_ref(),
+        accepted_spec_digest.as_ref().zip(accepted_spec.as_ref()),
     );
     let context_sections = resolve_context_reads(
         engine,
@@ -575,7 +575,10 @@ pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::A
         .map_or(yunta_domain::event::ActorKind::Engine, |ev| ev.actor.kind)
 }
 
-fn collect_closed_task_guards(engine: &Engine, events: &[Event]) -> Vec<ClosedTaskGuard> {
+pub(crate) fn collect_closed_task_guards(
+    engine: &Engine,
+    events: &[Event],
+) -> Vec<ClosedTaskGuard> {
     let active = crate::exec_loop::judge::collect_active_plans_and_closed_tasks(engine, events);
     let mut guards = Vec::new();
     for entry in active.plans {

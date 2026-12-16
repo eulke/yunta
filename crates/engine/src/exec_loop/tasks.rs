@@ -213,7 +213,7 @@ pub async fn execute_run_tasks(
                     load_person_config,
                     max_weighted_tokens: tasks_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
-                    closed_task_guards: Vec::new(),
+                    closed_task_guards: super::session::collect_closed_task_guards(engine, events),
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
@@ -337,6 +337,9 @@ pub async fn execute_run_tasks(
                 tasks_node.spec.as_ref().map(|(_, r)| r),
             );
             let Some((plan_digest, plan_session, plan)) = resolved_docs.plan else {
+                let detail = resolved_docs.plan_error.unwrap_or_else(|| {
+                    format!("no accepted `tasks` plan document found for `{plan_ref}` in run log")
+                });
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -346,9 +349,7 @@ pub async fn execute_run_tasks(
                         failure: Failure::Document {
                             output: OutputName::parse("tasks")
                                 .unwrap_or_else(|_| OutputName::example()),
-                            problems: vec![format!(
-                                "no accepted `tasks` plan document found for `{plan_ref}` in run log"
-                            )],
+                            problems: vec![detail],
                         },
                         retry_at: None,
                     },
@@ -362,6 +363,23 @@ pub async fn execute_run_tasks(
                         | yunta_domain::workflow::ReadKind::Input { optional: true, .. }
                 )
             });
+            if let Some(spec_err) = resolved_docs.spec_error {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node: node.clone(),
+                        visit,
+                        failure: Failure::Document {
+                            output: OutputName::parse("spec")
+                                .unwrap_or_else(|_| OutputName::example()),
+                            problems: vec![spec_err],
+                        },
+                        retry_at: None,
+                    },
+                )?;
+                return Ok(false);
+            }
             if spec_required && resolved_docs.spec.is_none() {
                 engine.append_next_event(
                     run_id,
@@ -455,6 +473,30 @@ pub async fn execute_run_tasks(
                     )?;
                     return Ok(false);
                 }
+                if let Some(lvl) = state.effective_level {
+                    let level = yunta_domain::ingestion::AdoptionLevel::from_u8(lvl);
+                    if let Err(refusal) = crate::tools::validate::validate_adoption_level_0_spec(
+                        level,
+                        spec_doc,
+                        &state.config,
+                    ) {
+                        engine.append_next_event(
+                            run_id,
+                            Actor::engine(),
+                            EventBody::NodeFailed {
+                                node,
+                                visit,
+                                failure: Failure::Document {
+                                    output: OutputName::parse("spec")
+                                        .unwrap_or_else(|_| OutputName::example()),
+                                    problems: vec![refusal.why],
+                                },
+                                retry_at: None,
+                            },
+                        )?;
+                        return Ok(false);
+                    }
+                }
             }
 
             // Seed already-closed tasks from the exact `(plan, spec)` binding boundary so retries
@@ -486,13 +528,6 @@ pub async fn execute_run_tasks(
                     }
                 }
             }
-            let mut closed_tasks: Vec<TaskItem> = plan
-                .tasks
-                .iter()
-                .filter(|t| closed_ids.contains(t.id.as_str()))
-                .cloned()
-                .collect();
-
             let waves = topological_task_waves(&plan);
             let max_parallel = match tasks_node.concurrency {
                 Concurrency::Fixed(n) => usize::try_from(n.max(1)).unwrap_or(1),
@@ -618,7 +653,6 @@ pub async fn execute_run_tasks(
                                 &node_secrets,
                                 &mcp_hosts,
                                 plan_events,
-                                &closed_tasks,
                             )
                             .await?;
                             match res {
@@ -633,7 +667,6 @@ pub async fn execute_run_tasks(
                                         current_head = head;
                                     }
                                     closed_ids.insert(task.id.to_string());
-                                    closed_tasks.push(task.clone());
                                 }
                                 TaskRunResult::Parked => return Ok(true),
                                 TaskRunResult::Stopped(reason) => {
@@ -729,7 +762,6 @@ pub async fn execute_run_tasks(
                                     &node_secrets,
                                     &mcp_hosts,
                                     plan_events,
-                                    &closed_tasks,
                                 )
                             })
                             .collect();
@@ -819,19 +851,27 @@ pub async fn execute_run_tasks(
                                                 engine.events_for_run(run_id).unwrap_or_default();
                                             let accepted_contested =
                                                 collect_accepted_contested_criteria(&fresh_events);
-                                            let mut tasks_to_verify = closed_tasks.clone();
-                                            tasks_to_verify.push(task.clone());
+                                            let mut guards_to_verify =
+                                                super::session::collect_closed_task_guards(
+                                                    engine,
+                                                    &fresh_events,
+                                                );
+                                            guards_to_verify.push(
+                                                super::session::ClosedTaskGuard {
+                                                    task: task.clone(),
+                                                    plan_digest: Some(plan_digest.clone()),
+                                                    spec_digest: spec_digest.clone(),
+                                                    spec: accepted_spec.clone(),
+                                                    scope: node.parent(),
+                                                },
+                                            );
                                             match verify_integrated_tasks_hold(
                                                 engine,
                                                 run_id,
                                                 state,
                                                 &run_tree,
-                                                &tasks_to_verify,
-                                                accepted_spec.as_ref(),
-                                                spec_digest.as_ref(),
+                                                &guards_to_verify,
                                                 &accepted_contested,
-                                                Some(&plan_digest),
-                                                node.parent().as_ref(),
                                             )
                                             .await
                                             {
@@ -964,16 +1004,14 @@ pub async fn execute_run_tasks(
                                                 }
                                                 sess.inv.base_commit = prev_head.clone();
                                                 sess.inv.repairing_integration = true;
-                                                sess.inv.closed_task_guards = closed_tasks
-                                                    .iter()
-                                                    .map(|t| super::session::ClosedTaskGuard {
-                                                        task: t.clone(),
-                                                        plan_digest: Some(plan_digest.clone()),
-                                                        spec_digest: spec_digest.clone(),
-                                                        spec: accepted_spec.clone(),
-                                                        scope: node.parent(),
-                                                    })
-                                                    .collect();
+                                                let repair_events = engine
+                                                    .events_for_run(run_id)
+                                                    .unwrap_or_default();
+                                                sess.inv.closed_task_guards =
+                                                    super::session::collect_closed_task_guards(
+                                                        engine,
+                                                        &repair_events,
+                                                    );
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
                                                     repair_prompt.push_str(&format!(
@@ -1124,7 +1162,6 @@ pub async fn execute_run_tasks(
                                     }
                                     current_head = integrated;
                                     closed_ids.insert(task.id.to_string());
-                                    closed_tasks.push(task.clone());
                                 }
                                 // Other completed tasks can still be integrated in plan order.
                                 TaskRunResult::Parked => continue,
@@ -1398,7 +1435,6 @@ async fn run_single_plan_task(
     node_secrets: &[yunta_domain::id::SecretName],
     mcp_hosts: &[String],
     plan_events: &[Event],
-    closed_tasks: &[TaskItem],
 ) -> Result<TaskRunResult, ProtocolError> {
     engine.append_next_event(
         run_id,
@@ -1421,23 +1457,27 @@ async fn run_single_plan_task(
         collect_resolved_parked_context(engine, plan_events, node, Some(&task.id));
     let fresh_events = engine.events_for_run(run_id)?;
     let accepted_contested = collect_accepted_contested_criteria(&fresh_events);
-    // A sibling can integrate while this tree waits. Its checks apply at integration,
-    // not against a detached base that predates the sibling's changes.
-    let mut local_guards = closed_tasks.to_vec();
-    if isolated_tree && base_commit != integration_head {
-        let visible: BTreeSet<_> = plan_events
+    // Reconstruct closed-task guards across ALL active plans while preserving detached-base
+    // visibility: a sibling that integrated after this worktree branched is checked at
+    // integration, not against a detached base that predates the sibling's changes.
+    let local_guards = if isolated_tree && base_commit != integration_head {
+        fresh_events
             .iter()
-            .rev()
-            .skip_while(|e| {
-                !matches!(&e.body, EventBody::TaskClosed { commit: Some(sha), .. } if sha == base_commit)
+            .rposition(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::TaskClosed { commit: Some(sha), .. }
+                        | EventBody::CommitRecorded { sha, .. }
+                        if sha == base_commit
+                )
             })
-            .filter_map(|e| match &e.body {
-                EventBody::TaskClosed { node: n, task, passed: true, .. } if n == node => Some(task),
-                _ => None,
+            .map(|cutoff| {
+                super::session::collect_closed_task_guards(engine, &fresh_events[..=cutoff])
             })
-            .collect();
-        local_guards.retain(|task| visible.contains(&task.id));
-    }
+            .unwrap_or_default()
+    } else {
+        super::session::collect_closed_task_guards(engine, &fresh_events)
+    };
     if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
         for (idx, crit) in task.criteria.iter().enumerate() {
@@ -1562,7 +1602,7 @@ async fn run_single_plan_task(
         node,
         Some(&task.id),
         Some((plan_digest, plan)),
-        accepted_spec,
+        spec_digest.zip(accepted_spec),
     );
     let context_sections = resolve_context_reads(
         engine,
@@ -1626,16 +1666,7 @@ async fn run_single_plan_task(
             load_person_config,
             max_weighted_tokens: tasks_node.max_weighted_tokens,
             spec_protected_files,
-            closed_task_guards: local_guards
-                .into_iter()
-                .map(|t| super::session::ClosedTaskGuard {
-                    task: t,
-                    plan_digest: Some(plan_digest.clone()),
-                    spec_digest: spec_digest.cloned(),
-                    spec: accepted_spec.cloned(),
-                    scope: node.parent(),
-                })
-                .collect(),
+            closed_task_guards: local_guards,
             approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
             run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
             keep_open_for_integration: isolated_tree,
@@ -1715,30 +1746,31 @@ async fn verify_integrated_tasks_hold(
     run_id: &RunId,
     state: &RunState,
     run_tree: &Path,
-    tasks_to_verify: &[TaskItem],
-    accepted_spec: Option<&SpecDocument>,
-    spec_digest: Option<&yunta_domain::id::Digest>,
+    guards_to_verify: &[super::session::ClosedTaskGuard],
     accepted_contested: &crate::exec_loop::AcceptedContests,
-    plan_digest: Option<&yunta_domain::id::Digest>,
-    scope: Option<&NodePath>,
 ) -> Result<IntegrationJudgment, ProtocolError> {
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
-    for task in tasks_to_verify {
-        for spec in task_check_specs(task, &state.config, accepted_spec) {
+    for guard in guards_to_verify {
+        for spec in task_check_specs(&guard.task, &state.config, guard.spec.as_ref()) {
             if is_non_contestable_criterion(&spec.id, spec.is_guard)
                 || !accepted_contested.is_accepted_for_plan(
-                    plan_digest,
-                    spec_digest,
-                    scope,
+                    guard.plan_digest.as_ref(),
+                    guard.spec_digest.as_ref(),
+                    guard.scope.as_ref(),
                     &spec.id,
                 )
             {
                 specs.push(spec);
             }
         }
-        for g in task_gone_specs(task) {
-            if !accepted_contested.is_accepted_for_plan(plan_digest, None, scope, &g.0) {
+        for g in task_gone_specs(&guard.task) {
+            if !accepted_contested.is_accepted_for_plan(
+                guard.plan_digest.as_ref(),
+                None,
+                guard.scope.as_ref(),
+                &g.0,
+            ) {
                 gone_checks.push(g);
             }
         }

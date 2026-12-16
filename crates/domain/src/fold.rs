@@ -434,9 +434,18 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             input_documents,
             prompt_files,
         } => {
-            // Reset any prior descendant node/call states and previous call outputs under `node`
-            // so repeatable or re-routed call visits start cleanly without inheriting an earlier visit.
-            state.nodes.retain(|p, _| p.strip_prefix(node).is_none());
+            // Reset per-invocation state of every descendant node under `node` while preserving
+            // its monotonic `visits` counter so `StepId` and scratch/session identities remain
+            // unique across repeated call invocations.
+            for (p, ns) in &mut state.nodes {
+                if p.strip_prefix(node).is_some() {
+                    let prev_visits = ns.visits;
+                    *ns = NodeVisitState {
+                        visits: prev_visits,
+                        ..NodeVisitState::default()
+                    };
+                }
+            }
             state
                 .active_calls
                 .retain(|p, _| p != node && p.strip_prefix(node).is_none());
@@ -930,5 +939,98 @@ mod tests {
         assert_eq!(closed.status, RunStatus::Closed);
         assert!(!closed.nodes[&node].in_flight);
         assert!(closed.parked_sessions.is_empty());
+    }
+
+    #[test]
+    fn reentering_call_preserves_monotonic_descendant_visits_while_clearing_state() {
+        let run = RunId::example();
+        let call_node = NodePath::parse("sub").unwrap();
+        let child_node = NodePath::parse("sub/work").unwrap();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        let mut s = RunState::default();
+        s = fold(
+            s,
+            &ev(
+                1,
+                EventBody::CallEntered {
+                    node: call_node.clone(),
+                    visit: 1,
+                    workflow: WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+        );
+        s = fold(
+            s,
+            &ev(
+                2,
+                EventBody::NodeStarted {
+                    node: child_node.clone(),
+                    visit: 1,
+                    base_commit: "abc1234".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+        );
+        let mut outs = BTreeMap::new();
+        outs.insert(OutputName::parse("result").unwrap(), serde_json::json!("a"));
+        s = fold(
+            s,
+            &ev(
+                3,
+                EventBody::NodeFinished {
+                    node: child_node.clone(),
+                    visit: 1,
+                    outputs: outs,
+                },
+            ),
+        );
+        assert_eq!(s.nodes[&child_node].visits, 1);
+        assert_eq!(s.nodes[&child_node].last_finished_visit, Some(1));
+        assert!(!s.nodes[&child_node].outputs.is_empty());
+
+        // Re-entering `sub` resets per-invocation state (`outputs`, `last_finished_seq`) while
+        // keeping `visits == 1` so visit 2 schedules `sub/work@2:...` without colliding StepIds.
+        s = fold(
+            s,
+            &ev(
+                4,
+                EventBody::CallEntered {
+                    node: call_node,
+                    visit: 2,
+                    workflow: WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+        );
+        let reset = &s.nodes[&child_node];
+        assert_eq!(reset.visits, 1);
+        assert!(!reset.in_flight);
+        assert_eq!(reset.last_finished_seq, None);
+        assert_eq!(reset.last_finished_visit, None);
+        assert!(reset.outputs.is_empty());
+        assert!(reset.documents.is_empty());
     }
 }

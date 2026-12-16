@@ -466,6 +466,15 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     ));
                 };
                 validate_spec_against_plan(&doc, plan)?;
+                if let Some(level) = self.rt.effective_level {
+                    if self.rt.plan_self || self.rt.has_tasks_exec_node {
+                        crate::tools::validate::validate_adoption_level_0_spec(
+                            level,
+                            &doc,
+                            &self.rt.config,
+                        )?;
+                    }
+                }
                 self.validate_spec_red_at_base(&doc)?;
 
                 let digest = self.put_blob(&raw_bytes)?;
