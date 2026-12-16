@@ -2972,6 +2972,50 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 input_documents,
                 ..
             } => {
+                // Finalize any deferred-scope closures belonging to the re-entered call (or its
+                // descendants) BEFORE clearing `latest_spec_by_scope` so a surviving parent plan's
+                // prior-invocation closure never attaches to a spec accepted in the new invocation.
+                for task_map in closed_bindings_by_plan.values_mut() {
+                    for bindings in task_map.values_mut() {
+                        let mut updated = BTreeSet::new();
+                        for b in std::mem::take(bindings) {
+                            match b {
+                                PendingSpecBinding::DeferredScope(ref sc)
+                                    if sc.as_ref().is_some_and(|s| {
+                                        s == call_node || s.strip_prefix(call_node).is_some()
+                                    }) =>
+                                {
+                                    let resolved =
+                                        latest_spec_by_scope.get(sc).map(|((sd, _), _)| {
+                                            let scope_spec_inputs = sc
+                                                .as_ref()
+                                                .and_then(|cp| call_input_specs_by_scope.get(cp))
+                                                .map(Vec::as_slice)
+                                                .unwrap_or(&[]);
+                                            let spec_lin =
+                                                super::infer_scoped_historical_doc_lineage(
+                                                    sd,
+                                                    sc.as_ref(),
+                                                    None,
+                                                    specs_by_producer.iter().map(
+                                                        |((p, _), (id, sess))| {
+                                                            (p, id, sess.as_ref())
+                                                        },
+                                                    ),
+                                                    scope_spec_inputs.iter(),
+                                                );
+                                            (sd.clone(), spec_lin)
+                                        });
+                                    updated.insert(PendingSpecBinding::Exact(resolved));
+                                }
+                                other => {
+                                    updated.insert(other);
+                                }
+                            }
+                        }
+                        *bindings = updated;
+                    }
+                }
                 // Re-entering a call evicts prior plans/specs produced inside or exported on
                 // `call_node` and prunes any bindings whose lineage has no surviving producer.
                 plans_by_producer
@@ -5401,13 +5445,108 @@ mod tests {
             .expect("multi-call closed task preserved");
         assert!(
             closures_multi.contains(&ClosedTaskSpecBinding::Exact(Some((
-                spec_digest,
+                spec_digest.clone(),
                 DocLineage::Exact(5),
             )))) && closures_multi.contains(&ClosedTaskSpecBinding::Exact(Some((
-                spec2_digest,
+                spec2_digest.clone(),
                 DocLineage::Exact(8),
             )))),
             "both child calls' later-accepted specs must be preserved independently: {closures_multi:?}"
+        );
+
+        // Case 5: Re-entering a call must finalize prior-invocation `DeferredScope` closures
+        // BEFORE clearing scope state so a surviving parent plan's earlier closure (with no spec)
+        // never attaches to a new spec accepted during the re-entered invocation.
+        let mut parent_input = BTreeMap::new();
+        parent_input.insert(
+            "plan".to_string(),
+            CallInputDocument {
+                doc_kind: DocumentKind::Tasks,
+                digest: plan_digest.clone(),
+                source_session: Some(yunta_domain::id::SessionId::from_parts(1, 1)),
+                origin_seq: Some(1),
+            },
+        );
+        let reentry_events = vec![
+            root_events[0].clone(),
+            mk_ev(
+                2,
+                EventBody::CallEntered {
+                    node: NodePath::parse("exec-reenter").unwrap(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child-visit-1"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: parent_input.clone(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            // Digest-less closure in visit 1 with NO spec accepted yet.
+            mk_ev(
+                3,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("exec-reenter/work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("r1".into()),
+                    plan_digest: None,
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+            // Call re-enters (visit 2) and accepts a brand-new spec `spec2_digest`.
+            mk_ev(
+                4,
+                EventBody::CallEntered {
+                    node: NodePath::parse("exec-reenter").unwrap(),
+                    visit: 2,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child-visit-2"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: parent_input,
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("exec-reenter/write-spec").unwrap(),
+                    visit: 2,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec2_digest.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+        ];
+        let reentry_summary = collect_active_plans_and_closed_tasks(&engine, &reentry_events);
+        let plan_entry = reentry_summary
+            .plans
+            .iter()
+            .find(|p| p.plan_lineage == DocLineage::Exact(1))
+            .expect("parent plan alive across child re-entry");
+        let closures_reentry = plan_entry
+            .closed_task_bindings
+            .get(task_id.as_str())
+            .expect("visit 1 closure preserved");
+        assert_eq!(
+            closures_reentry.len(),
+            1,
+            "visit 1 closure must have exactly one spec binding: {closures_reentry:?}"
+        );
+        assert!(
+            closures_reentry.contains(&ClosedTaskSpecBinding::Exact(None)),
+            "visit 1 closure must finalize to Exact(None) before re-entry and must NOT bind to visit 2's spec: {closures_reentry:?}"
         );
     }
 }

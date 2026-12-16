@@ -442,12 +442,8 @@ pub(crate) fn trace_exported_output_producer(
         NodeOut(yunta_domain::id::NodeId, yunta_domain::id::OutputName),
         Input(yunta_domain::id::InputName),
     }
-    let parse_ref = |raw: &str| -> Option<RefTarget> {
-        let mut s = raw.trim();
-        if let Some(inner) = s.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
-            s = inner.trim();
-        }
-        let s = s.trim_end_matches('?').trim();
+    let parse_plain_ref = |raw: &str| -> Option<RefTarget> {
+        let s = raw.trim().trim_end_matches('?').trim();
         if let Some(rest) = s.strip_prefix("nodes.") {
             let (nid_s, out_s) = rest.split_once('.')?;
             let nid = yunta_domain::id::NodeId::parse(nid_s).ok()?;
@@ -459,6 +455,23 @@ pub(crate) fn trace_exported_output_producer(
             return Some(RefTarget::Input(in_name));
         }
         None
+    };
+    let parse_output_ref = |raw: &str| -> Option<RefTarget> {
+        let s = raw.trim();
+        let inner = s
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))
+            .unwrap_or(s);
+        parse_plain_ref(inner)
+    };
+    // Call inputs only interpolate `${...}` template expressions; unbraced text such as
+    // `nodes.writer.summary` is a literal string value and must not be treated as a reference.
+    let parse_call_input_ref = |raw: &str| -> Option<RefTarget> {
+        let inner = raw
+            .trim()
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))?;
+        parse_plain_ref(inner)
     };
     let load_call_wf = |cp: &NodePath| -> Option<Workflow> {
         let wf_digest = full_events.iter().rev().find_map(|ev| {
@@ -491,7 +504,7 @@ pub(crate) fn trace_exported_output_producer(
                 let Some((_, raw_ref)) = wf.outputs.get(&out) else {
                     return ExportProducerTrace::ExternalOrUnresolved;
                 };
-                let Some(parsed) = parse_ref(raw_ref) else {
+                let Some(parsed) = parse_output_ref(raw_ref) else {
                     return ExportProducerTrace::ExternalOrUnresolved;
                 };
                 match parsed {
@@ -533,7 +546,7 @@ pub(crate) fn trace_exported_output_producer(
                 let Some(raw_ref) = cnode.inputs.get(&in_name) else {
                     return ExportProducerTrace::ExternalOrUnresolved;
                 };
-                let Some(parsed) = parse_ref(raw_ref) else {
+                let Some(parsed) = parse_call_input_ref(raw_ref) else {
                     return ExportProducerTrace::ExternalOrUnresolved;
                 };
                 match parsed {
@@ -813,6 +826,108 @@ mod tests {
         assert_eq!(
             parsed.get("src/café.rs"),
             Some(&vec![(1, "pub fn ok() {}".to_string())])
+        );
+    }
+
+    #[test]
+    fn export_tracer_ignores_unbraced_literal_call_inputs() {
+        use yunta_domain::event::{Actor, Event, EventBody};
+        use yunta_domain::id::{OutputName, RunId, Seq, Timestamp, WorkflowName};
+        use yunta_store::blobs::LocalBlobStore;
+        use yunta_store::traits::BlobStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = LocalBlobStore::open(tmp.path().join("objects")).unwrap();
+
+        let fwd_src = r#"version: 1
+description: Text passthrough call
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  msg:
+    type: text
+outputs:
+  out: inputs.msg
+nodes:
+  noop:
+    kind: command
+    run: ok
+"#;
+        let outer_literal_src = r#"version: 1
+description: Outer call passing an unbraced literal string that resembles a node ref
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  literal-out: nodes.fwd-lit.out
+  ref-out: nodes.fwd-ref.out
+nodes:
+  writer:
+    kind: agent
+    prompt: "write"
+    outputs:
+      summary: text
+  fwd-lit:
+    kind: call
+    after: [writer]
+    workflow: fwd-wf
+    inputs:
+      msg: "nodes.writer.summary"
+  fwd-ref:
+    kind: call
+    after: [writer]
+    workflow: fwd-wf
+    inputs:
+      msg: "${nodes.writer.summary}"
+"#;
+        let fwd_digest = blobs.put(fwd_src.as_bytes(), 65_536).unwrap();
+        let outer_digest = blobs.put(outer_literal_src.as_bytes(), 65_536).unwrap();
+        let run_id = RunId::from_parts(300, 1);
+        let mk_enter = |seq: u64, node: &str, wf: &str, digest: yunta_domain::id::Digest| Event {
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::example(),
+            run: run_id.clone(),
+            actor: Actor::engine(),
+            body: EventBody::CallEntered {
+                node: NodePath::parse(node).unwrap(),
+                visit: 1,
+                workflow: WorkflowName::parse(wf).unwrap(),
+                workflow_digest: digest,
+                call_depth: 1,
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                input_documents: BTreeMap::new(),
+                prompt_files: BTreeMap::new(),
+            },
+        };
+        let events = vec![
+            mk_enter(1, "outer", "outer-wf", outer_digest),
+            mk_enter(2, "outer/fwd-lit", "fwd-wf", fwd_digest.clone()),
+            mk_enter(3, "outer/fwd-ref", "fwd-wf", fwd_digest),
+        ];
+        let outer_path = NodePath::parse("outer").unwrap();
+        assert_eq!(
+            trace_exported_output_producer(
+                &blobs,
+                &events,
+                3,
+                &outer_path,
+                &OutputName::parse("literal-out").unwrap(),
+            ),
+            ExportProducerTrace::ExternalOrUnresolved,
+            "unbraced literal call input must not invent a producer"
+        );
+        assert_eq!(
+            trace_exported_output_producer(
+                &blobs,
+                &events,
+                3,
+                &outer_path,
+                &OutputName::parse("ref-out").unwrap(),
+            ),
+            ExportProducerTrace::InsideLeaf(NodePath::parse("outer/writer").unwrap()),
+            "interpolated call input must trace to exact leaf writer"
         );
     }
 }

@@ -3044,9 +3044,10 @@ pub(crate) fn collect_carried_notes(
                         };
                         match exported_trace {
                             Some(crate::notes::ExportProducerTrace::InsideLeaf(exact_producer)) => {
-                                if node != &exact_producer
-                                    && node.strip_prefix(&exact_producer).is_none()
-                                {
+                                // `InsideLeaf` is always a concrete leaf session node; require
+                                // exact path equality so replacing that leaf with a nested `Call`
+                                // before revision never leaks notes to unrelated child sessions.
+                                if node != &exact_producer {
                                     continue;
                                 }
                             }
