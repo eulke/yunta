@@ -432,4 +432,91 @@ describe("SettingsPage", () => {
       expect(planCallsAfter).toBeGreaterThan(planCallsBefore);
     });
   });
+
+  it("falls back to daemon workspace.preview when WASM fails, surfaces config.check errors, and requires 2-step confirmation for Promote level", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "policy.status") {
+        return {
+          active: false,
+          gateway_enabled: false,
+          policy: { adoption_max_level: 3 },
+        } as never;
+      }
+      if (method === "adoption.status") {
+        return {
+          pack_ref: "starter/fragua",
+          project_id: "default",
+          current_level: "repro_only",
+          effective_level: "repro_only",
+          policy_max_level: "selective_auto_merge",
+        } as never;
+      }
+      if (method === "migration.plan") {
+        return {
+          ready: true,
+          maintenance_mode: false,
+          schema_version: 8,
+          supported_schema_version: 8,
+          projection_version: 1,
+          supported_projection_version: 1,
+          items: [],
+        } satisfies MigrationPlanView as never;
+      }
+      if (method === "config.get") {
+        const p = params as { scope?: string };
+        if (p.scope === "project") {
+          return {
+            scope: "project",
+            source: "runners:\n  builder:\n    provider: claude\n",
+            revision: "rev-1",
+          } as never;
+        }
+        return SAMPLE_EFFECTIVE_CONFIG as never;
+      }
+      if (method === "workspace.preview") {
+        return {
+          branch_name: "yunta/fragua/01arz3nd",
+          worktree_rel_path: "acme-payments-api/01arz3nd",
+        } as never;
+      }
+      if (method === "config.check") {
+        throw new YuntaRpcError({ code: "invalid", fix: "Unknown key `bogus` in config.yaml." });
+      }
+      if (method === "adoption.promote") {
+        return { ok: true } as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderSettings("project", queryClient);
+
+    // Fallback to workspace.preview resolves branch & worktree when loadDomainWasm rejects.
+    await waitFor(() => {
+      expect(screen.getByText("yunta/fragua/01arz3nd")).toBeTruthy();
+      expect(screen.getByText("acme-payments-api/01arz3nd")).toBeTruthy();
+    });
+
+    // config.check RPC error is surfaced cleanly.
+    fireEvent.click(screen.getByRole("button", { name: /^validate$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Unknown key `bogus` in config.yaml.")).toBeTruthy();
+    });
+
+    // Clicking Promote level opens 2-step confirmation modal instead of immediately calling RPC.
+    fireEvent.click(screen.getByRole("button", { name: /promote level/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /promote project adoption level/i })).toBeTruthy();
+    });
+    expect(callSpy).not.toHaveBeenCalledWith("adoption.promote", expect.anything());
+  });
 });

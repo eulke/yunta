@@ -150,6 +150,11 @@ export function hasMinimumRole(
   return (ROLE_ORDER[role] ?? 0) >= ROLE_ORDER[minRole];
 }
 
+/** Returns true for roles that cannot trigger mutating workspace actions in Web UI. */
+export function isReadOnlyRole(role: Role | undefined): boolean {
+  return Boolean(role) && !hasMinimumRole(role, "runner");
+}
+
 export type AuthListener = (error: YuntaRpcError) => void;
 
 export class YuntaWebClient {
@@ -336,37 +341,6 @@ export class YuntaWebClient {
       return parsed.places.filter((p): p is string => typeof p === "string");
     } catch {
       return [];
-    }
-  }
-
-  async recordOpenedPlace(decisionId: string, place: string): Promise<string[] | null> {
-    if (!decisionId || !place) {
-      return null;
-    }
-    try {
-      const response = await this.fetchImpl("/internal/opened-places", {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
-          decision_id: decisionId,
-          place,
-        }),
-      });
-      if (!response.ok) {
-        return null;
-      }
-      const parsed = (await response.json()) as { places?: unknown };
-      if (!Array.isArray(parsed.places)) {
-        return null;
-      }
-      return parsed.places.filter((p): p is string => typeof p === "string");
-    } catch {
-      return null;
     }
   }
 }

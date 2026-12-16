@@ -15,6 +15,7 @@ import { KnowledgePage } from "../features/knowledge/KnowledgePage";
 import { RunDetailPage } from "../features/runs/RunDetailPage";
 import { InitiativesTab } from "../features/work/InitiativesTab";
 import { MergeQueueTab } from "../features/work/MergeQueueTab";
+import { ActiveProjectProvider } from "../lib/project";
 import { ThemeProvider } from "../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../protocol/client";
 import type { DaemonStatusView, InitializeResult } from "../protocol/generated";
@@ -70,11 +71,13 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
 
   return render(
     <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <RealtimeProvider wsFactory={() => new IdleMockWebSocket() as unknown as WebSocket}>
-          <RouterProvider router={router} />
-        </RealtimeProvider>
-      </QueryClientProvider>
+      <ActiveProjectProvider>
+        <QueryClientProvider client={queryClient}>
+          <RealtimeProvider wsFactory={() => new IdleMockWebSocket() as unknown as WebSocket}>
+            <RouterProvider router={router} />
+          </RealtimeProvider>
+        </QueryClientProvider>
+      </ActiveProjectProvider>
     </ThemeProvider>,
   );
 }
@@ -330,5 +333,39 @@ describe("AppShell maintenance gating and auth retry", () => {
     ]) {
       expect(callSpy).not.toHaveBeenCalledWith(blockedMethod, expect.anything());
     }
+  });
+
+  it("renders global project switcher, includes /knowledge in mobile nav, and treats worker/bridge_relay/deployer as read-only", async () => {
+    window.localStorage.removeItem("yunta.web.activeProject");
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
+      ...ADMIN_INIT,
+      role: "bridge_relay",
+    });
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") {
+        return { items: ["payments-api=/repos/payments", "billing-ui=/repos/billing"] } as never;
+      }
+      if (method === "run.list") return { items: [] } as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderAppShell(queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText(/read-only session \(bridge_relay\)/i)).toBeTruthy();
+    });
+
+    const mobileNav = screen.getByRole("navigation", { name: "Mobile navigation" });
+    expect(mobileNav.querySelector('a[href="/knowledge"]')).toBeTruthy();
+
+    const switcher = await screen.findByLabelText("Active project");
+    fireEvent.change(switcher, { target: { value: "payments-api" } });
+
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("run.list", { all: false, project: "payments-api" });
+    });
+    window.localStorage.removeItem("yunta.web.activeProject");
   });
 });

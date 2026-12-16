@@ -1,0 +1,413 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  type DomainWasmEngine,
+  setDomainWasmEngineForTest,
+  type WasmWorkflowCheckResult,
+} from "../../lib/domainWasm";
+import { ThemeProvider } from "../../lib/theme";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
+import type { Config, DaemonStatusView, InitializeResult } from "../../protocol/generated";
+import { type EditorSearchParams, WorkflowStudioPage } from "./WorkflowStudioPage";
+
+if (typeof globalThis.ResizeObserver === "undefined") {
+  (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  setDomainWasmEngineForTest(null);
+  vi.restoreAllMocks();
+});
+
+const ADMIN_INIT: InitializeResult = {
+  protocol_version: 1,
+  server_version: "0.1.0",
+  capabilities: ["web"],
+  role: "admin",
+  actor_id: "alice",
+};
+
+const READY_STATUS: DaemonStatusView = {
+  version: "0.1.0",
+  uptime_secs: 10,
+  sandbox_backend: "seatbelt",
+  live_runs: 0,
+  waiting_runs: 0,
+  socket_path: "/tmp/yunta.sock",
+};
+
+const SAMPLE_CONFIG = {
+  project_base: "main",
+  commands: { test: { cmd: "cargo test" } },
+  runners: { builder: { provider: "claude" } },
+  workspace: {
+    branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
+    edit_branch_template: `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`,
+    worktree_template: `${"$"}{project.slug}/${"$"}{run.short_id}`,
+  },
+  limits: { weighted_tokens_per_run: 0 },
+} as unknown as Config;
+
+function renderStudio(workflowName: string, search: EditorSearchParams, queryClient: QueryClient) {
+  const rootRoute = createRootRoute({
+    component: () => <WorkflowStudioPage workflowName={workflowName} search={search} />,
+  });
+  const editorRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/editor",
+    component: () => <div>Workflows list</div>,
+  });
+  const studioRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/editor/$workflow",
+    component: () => null,
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([editorRoute, studioRoute]),
+    history: createMemoryHistory({ initialEntries: [`/editor/${workflowName}`] }),
+  });
+
+  return render(
+    <ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ThemeProvider>,
+  );
+}
+
+function makeFakeEngine(onCheck?: (yaml: string, cfg?: Config | null) => WasmWorkflowCheckResult) {
+  const engine: DomainWasmEngine = {
+    parseAndCheckWorkflow(yaml, cfg) {
+      if (onCheck) {
+        return onCheck(yaml, cfg);
+      }
+      return {
+        ok: true,
+        diagnostics: [],
+        graph: {
+          description: "Test",
+          nodes: [
+            {
+              id: "plan",
+              kind: "gate",
+              standby: false,
+              invariant: false,
+              start_line: 6,
+              end_line: 11,
+              after: [],
+              reads: [],
+              writes: [],
+              options: [{ id: "approve", label: "Approve" }],
+              on_failure: [],
+            },
+          ],
+          edges: [],
+        },
+      };
+    },
+    applyWorkflowEdit(yaml, edit) {
+      const op = Array.isArray(edit) ? edit[0] : edit;
+      if (op && op.op === "add_node") {
+        return {
+          ok: true,
+          source: `${yaml}\n  ${op.id}:\n    kind: ${op.kind}\n`,
+        };
+      }
+      return { ok: true, source: yaml };
+    },
+    previewWorkspaceNaming() {
+      return { ok: true };
+    },
+  };
+  return engine;
+}
+
+describe("WorkflowStudioPage", () => {
+  it("preserves newly saved workflow YAML without resetting to template and passes effective config for known-names", async () => {
+    const observedConfigs: Array<Config | null | undefined> = [];
+    setDomainWasmEngineForTest(
+      makeFakeEngine((yaml, cfg) => {
+        observedConfigs.push(cfg);
+        const hasUnknown = yaml.includes("unknown-cmd");
+        return {
+          ok: !hasUnknown,
+          diagnostics: hasUnknown
+            ? [
+                {
+                  rule: "known-names",
+                  node: "check",
+                  start_line: 8,
+                  start_col: 5,
+                  message: "unknown command `unknown-cmd`",
+                  fix: "declare command in config.yaml",
+                },
+              ]
+            : [],
+          graph: {
+            description: "Custom",
+            nodes: [
+              {
+                id: "plan",
+                kind: "gate",
+                standby: false,
+                invariant: false,
+                start_line: 6,
+                end_line: 11,
+                after: [],
+                reads: [],
+                writes: [],
+                options: [{ id: "approve", label: "Approve" }],
+                on_failure: [],
+              },
+            ],
+            edges: [],
+          },
+        };
+      }),
+    );
+
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const savedSources: string[] = [];
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (savedSources.length === 0) {
+          throw new YuntaRpcError({ code: "not_found", fix: "workflow not found" });
+        }
+        return {
+          name: "brand-new",
+          place: { kind: "project" },
+          revision: "rev-saved-001",
+          source: savedSources.at(-1) ?? "",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        const p = params as { source: string; place: { kind: string } };
+        savedSources.push(p.source);
+        return {
+          name: "brand-new",
+          place: p.place,
+          revision: "rev-saved-001",
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("brand-new", {}, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
+    });
+
+    // Insert a custom node so YAML diverges from NEW_WORKFLOW_TEMPLATE.
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "verify-step" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+
+    // Save the brand-new workflow.
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/saved brand-new/i)).toBeTruthy();
+    });
+    expect(savedSources[0]).toContain("verify-step:");
+    expect(callSpy).toHaveBeenCalledWith(
+      "workflow.save",
+      expect.objectContaining({
+        name: "brand-new",
+        expected: { kind: "absent" },
+      }),
+    );
+
+    // Confirm cached query data holds saved YAML and was NOT wiped back to template.
+    const cached = qc.getQueryData<{ source: string }>([
+      "workflowSource",
+      "brand-new",
+      { kind: "project" },
+    ]);
+    expect(cached?.source).toContain("verify-step:");
+    expect(observedConfigs.some((c) => c === SAMPLE_CONFIG)).toBe(true);
+  });
+
+  it("threads ?place=person into workflow.get, surfaces known-names issues, and keeps YAML editor mounted across tabs", async () => {
+    setDomainWasmEngineForTest(
+      makeFakeEngine((yaml) => ({
+        ok: false,
+        diagnostics: yaml.includes("missing-runner")
+          ? [
+              {
+                rule: "known-names",
+                node: "plan",
+                start_line: 6,
+                start_col: 1,
+                message: "runner `missing-runner` is not configured",
+                fix: "add runner to config.yaml",
+              },
+            ]
+          : [],
+        graph: {
+          description: "Personal",
+          nodes: [
+            {
+              id: "plan",
+              kind: "gate",
+              standby: false,
+              invariant: false,
+              start_line: 6,
+              end_line: 10,
+              after: [],
+              reads: [],
+              writes: [],
+              options: [{ id: "ok", label: "Approve" }],
+              on_failure: [],
+            },
+          ],
+          edges: [],
+        },
+      })),
+    );
+
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "person" },
+          revision: "rev-person-1",
+          source: "version: 1\nnodes:\n  plan:\n    runner: missing-runner\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "person" }, qc);
+
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("workflow.get", {
+        name: "fragua",
+        place: { kind: "person" },
+      });
+    });
+
+    // `known-names` issue must be shown (not hidden!).
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /1 issue/i })).toBeTruthy();
+    });
+
+    // YAML editor DOM node remains mounted when switching Properties -> YAML -> Run -> YAML.
+    const editorHostBefore = screen.getByLabelText("Workflow YAML editor");
+    fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+    expect(screen.getByLabelText("Workflow YAML editor")).toBe(editorHostBefore);
+    fireEvent.click(screen.getByRole("tab", { name: "Run" }));
+    expect(screen.getByLabelText("Workflow YAML editor")).toBe(editorHostBefore);
+    fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+    expect(screen.getByLabelText("Workflow YAML editor")).toBe(editorHostBefore);
+
+    // Gate node with options renders BOTH unnamed source handle (for `after: [gate]`) and `opt:ok` handle.
+    const handles = Array.from(document.querySelectorAll(".react-flow__handle"));
+    expect(handles.some((el) => el.getAttribute("data-handleid") === "opt:ok")).toBe(true);
+    expect(
+      handles.some(
+        (el) =>
+          el.classList.contains("source") &&
+          (!el.getAttribute("data-handleid") || el.getAttribute("data-handleid") === "null"),
+      ),
+    ).toBe(true);
+  });
+
+  it("unifies structural and YAML undo/redo and requires 2-step confirmation before overwriting on conflict", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-1",
+          source: "version: 1\ndescription: Initial\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-2-on-disk" },
+          fix: "Workflow changed on disk.",
+        });
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
+    });
+
+    // Apply a structural canvas edit -> Undo becomes enabled, then Redo restores it.
+    fireEvent.click(screen.getByRole("button", { name: /add node/i }));
+    fireEvent.change(screen.getByLabelText("New node id"), { target: { value: "ship" } });
+    fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
+
+    const undoBtn = screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement;
+    const redoBtn = screen.getByRole("button", { name: "Redo" }) as HTMLButtonElement;
+    expect(undoBtn.disabled).toBe(false);
+    expect(redoBtn.disabled).toBe(true);
+
+    fireEvent.click(undoBtn);
+    expect(redoBtn.disabled).toBe(false);
+    fireEvent.click(redoBtn);
+    expect(undoBtn.disabled).toBe(false);
+
+    // Save triggers CAS conflict -> clicking Overwrite opens 2-step ConfirmModal (does not save immediately).
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /overwrite with my yaml/i })).toBeTruthy();
+    });
+    const savesBeforeConfirm = callSpy.mock.calls.filter(([m]) => m === "workflow.save").length;
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /overwrite fragua/i })).toBeTruthy();
+    });
+    const savesAfterOpen = callSpy.mock.calls.filter(([m]) => m === "workflow.save").length;
+    expect(savesAfterOpen).toBe(savesBeforeConfirm);
+  });
+});

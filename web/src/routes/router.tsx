@@ -273,9 +273,9 @@ const healthRoute = createRoute({
     if (search.range === "7d" || search.range === "30d" || search.range === "90d") {
       out.range = search.range;
     }
-    const repo = coerceStringParam(search.repo);
-    if (repo) {
-      out.repo = repo;
+    const project = coerceStringParam(search.project) ?? coerceStringParam(search.repo);
+    if (project) {
+      out.project = project;
     }
     return out;
   },
@@ -327,15 +327,27 @@ const editorWorkflowRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/editor/$workflow",
   validateSearch: (search: Record<string, unknown>): EditorSearchParams => {
+    const out: EditorSearchParams = {};
     const run = coerceStringParam(search.run);
-    return run ? { run } : {};
+    if (run) {
+      out.run = run;
+    }
+    const place = coerceStringParam(search.place);
+    if (place) {
+      out.place = place;
+    }
+    return out;
   },
   component: function EditorWorkflowRouteView() {
     const { workflow } = editorWorkflowRoute.useParams();
     const search = editorWorkflowRoute.useSearch();
     return (
       <Suspense fallback={<RouteFallback label={`Loading workflow ${workflow}`} />}>
-        <LazyWorkflowStudioPage key={workflow} workflowName={workflow} search={search} />
+        <LazyWorkflowStudioPage
+          key={`${workflow}:${search.place ?? "default"}`}
+          workflowName={workflow}
+          search={search}
+        />
       </Suspense>
     );
   },

@@ -1,4 +1,4 @@
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap } from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
@@ -91,16 +91,22 @@ const surcoEditorTheme = EditorView.theme({
 export interface YamlCodeEditorProps {
   value: string;
   readOnly?: boolean;
+  visible?: boolean;
   selectedRange?: { fromLine: number; toLine: number } | null;
   onChange: (nextValue: string) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onCursorLineChange?: (lineNo: number) => void;
 }
 
 export function YamlCodeEditor({
   value,
   readOnly = false,
+  visible = true,
   selectedRange = null,
   onChange,
+  onUndo,
+  onRedo,
   onCursorLineChange,
 }: YamlCodeEditorProps) {
   const hostRef = useRef<HTMLElement>(null);
@@ -109,6 +115,10 @@ export function YamlCodeEditor({
   const syncingExternalRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onUndoRef = useRef(onUndo);
+  onUndoRef.current = onUndo;
+  const onRedoRef = useRef(onRedo);
+  onRedoRef.current = onRedo;
   const onCursorRef = useRef(onCursorLineChange);
   onCursorRef.current = onCursorLineChange;
   const initialValueRef = useRef(value);
@@ -118,12 +128,44 @@ export function YamlCodeEditor({
     const host = hostRef.current;
     if (!host) return;
 
+    const unifiedHistoryKeymap = [
+      {
+        key: "Mod-z",
+        run: () => {
+          if (onUndoRef.current) {
+            onUndoRef.current();
+            return true;
+          }
+          return false;
+        },
+      },
+      {
+        key: "Mod-Shift-z",
+        run: () => {
+          if (onRedoRef.current) {
+            onRedoRef.current();
+            return true;
+          }
+          return false;
+        },
+      },
+      {
+        key: "Ctrl-y",
+        run: () => {
+          if (onRedoRef.current) {
+            onRedoRef.current();
+            return true;
+          }
+          return false;
+        },
+      },
+    ];
+
     const state = EditorState.create({
       doc: initialValueRef.current,
       extensions: [
         lineNumbers(),
-        history(),
-        keymap.of([...defaultKeymap, ...historyKeymap]),
+        keymap.of([...unifiedHistoryKeymap, ...defaultKeymap]),
         yaml(),
         syntaxHighlighting(surcoYamlHighlight),
         surcoEditorTheme,
@@ -160,22 +202,32 @@ export function YamlCodeEditor({
     });
   }, [readOnly]);
 
-  // Synchronize external structural YAML edits into CodeMirror without resetting editor state.
+  // Synchronize external structural YAML edits or unified undo/redo into CodeMirror.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const current = view.state.doc.toString();
     if (current !== value) {
+      const prevHead = view.state.selection.main.head;
+      const clampedHead = Math.min(prevHead, value.length);
       syncingExternalRef.current = true;
       try {
         view.dispatch({
           changes: { from: 0, to: current.length, insert: value },
+          selection: { anchor: clampedHead },
         });
       } finally {
         syncingExternalRef.current = false;
       }
     }
   }, [value]);
+
+  // Re-measure when switching back to the YAML tab without unmounting editor state.
+  useEffect(() => {
+    if (visible) {
+      viewRef.current?.requestMeasure();
+    }
+  }, [visible]);
 
   // Highlight and scroll to the selected node's line range when selection comes from the canvas.
   useEffect(() => {

@@ -10,6 +10,7 @@ import {
 } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
 import { formatTokens } from "../../lib/format";
+import { parseProjectEntry, useActiveProject } from "../../lib/project";
 import { useTheme } from "../../lib/theme";
 import { isFeatureDisabledError } from "../../protocol/client";
 import {
@@ -17,6 +18,7 @@ import {
   useMetricsFlaky,
   useMetricsSummary,
   usePolicyStatus,
+  useProjects,
   useRuns,
 } from "../../protocol/queries";
 import { EChartsBox, type EChartsOption } from "./EChartsBox";
@@ -24,28 +26,47 @@ import {
   buildHealthData,
   formatDurationMs,
   formatUsdFromCents,
+  HEALTH_RANGE_DAYS,
   type HealthRange,
 } from "./healthData";
 
 export interface HealthSearchParams {
   range?: HealthRange;
+  project?: string;
   repo?: string;
 }
 
 const RANGES: readonly HealthRange[] = ["7d", "30d", "90d"];
+const MINUTE_MS = 60_000;
 
 export function HealthPage({ search }: { search: HealthSearchParams }) {
   const navigate = useNavigate();
   const { tokens } = useTheme();
+  const { activeProject } = useActiveProject();
   const [tableView, setTableView] = useState(false);
 
   const range: HealthRange = search.range ?? "30d";
-  const selectedRepo = search.repo ?? null;
+  const selectedProject = search.project ?? search.repo ?? activeProject ?? null;
+
+  // Anchor `since_ms` to the current minute bucket so query keys stay stable across re-renders.
+  const [mountMinuteMs] = useState(() => Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS);
+  const sinceMs = useMemo(
+    () => mountMinuteMs - HEALTH_RANGE_DAYS[range] * 24 * 60 * 60 * 1000,
+    [mountMinuteMs, range],
+  );
 
   const { maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
-  const metricsQuery = useMetricsSummary(workspaceReady);
-  const runsQuery = useRuns(true, workspaceReady);
+  const projectsQuery = useProjects(workspaceReady);
+  const metricsParams = useMemo(
+    () => ({
+      since_ms: sinceMs,
+      ...(selectedProject ? { project: selectedProject } : {}),
+    }),
+    [sinceMs, selectedProject],
+  );
+  const metricsQuery = useMetricsSummary(workspaceReady, metricsParams);
+  const runsQuery = useRuns(true, workspaceReady, selectedProject);
 
   const metricsDisabled =
     policyQuery.data?.policy.metrics_allowed === false ||
@@ -53,38 +74,56 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
 
   const flakyQuery = useMetricsFlaky(workspaceReady && !metricsDisabled);
 
+  const knownProjects = useMemo(
+    () =>
+      (projectsQuery.data?.items ?? [])
+        .map((entry) => parseProjectEntry(entry).id)
+        .filter((id) => id.length > 0),
+    [projectsQuery.data?.items],
+  );
+
   const data = useMemo(
     () =>
       buildHealthData({
         summary: metricsQuery.data,
         runs: runsQuery.data?.items ?? [],
         flakyTests: flakyQuery.data?.tests ?? [],
+        knownProjects,
         range,
-        repo: selectedRepo,
+        repo: selectedProject,
+        nowMs: mountMinuteMs,
       }),
-    [metricsQuery.data, runsQuery.data?.items, flakyQuery.data?.tests, range, selectedRepo],
+    [
+      metricsQuery.data,
+      runsQuery.data?.items,
+      flakyQuery.data?.tests,
+      knownProjects,
+      range,
+      selectedProject,
+      mountMinuteMs,
+    ],
   );
 
-  const setSearchParams = (next: { range?: HealthRange; repo?: string | null }) => {
+  const setSearchParams = (next: { range?: HealthRange; project?: string | null }) => {
     const resolvedRange = next.range ?? range;
-    const resolvedRepo = next.repo === undefined ? selectedRepo : next.repo;
+    const resolvedProject = next.project === undefined ? selectedProject : next.project;
     void navigate({
       to: "/health",
       search: {
         range: resolvedRange,
-        ...(resolvedRepo ? { repo: resolvedRepo } : {}),
+        ...(resolvedProject ? { project: resolvedProject } : {}),
       },
       replace: true,
     });
   };
 
-  const drillToWork = (status: "active" | "waiting" | "stopped" | "all", repo?: string) => {
+  const drillToWork = (status: "active" | "waiting" | "stopped" | "all", project?: string) => {
     void navigate({
       to: "/work",
       search: {
         tab: "runs",
         status,
-        ...(repo ? { q: repo } : {}),
+        ...(project ? { q: project } : {}),
       },
     });
   };
@@ -463,17 +502,17 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
 
             {data.availableRepos.length > 0 ? (
               <label className="inline-flex items-center gap-1.5 text-caption text-ink-muted">
-                <span className="sr-only">Repository filter</span>
+                <span className="sr-only">Project filter</span>
                 <select
-                  aria-label="Filter by repository"
-                  value={selectedRepo ?? ""}
-                  onChange={(e) => setSearchParams({ repo: e.target.value || null })}
+                  aria-label="Filter by project"
+                  value={selectedProject ?? ""}
+                  onChange={(e) => setSearchParams({ project: e.target.value || null })}
                   className="rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-label text-ink-primary"
                 >
-                  <option value="">All repositories</option>
-                  {data.availableRepos.map((repo) => (
-                    <option key={repo} value={repo}>
-                      {repo}
+                  <option value="">All projects</option>
+                  {data.availableRepos.map((proj) => (
+                    <option key={proj} value={proj}>
+                      {proj}
                     </option>
                   ))}
                 </select>
@@ -540,7 +579,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
               </p>
               <span className="font-mono text-caption text-ink-muted tabular-nums">
                 n = {data.outcomes.total} {data.outcomes.total === 1 ? "run" : "runs"}
-                {selectedRepo ? ` · ${selectedRepo}` : ""}
+                {selectedProject ? ` · ${selectedProject}` : ""}
               </span>
             </div>
 
@@ -556,7 +595,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                         type="button"
                         aria-label={`${seg.count} ${seg.label} runs`}
                         style={{ width: `${(seg.count / data.outcomes.total) * 100}%` }}
-                        onClick={() => drillToWork(seg.status, selectedRepo ?? undefined)}
+                        onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
                         className={`${seg.colorClass} h-full transition-opacity hover:opacity-85 cursor-pointer`}
                       />
                     ) : null,
@@ -569,7 +608,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 <button
                   key={seg.key}
                   type="button"
-                  onClick={() => drillToWork(seg.status, selectedRepo ?? undefined)}
+                  onClick={() => drillToWork(seg.status, selectedProject ?? undefined)}
                   className="inline-flex items-center gap-1.5 text-ink-body hover:text-tone-accent-fg cursor-pointer"
                 >
                   <span className={`h-2 w-2 rounded-full ${seg.colorClass}`} aria-hidden="true" />
@@ -622,7 +661,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 <EChartsBox
                   option={flowOption}
                   ariaLabel="Flow chart of runs and deliveries over time"
-                  onPointClick={() => drillToWork("all", selectedRepo ?? undefined)}
+                  onPointClick={() => drillToWork("all", selectedProject ?? undefined)}
                 />
               )}
               <p className="text-caption text-ink-muted">
@@ -668,7 +707,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 <EChartsBox
                   option={qualityOption}
                   ariaLabel="Quality and rework bar chart"
-                  onPointClick={() => drillToWork("all", selectedRepo ?? undefined)}
+                  onPointClick={() => drillToWork("all", selectedProject ?? undefined)}
                 />
               )}
               <p className="text-caption text-ink-muted">
@@ -703,7 +742,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 <EChartsBox
                   option={harnessOption}
                   ariaLabel="Harness health bar chart"
-                  onPointClick={() => drillToWork("all", selectedRepo ?? undefined)}
+                  onPointClick={() => drillToWork("all", selectedProject ?? undefined)}
                 />
               )}
               <p className="text-caption text-ink-muted">
@@ -735,7 +774,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
               {tableView ? (
                 <DataTable
                   caption="Token and cost breakdown"
-                  headers={["Repository / Bucket", "Runs", "Delivered", "Weighted tokens"]}
+                  headers={["Project / Bucket", "Runs", "Delivered", "Weighted tokens"]}
                   rows={
                     data.byRepo.length > 0
                       ? data.byRepo.map((r) => [
@@ -765,7 +804,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   onPointClick={({ name }) =>
                     drillToWork(
                       "all",
-                      data.availableRepos.includes(name) ? name : (selectedRepo ?? undefined),
+                      data.availableRepos.includes(name) ? name : (selectedProject ?? undefined),
                     )
                   }
                 />
@@ -783,11 +822,11 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
             </section>
           </div>
 
-          {/* Per-repository breakdown table ensuring sum(repo.delivered) == summary.delivered is inspectable */}
+          {/* Per-project breakdown table ensuring sum(project.delivered) == summary.delivered is inspectable */}
           {data.byRepo.length > 0 ? (
             <section className="space-y-2 border-t border-border-subtle pt-6">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-title3 text-ink-primary">By repository</h2>
+                <h2 className="text-title3 text-ink-primary">By project</h2>
                 <Link
                   to="/work"
                   search={{ status: "all" }}
@@ -801,7 +840,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   <thead>
                     <tr className="border-b border-border-subtle text-caption text-ink-muted">
                       <th scope="col" className="py-2 pr-4 font-medium">
-                        Repository
+                        Project
                       </th>
                       <th scope="col" className="py-2 px-3 text-right font-medium">
                         Runs

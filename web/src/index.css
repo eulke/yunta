@@ -5,6 +5,42 @@
   --leading-none: 1;
 }
 
+:root,
+[data-density="default"],
+[data-density="compact"],
+[data-density="comfortable"] {
+  --spacing: var(--s-space-xs);
+  --default-transition-duration: var(--s-motion-fast);
+  --default-transition-timing-function: var(--s-ease-standard);
+}
+
+[data-density="compact"] {
+  --s-leading-body: 1.4;
+  --s-leading-label: 1.25;
+}
+
+[data-density="comfortable"] {
+  --s-leading-body: 1.6;
+  --s-leading-label: 1.45;
+}
+
+[data-reduced-motion="true"] {
+  --s-motion-instant: 0ms;
+  --s-motion-fast: 0ms;
+  --s-motion-normal: 0ms;
+  --s-motion-slow: 0ms;
+}
+
+/* Unlayered rules override Tailwind `@layer utilities` transitions and animations cleanly. */
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.001ms;
+  animation-iteration-count: 1;
+  transition-duration: 0.001ms;
+  scroll-behavior: auto;
+}
+
 @layer base {
   html,
   body {

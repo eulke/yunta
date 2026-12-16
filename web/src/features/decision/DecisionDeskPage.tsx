@@ -187,9 +187,13 @@ export function DecisionDeskPage({
         continue;
       }
       syncedPlacesRef.current.add(syncKey);
-      void recordOpenedPlaceMutateAsync({ decisionId: decisionIdLoaded, place })
-        .then((places) => {
-          if (places === null) {
+      void recordOpenedPlaceMutateAsync({
+        run_id: runId,
+        decision_id: decisionIdLoaded,
+        place,
+      })
+        .then((ack) => {
+          if (!ack.ok) {
             syncedPlacesRef.current.delete(syncKey);
           }
         })
@@ -198,6 +202,7 @@ export function DecisionDeskPage({
         });
     }
   }, [
+    runId,
     activePlaceId,
     decisionIdLoaded,
     actorId,

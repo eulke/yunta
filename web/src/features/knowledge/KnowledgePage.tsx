@@ -93,6 +93,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
   }, [search.q]);
   const [sourceFilter, setSourceFilter] = useState<string>("");
   const [drawerHit, setDrawerHit] = useState<{ source_id: string; path: string } | null>(null);
+  const [docLineLimit, setDocLineLimit] = useState<number>(500);
   const [dismissTarget, setDismissTarget] = useState<LearningProposal | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
@@ -103,7 +104,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
           source_id: drawerHit.source_id,
           path: drawerHit.path,
           start_line: 1,
-          max_lines: 200,
+          max_lines: docLineLimit,
         }
       : null,
     workspaceReady,
@@ -215,7 +216,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
       {mutations.triggerLearning.isError ? (
         <ErrorBanner error={mutations.triggerLearning.error} />
       ) : null}
-      {mutations.dismissProposal.isError ? (
+      {!dismissTarget && mutations.dismissProposal.isError ? (
         <ErrorBanner error={mutations.dismissProposal.error} />
       ) : null}
 
@@ -362,7 +363,10 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"
-                      onClick={() => setDrawerHit({ source_id: hit.source_id, path: hit.path })}
+                      onClick={() => {
+                        setDocLineLimit(500);
+                        setDrawerHit({ source_id: hit.source_id, path: hit.path });
+                      }}
                       className="inline-flex items-center gap-2 text-left font-mono text-code font-medium text-tone-accent-fg hover:underline cursor-pointer"
                     >
                       <FileText className="h-4 w-4 shrink-0" />
@@ -449,7 +453,14 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
                       </a>
                     ) : null}
                     {canApprove && prop.status === "draft_pr_open" ? (
-                      <Button variant="ghost" size="sm" onClick={() => setDismissTarget(prop)}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          mutations.dismissProposal.reset();
+                          setDismissTarget(prop);
+                        }}
+                      >
                         <XCircle className="h-3.5 w-3.5" />
                         <span>Dismiss</span>
                       </Button>
@@ -505,11 +516,42 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
                 Lines {docQuery.data.start_line}–{docQuery.data.end_line} of{" "}
                 {docQuery.data.total_lines}
               </span>
-              {docQuery.data.pinned_sha ? <span>sha {docQuery.data.pinned_sha}</span> : null}
+              <div className="flex items-center gap-2">
+                {docQuery.data.end_line < docQuery.data.total_lines ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setDocLineLimit(docQuery.data.total_lines)}
+                  >
+                    Load all ({docQuery.data.total_lines} lines)
+                  </Button>
+                ) : null}
+                {docQuery.data.pinned_sha ? <span>sha {docQuery.data.pinned_sha}</span> : null}
+              </div>
             </div>
             <pre className="overflow-x-auto rounded-sm border border-border-subtle bg-surface-subtle p-3.5 font-mono text-code text-ink-body whitespace-pre-wrap">
               {docQuery.data.content}
             </pre>
+            {docQuery.data.end_line < docQuery.data.total_lines ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    setDocLineLimit((prev) => Math.min(docQuery.data.total_lines, prev + 500))
+                  }
+                >
+                  Load more lines
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setDocLineLimit(docQuery.data.total_lines)}
+                >
+                  Show all {docQuery.data.total_lines} lines
+                </Button>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </EvidenceDrawer>
@@ -518,7 +560,10 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
       <ConfirmModal
         open={Boolean(dismissTarget)}
         onOpenChange={(open) => {
-          if (!open) setDismissTarget(null);
+          if (!open) {
+            setDismissTarget(null);
+            mutations.dismissProposal.reset();
+          }
         }}
         title="Dismiss learning proposal?"
         description={
@@ -536,7 +581,11 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
             { onSuccess: () => setDismissTarget(null) },
           );
         }}
-      />
+      >
+        {mutations.dismissProposal.isError ? (
+          <ErrorBanner error={mutations.dismissProposal.error} />
+        ) : null}
+      </ConfirmModal>
     </main>
   );
 }

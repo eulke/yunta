@@ -234,7 +234,14 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 <RefreshCw className="h-3.5 w-3.5" />
                 Sync
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setCloseOpen(true)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  mutations.closeRun.reset();
+                  setCloseOpen(true);
+                }}
+              >
                 <Archive className="h-3.5 w-3.5 text-tone-danger-fg" />
                 Close
               </Button>
@@ -242,6 +249,27 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
           ) : null}
         </div>
       </div>
+
+      {mutations.stopRun.isError ? (
+        <div className="mt-4">
+          <ErrorBanner error={mutations.stopRun.error} />
+        </div>
+      ) : null}
+      {mutations.resumeRun.isError ? (
+        <div className="mt-4">
+          <ErrorBanner error={mutations.resumeRun.error} />
+        </div>
+      ) : null}
+      {mutations.syncRun.isError ? (
+        <div className="mt-4">
+          <ErrorBanner error={mutations.syncRun.error} />
+        </div>
+      ) : null}
+      {!closeOpen && mutations.closeRun.isError ? (
+        <div className="mt-4">
+          <ErrorBanner error={mutations.closeRun.error} />
+        </div>
+      ) : null}
 
       {stopReasonText ? (
         <div className="mt-4 rounded-md border border-tone-danger-border bg-tone-danger-bg px-4 py-2.5 text-label text-tone-danger-fg">
@@ -295,7 +323,9 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
       <div className="mt-5">
         {tab === "map" ? (
           <div className="space-y-6">
-            {graphQuery.data && graphQuery.data.nodes.length > 0 ? (
+            {graphQuery.isError ? (
+              <ErrorBanner error={graphQuery.error} onRetry={() => void graphQuery.refetch()} />
+            ) : graphQuery.data && graphQuery.data.nodes.length > 0 ? (
               <section className="rounded-md border border-border-subtle bg-surface-base p-4">
                 <h2 className="text-label font-medium text-ink-muted">Workflow route</h2>
                 <RunDagSvg
@@ -305,7 +335,11 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                   })}
                   edges={graphQuery.data.edges}
                   onSelectNode={(node) => {
-                    const dec = run.decisions.find((d) => d.open && d.node === node.id);
+                    // On loop-back nodes, always pick the latest open decision round first,
+                    // falling back to the latest resolved round for that node.
+                    const dec =
+                      run.decisions.findLast((d) => d.open && d.node === node.id) ??
+                      run.decisions.findLast((d) => d.node === node.id);
                     if (dec) {
                       void navigate({
                         to: "/runs/$runId/decisions/$decisionId",
@@ -326,7 +360,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
               <ul className="divide-y divide-border-subtle">
                 {run.route.nodes.map((node) => {
                   const matchingDec =
-                    pending.find((d) => d.node === node.path) ??
+                    pending.findLast((d) => d.node === node.path) ??
                     run.decisions.findLast((d) => d.node === node.path);
                   return (
                     <li
@@ -515,6 +549,12 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
               />
             ) : receiptQuery.data ? (
               <>
+                {verifyQuery.isError ? (
+                  <ErrorBanner
+                    error={verifyQuery.error}
+                    onRetry={() => void verifyQuery.refetch()}
+                  />
+                ) : null}
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border-subtle bg-surface-base p-4">
                   <div className="flex items-center gap-2.5">
                     <CheckCircle2
@@ -610,7 +650,10 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
 
       <ConfirmModal
         open={closeOpen}
-        onOpenChange={setCloseOpen}
+        onOpenChange={(open) => {
+          setCloseOpen(open);
+          if (!open) mutations.closeRun.reset();
+        }}
         title={`Close run ${shortRunId(run.id)}`}
         description="Terminates live sessions and removes the run worktree and exclusively owned local branch."
         confirmLabel="Close run"
@@ -621,6 +664,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
           mutations.closeRun.mutate({ run_id: run.id }, { onSuccess: () => setCloseOpen(false) });
         }}
       >
+        {mutations.closeRun.isError ? <ErrorBanner error={mutations.closeRun.error} /> : null}
         <p className="font-mono text-code text-ink-muted">{run.id}</p>
       </ConfirmModal>
     </main>

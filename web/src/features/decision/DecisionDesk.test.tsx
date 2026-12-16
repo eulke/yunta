@@ -501,4 +501,30 @@ describe("DecisionBar 2-step confirmation", () => {
 
     vi.useRealTimers();
   });
+
+  it("scrolls deep-linked ?lines= into view on read-only or resolved decisions", () => {
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    render(
+      <CodeDiffViewer
+        path="src/auth.rs"
+        lines={[
+          [1, "fn a() {}"],
+          [2, "fn b() {}"],
+          [3, "fn c() {}"],
+        ]}
+        part={{ kind: "changed_file", path: "src/auth.rs" }}
+        notes={[]}
+        selectedRange={{ start: 2, end: 3 }}
+        draftText=""
+        canComment={false}
+        onSelectRange={() => {}}
+        onDraftChange={() => {}}
+        onSubmitNote={() => {}}
+      />,
+    );
+
+    expect(scrollSpy).toHaveBeenCalledWith({ block: "center", behavior: "auto" });
+  });
 });

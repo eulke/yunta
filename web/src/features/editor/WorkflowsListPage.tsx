@@ -8,6 +8,7 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
+import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
 import type { WorkflowPlace } from "../../protocol/generated";
 import { useMaintenanceState, useWorkflows } from "../../protocol/queries";
@@ -17,10 +18,16 @@ function formatPlace(place: WorkflowPlace): string {
   return place.kind;
 }
 
+function encodePlaceParam(place: WorkflowPlace): string {
+  if (place.kind === "other_project") return `other:${place.project}`;
+  return place.kind;
+}
+
 export function WorkflowsListPage() {
   const navigate = useNavigate();
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const workflowsQuery = useWorkflows(workspaceReady);
+  const workflowsQuery = useWorkflows(workspaceReady, activeProject);
   const workflows = workflowsQuery.data?.items ?? [];
   const canCreate = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
 
@@ -63,6 +70,7 @@ export function WorkflowsListPage() {
               <Link
                 to="/editor/$workflow"
                 params={{ workflow: wf.name }}
+                search={{ place: encodePlaceParam(wf.place) }}
                 className="flex items-center justify-between gap-4 py-3.5 hover:bg-ctrl-highlight px-2 -mx-2 rounded-sm transition-colors"
               >
                 <div className="min-w-0 space-y-0.5">
@@ -99,7 +107,11 @@ export function WorkflowsListPage() {
             if (!cleaned) return;
             setCreateOpen(false);
             setNewName("");
-            void navigate({ to: "/editor/$workflow", params: { workflow: cleaned } });
+            void navigate({
+              to: "/editor/$workflow",
+              params: { workflow: cleaned },
+              search: activeProject ? { place: `other:${activeProject}` } : {},
+            });
           }}
         >
           <input

@@ -3,7 +3,8 @@ import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
-import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
+import { useActiveProject } from "../../lib/project";
+import { hasMinimumRole, isReadOnlyRole, YuntaRpcError } from "../../protocol/client";
 import type {
   ConfigSourceView,
   PreflightIssue,
@@ -40,13 +41,14 @@ export function StartRunDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason } = useMaintenanceState(open);
   const role = initQuery.data?.role;
-  const isReadOnly = !hasMinimumRole(role, "runner");
+  const isReadOnly = isReadOnlyRole(role) || !hasMinimumRole(role, "runner");
   const isAdmin = hasMinimumRole(role, "admin");
   const dialogActive = open && !isReadOnly && !maintenanceReason;
 
-  const workflowsQuery = useWorkflows(dialogActive);
+  const workflowsQuery = useWorkflows(dialogActive, activeProject);
   const { startRun } = useRunMutations();
   const initProjectMutation = useProjectInitMutation();
 
@@ -60,10 +62,12 @@ export function StartRunDialog({
   const preflightQuery = useRunPreflight(
     effectiveWorkflow,
     dialogActive && Boolean(effectiveWorkflow),
+    activeProject,
   );
   const projectConfigQuery = useConfig(
     "project",
     dialogActive && workflowsQuery.isSuccess && workflows.length === 0,
+    activeProject,
   );
   const projectConfigView = isConfigSourceView(projectConfigQuery.data)
     ? projectConfigQuery.data
@@ -80,7 +84,10 @@ export function StartRunDialog({
       issue.kind.code === "project_not_initialized" || issue.remediation?.kind === "init_project",
   );
   const needsProjectInit = preflightNeedsProjectInit || uninitWithoutWorkflows;
-  const initPreviewQuery = useProjectInitPreview(dialogActive && isAdmin && needsProjectInit);
+  const initPreviewQuery = useProjectInitPreview(
+    dialogActive && isAdmin && needsProjectInit,
+    activeProject,
+  );
 
   const resetStartRun = startRun.reset;
   const resetInitProject = initProjectMutation.reset;
@@ -124,7 +131,7 @@ export function StartRunDialog({
   const handleInitProject = () => {
     setInitSuccessNotice(null);
     initProjectMutation.mutate(
-      { dry_run: false },
+      activeProject ? { dry_run: false, project: activeProject } : { dry_run: false },
       {
         onSuccess: (view) => {
           startRun.reset();
@@ -156,6 +163,7 @@ export function StartRunDialog({
         workflow: effectiveWorkflow,
         request: request.trim() || null,
         ask_always: askAlways,
+        ...(activeProject ? { project: activeProject } : {}),
       },
       {
         onSuccess: (run) => {

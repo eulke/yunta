@@ -5,16 +5,224 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use wasm_bindgen::prelude::wasm_bindgen;
 use yunta_domain::check::{check_workflow, CheckContext, CheckDiagnostic, CheckProfile};
-use yunta_domain::config::Config;
+use yunta_domain::config::{
+    AskPolicy, CommandReportFormat, CommandSpec, Config, HookFailPolicy, HookStep, KnownCli,
+    McpServerConfig, ProviderConfig, RunnerConfig, SecretSource,
+};
 use yunta_domain::edit::{apply_edit, apply_edits, WorkflowEdit};
+use yunta_domain::environment::{EnvResetStrategy, EnvironmentSpec};
+use yunta_domain::id::{
+    CommandName, DurationSpec, EnvName, McpServerName, ProviderId, RunnerName, SecretName,
+    SkillName, SourceId,
+};
 use yunta_domain::naming::{
     resolve_workspace_names, NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig,
 };
 use yunta_domain::workflow::{
     parse_workflow, FailureRoute, NodeKind, PromptSource, ReadKind, TaskPlanSource, Workflow,
 };
+
+fn json_obj<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    obj.get(key).and_then(Value::as_object)
+}
+
+fn json_arr<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Vec<Value>> {
+    obj.get(key).and_then(Value::as_array)
+}
+
+fn json_u32(obj: &serde_json::Map<String, Value>, key: &str) -> Option<u32> {
+    obj.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn json_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(Value::as_str)
+}
+
+fn extract_prompt<S>(prompt: Option<&(S, PromptSource)>) -> Option<String> {
+    prompt.map(|(_, p)| match p {
+        PromptSource::Inline(s) => s.clone(),
+        PromptSource::File(f) => join2("file:", f),
+    })
+}
+
+fn join2(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+fn parse_check_config_json(raw: &str) -> Result<Config, String> {
+    let val: Value = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+    let Some(obj) = val.as_object() else {
+        return Err("expected a JSON object".to_string());
+    };
+    let mut cfg = Config::default();
+
+    if let Some(commands) = json_obj(obj, "commands") {
+        for key in commands.keys() {
+            if let Ok(name) = CommandName::parse(key) {
+                cfg.commands.insert(
+                    name,
+                    CommandSpec {
+                        cmd: String::new(),
+                        network: Vec::new(),
+                        secrets: Vec::new(),
+                        repeatable: false,
+                        flake_sensitive: false,
+                        report: CommandReportFormat::default(),
+                        environment: None,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(runners) = json_obj(obj, "runners") {
+        for (key, rv) in runners {
+            let Some(robj) = rv.as_object() else {
+                continue;
+            };
+            let Some(provider_str) = json_str(robj, "provider") else {
+                continue;
+            };
+            if let (Ok(name), Ok(provider)) =
+                (RunnerName::parse(key), ProviderId::parse(provider_str))
+            {
+                let effort = json_str(robj, "effort").map(ToString::to_string);
+                let fallback = json_arr(robj, "fallback")
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(|s| RunnerName::parse(s).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                cfg.runners.insert(
+                    name,
+                    RunnerConfig {
+                        provider,
+                        model: None,
+                        effort,
+                        fallback,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(providers) = json_obj(obj, "providers") {
+        for (key, pv) in providers {
+            if let Ok(id) = ProviderId::parse(key) {
+                let cli = match pv.as_object().and_then(|o| json_str(o, "cli")) {
+                    Some("claude") => Some(KnownCli::Claude),
+                    Some("codex") => Some(KnownCli::Codex),
+                    Some("antigravity") => Some(KnownCli::Antigravity),
+                    _ => None,
+                };
+                cfg.providers.insert(
+                    id,
+                    ProviderConfig {
+                        cli,
+                        acp: Vec::new(),
+                        command: Vec::new(),
+                        hosts: Vec::new(),
+                        env: BTreeMap::new(),
+                        secrets: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+    if let Some(secrets) = json_obj(obj, "secrets") {
+        for key in secrets.keys() {
+            if let Ok(name) = SecretName::parse(key) {
+                cfg.secrets.insert(name, SecretSource::Env(String::new()));
+            }
+        }
+    }
+    if let Some(mcp) = json_obj(obj, "mcp") {
+        for key in mcp.keys() {
+            if let Ok(name) = McpServerName::parse(key) {
+                cfg.mcp.insert(
+                    name,
+                    McpServerConfig {
+                        command: Vec::new(),
+                        url: None,
+                        hosts: Vec::new(),
+                        secrets: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+    if let Some(skills) = json_arr(obj, "available_skills") {
+        for s in skills.iter().filter_map(Value::as_str) {
+            if let Ok(skill) = SkillName::parse(s) {
+                cfg.available_skills.insert(skill);
+            }
+        }
+    }
+    if let Some(ws) = json_obj(obj, "workspace") {
+        if let Some(envs) = json_obj(ws, "environments") {
+            for key in envs.keys() {
+                if let Ok(env_name) = EnvName::parse(key) {
+                    cfg.workspace.environments.insert(
+                        env_name,
+                        EnvironmentSpec {
+                            name: String::new(),
+                            max_total_ttl_secs: 0,
+                            reset_strategy: EnvResetStrategy::default(),
+                            seed_command: None,
+                            services: BTreeMap::new(),
+                        },
+                    );
+                }
+            }
+        }
+        if json_arr(ws, "test_paths").is_some_and(|a| !a.is_empty()) {
+            cfg.workspace.test_paths.push(String::new());
+        }
+    }
+    if let Some(rags) = json_arr(obj, "knowledge_rag_sources") {
+        for s in rags.iter().filter_map(Value::as_str) {
+            if let Ok(src) = SourceId::parse(s) {
+                cfg.knowledge_rag_sources.insert(src);
+            }
+        }
+    }
+    if let Some(limits) = json_obj(obj, "limits") {
+        if let Some(call_depth) = json_u32(limits, "call_depth") {
+            cfg.limits.call_depth = call_depth;
+        }
+        if let Some(visits) = json_u32(limits, "visits") {
+            cfg.limits.visits = visits;
+        }
+    }
+    if json_str(obj, "default_ask") == Some("always") {
+        cfg.default_ask = AskPolicy::Always;
+    }
+    if let Some(hooks) = json_obj(obj, "hooks") {
+        let has_any = json_arr(hooks, "before").is_some_and(|a| !a.is_empty())
+            || json_arr(hooks, "after").is_some_and(|a| !a.is_empty());
+        if has_any {
+            if let Ok(placeholder_cmd) = CommandName::parse("hook") {
+                cfg.hooks.before.push(HookStep {
+                    run: placeholder_cmd,
+                    if_fails: HookFailPolicy::default(),
+                    timeout: DurationSpec(1),
+                });
+            }
+        }
+    }
+    Ok(cfg)
+}
 
 /// Diagnostic entry serialized to JSON for browser editors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,19 +345,35 @@ pub struct WasmNamingPreviewResult {
     pub error: Option<String>,
 }
 
-/// Parses and statically checks a workflow YAML string, returning a JSON-encoded
-/// [`WasmWorkflowCheckResult`] with graph topology and exact line/column diagnostics.
+fn to_json_or_err<T: Serialize>(value: &T, fallback_is_check: bool) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| {
+        if fallback_is_check {
+            "{\"ok\":false,\"diagnostics\":[{\"rule\":\"serialize\",\"start_line\":1,\"start_col\":1,\"message\":\"serialization failed\",\"fix\":\"retry\"}]}".to_string()
+        } else {
+            "{\"ok\":false,\"error\":\"serialization failed\"}".to_string()
+        }
+    })
+}
+
+/// Parses and statically checks a workflow YAML string against an empty default
+/// configuration, returning a JSON-encoded [`WasmWorkflowCheckResult`] with graph
+/// topology and exact line/column diagnostics.
 #[wasm_bindgen]
 #[must_use]
 pub fn parse_and_check_workflow(yaml: &str) -> String {
-    let result = parse_and_check_workflow_impl(yaml);
-    serde_json::to_string(&result).unwrap_or_else(|e| {
-        let escaped =
-            serde_json::to_string(&e.to_string()).unwrap_or_else(|_| "\"serialization failed\"".to_string());
-        format!(
-            "{{\"ok\":false,\"diagnostics\":[{{\"rule\":\"serialize\",\"start_line\":1,\"start_col\":1,\"message\":{escaped},\"fix\":\"retry\"}}]}}"
-        )
-    })
+    parse_and_check_workflow_with_config(yaml, "")
+}
+
+/// Parses and statically checks a workflow YAML string against an effective
+/// JSON-encoded [`Config`], returning a JSON-encoded [`WasmWorkflowCheckResult`]
+/// with graph topology and exact line/column diagnostics.
+#[wasm_bindgen]
+#[must_use]
+pub fn parse_and_check_workflow_with_config(yaml: &str, config_json: &str) -> String {
+    to_json_or_err(
+        &parse_and_check_workflow_with_config_impl(yaml, Some(config_json)),
+        true,
+    )
 }
 
 /// Applies one [`WorkflowEdit`] JSON object (or JSON array of edits) to `yaml`,
@@ -157,12 +381,7 @@ pub fn parse_and_check_workflow(yaml: &str) -> String {
 #[wasm_bindgen]
 #[must_use]
 pub fn apply_workflow_edit(yaml: &str, edit_json: &str) -> String {
-    let result = apply_workflow_edit_impl(yaml, edit_json);
-    serde_json::to_string(&result).unwrap_or_else(|e| {
-        let escaped = serde_json::to_string(&e.to_string())
-            .unwrap_or_else(|_| "\"serialization failed\"".to_string());
-        format!("{{\"ok\":false,\"error\":{escaped}}}")
-    })
+    to_json_or_err(&apply_workflow_edit_impl(yaml, edit_json), false)
 }
 
 /// Evaluates a JSON-encoded [`WorkspaceNamingConfig`] against a JSON-encoded
@@ -170,17 +389,25 @@ pub fn apply_workflow_edit(yaml: &str, edit_json: &str) -> String {
 #[wasm_bindgen]
 #[must_use]
 pub fn preview_workspace_naming(template_json: &str, fixture_json: &str) -> String {
-    let result = preview_workspace_naming_impl(template_json, fixture_json);
-    serde_json::to_string(&result).unwrap_or_else(|e| {
-        let escaped = serde_json::to_string(&e.to_string())
-            .unwrap_or_else(|_| "\"serialization failed\"".to_string());
-        format!("{{\"ok\":false,\"error\":{escaped}}}")
-    })
+    to_json_or_err(
+        &preview_workspace_naming_impl(template_json, fixture_json),
+        false,
+    )
 }
 
-/// Pure Rust entry point for workflow parsing and static checking.
+/// Pure Rust entry point for workflow parsing and static checking using default config.
 #[must_use]
 pub fn parse_and_check_workflow_impl(yaml: &str) -> WasmWorkflowCheckResult {
+    parse_and_check_workflow_with_config_impl(yaml, None)
+}
+
+/// Pure Rust entry point for workflow parsing and static checking against an optional
+/// JSON-encoded effective [`Config`].
+#[must_use]
+pub fn parse_and_check_workflow_with_config_impl(
+    yaml: &str,
+    config_json: Option<&str>,
+) -> WasmWorkflowCheckResult {
     let wf = match parse_workflow(yaml) {
         Ok(wf) => wf,
         Err(err) => {
@@ -201,7 +428,29 @@ pub fn parse_and_check_workflow_impl(yaml: &str) -> WasmWorkflowCheckResult {
         }
     };
     let graph = extract_workflow_graph(&wf);
-    let cfg = Config::default();
+    let cfg = match config_json
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty() && *raw != "null")
+    {
+        Some(raw) => match parse_check_config_json(raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return WasmWorkflowCheckResult {
+                    ok: false,
+                    diagnostics: vec![WasmDiagnostic {
+                        rule: "config-json".to_string(),
+                        node: None,
+                        start_line: 1,
+                        start_col: 1,
+                        message: join2("invalid effective config JSON: ", &err),
+                        fix: "reload project configuration and retry".to_string(),
+                    }],
+                    graph: Some(graph),
+                };
+            }
+        },
+        None => Config::default(),
+    };
     let ctx = CheckContext {
         profile: CheckProfile::Standard,
         ..CheckContext::default()
@@ -230,7 +479,10 @@ pub fn apply_workflow_edit_impl(yaml: &str, edit_json: &str) -> WasmWorkflowEdit
                 return WasmWorkflowEditResult {
                     ok: false,
                     source: None,
-                    error: Some(format!("invalid WorkflowEdit batch JSON payload: {err}")),
+                    error: Some(join2(
+                        "invalid WorkflowEdit batch JSON payload: ",
+                        &err.to_string(),
+                    )),
                 };
             }
         }
@@ -241,7 +493,10 @@ pub fn apply_workflow_edit_impl(yaml: &str, edit_json: &str) -> WasmWorkflowEdit
                 return WasmWorkflowEditResult {
                     ok: false,
                     source: None,
-                    error: Some(format!("invalid WorkflowEdit JSON payload: {err}")),
+                    error: Some(join2(
+                        "invalid WorkflowEdit JSON payload: ",
+                        &err.to_string(),
+                    )),
                 };
             }
         }
@@ -272,7 +527,10 @@ pub fn preview_workspace_naming_impl(
             return WasmNamingPreviewResult {
                 ok: false,
                 resolved: None,
-                error: Some(format!("invalid workspace naming config JSON: {err}")),
+                error: Some(join2(
+                    "invalid workspace naming config JSON: ",
+                    &err.to_string(),
+                )),
             };
         }
     };
@@ -282,7 +540,7 @@ pub fn preview_workspace_naming_impl(
             return WasmNamingPreviewResult {
                 ok: false,
                 resolved: None,
-                error: Some(format!("invalid naming fixture JSON: {err}")),
+                error: Some(join2("invalid naming fixture JSON: ", &err.to_string())),
             };
         }
     };
@@ -316,41 +574,30 @@ fn convert_diagnostic(d: CheckDiagnostic) -> WasmDiagnostic {
     }
 }
 
+fn format_optional(parts: &[&str], optional: bool) -> String {
+    let mut out = String::new();
+    for part in parts {
+        out.push_str(part);
+    }
+    if optional {
+        out.push('?');
+    }
+    out
+}
+
 fn format_read_kind(kind: &ReadKind) -> String {
     match kind {
         ReadKind::NodeOutput {
             node,
             output,
             optional,
-        } => {
-            if *optional {
-                format!("nodes.{}.{output}?", node.as_str())
-            } else {
-                format!("nodes.{}.{output}", node.as_str())
-            }
-        }
+        } => format_optional(&["nodes.", node.as_str(), ".", output.as_str()], *optional),
         ReadKind::Input { name, optional } => {
-            if *optional {
-                format!("inputs.{}?", name.as_str())
-            } else {
-                format!("inputs.{}", name.as_str())
-            }
+            format_optional(&["inputs.", name.as_str()], *optional)
         }
-        ReadKind::File { path, optional } => {
-            if *optional {
-                format!("file:{path}?")
-            } else {
-                format!("file:{path}")
-            }
-        }
-        ReadKind::Files { glob, optional } => {
-            if *optional {
-                format!("files:{glob}?")
-            } else {
-                format!("files:{glob}")
-            }
-        }
-        ReadKind::Command(cmd) => format!("command:{}", cmd.as_str()),
+        ReadKind::File { path, optional } => format_optional(&["file:", path], *optional),
+        ReadKind::Files { glob, optional } => format_optional(&["files:", glob], *optional),
+        ReadKind::Command(cmd) => format_optional(&["command:", cmd.as_str()], false),
         ReadKind::Findings => "findings".to_string(),
         ReadKind::Changes => "changes".to_string(),
         ReadKind::Failure => "failure".to_string(),
@@ -367,38 +614,26 @@ fn extract_node_ref_from_plan(plan_ref: &str) -> Option<&str> {
     }
 }
 
-fn extract_workflow_graph(wf: &Workflow) -> WasmWorkflowGraph {
+fn extract_workflow_graph<'a>(wf: &'a Workflow) -> WasmWorkflowGraph {
     let mut nodes = Vec::with_capacity(wf.nodes.len());
-    let mut node_index = BTreeMap::new();
-    for (idx, (id, node)) in wf.nodes.iter().enumerate() {
-        node_index.insert(id.as_str(), idx);
+    let mut node_order: Vec<&str> = Vec::with_capacity(wf.nodes.len());
+    for (id, node) in &wf.nodes {
+        node_order.push(id.as_str());
         let (kind, runner, detail, options, read_specs) = match &node.kind {
-            NodeKind::Agent(a) => {
-                let d = a.prompt.as_ref().map(|(_, p)| match p {
-                    PromptSource::Inline(s) => s.clone(),
-                    PromptSource::File(f) => format!("file:{f}"),
-                });
-                (
-                    "agent",
-                    a.runner.as_ref().map(|r| r.as_str().to_string()),
-                    d,
-                    Vec::new(),
-                    Some(a.context.as_slice()),
-                )
-            }
-            NodeKind::Tasks(t) => {
-                let d = t.prompt.as_ref().map(|(_, p)| match p {
-                    PromptSource::Inline(s) => s.clone(),
-                    PromptSource::File(f) => format!("file:{f}"),
-                });
-                (
-                    "tasks",
-                    t.runner.as_ref().map(|r| r.as_str().to_string()),
-                    d,
-                    Vec::new(),
-                    Some(t.context.as_slice()),
-                )
-            }
+            NodeKind::Agent(a) => (
+                "agent",
+                a.runner.as_ref().map(|r| r.as_str().to_string()),
+                extract_prompt(a.prompt.as_ref()),
+                Vec::new(),
+                Some(a.context.as_slice()),
+            ),
+            NodeKind::Tasks(t) => (
+                "tasks",
+                t.runner.as_ref().map(|r| r.as_str().to_string()),
+                extract_prompt(t.prompt.as_ref()),
+                Vec::new(),
+                Some(t.context.as_slice()),
+            ),
             NodeKind::Command(c) => {
                 let d = c
                     .run
@@ -514,45 +749,55 @@ fn extract_workflow_graph(wf: &Workflow) -> WasmWorkflowGraph {
 
     let mut edges = Vec::new();
     let mut seq = 0usize;
-    for (id, node) in &wf.nodes {
+    let index_of = |name: &str| node_order.iter().position(|n| *n == name);
+    let mut push_edge =
+        |prefix: &str, from: &str, to: &str, kind: &str, style: &str, role: &str, label: &str| {
+            let mut id = String::from(prefix);
+            id.push(':');
+            id.push_str(from);
+            if prefix == "gate" || prefix == "fail" {
+                id.push(':');
+                id.push_str(label);
+            }
+            id.push_str("->");
+            id.push_str(to);
+            if prefix == "read" {
+                id.push('#');
+                id.push_str(label);
+            }
+            id.push('#');
+            id.push_str(&seq.to_string());
+            edges.push(WasmGraphEdge {
+                id,
+                from: from.to_string(),
+                to: to.to_string(),
+                kind: kind.to_string(),
+                style: style.to_string(),
+                role: role.to_string(),
+                label: label.to_string(),
+            });
+            seq += 1;
+        };
+    for (target_idx, (id, node)) in wf.nodes.iter().enumerate() {
         let target = id.as_str();
-        let target_idx = node_index.get(target).copied().unwrap_or(0);
 
         for (_, dep) in &node.common.after {
             let from = dep.as_str();
-            edges.push(WasmGraphEdge {
-                id: format!("after:{from}->{target}#{seq}"),
-                from: from.to_string(),
-                to: target.to_string(),
-                kind: "after".to_string(),
-                style: "open".to_string(),
-                role: "forward".to_string(),
-                label: "after".to_string(),
-            });
-            seq += 1;
+            push_edge("after", from, target, "after", "open", "forward", "after");
         }
 
         if let NodeKind::Gate(gate) = &node.kind {
             for opt in &gate.options {
                 if let Some((_, dest)) = &opt.to {
                     let to = dest.as_str();
-                    let dest_idx = node_index.get(to).copied().unwrap_or(target_idx + 1);
+                    let dest_idx = index_of(to).unwrap_or(target_idx + 1);
                     let role = if dest_idx <= target_idx {
                         "loop_back"
                     } else {
                         "branch"
                     };
-                    let label = opt.id.as_str().to_string();
-                    edges.push(WasmGraphEdge {
-                        id: format!("gate:{target}:{label}->{to}#{seq}"),
-                        from: target.to_string(),
-                        to: to.to_string(),
-                        kind: "gate".to_string(),
-                        style: "thick".to_string(),
-                        role: role.to_string(),
-                        label,
-                    });
-                    seq += 1;
+                    let label = opt.id.as_str();
+                    push_edge("gate", target, to, "gate", "thick", role, label);
                 }
             }
         }
@@ -560,36 +805,30 @@ fn extract_workflow_graph(wf: &Workflow) -> WasmWorkflowGraph {
         for (pattern, (_, route)) in &node.common.on_failure {
             if let FailureRoute::To { target: dest, .. } = route {
                 let to = dest.as_str();
-                edges.push(WasmGraphEdge {
-                    id: format!("fail:{target}:{pattern}->{to}#{seq}"),
-                    from: target.to_string(),
-                    to: to.to_string(),
-                    kind: "failure".to_string(),
-                    style: "dotted".to_string(),
-                    role: "side_lane".to_string(),
-                    label: pattern.clone(),
-                });
-                seq += 1;
+                push_edge(
+                    "fail",
+                    target,
+                    to,
+                    "failure",
+                    "dotted",
+                    "side_lane",
+                    pattern,
+                );
             }
         }
 
         // Data-flow read edges (`arrow` / `forward`), deduplicated per (from, to, output).
-        let mut seen_reads = BTreeSet::new();
+        let mut seen_reads: Vec<(&str, &str)> = Vec::new();
+        let mut push_read = |from: &'a str, out: &'a str| {
+            if from != target && !seen_reads.contains(&(from, out)) {
+                seen_reads.push((from, out));
+                push_edge("read", from, target, "read", "arrow", "forward", out);
+            }
+        };
         if let NodeKind::Tasks(t) = &node.kind {
             if let TaskPlanSource::Ref(plan_ref) = &t.plan {
                 if let Some(src) = extract_node_ref_from_plan(plan_ref) {
-                    if src != target && seen_reads.insert((src.to_string(), "plan".to_string())) {
-                        edges.push(WasmGraphEdge {
-                            id: format!("read:{src}->{target}#plan#{seq}"),
-                            from: src.to_string(),
-                            to: target.to_string(),
-                            kind: "read".to_string(),
-                            style: "arrow".to_string(),
-                            role: "forward".to_string(),
-                            label: "plan".to_string(),
-                        });
-                        seq += 1;
-                    }
+                    push_read(src, "plan");
                 }
             }
             if let Some((
@@ -599,20 +838,7 @@ fn extract_workflow_graph(wf: &Workflow) -> WasmWorkflowGraph {
                 },
             )) = &t.spec
             {
-                let from = src.as_str();
-                let out = output.as_str();
-                if from != target && seen_reads.insert((from.to_string(), out.to_string())) {
-                    edges.push(WasmGraphEdge {
-                        id: format!("read:{from}->{target}#{out}#{seq}"),
-                        from: from.to_string(),
-                        to: target.to_string(),
-                        kind: "read".to_string(),
-                        style: "arrow".to_string(),
-                        role: "forward".to_string(),
-                        label: out.to_string(),
-                    });
-                    seq += 1;
-                }
+                push_read(src.as_str(), output.as_str());
             }
         }
         let read_specs = match &node.kind {
@@ -628,20 +854,7 @@ fn extract_workflow_graph(wf: &Workflow) -> WasmWorkflowGraph {
                     node: src, output, ..
                 } = &r.kind
                 {
-                    let from = src.as_str();
-                    let out = output.as_str();
-                    if from != target && seen_reads.insert((from.to_string(), out.to_string())) {
-                        edges.push(WasmGraphEdge {
-                            id: format!("read:{from}->{target}#{out}#{seq}"),
-                            from: from.to_string(),
-                            to: target.to_string(),
-                            kind: "read".to_string(),
-                            style: "arrow".to_string(),
-                            role: "forward".to_string(),
-                            label: out.to_string(),
-                        });
-                        seq += 1;
-                    }
+                    push_read(src.as_str(), output.as_str());
                 }
             }
         }
@@ -860,5 +1073,50 @@ nodes:
             .iter()
             .any(|e| e.style == "dotted" && e.role == "side_lane"));
         assert!(g.nodes.iter().any(|n| n.id == "repair" && n.standby));
+    }
+
+    #[test]
+    fn parse_and_check_with_config_validates_known_names_against_effective_config() {
+        use yunta_domain::config::{CommandReportFormat, CommandSpec};
+        use yunta_domain::id::CommandName;
+
+        let mut cfg = Config::default();
+        cfg.commands.insert(
+            CommandName::parse("undeclared-cmd").unwrap(),
+            CommandSpec {
+                cmd: "echo ok".to_string(),
+                network: Vec::new(),
+                secrets: Vec::new(),
+                repeatable: false,
+                flake_sensitive: false,
+                report: CommandReportFormat::default(),
+                environment: None,
+            },
+        );
+        let cfg_json = serde_json::to_string(&cfg).unwrap();
+
+        let passed = parse_and_check_workflow_with_config_impl(FAULT_WF, Some(&cfg_json));
+        assert!(
+            passed.ok && passed.diagnostics.is_empty(),
+            "declared command in effective config must pass known-names check: {:?}",
+            passed.diagnostics
+        );
+
+        let empty_cfg_json = serde_json::to_string(&Config::default()).unwrap();
+        let failed = parse_and_check_workflow_with_config_impl(FAULT_WF, Some(&empty_cfg_json));
+        assert!(!failed.ok);
+        assert!(
+            failed.diagnostics.iter().any(|d| d.rule == "known-names"),
+            "undeclared command must report known-names diagnostic: {:?}",
+            failed.diagnostics
+        );
+
+        let invalid_cfg = parse_and_check_workflow_with_config_impl(VALID_WF, Some("{not-json"));
+        assert!(!invalid_cfg.ok);
+        assert!(invalid_cfg.graph.is_some());
+        assert!(invalid_cfg
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "config-json"));
     }
 }

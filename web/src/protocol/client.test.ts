@@ -7,6 +7,7 @@ import {
   hasMinimumRole,
   isConflictError,
   isForbiddenError,
+  isReadOnlyRole,
   isUnauthenticatedError,
   YuntaWebClient,
 } from "./client";
@@ -131,16 +132,25 @@ describe("YuntaWebClient", () => {
     await expect(forbiddenClient.call("daemon.stop", {})).rejects.toSatisfy(isForbiddenError);
   });
 
-  it("evaluates role hierarchy accurately", () => {
+  it("evaluates role hierarchy and read-only role mapping accurately", () => {
     expect(hasMinimumRole("viewer", "viewer")).toBe(true);
     expect(hasMinimumRole("viewer", "runner")).toBe(false);
     expect(hasMinimumRole("runner", "runner")).toBe(true);
     expect(hasMinimumRole("runner", "approver")).toBe(false);
     expect(hasMinimumRole("approver", "approver")).toBe(true);
     expect(hasMinimumRole("admin", "admin")).toBe(true);
+
+    expect(isReadOnlyRole("viewer")).toBe(true);
+    expect(isReadOnlyRole("worker")).toBe(true);
+    expect(isReadOnlyRole("bridge_relay")).toBe(true);
+    expect(isReadOnlyRole("deployer")).toBe(true);
+    expect(isReadOnlyRole("runner")).toBe(false);
+    expect(isReadOnlyRole("approver")).toBe(false);
+    expect(isReadOnlyRole("admin")).toBe(false);
+    expect(isReadOnlyRole(undefined)).toBe(false);
   });
 
-  it("reads and records opened places via /internal/opened-places with same-origin no-store", async () => {
+  it("reads opened places via /internal/opened-places and records via decision.mark_opened RPC", async () => {
     const calls: Array<{ url: string; method: string; cache?: RequestCache; body?: string }> = [];
     const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       expect(init?.credentials).toBe("same-origin");
@@ -150,9 +160,11 @@ describe("YuntaWebClient", () => {
         ...(init?.cache ? { cache: init.cache } : {}),
         ...(typeof init?.body === "string" ? { body: init.body } : {}),
       });
-      if (init?.method === "POST") {
+      if (String(url) === "/rpc") {
+        const rpcBody = JSON.parse(String(init?.body)) as { id: number; method: string };
+        expect(rpcBody.method).toBe("decision.mark_opened");
         return new Response(
-          JSON.stringify({ ok: true, decision_id: "D-001", places: ["overview", "task:auth"] }),
+          JSON.stringify({ jsonrpc: "2.0", id: rpcBody.id, result: { ok: true } }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
@@ -164,23 +176,24 @@ describe("YuntaWebClient", () => {
 
     const client = new YuntaWebClient({ fetchImpl: fetchMock as unknown as typeof fetch });
     expect(await client.getOpenedPlaces("D-001")).toEqual(["overview"]);
-    expect(await client.recordOpenedPlace("D-001", "task:auth")).toEqual(["overview", "task:auth"]);
+    const ack = await client.call("decision.mark_opened", {
+      run_id: "01JTEST000000000000000001",
+      decision_id: "D-001",
+      place: "task:auth",
+    });
+    expect(ack.ok).toBe(true);
     expect(calls[0]).toEqual({
       url: "/internal/opened-places?decision_id=D-001",
       method: "GET",
       cache: "no-store",
     });
-    expect(calls[1]).toEqual({
-      url: "/internal/opened-places",
-      method: "POST",
-      cache: "no-store",
-      body: JSON.stringify({ decision_id: "D-001", place: "task:auth" }),
-    });
+    expect(calls[1]?.url).toBe("/rpc");
+    expect(calls[1]?.method).toBe("POST");
 
     const failingClient = new YuntaWebClient({
       fetchImpl: vi.fn(async () => new Response("err", { status: 500 })) as unknown as typeof fetch,
     });
-    expect(await failingClient.recordOpenedPlace("D-001", "task:auth")).toBeNull();
+    expect(await failingClient.getOpenedPlaces("D-001")).toEqual([]);
   });
 });
 

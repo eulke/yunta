@@ -172,6 +172,7 @@ export function CodeDiffViewer({
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
   const effectiveMode = isDiff && canSplit ? viewMode : "unified";
   const [expandedFolds, setExpandedFolds] = useState<Set<string>>(() => new Set());
+  const containerRef = useRef<HTMLDivElement>(null);
   const composerInputRef = useRef<HTMLInputElement>(null);
   const lastTriggerRef = useRef<HTMLButtonElement | null>(null);
   const hadSelectionRef = useRef<boolean>(Boolean(selectedRange));
@@ -242,6 +243,19 @@ export function CodeDiffViewer({
       cancelled = true;
     };
   }, [unifiedRows, lang, highlightKey]);
+
+  // Scroll deep-linked or selected line ranges into view even on read-only or resolved decisions.
+  useEffect(() => {
+    if (!selectedRange) {
+      return;
+    }
+    const target = containerRef.current?.querySelector<HTMLElement>(
+      `[data-line="${selectedRange.start}"]`,
+    );
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "center", behavior: "auto" });
+    }
+  }, [selectedRange]);
 
   // Focus inline composer when a line selection opens it, and restore focus to
   // the triggering line button when the composer closes.
@@ -383,7 +397,10 @@ export function CodeDiffViewer({
   };
 
   return (
-    <div className="overflow-hidden rounded-md border border-border-subtle bg-surface-base">
+    <div
+      ref={containerRef}
+      className="overflow-hidden rounded-md border border-border-subtle bg-surface-base"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface-subtle px-3 py-1.5">
         <span className="font-mono text-code text-ink-primary truncate">{path}</span>
         <div className="flex items-center gap-1.5">

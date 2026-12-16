@@ -15,6 +15,7 @@ import type {
   ConfigCheckParams,
   ConfigSaveParams,
   DecisionGetParams,
+  DecisionMarkOpenedParams,
   DecisionNoteParams,
   DecisionResolveParams,
   DecisionView,
@@ -26,6 +27,8 @@ import type {
   MergeQueueEnqueueParams,
   MergeQueueEvictParams,
   MergeQueueItemIdParams,
+  MergeQueueStatusView,
+  MetricsSummaryParams,
   MigrationApplyParams,
   MigrationDomain,
   PackParams,
@@ -50,7 +53,8 @@ import { type WsConnectionState, YuntaWsStream } from "./ws";
 
 export const queryKeys = {
   initialize: ["initialize"] as const,
-  runs: (all: boolean) => ["runs", { all }] as const,
+  runs: (all: boolean, project?: string | null) =>
+    project ? (["runs", { all, project }] as const) : (["runs", { all }] as const),
   run: (runId: string) => ["run", runId] as const,
   runEvents: (runId: string) => ["runEvents", runId] as const,
   runReceipt: (runId: string) => ["runReceipt", runId] as const,
@@ -58,31 +62,52 @@ export const queryKeys = {
   decision: (runId: string, decisionId: string) => ["decision", runId, decisionId] as const,
   openedPlaces: (decisionId: string) => ["openedPlaces", decisionId] as const,
   workflows: ["workflows"] as const,
+  workflowsFor: (project?: string | null) =>
+    project ? (["workflows", { project }] as const) : (["workflows"] as const),
   workflowSource: (name: string, place?: WorkflowPlace | null) =>
     ["workflowSource", name, place ?? null] as const,
-  workflowGraph: (workflow: string | null, runId: string | null) =>
-    ["workflowGraph", { workflow, runId }] as const,
+  workflowGraph: (workflow: string | null, runId: string | null, project?: string | null) =>
+    project
+      ? (["workflowGraph", { workflow, runId, project }] as const)
+      : (["workflowGraph", { workflow, runId }] as const),
   projects: ["projects"] as const,
   mergeQueue: (projectId?: string) => ["mergeQueue", projectId ?? null] as const,
   mergeQueueVerify: (itemId: string) => ["mergeQueueVerify", itemId] as const,
   initiatives: ["initiatives"] as const,
   initiative: (id: string) => ["initiative", id] as const,
-  packs: (global: boolean) => ["packs", { global }] as const,
+  packs: (global: boolean, project?: string | null) =>
+    !global && project
+      ? (["packs", { global, project }] as const)
+      : (["packs", { global }] as const),
   providers: ["providers"] as const,
   providerModels: ["providerModels"] as const,
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
-  config: (scope?: string) => ["config", scope ?? "effective"] as const,
-  preflight: (workflow: string) => ["preflight", workflow] as const,
+  config: (scope?: string, project?: string | null) =>
+    project && scope !== "person"
+      ? (["config", scope ?? "effective", { project }] as const)
+      : (["config", scope ?? "effective"] as const),
+  preflight: (workflow: string, project?: string | null) =>
+    project ? (["preflight", workflow, { project }] as const) : (["preflight", workflow] as const),
   projectInitPreview: ["projectInitPreview"] as const,
+  projectInitPreviewFor: (project?: string | null) =>
+    project ? (["projectInitPreview", { project }] as const) : (["projectInitPreview"] as const),
   migrationPlan: (domain?: MigrationDomain) => ["migrationPlan", domain ?? "all"] as const,
   adoptionStatus: (packRef?: string) => ["adoptionStatus", packRef ?? null] as const,
   metricsSummary: ["metricsSummary"] as const,
+  metricsSummaryFor: (params?: MetricsSummaryParams) =>
+    params && (params.since_ms != null || params.project)
+      ? ([
+          "metricsSummary",
+          { since_ms: params.since_ms ?? null, project: params.project ?? null },
+        ] as const)
+      : (["metricsSummary"] as const),
   metricsFlaky: ["metricsFlaky"] as const,
   knowledgeSources: ["knowledgeSources"] as const,
   knowledgeSearch: (query: string, sourceId?: string) =>
     ["knowledgeSearch", { query, sourceId: sourceId ?? null }] as const,
-  knowledgeDoc: (sourceId: string, path: string) => ["knowledgeDoc", sourceId, path] as const,
+  knowledgeDoc: (sourceId: string, path: string, startLine?: number, maxLines?: number) =>
+    ["knowledgeDoc", sourceId, path, startLine ?? 1, maxLines ?? null] as const,
   learningProposals: ["learningProposals"] as const,
   learningSignals: ["learningSignals"] as const,
 };
@@ -137,13 +162,15 @@ function upsertRunInList(
   old: { items: RunView[]; next_cursor?: string | null } | undefined,
   run: RunView,
   includeAll: boolean,
+  projectFilter?: string | null,
 ): { items: RunView[]; next_cursor?: string | null } | undefined {
   if (!old) {
     return old;
   }
-  const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
   const idx = old.items.findIndex((item) => item.id === run.id);
-  if (!includeAll && !isActive) {
+  const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
+  const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
+  if (!matchesProject || (!includeAll && !isActive)) {
     if (idx === -1) {
       return old;
     }
@@ -163,6 +190,21 @@ function upsertRunInList(
   return {
     ...old,
     items: nextItems,
+  };
+}
+
+function mergeProjectQueueIntoGlobal(
+  prev: MergeQueueStatusView | undefined,
+  projectId: string,
+  incoming: MergeQueueStatusView,
+): MergeQueueStatusView | undefined {
+  if (!prev) {
+    return prev;
+  }
+  const preserved = prev.items.filter((item) => item.project_id !== projectId);
+  return {
+    ...prev,
+    items: [...preserved, ...incoming.items],
   };
 }
 
@@ -197,20 +239,26 @@ export function RealtimeProvider({
         case "run_changed": {
           const { run_id, snapshot } = event.change;
           queryClient.setQueryData(queryKeys.run(run_id), snapshot);
-          queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
-            queryKeys.runs(false),
-            (old) => upsertRunInList(old, snapshot, false),
-          );
-          queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
-            queryKeys.runs(true),
-            (old) => upsertRunInList(old, snapshot, true),
-          );
+          for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
+            const keyParams = query.queryKey[1] as
+              | { all?: boolean; project?: string | null }
+              | undefined;
+            const includeAll = Boolean(keyParams?.all);
+            const projectFilter = keyParams?.project ?? null;
+            queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
+              query.queryKey,
+              (old) => upsertRunInList(old, snapshot, includeAll, projectFilter),
+            );
+          }
+          void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.runReceipt(run_id) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.runVerify(run_id) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           if (revisionGap) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
-            void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
             void queryClient.invalidateQueries({ queryKey: ["decision", run_id] });
-          } else {
-            void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
           }
           break;
         }
@@ -218,6 +266,7 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: ["runs"] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.run(event.run_id) });
           void queryClient.invalidateQueries({ queryKey: ["decision", event.run_id] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           break;
         }
         case "run_voice": {
@@ -225,7 +274,16 @@ export function RealtimeProvider({
           break;
         }
         case "merge_queue_changed": {
-          queryClient.setQueryData(queryKeys.mergeQueue(undefined), event.status);
+          const scopedProject = event.project_id?.trim() || null;
+          if (scopedProject) {
+            queryClient.setQueryData(queryKeys.mergeQueue(scopedProject), event.status);
+            queryClient.setQueryData<MergeQueueStatusView>(
+              queryKeys.mergeQueue(undefined),
+              (prev) => mergeProjectQueueIntoGlobal(prev, scopedProject, event.status),
+            );
+          } else {
+            queryClient.setQueryData(queryKeys.mergeQueue(undefined), event.status);
+          }
           void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
           break;
         }
@@ -237,12 +295,24 @@ export function RealtimeProvider({
           break;
         }
         case "run_deleted": {
+          for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
+            queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
+              query.queryKey,
+              (old) =>
+                old ? { ...old, items: old.items.filter((item) => item.id !== event.run_id) } : old,
+            );
+          }
           queryClient.removeQueries({ queryKey: queryKeys.run(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runEvents(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runReceipt(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runVerify(event.run_id) });
           queryClient.removeQueries({ queryKey: ["decision", event.run_id] });
           void queryClient.invalidateQueries({ queryKey: ["runs"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
+          void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
+          void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           break;
         }
         case "resync_required": {
@@ -255,12 +325,20 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: ["decision"] });
           void queryClient.invalidateQueries({ queryKey: ["openedPlaces"] });
           void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
           void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
           void queryClient.invalidateQueries({ queryKey: ["mergeQueueVerify"] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
           void queryClient.invalidateQueries({ queryKey: ["initiative"] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
           void queryClient.invalidateQueries({ queryKey: ["adoptionStatus"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
+          void queryClient.invalidateQueries({ queryKey: ["packs"] });
+          void queryClient.invalidateQueries({ queryKey: ["config"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeSources });
           break;
         }
       }
@@ -288,9 +366,21 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           void queryClient.invalidateQueries({ queryKey: ["runs"] });
           void queryClient.invalidateQueries({ queryKey: ["run"] });
+          void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
+          void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
+          void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
           void queryClient.invalidateQueries({ queryKey: ["decision"] });
+          void queryClient.invalidateQueries({ queryKey: ["openedPlaces"] });
           void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
           void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.metricsFlaky });
+          void queryClient.invalidateQueries({ queryKey: ["packs"] });
+          void queryClient.invalidateQueries({ queryKey: ["config"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
+          void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
         },
         onAuthProbeNeeded: () => {
           void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
@@ -465,10 +555,10 @@ export function useInitialize(enabled = true) {
   });
 }
 
-export function useRuns(all = false, enabled = true) {
+export function useRuns(all = false, enabled = true, project?: string | null) {
   return useQuery({
-    queryKey: queryKeys.runs(all),
-    queryFn: () => yuntaClient.call("run.list", { all }),
+    queryKey: queryKeys.runs(all, project),
+    queryFn: () => yuntaClient.call("run.list", project ? { all, project } : { all }),
     enabled,
     staleTime: 10_000,
   });
@@ -532,34 +622,40 @@ export function useOpenedPlaces(decisionId: string, enabled: boolean) {
 export function useRecordOpenedPlace() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ decisionId, place }: { decisionId: string; place: string }) =>
-      yuntaClient.recordOpenedPlace(decisionId, place),
-    onSuccess: (places, vars) => {
-      if (places !== null) {
-        queryClient.setQueryData<string[]>(queryKeys.openedPlaces(vars.decisionId), (prev) =>
-          Array.from(new Set([...(prev ?? []), ...places])),
+    mutationFn: (params: DecisionMarkOpenedParams) =>
+      yuntaClient.call("decision.mark_opened", params),
+    onSuccess: (ack, vars) => {
+      if (ack.ok) {
+        queryClient.setQueryData<string[]>(queryKeys.openedPlaces(vars.decision_id), (prev) =>
+          Array.from(new Set([...(prev ?? []), vars.place])),
         );
       }
     },
   });
 }
 
-export function useWorkflows(enabled = true) {
+export function useWorkflows(enabled = true, project?: string | null) {
   return useQuery({
-    queryKey: queryKeys.workflows,
-    queryFn: () => yuntaClient.call("workflow.list", {}),
+    queryKey: queryKeys.workflowsFor(project),
+    queryFn: () => yuntaClient.call("workflow.list", project ? { project } : {}),
     enabled,
     staleTime: 30_000,
   });
 }
 
-export function useWorkflowGraph(workflow: string | null, runId: string | null, enabled = true) {
+export function useWorkflowGraph(
+  workflow: string | null,
+  runId: string | null,
+  enabled = true,
+  project?: string | null,
+) {
   return useQuery({
-    queryKey: queryKeys.workflowGraph(workflow, runId),
+    queryKey: queryKeys.workflowGraph(workflow, runId, project),
     queryFn: () =>
       yuntaClient.call("workflow.graph", {
         workflow,
         run_id: runId,
+        ...(project ? { project } : {}),
       }),
     enabled: enabled && Boolean(workflow || runId),
     staleTime: 10_000,
@@ -593,10 +689,15 @@ export function useInitiatives(enabled = true) {
   });
 }
 
-export function usePacks(global = false, enabled = true) {
+export function usePacks(global = false, enabled = true, project?: string | null) {
+  const effectiveProject = global ? null : (project ?? null);
   return useQuery({
-    queryKey: queryKeys.packs(global),
-    queryFn: () => yuntaClient.call("pack.list", { global }),
+    queryKey: queryKeys.packs(global, effectiveProject),
+    queryFn: () =>
+      yuntaClient.call(
+        "pack.list",
+        effectiveProject ? { global, project: effectiveProject } : { global },
+      ),
     enabled,
     staleTime: 30_000,
   });
@@ -641,29 +742,36 @@ export function usePolicyStatus(enabled = true) {
   });
 }
 
-export function useConfig(scope?: "project" | "person", enabled = true) {
+export function useConfig(scope?: "project" | "person", enabled = true, project?: string | null) {
+  const effectiveProject = scope === "person" ? null : (project ?? null);
   return useQuery({
-    queryKey: queryKeys.config(scope),
-    queryFn: () => yuntaClient.call("config.get", scope ? { scope } : {}),
+    queryKey: queryKeys.config(scope, effectiveProject),
+    queryFn: () =>
+      yuntaClient.call("config.get", {
+        ...(scope ? { scope } : {}),
+        ...(effectiveProject ? { project: effectiveProject } : {}),
+      }),
     enabled,
     staleTime: 30_000,
   });
 }
 
-export function useRunPreflight(workflow: string, enabled = true) {
+export function useRunPreflight(workflow: string, enabled = true, project?: string | null) {
   return useQuery({
-    queryKey: queryKeys.preflight(workflow),
-    queryFn: () => yuntaClient.call("run.preflight", { workflow }),
+    queryKey: queryKeys.preflight(workflow, project),
+    queryFn: () =>
+      yuntaClient.call("run.preflight", project ? { workflow, project } : { workflow }),
     enabled: enabled && workflow.length > 0,
     staleTime: 5_000,
     retry: false,
   });
 }
 
-export function useProjectInitPreview(enabled: boolean) {
+export function useProjectInitPreview(enabled: boolean, project?: string | null) {
   return useQuery({
-    queryKey: queryKeys.projectInitPreview,
-    queryFn: () => yuntaClient.call("project.init", { dry_run: true }),
+    queryKey: queryKeys.projectInitPreviewFor(project),
+    queryFn: () =>
+      yuntaClient.call("project.init", project ? { dry_run: true, project } : { dry_run: true }),
     enabled,
     staleTime: 30_000,
     retry: false,
@@ -679,8 +787,7 @@ export function useProjectInitMutation() {
         void qc.invalidateQueries({ queryKey: queryKeys.workflows });
         void qc.invalidateQueries({ queryKey: queryKeys.projects });
         void qc.invalidateQueries({ queryKey: ["packs"] });
-        void qc.invalidateQueries({ queryKey: queryKeys.config("project") });
-        void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
+        void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.projectInitPreview });
         void qc.invalidateQueries({ queryKey: ["preflight"] });
         void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
@@ -718,10 +825,10 @@ export function useMigrationApplyMutation() {
   });
 }
 
-export function useMetricsSummary(enabled = true) {
+export function useMetricsSummary(enabled = true, params?: MetricsSummaryParams) {
   return useQuery({
-    queryKey: queryKeys.metricsSummary,
-    queryFn: () => yuntaClient.call("metrics.summary", {}),
+    queryKey: queryKeys.metricsSummaryFor(params),
+    queryFn: () => yuntaClient.call("metrics.summary", params ?? {}),
     enabled,
     staleTime: 30_000,
     retry: false,
@@ -794,7 +901,12 @@ export function useKnowledgeSearch(query: string, sourceId?: string, enabled = t
 
 export function useKnowledgeDoc(params: KnowledgeGetParams | null, enabled = true) {
   return useQuery({
-    queryKey: queryKeys.knowledgeDoc(params?.source_id ?? "", params?.path ?? ""),
+    queryKey: queryKeys.knowledgeDoc(
+      params?.source_id ?? "",
+      params?.path ?? "",
+      params?.start_line ?? undefined,
+      params?.max_lines ?? undefined,
+    ),
     queryFn: () => yuntaClient.call("knowledge.get", params ?? { source_id: "", path: "" }),
     enabled: enabled && Boolean(params && params.source_id.length > 0 && params.path.length > 0),
     staleTime: 30_000,
@@ -855,9 +967,8 @@ export function useSettingsMutations() {
     }),
     saveConfig: useMutation({
       mutationFn: (params: ConfigSaveParams) => yuntaClient.call("config.save", params),
-      onSuccess: (_, vars) => {
-        void qc.invalidateQueries({ queryKey: queryKeys.config(vars.scope) });
-        void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
         void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
         void qc.invalidateQueries({ queryKey: ["preflight"] });
@@ -1041,21 +1152,28 @@ export function useInitiativeMutations() {
 
 export function useAdminMutations() {
   const qc = useQueryClient();
+  const invalidatePacksAndWorkflows = () => {
+    void qc.invalidateQueries({ queryKey: ["packs"] });
+    void qc.invalidateQueries({ queryKey: queryKeys.workflows });
+    void qc.invalidateQueries({ queryKey: ["workflowSource"] });
+    void qc.invalidateQueries({ queryKey: ["workflowGraph"] });
+    void qc.invalidateQueries({ queryKey: ["preflight"] });
+  };
   return {
     auditPack: useMutation({
       mutationFn: (params: PackParams) => yuntaClient.call("pack.audit", params),
     }),
     addPack: useMutation({
       mutationFn: (params: PackParams) => yuntaClient.call("pack.add", params),
-      onSuccess: () => void qc.invalidateQueries({ queryKey: ["packs"] }),
+      onSuccess: invalidatePacksAndWorkflows,
     }),
     updatePack: useMutation({
       mutationFn: (params: PackParams) => yuntaClient.call("pack.update", params),
-      onSuccess: () => void qc.invalidateQueries({ queryKey: ["packs"] }),
+      onSuccess: invalidatePacksAndWorkflows,
     }),
     removePack: useMutation({
       mutationFn: (params: PackParams) => yuntaClient.call("pack.remove", params),
-      onSuccess: () => void qc.invalidateQueries({ queryKey: ["packs"] }),
+      onSuccess: invalidatePacksAndWorkflows,
     }),
     diagnose: useMutation({
       mutationFn: (runId?: string) =>
