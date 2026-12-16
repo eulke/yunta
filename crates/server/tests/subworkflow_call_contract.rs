@@ -2650,3 +2650,138 @@ nodes:
         "child tasks node must reject invalid Level 0 plan before starting tasks or materializing proofs"
     );
 }
+
+#[tokio::test]
+async fn agent_evidence_error_stops_run_durably_without_dangling_node_started() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let wf = r#"version: 1
+description: Planner followed by gate then agent so corrupt plan blob faults durably
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  planner:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "Produce a plan"
+    outputs:
+      plan: tasks
+  pause:
+    kind: gate
+    ask: always
+    after: [planner]
+    options:
+      - { id: go, label: Continue }
+  worker:
+    kind: agent
+    runner: coder
+    permissions: read
+    after: [pause]
+    prompt: "Review work"
+    outputs:
+      summary: text
+  done:
+    kind: gate
+    ask: always
+    after: [worker]
+    shows: [findings]
+    options:
+      - { id: ok, label: Done }
+"#;
+    init_git_repo(&repo, cfg, &[("fault-wf", wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "fault-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "pause")
+        .expect("open pause gate")
+        .id
+        .clone();
+
+    // Delete the accepted `tasks` document blob before resuming into `worker`.
+    let events_before: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let plan_digest = events_before
+        .items
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::DocumentAccepted {
+                doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                digest,
+                ..
+            } => Some(digest.clone()),
+            _ => None,
+        })
+        .expect("accepted tasks digest");
+    let hex = plan_digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(plan_digest.as_str());
+    let blob_path = data.join("objects").join(&hex[..2]).join(hex);
+    std::fs::remove_file(&blob_path).expect("remove accepted plan blob");
+
+    let err = rpc_err(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(err.rule.as_deref(), Some("evidence_error"));
+
+    let after: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": paused.id })).await;
+    assert_eq!(
+        after.status,
+        RunStatus::Stopped,
+        "agent evidence error must durably stop the run instead of wedging in Running"
+    );
+    let events_after: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let worker_started = events_after.items.iter().any(|e| {
+        matches!(
+            &e.body,
+            EventBody::NodeStarted { node, .. } if node.as_str() == "worker"
+        )
+    });
+    assert!(
+        !worker_started,
+        "pre-session evidence failure must not append a dangling NodeStarted for `worker`"
+    );
+}

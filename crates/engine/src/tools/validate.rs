@@ -891,6 +891,7 @@ mod tests {
             "src/tests/../main.rs",
             &allowed
         ));
+        assert!(!scope_pattern_contained_in("src\\tests\\a.rs", &allowed));
         // Exact and narrower patterns inside `src/tests/**` are allowed.
         assert!(scope_pattern_contained_in("src/tests/**", &allowed));
         assert!(scope_pattern_contained_in("src/tests/unit/**", &allowed));

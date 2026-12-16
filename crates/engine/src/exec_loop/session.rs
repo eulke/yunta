@@ -135,6 +135,24 @@ pub async fn execute_run_agent(
         ));
     };
 
+    let writes_tree = agent_node.permissions == PermissionsMode::Edit;
+    if writes_tree
+        && state.effective_level == Some(0)
+        && state.config.workspace.test_paths.is_empty()
+    {
+        return Err(ProtocolError::refused(
+            "adoption_level_0_test_paths_required",
+            "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+        ));
+    }
+    let closed_task_guards = collect_closed_task_guards(engine, events).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("evidence_error"),
+            format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+        )
+    })?;
+
     let base_commit = state.head_commit.clone();
     engine.append_next_event(
         run_id,
@@ -149,7 +167,6 @@ pub async fn execute_run_agent(
         },
     )?;
 
-    let writes_tree = agent_node.permissions == PermissionsMode::Edit;
     ensure_run_tree_leased(engine, run_id, state, &node, writes_tree)?;
     let tree = engine.resolve_tree_for_run(run_id);
 
@@ -199,12 +216,6 @@ pub async fn execute_run_agent(
     let allows_protected_proposal = agent_node.allows_protected_proposal.clone();
     let run_changed = compute_run_changed_paths(engine, &tree, &state.base_sha);
     let scope_patterns = if writes_tree && state.effective_level == Some(0) {
-        if state.config.workspace.test_paths.is_empty() {
-            return Err(ProtocolError::refused(
-                "adoption_level_0_test_paths_required",
-                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-            ));
-        }
         state.config.workspace.test_paths.clone()
     } else {
         resolve_scope_patterns(
@@ -276,13 +287,6 @@ pub async fn execute_run_agent(
             secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let closed_task_guards = collect_closed_task_guards(engine, events).map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Internal,
-            Some("evidence_error"),
-            format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
-        )
-    })?;
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);

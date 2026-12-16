@@ -6275,8 +6275,17 @@ impl Engine {
         // best-effort: rehydrate RAG replay cache so resumed runs stay deterministic offline.
         let _ = self.rehydrate_rag_replay(run_id);
 
+        let initial_visits_cap = self
+            .fold_run_state(run_id)
+            .map(|s| s.effective_visits_cap())
+            .unwrap_or(256);
+        let max_driver_iters = usize::try_from(initial_visits_cap)
+            .unwrap_or(256)
+            .saturating_mul(8)
+            .max(256);
         let mut finished = false;
-        for _ in 0..256 {
+        let mut settled = false;
+        for _ in 0..max_driver_iters {
             if self.is_shutting_down() {
                 return Ok(());
             }
@@ -6311,6 +6320,7 @@ impl Engine {
             }
             let mut state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
+                settled = true;
                 break;
             }
 
@@ -6358,6 +6368,7 @@ impl Engine {
                     (None, 0, state.clone(), checked.clone(), root_steps)
                 };
             if steps.is_empty() {
+                settled = true;
                 break;
             }
 
@@ -6486,7 +6497,7 @@ impl Engine {
                     }
                     Step::RunAgent { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        if crate::exec_loop::session::execute_run_agent(
+                        match crate::exec_loop::session::execute_run_agent(
                             self,
                             run_id,
                             &active_state,
@@ -6495,9 +6506,23 @@ impl Engine {
                             node,
                             visit,
                         )
-                        .await?
+                        .await
                         {
-                            waited = true;
+                            Ok(paused) => waited = paused,
+                            Err(err) => {
+                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
+                                    let fault_id = err
+                                        .rule
+                                        .clone()
+                                        .unwrap_or_else(|| "agent_execution".to_string());
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault { fault_id },
+                                    )?;
+                                }
+                                return Err(err);
+                            }
                         }
                     }
                     Step::RunTasks { node, visit, .. } => {
@@ -6871,8 +6896,25 @@ impl Engine {
                 }
             }
             if waited {
+                settled = true;
                 break;
             }
+        }
+        if !settled && !finished && self.fold_run_state(run_id)?.status == RunStatus::Running {
+            crate::exec_loop::judge::emit_run_stopped(
+                self,
+                run_id,
+                StopReason::EngineFault {
+                    fault_id: "driver_iteration_limit".into(),
+                },
+            )?;
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("driver_iteration_limit"),
+                format!(
+                    "run `{run_id}` exceeded driver iteration ceiling ({max_driver_iters}) without settling"
+                ),
+            ));
         }
         if finished {
             // best-effort: persist the terminal folded RunState snapshot after finishing.
@@ -11575,7 +11617,7 @@ impl Engine {
                 );
                 // Rehydrate recorded call blobs over mutable disk files and ignore stale disk
                 // prompt metadata when the on-disk root workflow differs from the verified blob.
-                self.rehydrate_entered_calls(&events, &mut ctx);
+                self.rehydrate_entered_calls(&events, &mut ctx)?;
                 ctx.runner_overrides = runner_overrides.clone();
                 if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
@@ -14825,7 +14867,7 @@ impl Engine {
                     CheckProfile::Standard,
                     !self.is_remote_mode(),
                 );
-                self.rehydrate_entered_calls(&events_copy, &mut ctx);
+                self.rehydrate_entered_calls(&events_copy, &mut ctx).ok()?;
                 ctx.runner_overrides = runner_overrides.clone();
                 if let Some(lvl) = *effective_level {
                     enforce_adoption_level_on_workflow(
@@ -15154,11 +15196,14 @@ impl Engine {
     /// Overlays recorded `CallEntered` blobs and prompt files onto `ctx` (keyed by exact call
     /// path as well as workflow name) with strict precedence over mutable on-disk files so
     /// replay preserves per-invocation definitions and prompt-derived dependencies.
+    /// Fails closed if any surviving recorded call's workflow or prompt blob is unreadable or corrupt.
     fn rehydrate_entered_calls(
         &self,
         events: &[Event],
         ctx: &mut yunta_domain::check::CheckContext,
-    ) {
+    ) -> Result<(), String> {
+        let mut surviving: BTreeMap<NodePath, (WorkflowName, Digest, BTreeMap<String, Digest>)> =
+            BTreeMap::new();
         for ev in events {
             if let EventBody::CallEntered {
                 node: call_node,
@@ -15168,48 +15213,79 @@ impl Engine {
                 ..
             } = &ev.body
             {
-                if let Ok(sub_bytes) = self.blobs.get(sub_digest) {
-                    if let Ok(sub_src) = String::from_utf8(sub_bytes) {
-                        if let Ok(sub_wf) = parse_workflow(&sub_src) {
-                            let name = sub_name.as_str().to_string();
-                            ctx.known_workflows.insert(name.clone());
-                            let mut prompt_contents = BTreeMap::new();
-                            let mut known_prompts = BTreeSet::new();
-                            for (rel, d) in prompt_files {
-                                if let Ok(pbytes) = self.blobs.get(d) {
-                                    if let Ok(ptext) = String::from_utf8(pbytes) {
-                                        known_prompts.insert(rel.clone());
-                                        prompt_contents.insert(rel.clone(), ptext);
-                                    }
-                                }
-                            }
-                            let prompt_meta = if known_prompts.is_empty() {
-                                (None, BTreeMap::new())
-                            } else {
-                                (Some(known_prompts), prompt_contents)
-                            };
-                            // Evict obsolete descendant call paths when an ancestor call re-enters.
-                            ctx.called_workflows_by_path
-                                .retain(|p, _| p.strip_prefix(call_node).is_none());
-                            ctx.called_workflow_prompts_by_path
-                                .retain(|p, _| p.strip_prefix(call_node).is_none());
-                            ctx.called_workflow_prompts_by_path
-                                .insert(call_node.clone(), prompt_meta.clone());
-                            ctx.called_workflows_by_path
-                                .insert(call_node.clone(), sub_wf.clone());
-                            // Preserve live on-disk definitions in name-keyed maps for unentered
-                            // paths; only populate name fallback when disk has no valid copy.
-                            if !ctx.called_workflows.contains_key(&name) {
-                                ctx.called_workflow_errors.remove(&name);
-                                ctx.called_workflow_prompts
-                                    .insert(name.clone(), prompt_meta);
-                                ctx.called_workflows.insert(name, sub_wf);
-                            }
-                        }
-                    }
-                }
+                // Evict obsolete descendant call paths when an ancestor call re-enters.
+                surviving.retain(|p, _| p.strip_prefix(call_node).is_none());
+                surviving.insert(
+                    call_node.clone(),
+                    (sub_name.clone(), sub_digest.clone(), prompt_files.clone()),
+                );
             }
         }
+        for (call_node, (sub_name, sub_digest, prompt_files)) in surviving {
+            let sub_bytes = self.blobs.get(&sub_digest).map_err(|err| {
+                format!(
+                    "missing recorded workflow blob `{}` for `{sub_name}` at `{call_node}`: {err}",
+                    sub_digest.as_str()
+                )
+            })?;
+            if Digest::of_bytes(&sub_bytes) != sub_digest {
+                return Err(format!(
+                    "recorded workflow blob digest mismatch for `{sub_name}` at `{call_node}`"
+                ));
+            }
+            let sub_src = String::from_utf8(sub_bytes).map_err(|err| {
+                format!(
+                    "corrupt UTF-8 in recorded workflow blob `{}` for `{sub_name}` at `{call_node}`: {err}",
+                    sub_digest.as_str()
+                )
+            })?;
+            let sub_wf = parse_workflow(&sub_src).map_err(|err| {
+                format!("failed to parse recorded workflow `{sub_name}` at `{call_node}`: {err}")
+            })?;
+            let name = sub_name.as_str().to_string();
+            ctx.known_workflows.insert(name.clone());
+            let mut prompt_contents = BTreeMap::new();
+            let mut known_prompts = BTreeSet::new();
+            for (rel, d) in &prompt_files {
+                let pbytes = self.blobs.get(d).map_err(|err| {
+                    format!(
+                        "missing recorded prompt blob `{}` (`{rel}`) for `{sub_name}` at `{call_node}`: {err}",
+                        d.as_str()
+                    )
+                })?;
+                if Digest::of_bytes(&pbytes) != *d {
+                    return Err(format!(
+                        "recorded prompt blob digest mismatch for `{rel}` in `{sub_name}` at `{call_node}`"
+                    ));
+                }
+                let ptext = String::from_utf8(pbytes).map_err(|err| {
+                    format!(
+                        "corrupt UTF-8 in recorded prompt blob `{}` (`{rel}`) for `{sub_name}` at `{call_node}`: {err}",
+                        d.as_str()
+                    )
+                })?;
+                known_prompts.insert(rel.clone());
+                prompt_contents.insert(rel.clone(), ptext);
+            }
+            let prompt_meta = if known_prompts.is_empty() {
+                (None, BTreeMap::new())
+            } else {
+                (Some(known_prompts), prompt_contents)
+            };
+            ctx.called_workflow_prompts_by_path
+                .insert(call_node.clone(), prompt_meta.clone());
+            ctx.called_workflows_by_path
+                .insert(call_node, sub_wf.clone());
+            // Preserve live on-disk definitions in name-keyed maps for unentered
+            // paths; only populate name fallback when disk has no valid copy.
+            if !ctx.called_workflows.contains_key(&name) {
+                ctx.called_workflow_errors.remove(&name);
+                ctx.called_workflow_prompts
+                    .insert(name.clone(), prompt_meta);
+                ctx.called_workflows.insert(name, sub_wf);
+            }
+        }
+        Ok(())
     }
 
     /// Rehydrates a [`CheckedWorkflow`] for an active `kind: call` invocation from its immutable
@@ -15221,7 +15297,7 @@ impl Engine {
         call_path: &NodePath,
         frame: &ActiveCallFrame,
     ) -> Option<CheckedWorkflow> {
-        let events = self.events_for_run(run_id).unwrap_or_default();
+        let events = self.events_for_run(run_id).ok()?;
         let mut ancestors: Vec<&ActiveCallFrame> = root_state
             .active_calls
             .values()
@@ -15276,7 +15352,7 @@ impl Engine {
             CheckProfile::Standard,
             !self.is_remote_mode(),
         );
-        self.rehydrate_entered_calls(events, &mut ctx);
+        self.rehydrate_entered_calls(events, &mut ctx).ok()?;
         ctx.call_depth = frame.call_depth;
         ctx.call_path_prefix = Some(call_path.clone());
         ctx.runner_overrides = root_state.runner_overrides.clone();
@@ -15398,7 +15474,7 @@ impl Engine {
             self.workflows
                 .get_with_path_scoped(call_node.workflow.as_str(), None, allow_person)?;
 
-        let run_events = self.events_for_run(run_id).unwrap_or_default();
+        let run_events = self.events_for_run(run_id)?;
         let active_nodes = yunta_domain::scheduler::active_walk_nodes(active_state, active_checked);
         let parent_frame = full_call_path
             .parent()
@@ -15793,7 +15869,7 @@ impl Engine {
         let active_nodes = yunta_domain::scheduler::active_walk_nodes(child_state, child_checked);
         let mut outputs: BTreeMap<OutputName, serde_json::Value> = BTreeMap::new();
         let mut batch: Vec<(Actor, EventBody)> = Vec::new();
-        let run_events = self.events_for_run(run_id).unwrap_or_default();
+        let run_events = self.events_for_run(run_id)?;
         let obj_limit =
             DEFAULT_MAX_OBJECT_BYTES.max(effective_object_size_limit(&child_state.config));
 
@@ -15827,6 +15903,10 @@ impl Engine {
                                     if let (Some(digest), Some(doc_kind)) =
                                         (ns.documents.get(&child_out), declared_doc_kind)
                                     {
+                                        // Verify the document blob is readable BEFORE queueing
+                                        // `DocumentAccepted` or `NodeFinished`, matching the
+                                        // forwarded `inputs.*` export path.
+                                        let bytes = self.blobs.get(digest).map_err(store_err)?;
                                         let full_child_node = call_path.join(&nid);
                                         let source_session =
                                             run_events.iter().rev().find_map(|ev| {
@@ -15860,19 +15940,18 @@ impl Engine {
                                                 session: source_session,
                                             },
                                         ));
-                                    }
-                                    if let Some(val) = ns.outputs.get(&child_out) {
-                                        outputs.insert(out_name.clone(), val.clone());
-                                        resolved_this = true;
-                                    } else if let Some(digest) = ns.documents.get(&child_out) {
-                                        let val = if let (Some(doc_kind), Ok(bytes)) =
-                                            (declared_doc_kind, self.blobs.get(digest))
-                                        {
-                                            Self::document_output_summary(doc_kind, digest, &bytes)
-                                        } else {
-                                            serde_json::json!(digest.as_str())
-                                        };
+                                        let val =
+                                            ns.outputs.get(&child_out).cloned().unwrap_or_else(
+                                                || {
+                                                    Self::document_output_summary(
+                                                        doc_kind, digest, &bytes,
+                                                    )
+                                                },
+                                            );
                                         outputs.insert(out_name.clone(), val);
+                                        resolved_this = true;
+                                    } else if let Some(val) = ns.outputs.get(&child_out) {
+                                        outputs.insert(out_name.clone(), val.clone());
                                         resolved_this = true;
                                     }
                                 }

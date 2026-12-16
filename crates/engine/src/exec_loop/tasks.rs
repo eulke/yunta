@@ -266,42 +266,64 @@ pub async fn execute_run_tasks(
                             },
                         )?;
                     }
-                    // Emit `TaskClosed` for every task in the completed `plan: self` document
-                    // so downstream writer nodes enforce their criteria as guards and delivery
-                    // judgment verifies every closed task.
-                    if let Ok(fresh_events) = engine.events_for_run(run_id) {
-                        let accepted_self_plan =
-                            fresh_events.iter().rev().find_map(|ev| match &ev.body {
-                                EventBody::DocumentAccepted {
-                                    node: ev_node,
-                                    doc_kind: DocumentKind::Tasks,
-                                    digest,
-                                    ..
-                                } if ev_node == &node => {
-                                    engine.blobs().get(digest).ok().and_then(|bytes| {
-                                        serde_json::from_slice::<TasksDocument>(&bytes)
-                                            .ok()
-                                            .map(|doc| (digest.clone(), doc))
-                                    })
-                                }
-                                _ => None,
-                            });
-                        if let Some((self_plan_digest, plan)) = accepted_self_plan {
-                            for t in &plan.tasks {
-                                engine.append_next_event(
-                                    run_id,
-                                    Actor::engine(),
-                                    EventBody::TaskClosed {
-                                        node: node.clone(),
-                                        task: t.id.clone(),
-                                        passed: true,
-                                        commit: commit_for_close.clone(),
-                                        plan_digest: Some(self_plan_digest.clone()),
-                                        spec_digest: None,
-                                    },
-                                )?;
-                            }
-                        }
+                    // Emit `TaskClosed` for every task in the current accepted `plan: self`
+                    // document before `NodeFinished` so downstream writer guards and delivery
+                    // judgment always enforce every self-planned task (failing closed on missing
+                    // or corrupt evidence rather than falling back to an older plan).
+                    let fresh_events = engine.events_for_run(run_id)?;
+                    let Some(self_plan_digest) =
+                        fresh_events.iter().rev().find_map(|ev| match &ev.body {
+                            EventBody::DocumentAccepted {
+                                node: ev_node,
+                                doc_kind: DocumentKind::Tasks,
+                                digest,
+                                ..
+                            } if ev_node == &node => Some(digest.clone()),
+                            _ => None,
+                        })
+                    else {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("evidence_error"),
+                            format!(
+                                "completed `plan: self` node `{node}` lacks an accepted `tasks` document"
+                            ),
+                        ));
+                    };
+                    let plan_bytes = engine.blobs().get(&self_plan_digest).map_err(|err| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("evidence_error"),
+                            format!(
+                                "missing accepted `tasks` blob `{}` for `plan: self` node `{node}`: {err}",
+                                self_plan_digest.as_str()
+                            ),
+                        )
+                    })?;
+                    let plan: TasksDocument =
+                        serde_json::from_slice(&plan_bytes).map_err(|err| {
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("evidence_error"),
+                                format!(
+                                    "corrupt accepted `tasks` blob `{}` for `plan: self` node `{node}`: {err}",
+                                    self_plan_digest.as_str()
+                                ),
+                            )
+                        })?;
+                    for t in &plan.tasks {
+                        engine.append_next_event(
+                            run_id,
+                            Actor::engine(),
+                            EventBody::TaskClosed {
+                                node: node.clone(),
+                                task: t.id.clone(),
+                                passed: true,
+                                commit: commit_for_close.clone(),
+                                plan_digest: Some(self_plan_digest.clone()),
+                                spec_digest: None,
+                            },
+                        )?;
                     }
                     engine.append_next_event(
                         run_id,

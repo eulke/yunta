@@ -984,8 +984,17 @@ pub fn project_decision_view<B: BlobStore>(
                 .map(|(_, p, v, _, _, _, ds)| build_deliverer(p, *v, ds.as_ref()))
         };
 
+    #[derive(Clone, PartialEq, Eq)]
+    enum SelectedPlanSource {
+        NodeOutput(NodePath, yunta_domain::id::OutputName),
+        CallInput(String),
+    }
     let mut latest_plan_deliverer: Option<DocumentDelivererView> = None;
     let mut explicit_plan_deliverer: Option<DocumentDelivererView> = None;
+    let mut latest_plan_seq: u64 = invocation_start_seq;
+    let mut explicit_plan_seq: Option<u64> = None;
+    let mut latest_plan_source: Option<SelectedPlanSource> = None;
+    let mut explicit_plan_source: Option<SelectedPlanSource> = None;
     let mut latest_spec_deliverer: Option<DocumentDelivererView> = None;
     let mut explicit_spec_deliverer: Option<DocumentDelivererView> = None;
 
@@ -1005,9 +1014,19 @@ pub fn project_decision_view<B: BlobStore>(
             DocumentKind::Tasks => {
                 prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
                 latest_plan_deliverer = Some(deliverer.clone());
+                latest_plan_seq = *seq;
+                latest_plan_source = Some(SelectedPlanSource::NodeOutput(
+                    doc_node.clone(),
+                    doc_out.clone(),
+                ));
                 if is_explicit_show {
                     explicit_prev_plan_digest = explicit_plan_digest.replace(digest.clone());
                     explicit_plan_deliverer = Some(deliverer);
+                    explicit_plan_seq = Some(*seq);
+                    explicit_plan_source = Some(SelectedPlanSource::NodeOutput(
+                        doc_node.clone(),
+                        doc_out.clone(),
+                    ));
                 }
             }
             DocumentKind::Spec => {
@@ -1038,6 +1057,8 @@ pub fn project_decision_view<B: BlobStore>(
                     DocumentKind::Tasks if explicit_plan_digest.is_none() => {
                         explicit_plan_digest = Some(doc_ref.digest.clone());
                         explicit_plan_deliverer = resolve_input_deliverer(doc_ref);
+                        explicit_plan_seq = Some(invocation_start_seq);
+                        explicit_plan_source = Some(SelectedPlanSource::CallInput(in_name.clone()));
                     }
                     DocumentKind::Spec if explicit_spec_digest.is_none() => {
                         explicit_spec_digest = Some(doc_ref.digest.clone());
@@ -1048,12 +1069,14 @@ pub fn project_decision_view<B: BlobStore>(
             }
         }
         if explicit_plan_digest.is_none() && latest_plan_digest.is_none() {
-            if let Some(doc_ref) = input_docs
-                .values()
-                .find(|d| d.doc_kind == DocumentKind::Tasks)
+            if let Some((in_name, doc_ref)) = input_docs
+                .iter()
+                .find(|(_, d)| d.doc_kind == DocumentKind::Tasks)
             {
                 latest_plan_digest = Some(doc_ref.digest.clone());
                 latest_plan_deliverer = resolve_input_deliverer(doc_ref);
+                latest_plan_seq = invocation_start_seq;
+                latest_plan_source = Some(SelectedPlanSource::CallInput(in_name.clone()));
             }
         }
         if explicit_spec_digest.is_none() && latest_spec_digest.is_none() {
@@ -1070,6 +1093,8 @@ pub fn project_decision_view<B: BlobStore>(
         latest_plan_digest = explicit_plan_digest;
         prev_round_plan_digest = explicit_prev_plan_digest;
         latest_plan_deliverer = explicit_plan_deliverer;
+        latest_plan_seq = explicit_plan_seq.unwrap_or(invocation_start_seq);
+        latest_plan_source = explicit_plan_source;
     }
     if explicit_spec_digest.is_some() {
         latest_spec_digest = explicit_spec_digest;
@@ -1151,80 +1176,80 @@ pub fn project_decision_view<B: BlobStore>(
     } else if latest_spec_digest.is_none() {
         document_deliverers.remove("spec");
     }
-    // Resolve which tasks have already started specifically against the selected plan digest so
-    // an earlier sibling plan with colliding task IDs never marks an unstarted plan's tasks as
-    // started (`no_session`).
-    let selected_plan_seq: u64 = latest_plan_digest
-        .as_ref()
-        .and_then(|sel| {
-            accepted_docs_history
-                .iter()
-                .rev()
-                .find(|(s, doc_node, _, _, dk, d, _)| {
-                    *s >= invocation_start_seq
-                        && *s <= target_opened_seq
-                        && doc_node.parent() == call_parent
-                        && *dk == DocumentKind::Tasks
-                        && d == sel
-                        && !is_evicted(*s, doc_node)
-                })
-                .map(|(s, ..)| *s)
-        })
-        .unwrap_or(invocation_start_seq);
-    let plan_digest_for_task_start = |start_seq: u64, task_node: &NodePath| -> Option<Digest> {
-        let wf = effective_workflow?;
-        let wf_node = wf.nodes.get(&task_node.leaf())?;
-        let NodeKind::Tasks(t) = &wf_node.kind else {
-            return None;
-        };
-        match &t.plan {
-            yunta_domain::workflow::TaskPlanSource::SelfPlan => accepted_docs_history
-                .iter()
-                .rev()
-                .find(|(s, doc_node, _, _, dk, _, _)| {
-                    *s >= invocation_start_seq
-                        && *s <= start_seq
-                        && doc_node == task_node
-                        && *dk == DocumentKind::Tasks
-                        && !is_evicted_at(*s, doc_node, start_seq)
-                })
-                .map(|(_, _, _, _, _, d, _)| d.clone()),
-            yunta_domain::workflow::TaskPlanSource::Ref(plan_ref) => {
-                let trimmed = plan_ref.trim().trim_end_matches('?');
-                if let Some(in_name) = trimmed.strip_prefix("inputs.") {
-                    active_call_entry
-                        .and_then(|(_, _, _, docs)| docs.get(in_name))
-                        .filter(|d| d.doc_kind == DocumentKind::Tasks)
-                        .map(|d| d.digest.clone())
-                } else if let Some((ref_node, ref_out)) = trimmed
-                    .strip_prefix("nodes.")
-                    .and_then(|r| r.split_once('.'))
-                {
-                    let Ok(nid) = yunta_domain::id::NodeId::parse(ref_node) else {
-                        return None;
-                    };
-                    let full_src = match &call_parent {
-                        Some(cp) => cp.join(&nid),
-                        None => NodePath::from_node(&nid),
-                    };
-                    accepted_docs_history
-                        .iter()
-                        .rev()
-                        .find(|(s, doc_node, _, out, dk, _, _)| {
-                            *s >= invocation_start_seq
-                                && *s <= start_seq
-                                && doc_node == &full_src
-                                && out.as_str() == ref_out
-                                && *dk == DocumentKind::Tasks
-                                && !is_evicted_at(*s, doc_node, start_seq)
-                        })
-                        .map(|(_, _, _, _, _, d, _)| d.clone())
-                } else {
-                    None
+    // Resolve which tasks have already started specifically against the selected plan producer
+    // and digest so neither an earlier sibling plan with colliding task IDs nor a later sibling
+    // exporting byte-identical content can misclassify `started_tasks`.
+    let selected_plan_seq: u64 = latest_plan_seq;
+    let plan_binding_for_task_start =
+        |start_seq: u64, task_node: &NodePath| -> Option<(SelectedPlanSource, Digest)> {
+            let wf = effective_workflow?;
+            let wf_node = wf.nodes.get(&task_node.leaf())?;
+            let NodeKind::Tasks(t) = &wf_node.kind else {
+                return None;
+            };
+            match &t.plan {
+                yunta_domain::workflow::TaskPlanSource::SelfPlan => accepted_docs_history
+                    .iter()
+                    .rev()
+                    .find(|(s, doc_node, _, _, dk, _, _)| {
+                        *s >= invocation_start_seq
+                            && *s <= start_seq
+                            && doc_node == task_node
+                            && *dk == DocumentKind::Tasks
+                            && !is_evicted_at(*s, doc_node, start_seq)
+                    })
+                    .map(|(_, doc_node, _, out, _, d, _)| {
+                        (
+                            SelectedPlanSource::NodeOutput(doc_node.clone(), out.clone()),
+                            d.clone(),
+                        )
+                    }),
+                yunta_domain::workflow::TaskPlanSource::Ref(plan_ref) => {
+                    let trimmed = plan_ref.trim().trim_end_matches('?');
+                    if let Some(in_name) = trimmed.strip_prefix("inputs.") {
+                        active_call_entry
+                            .and_then(|(_, _, _, docs)| docs.get(in_name))
+                            .filter(|d| d.doc_kind == DocumentKind::Tasks)
+                            .map(|d| {
+                                (
+                                    SelectedPlanSource::CallInput(in_name.to_string()),
+                                    d.digest.clone(),
+                                )
+                            })
+                    } else if let Some((ref_node, ref_out)) = trimmed
+                        .strip_prefix("nodes.")
+                        .and_then(|r| r.split_once('.'))
+                    {
+                        let Ok(nid) = yunta_domain::id::NodeId::parse(ref_node) else {
+                            return None;
+                        };
+                        let full_src = match &call_parent {
+                            Some(cp) => cp.join(&nid),
+                            None => NodePath::from_node(&nid),
+                        };
+                        accepted_docs_history
+                            .iter()
+                            .rev()
+                            .find(|(s, doc_node, _, out, dk, _, _)| {
+                                *s >= invocation_start_seq
+                                    && *s <= start_seq
+                                    && doc_node == &full_src
+                                    && out.as_str() == ref_out
+                                    && *dk == DocumentKind::Tasks
+                                    && !is_evicted_at(*s, doc_node, start_seq)
+                            })
+                            .map(|(_, doc_node, _, out, _, d, _)| {
+                                (
+                                    SelectedPlanSource::NodeOutput(doc_node.clone(), out.clone()),
+                                    d.clone(),
+                                )
+                            })
+                    } else {
+                        None
+                    }
                 }
             }
-        }
-    };
+        };
     let started_tasks: BTreeSet<TaskId> = started_tasks_history
         .into_iter()
         .filter(|(seq, task_node, _)| {
@@ -1244,7 +1269,15 @@ pub fn project_decision_view<B: BlobStore>(
                         .is_some_and(|n| matches!(n.kind, NodeKind::Tasks(_)))
                 });
                 if known_tasks_node {
-                    plan_digest_for_task_start(*seq, task_node).as_ref() == Some(sel_digest)
+                    match plan_binding_for_task_start(*seq, task_node) {
+                        Some((started_src, started_digest)) => {
+                            &started_digest == sel_digest
+                                && latest_plan_source
+                                    .as_ref()
+                                    .is_none_or(|sel_src| &started_src == sel_src)
+                        }
+                        None => false,
+                    }
                 } else {
                     true
                 }
@@ -2295,7 +2328,7 @@ nodes:
                     visit: 2,
                     output: OutputName::parse("tasks").unwrap(),
                     doc_kind: DocumentKind::Tasks,
-                    digest: digest_b,
+                    digest: digest_b.clone(),
                     session: None,
                 },
             ),
@@ -2343,7 +2376,7 @@ nodes:
                         task: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
-                    text: Some(note_digest),
+                    text: Some(note_digest.clone()),
                 },
             ),
         ];
@@ -2362,6 +2395,210 @@ nodes:
                 .all(|r| r.target_kind != "no_session"),
             "neither evicted sibling call-a nor visit-1 exec-b may mark visit-2 Plan B as `no_session`: {:?}",
             approve.note_routing
+        );
+
+        // Case 2: Plan B is accepted FIRST (seq 1), sibling call-a exports byte-identical plan
+        // (seq 2), exec-a starts `edit` (seq 3 > 1!), call-a re-enters (seq 4), review-b opens
+        // (seq 5). Historical producer resolution must keep Plan B's `edit` unstarted even though
+        // `3 > 1` and digests are byte-identical!
+        let dec_id_2 = DecisionId::from_parts(1_750_000_000_000, 3);
+        let events_identical_unstarted = vec![
+            ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest_b.clone(),
+                    session: None,
+                },
+            ),
+            ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest_b.clone(),
+                    session: None,
+                },
+            ),
+            ev(
+                3,
+                EventBody::TaskStarted {
+                    node: NodePath::parse("exec-a").unwrap(),
+                    task: TaskId::parse("edit").unwrap(),
+                    attempt: 1,
+                    base_commit: "abc1234".into(),
+                    isolated: false,
+                    repair: None,
+                    binding_seq: Some(2),
+                },
+            ),
+            ev(
+                4,
+                EventBody::CallEntered {
+                    node: NodePath::parse("call-a").unwrap(),
+                    visit: 2,
+                    workflow: yunta_domain::id::WorkflowName::parse("child-plan").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child-plan"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            ev(
+                5,
+                EventBody::DecisionOpened {
+                    decision: dec_id_2.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("review-b").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("approve").unwrap(),
+                        label: "Approve".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                6,
+                EventBody::DecisionNoted {
+                    decision: dec_id_2.clone(),
+                    part: yunta_domain::document::Part::Task {
+                        task: TaskId::parse("edit").unwrap(),
+                    },
+                    passage: None,
+                    text: Some(note_digest.clone()),
+                },
+            ),
+        ];
+        let view_2 = project_decision_view(
+            &run_id,
+            &dec_id_2,
+            &events_identical_unstarted,
+            Some(&wf),
+            &blobs,
+        )
+        .unwrap();
+        let approve_2 = view_2
+            .menu
+            .iter()
+            .find(|o| o.option.as_str() == "approve")
+            .expect("approve option 2");
+        assert!(!approve_2.note_routing.is_empty());
+        assert!(
+            approve_2
+                .note_routing
+                .iter()
+                .all(|r| r.target_kind != "no_session"),
+            "sibling exec-a running a byte-identical plan after plan-b must not mark plan-b as started: {:?}",
+            approve_2.note_routing
+        );
+
+        // Case 3: Plan B is accepted (seq 1), exec-b starts `edit` (seq 2), sibling call-a later
+        // exports byte-identical plan (seq 3), review-b explicitly shows `plan-b` (seq 4).
+        // `selected_plan_seq` must remain 1 (Plan B's acceptance) so `edit` is correctly started.
+        let dec_id_3 = DecisionId::from_parts(1_750_000_000_000, 4);
+        let events_identical_started = vec![
+            ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest_b.clone(),
+                    session: None,
+                },
+            ),
+            ev(
+                2,
+                EventBody::TaskStarted {
+                    node: NodePath::parse("exec-b").unwrap(),
+                    task: TaskId::parse("edit").unwrap(),
+                    attempt: 1,
+                    base_commit: "abc1234".into(),
+                    isolated: false,
+                    repair: None,
+                    binding_seq: Some(1),
+                },
+            ),
+            ev(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest_b,
+                    session: None,
+                },
+            ),
+            ev(
+                4,
+                EventBody::DecisionOpened {
+                    decision: dec_id_3.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("review-b").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("approve").unwrap(),
+                        label: "Approve".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                5,
+                EventBody::DecisionNoted {
+                    decision: dec_id_3.clone(),
+                    part: yunta_domain::document::Part::Task {
+                        task: TaskId::parse("edit").unwrap(),
+                    },
+                    passage: None,
+                    text: Some(note_digest),
+                },
+            ),
+        ];
+        let view_3 = project_decision_view(
+            &run_id,
+            &dec_id_3,
+            &events_identical_started,
+            Some(&wf),
+            &blobs,
+        )
+        .unwrap();
+        let approve_3 = view_3
+            .menu
+            .iter()
+            .find(|o| o.option.as_str() == "approve")
+            .expect("approve option 3");
+        assert!(
+            approve_3
+                .note_routing
+                .iter()
+                .any(|r| r.target_kind == "no_session"),
+            "exec-b starting Plan B's `edit` must still be recognized as started after sibling call-a exports identical bytes: {:?}",
+            approve_3.note_routing
         );
     }
 }
