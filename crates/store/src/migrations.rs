@@ -601,8 +601,19 @@ pub fn sqlite_migrations() -> Migrations<'static> {
             MIGRATION_9_TABLES_SQL,
             schema_9_add_worker_lease_heartbeat_hook,
         ),
-        M::up(MIGRATION_10_SQL),
+        M::up_with_hook("", add_gateway_reservation_column),
     ])
+}
+
+// Restoring an older schema marker can leave the physical column in place.
+// Reapplying the migration must preserve live reservations.
+fn add_gateway_reservation_column(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "gateway_run_usage", "reserved_tokens")? {
+        tx.execute_batch(MIGRATION_10_SQL)?;
+    }
+    Ok(())
 }
 
 fn schema_9_add_worker_lease_heartbeat_hook(
@@ -1784,6 +1795,31 @@ mod tests {
         sqlite_migrations()
             .validate()
             .expect("all SQLite migrations must validate cleanly");
+    }
+
+    #[test]
+    fn gateway_migration_preserves_existing_spend_and_reservations_on_replay() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let migrations = sqlite_migrations();
+        migrations.to_version(&mut conn, 9).unwrap();
+        conn.execute_batch("INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms) VALUES ('job', 950, 1)").unwrap();
+        let balance = |db: &Connection| -> (i64, i64) {
+            db.query_row(
+                "SELECT weighted_tokens, reserved_tokens FROM gateway_run_usage WHERE run_id = 'job'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap()
+        };
+        migrations.to_latest(&mut conn).unwrap();
+        assert_eq!(balance(&conn), (950, 0));
+
+        conn.execute_batch(
+            "UPDATE gateway_run_usage SET weighted_tokens = 970, reserved_tokens = 20",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        migrations.to_latest(&mut conn).unwrap();
+        assert_eq!(balance(&conn), (970, 20));
     }
 
     #[test]
