@@ -246,6 +246,7 @@ pub async fn execute_run_agent(
         Some((d, sess, s)) => (Some(d), sess, Some(s)),
         None => (None, None, None),
     };
+    let accepted_plan_source = resolved_docs.plan_source;
     let carried_notes = collect_carried_notes(
         engine,
         run_id,
@@ -254,7 +255,10 @@ pub async fn execute_run_agent(
         checked,
         &node,
         None,
-        accepted_plan_digest.as_ref().zip(accepted_plan.as_ref()),
+        accepted_plan_digest
+            .as_ref()
+            .zip(accepted_plan.as_ref())
+            .map(|(d, p)| (d, accepted_plan_source.as_ref(), p)),
         accepted_spec_digest.as_ref().zip(accepted_spec.as_ref()),
     );
     let context_sections = resolve_context_reads(
@@ -302,7 +306,7 @@ pub async fn execute_run_agent(
             .iter()
             .map(|runner_name| {
                 let chain = resolve_runner_chain(state, events, Some(runner_name));
-                run_confined_session(
+                Box::pin(run_confined_session(
                     engine,
                     SessionInvocation {
                         run_id: run_id.clone(),
@@ -353,7 +357,7 @@ pub async fn execute_run_agent(
                         node_attributes: node_attributes.clone(),
                         allows_protected_proposal: allows_protected_proposal.clone(),
                     },
-                )
+                ))
             })
             .collect();
         let outcomes = futures_util::future::join_all(futs).await;
@@ -405,7 +409,7 @@ pub async fn execute_run_agent(
             .or(checked.workflow.defaults.runner.as_ref()),
     );
 
-    let outcome = run_confined_session(
+    let outcome = Box::pin(run_confined_session(
         engine,
         SessionInvocation {
             run_id: run_id.clone(),
@@ -456,7 +460,7 @@ pub async fn execute_run_agent(
             node_attributes,
             allows_protected_proposal,
         },
-    )
+    ))
     .await?;
 
     match outcome {
@@ -1196,7 +1200,7 @@ impl OpenTaskSession {
 
             self.attempt = self.attempt.saturating_add(1);
             local_attempts = local_attempts.saturating_add(1);
-            let closing = evaluate_closing_judgment(
+            let closing = Box::pin(evaluate_closing_judgment(
                 engine,
                 &self.inv,
                 &self.session_id,
@@ -1204,7 +1208,7 @@ impl OpenTaskSession {
                 &self.tool_state,
                 &mut self.last_green_criteria,
                 &mut self.last_red_criteria,
-            )
+            ))
             .await?;
 
             match closing {
@@ -1585,7 +1589,24 @@ pub(crate) async fn run_confined_session(
                 inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
             let broker_patterns = if writes_tree {
                 let mut pats = inv.scope_patterns.clone();
-                pats.extend(inv.granted_scope.iter().cloned());
+                if inv.state.effective_level == Some(0) {
+                    for g in &inv.granted_scope {
+                        if crate::tools::validate::scope_pattern_contained_in(
+                            g,
+                            &inv.state.config.workspace.test_paths,
+                        ) {
+                            pats.push(g.clone());
+                        }
+                    }
+                    pats.retain(|p| {
+                        crate::tools::validate::scope_pattern_contained_in(
+                            p,
+                            &inv.state.config.workspace.test_paths,
+                        )
+                    });
+                } else {
+                    pats.extend(inv.granted_scope.iter().cloned());
+                }
                 pats
             } else {
                 Vec::new()
@@ -1757,6 +1778,8 @@ pub(crate) async fn run_confined_session(
             let node_criteria_chk = inv.node_criteria.clone();
             let plan_self_chk = inv.plan_self;
             let approved_judges_chk = inv.approved_judge_paths.clone();
+            let level0_test_paths_chk = (inv.state.effective_level == Some(0))
+                .then(|| inv.state.config.workspace.test_paths.clone());
             let state_chk = Arc::clone(&tool_state);
             let live_check = Arc::new(move |filter: Option<&str>| {
                 let filter_owned = filter.map(String::from);
@@ -1779,6 +1802,7 @@ pub(crate) async fn run_confined_session(
                 let spec_prot_c = spec_prot_chk.clone();
                 let ncrit_c = node_criteria_chk.clone();
                 let approved_j_c = approved_judges_chk.clone();
+                let level0_c = level0_test_paths_chk.clone();
                 let st_c = Arc::clone(&state_chk);
                 rt_chk.block_on(async move {
                     let (
@@ -1808,6 +1832,7 @@ pub(crate) async fn run_confined_session(
                         &granted_c,
                         plan_self_tasks.as_ref(),
                         &extra_scope,
+                        level0_c.as_deref(),
                     );
                     let res = run_live_check(
                         &engine_c,

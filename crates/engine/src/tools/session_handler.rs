@@ -907,6 +907,22 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 )),
             ));
         }
+        if self.rt.effective_level == Some(yunta_domain::ingestion::AdoptionLevel::ReproOnly) {
+            for p in &paths {
+                let norm = p.trim().trim_start_matches("./");
+                if !crate::tools::validate::scope_pattern_contained_in(
+                    norm,
+                    &self.rt.config.workspace.test_paths,
+                ) {
+                    return Err(refusal(
+                        RuleId::ScopeAllowed,
+                        Some(&format!(
+                            "requested scope `{norm}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)"
+                        )),
+                    ));
+                }
+            }
+        }
         let record = |decision: Option<DecisionId>| {
             self.emit(EventBody::ScopeRequested {
                 decision,
@@ -1769,6 +1785,94 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EventBody::ScopeDecided { granted: true, .. })),
             "must never auto-grant ScopeDecided under defaults.ask=always"
+        );
+    }
+
+    #[test]
+    fn level0_request_scope_and_effective_scope_clamp_to_test_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(LocalBlobStore::open(tmp.path()).unwrap());
+        let mut cfg = Config::default();
+        cfg.permissions.scope_requests_mode = ScopeRequestMode::Rules;
+        cfg.workspace.test_paths = vec!["tests/**".to_string()];
+        let rt = SessionToolRuntime {
+            session_id: SessionId::example(),
+            node: NodePath::parse("worker").unwrap(),
+            visit: 1,
+            tree: tmp.path().to_path_buf(),
+            config: cfg,
+            max_object_bytes: 1024 * 1024,
+            declared_outputs: BTreeMap::new(),
+            plan_self: false,
+            current_task: None,
+            accepted_plan: None,
+            accepted_plan_digest: None,
+            accepted_plan_session: None,
+            accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_session: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: Some(yunta_domain::ingestion::AdoptionLevel::ReproOnly),
+            has_tasks_exec_node: true,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(|_| Ok(())),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|_, _, _| {
+                Ok(CommandEvalOutcome {
+                    passed: true,
+                    exit_code: Some(0),
+                    distilled: String::new(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| Ok(())),
+            state: Arc::new(Mutex::new(SessionToolState::default())),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+        let err = handler
+            .handle(
+                RunTool::RequestScope,
+                json!({ "paths": ["src/main.rs"], "reason": "touch prod file" }),
+            )
+            .expect_err("Level 0 must refuse request_scope outside workspace.test_paths");
+        assert_eq!(err.rule, RuleId::ScopeAllowed);
+
+        let ok = handler
+            .handle(
+                RunTool::RequestScope,
+                json!({ "paths": ["tests/repro.rs"], "reason": "add repro test" }),
+            )
+            .expect("Level 0 must allow request_scope contained in workspace.test_paths");
+        assert!(ok.get("granted").is_some() || ok.get("waiting").is_some());
+
+        let clamped = crate::exec_loop::closing::effective_session_scope(
+            false,
+            &["tests/a.rs".to_string(), "src/lib.rs".to_string()],
+            &["src/main.rs".to_string(), "tests/extra.rs".to_string()],
+            None,
+            &["src/other.rs".to_string(), "tests/more.rs".to_string()],
+            Some(&["tests/**".to_string()]),
+        );
+        assert_eq!(
+            clamped,
+            vec![
+                "tests/a.rs".to_string(),
+                "tests/extra.rs".to_string(),
+                "tests/more.rs".to_string(),
+            ]
         );
     }
 }

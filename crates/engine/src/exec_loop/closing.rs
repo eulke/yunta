@@ -279,14 +279,15 @@ fn dir_size_bytes_bounded(root: &Path, limit: u64) -> u64 {
 }
 
 /// Computes the effective write scope for closing judgment and live `check`, preserving
-/// prior `ScopeDecided` grants and mid-session `request_scope` grants even when `plan: self`
-/// narrows its initial `["**"]` wildcard to the accepted plan's task scopes.
+/// prior `ScopeDecided` grants and mid-session `request_scope` grants while clamping every
+/// pattern under Adoption Level 0 (`repro_only`) to `workspace.test_paths`.
 pub(crate) fn effective_session_scope(
     plan_self: bool,
     scope_patterns: &[String],
     granted_scope: &[String],
     accepted_plan_self: Option<&TasksDocument>,
     extra_scope: &[String],
+    level0_test_paths: Option<&[String]>,
 ) -> Vec<String> {
     let mut effective_scope = if plan_self {
         if let Some(plan) = accepted_plan_self {
@@ -299,6 +300,10 @@ pub(crate) fn effective_session_scope(
     };
     effective_scope.extend(granted_scope.iter().cloned());
     effective_scope.extend(extra_scope.iter().cloned());
+    if let Some(test_paths) = level0_test_paths {
+        effective_scope
+            .retain(|pat| crate::tools::validate::scope_pattern_contained_in(pat, test_paths));
+    }
     effective_scope
 }
 
@@ -370,12 +375,15 @@ pub(crate) async fn evaluate_closing_judgment(
             .lock()
             .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
             .unwrap_or_default();
+        let level0_test_paths = (inv.state.effective_level == Some(0))
+            .then_some(inv.state.config.workspace.test_paths.as_slice());
         let effective_scope = effective_session_scope(
             inv.plan_self,
             &inv.scope_patterns,
             &inv.granted_scope,
             accepted_plan_self.as_ref(),
             &extra_scope,
+            level0_test_paths,
         );
 
         if let Some(audited) = audit_tree_against_policy(

@@ -2378,11 +2378,18 @@ fn build_and_store_receipt(
         match &ev.body {
             EventBody::RunCreated {
                 workflow_digest, ..
-            }
-            | EventBody::CallEntered {
-                workflow_digest, ..
             } => {
                 cited_set.insert(workflow_digest.clone());
+            }
+            EventBody::CallEntered {
+                workflow_digest,
+                prompt_files,
+                ..
+            } => {
+                cited_set.insert(workflow_digest.clone());
+                for d in prompt_files.values() {
+                    cited_set.insert(d.clone());
+                }
             }
             EventBody::SessionOpened {
                 session,

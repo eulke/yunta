@@ -67,6 +67,25 @@ pub async fn execute_run_tasks(
         ));
     };
 
+    let self_plan_precheck = if matches!(&tasks_node.plan, TaskPlanSource::SelfPlan) {
+        if state.effective_level == Some(0) && state.config.workspace.test_paths.is_empty() {
+            return Err(ProtocolError::refused(
+                "adoption_level_0_test_paths_required",
+                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+            ));
+        }
+        let guards = super::session::collect_closed_task_guards(engine, events).map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("evidence_error"),
+                format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+            )
+        })?;
+        Some(guards)
+    } else {
+        None
+    };
+
     let base_commit = state.head_commit.clone();
     engine.append_next_event(
         run_id,
@@ -165,25 +184,12 @@ pub async fn execute_run_tasks(
                 declared.insert(out_name, OutputType::Document(DocumentKind::Tasks));
             }
             let scope_patterns = if state.effective_level == Some(0) {
-                if state.config.workspace.test_paths.is_empty() {
-                    return Err(ProtocolError::refused(
-                        "adoption_level_0_test_paths_required",
-                        "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-                    ));
-                }
                 state.config.workspace.test_paths.clone()
             } else {
                 vec!["**".to_string()]
             };
-            let closed_task_guards = super::session::collect_closed_task_guards(engine, events)
-                .map_err(|err| {
-                    ProtocolError::new(
-                        ErrorCode::Internal,
-                        Some("evidence_error"),
-                        format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
-                    )
-                })?;
-            let outcome = run_confined_session(
+            let closed_task_guards = self_plan_precheck.unwrap_or_default();
+            let outcome = Box::pin(run_confined_session(
                 engine,
                 SessionInvocation {
                     run_id: run_id.clone(),
@@ -241,7 +247,7 @@ pub async fn execute_run_tasks(
                     node_attributes: BTreeMap::new(),
                     allows_protected_proposal: Vec::new(),
                 },
-            )
+            ))
             .await?;
 
             match outcome {
@@ -657,7 +663,7 @@ pub async fn execute_run_tasks(
                 for chunk in pending_wave.chunks(max_parallel) {
                     if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
-                            let res = run_single_plan_task(
+                            let res = Box::pin(run_single_plan_task(
                                 engine,
                                 run_id,
                                 state,
@@ -683,7 +689,7 @@ pub async fn execute_run_tasks(
                                 &node_secrets,
                                 &mcp_hosts,
                                 plan_events,
-                            )
+                            ))
                             .await?;
                             match res {
                                 TaskRunResult::Closed {
@@ -766,7 +772,7 @@ pub async fn execute_run_tasks(
                         let futs: Vec<_> = prepared_trees
                             .iter()
                             .map(|(task, task_tree)| {
-                                run_single_plan_task(
+                                Box::pin(run_single_plan_task(
                                     engine,
                                     run_id,
                                     state,
@@ -792,7 +798,7 @@ pub async fn execute_run_tasks(
                                     &node_secrets,
                                     &mcp_hosts,
                                     plan_events,
-                                )
+                                ))
                             })
                             .collect();
                         let results = futures_util::future::join_all(futs).await;
@@ -1690,6 +1696,12 @@ async fn run_single_plan_task(
         .get(&node.leaf())
         .and_then(|n| n.common.timeout)
         .map(|d| Duration::from_secs(d.0.max(1)));
+    let bound_plan_source = match &tasks_node.plan {
+        TaskPlanSource::Ref(plan_ref) => {
+            crate::exec_loop::prompt::PlanSource::from_plan_ref(node.parent().as_ref(), plan_ref)
+        }
+        TaskPlanSource::SelfPlan => None,
+    };
     let carried_notes = collect_carried_notes(
         engine,
         run_id,
@@ -1698,7 +1710,7 @@ async fn run_single_plan_task(
         checked,
         node,
         Some(&task.id),
-        Some((plan_digest, plan)),
+        Some((plan_digest, bound_plan_source.as_ref(), plan)),
         spec_digest.zip(accepted_spec),
     );
     let context_sections = resolve_context_reads(
@@ -1725,7 +1737,7 @@ async fn run_single_plan_task(
         task.scope.clone()
     };
 
-    let outcome = run_confined_session(
+    let outcome = Box::pin(run_confined_session(
         engine,
         SessionInvocation {
             run_id: run_id.clone(),
@@ -1788,7 +1800,7 @@ async fn run_single_plan_task(
             node_attributes: BTreeMap::new(),
             allows_protected_proposal: Vec::new(),
         },
-    )
+    ))
     .await?;
 
     match outcome {

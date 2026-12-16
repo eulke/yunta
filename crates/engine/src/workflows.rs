@@ -671,105 +671,14 @@ impl WorkflowStore {
             });
 
         let mut known_workflows = BTreeSet::new();
-        let mut called_workflows = BTreeMap::new();
-        let mut called_workflow_prompts = BTreeMap::new();
-        let mut called_workflow_errors = BTreeMap::new();
         if has_call {
-            let mut dirs = Vec::new();
-            if let Ok(proj_wf_dir) =
-                ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])
-            {
-                dirs.push((proj_wf_dir, true));
-            }
-            if allow_person {
-                dirs.push((self.person_root.join("workflows"), false));
-            }
-            for (dir, is_project) in dirs {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if is_project
-                            && std::fs::symlink_metadata(&path)
-                                .is_ok_and(|m| m.file_type().is_symlink())
-                        {
-                            continue;
-                        }
-                        if path.is_file()
-                            && path.extension().and_then(|e| e.to_str()) == Some("yaml")
-                        {
-                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                                known_workflows.insert(stem.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-                let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
-                    continue;
-                };
-                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if std::fs::symlink_metadata(&path)
-                            .is_ok_and(|m| m.file_type().is_symlink())
-                        {
-                            continue;
-                        }
-                        if path.is_file()
-                            && path.extension().and_then(|e| e.to_str()) == Some("yaml")
-                        {
-                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                                known_workflows.insert(format!("{publisher}/{stem}"));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-            let mut queued: BTreeSet<String> = BTreeSet::new();
-            for node in wf.nodes.values() {
-                if let NodeKind::Call(c) = &node.kind {
-                    let target = c.workflow.as_str().to_string();
-                    if queued.insert(target.clone()) {
-                        queue.push_back(target);
-                    }
-                }
-            }
-            while let Some(target) = queue.pop_front() {
-                if !known_workflows.contains(&target) {
-                    continue;
-                }
-                match self.get_with_path_scoped(&target, None, allow_person) {
-                    Ok((_, sub_wf, sub_path)) => {
-                        for node in sub_wf.nodes.values() {
-                            if let NodeKind::Call(c) = &node.kind {
-                                let next_target = c.workflow.as_str().to_string();
-                                if queued.insert(next_target.clone()) {
-                                    queue.push_back(next_target);
-                                }
-                            }
-                        }
-                        let sub_prompts = self.collect_prompt_files_for_workflow(
-                            &sub_wf,
-                            Some(&sub_path),
-                            allow_person,
-                        );
-                        called_workflow_prompts.insert(target.clone(), sub_prompts);
-                        called_workflows.insert(target, sub_wf);
-                    }
-                    Err(err) => {
-                        called_workflow_errors.insert(target, err.fix);
-                    }
-                }
-            }
+            self.collect_known_workflows_into(allow_person, &mut known_workflows);
         }
 
         let (known_prompt_files, prompt_file_contents) =
             self.collect_prompt_files_for_workflow(wf, workflow_path, allow_person);
 
-        CheckContext {
+        let mut ctx = CheckContext {
             profile,
             known_workflows,
             known_workflows_authoritative: has_call,
@@ -778,13 +687,137 @@ impl WorkflowStore {
             call_depth: 0,
             current_workflow,
             call_stack: Vec::new(),
-            called_workflows,
-            called_workflow_prompts,
-            called_workflow_errors,
+            called_workflows: BTreeMap::new(),
+            called_workflow_prompts: BTreeMap::new(),
+            called_workflow_errors: BTreeMap::new(),
             call_path_prefix: None,
             runner_overrides: BTreeMap::new(),
             called_workflows_by_path: BTreeMap::new(),
             called_workflow_prompts_by_path: BTreeMap::new(),
+        };
+        if has_call {
+            self.discover_called_workflows_into(&[wf], allow_person, &mut ctx);
+        }
+        ctx
+    }
+
+    fn collect_known_workflows_into(
+        &self,
+        allow_person: bool,
+        known_workflows: &mut BTreeSet<String>,
+    ) {
+        let mut dirs = Vec::new();
+        if let Ok(proj_wf_dir) =
+            ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])
+        {
+            dirs.push((proj_wf_dir, true));
+        }
+        if allow_person {
+            dirs.push((self.person_root.join("workflows"), false));
+        }
+        for (dir, is_project) in dirs {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_project
+                        && std::fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        continue;
+                    }
+                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            known_workflows.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+            let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                continue;
+            };
+            if let Ok(entries) = std::fs::read_dir(&wf_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        continue;
+                    }
+                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            known_workflows.insert(format!("{publisher}/{stem}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Breadth-first discovers unentered transitive `kind: call` targets from `seed_wfs` into
+    /// `ctx`, skipping workflows already populated on disk or recorded during replay.
+    pub(crate) fn discover_called_workflows_into(
+        &self,
+        seed_wfs: &[&Workflow],
+        allow_person: bool,
+        ctx: &mut CheckContext,
+    ) {
+        if !ctx.known_workflows_authoritative {
+            self.collect_known_workflows_into(allow_person, &mut ctx.known_workflows);
+            ctx.known_workflows_authoritative = true;
+        }
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut queued: BTreeSet<String> = BTreeSet::new();
+        for wf in seed_wfs {
+            for node in wf.nodes.values() {
+                if let NodeKind::Call(c) = &node.kind {
+                    let target = c.workflow.as_str().to_string();
+                    if queued.insert(target.clone()) {
+                        queue.push_back(target);
+                    }
+                }
+            }
+        }
+        while let Some(target) = queue.pop_front() {
+            if !ctx.known_workflows.contains(&target) {
+                continue;
+            }
+            if let Some(existing) = ctx.called_workflows.get(&target) {
+                for node in existing.nodes.values() {
+                    if let NodeKind::Call(c) = &node.kind {
+                        let next_target = c.workflow.as_str().to_string();
+                        if queued.insert(next_target.clone()) {
+                            queue.push_back(next_target);
+                        }
+                    }
+                }
+                continue;
+            }
+            if ctx.called_workflow_errors.contains_key(&target) {
+                continue;
+            }
+            match self.get_with_path_scoped(&target, None, allow_person) {
+                Ok((_, sub_wf, sub_path)) => {
+                    for node in sub_wf.nodes.values() {
+                        if let NodeKind::Call(c) = &node.kind {
+                            let next_target = c.workflow.as_str().to_string();
+                            if queued.insert(next_target.clone()) {
+                                queue.push_back(next_target);
+                            }
+                        }
+                    }
+                    let sub_prompts = self.collect_prompt_files_for_workflow(
+                        &sub_wf,
+                        Some(&sub_path),
+                        allow_person,
+                    );
+                    ctx.called_workflow_prompts
+                        .insert(target.clone(), sub_prompts);
+                    ctx.called_workflows.insert(target, sub_wf);
+                }
+                Err(err) => {
+                    ctx.called_workflow_errors.insert(target, err.fix);
+                }
+            }
         }
     }
 

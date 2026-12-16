@@ -2143,6 +2143,25 @@ impl Engine {
         self.append_next(run_id, actor, body).map(|_| ())
     }
 
+    fn append_next_batch(
+        &self,
+        run_id: &RunId,
+        batch: Vec<(Actor, EventBody)>,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        if self.is_shutting_down() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("daemon_shutting_down"),
+                "daemon is shutting down",
+            ));
+        }
+        self.append_next_batch_raw(run_id, batch)
+    }
+
+    fn is_shutdown_err(&self, err: &ProtocolError) -> bool {
+        self.is_shutting_down() || err.rule.as_deref() == Some("daemon_shutting_down")
+    }
+
     fn check_session_reopen(
         &self,
         run_id: &RunId,
@@ -6250,7 +6269,7 @@ impl Engine {
         if let Some(ref org) = initial_pol {
             let initial_state = self.fold_run_state(run_id)?;
             if initial_state.status == RunStatus::Running {
-                self.validate_run_continuation_policy_with_org(run_id, &initial_state, org)?;
+                self.validate_run_continuation_or_fault(run_id, &initial_state, org)?;
             }
         }
         let Some(mut checked) = self.checked_workflow_for_run(run_id) else {
@@ -6294,7 +6313,7 @@ impl Engine {
                 if let Some(ref org) = live_pol {
                     let live_state = self.fold_run_state(run_id)?;
                     if live_state.status == RunStatus::Running {
-                        self.validate_run_continuation_policy_with_org(run_id, &live_state, org)?;
+                        self.validate_run_continuation_or_fault(run_id, &live_state, org)?;
                     }
                 }
                 let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
@@ -6480,6 +6499,9 @@ impl Engine {
                                 break_to_outer = true;
                             }
                             Err(err) => {
+                                if self.is_shutdown_err(&err) {
+                                    return Ok(());
+                                }
                                 if self.fold_run_state(run_id)?.status == RunStatus::Running {
                                     let fault_id = err
                                         .rule
@@ -6497,7 +6519,7 @@ impl Engine {
                     }
                     Step::RunAgent { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        match crate::exec_loop::session::execute_run_agent(
+                        match Box::pin(crate::exec_loop::session::execute_run_agent(
                             self,
                             run_id,
                             &active_state,
@@ -6505,11 +6527,14 @@ impl Engine {
                             &active_checked,
                             node,
                             visit,
-                        )
+                        ))
                         .await
                         {
                             Ok(paused) => waited = paused,
                             Err(err) => {
+                                if self.is_shutdown_err(&err) {
+                                    return Ok(());
+                                }
                                 if self.fold_run_state(run_id)?.status == RunStatus::Running {
                                     let fault_id = err
                                         .rule
@@ -6527,7 +6552,7 @@ impl Engine {
                     }
                     Step::RunTasks { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        match crate::exec_loop::tasks::execute_run_tasks(
+                        match Box::pin(crate::exec_loop::tasks::execute_run_tasks(
                             self,
                             run_id,
                             &active_state,
@@ -6535,18 +6560,23 @@ impl Engine {
                             &active_checked,
                             node,
                             visit,
-                        )
+                        ))
                         .await
                         {
                             Ok(paused) => waited = paused,
                             Err(err) => {
+                                if self.is_shutdown_err(&err) {
+                                    return Ok(());
+                                }
                                 if self.fold_run_state(run_id)?.status == RunStatus::Running {
+                                    let fault_id = err
+                                        .rule
+                                        .clone()
+                                        .unwrap_or_else(|| "task_execution".to_string());
                                     crate::exec_loop::judge::emit_run_stopped(
                                         self,
                                         run_id,
-                                        StopReason::EngineFault {
-                                            fault_id: "task_execution".into(),
-                                        },
+                                        StopReason::EngineFault { fault_id },
                                     )?;
                                 }
                                 return Err(err);
@@ -6828,6 +6858,9 @@ impl Engine {
                                 &active_state,
                                 &active_checked,
                             ) {
+                                if self.is_shutdown_err(&err) {
+                                    return Ok(());
+                                }
                                 if self.fold_run_state(run_id)?.status == RunStatus::Running {
                                     let fault_id = err
                                         .rule
@@ -6900,7 +6933,11 @@ impl Engine {
                 break;
             }
         }
-        if !settled && !finished && self.fold_run_state(run_id)?.status == RunStatus::Running {
+        if !settled
+            && !finished
+            && !self.is_shutting_down()
+            && self.fold_run_state(run_id)?.status == RunStatus::Running
+        {
             crate::exec_loop::judge::emit_run_stopped(
                 self,
                 run_id,
@@ -8297,6 +8334,45 @@ impl Engine {
             return Ok(());
         };
         self.validate_run_continuation_policy_with_org(run_id, state, &org)
+    }
+
+    /// Validates continuation policy against `org` and, when a `Running` run fails due to
+    /// unrecoverable recorded evidence loss, durably transitions it to `Stopped(EngineFault)`
+    /// so interrupted-run recovery and policy reloads never strand a run in `Running`.
+    fn validate_run_continuation_or_fault(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        org: &OrgPolicy,
+    ) -> Result<(), ProtocolError> {
+        if let Err(err) = self.validate_run_continuation_policy_with_org(run_id, state, org) {
+            if state.status == RunStatus::Running
+                && !self.is_shutdown_err(&err)
+                && matches!(
+                    err.rule.as_deref(),
+                    Some(
+                        "object_not_found"
+                            | "digest_mismatch"
+                            | "utf8"
+                            | "workflow_parse"
+                            | "evidence_error"
+                    )
+                )
+            {
+                let fault_id = err
+                    .rule
+                    .clone()
+                    .unwrap_or_else(|| "continuation_evidence".to_string());
+                // best-effort: transition unrecoverable running run out of Running.
+                let _ = crate::exec_loop::judge::emit_run_stopped(
+                    self,
+                    run_id,
+                    StopReason::EngineFault { fault_id },
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn validate_run_continuation_policy_with_org(
@@ -9794,7 +9870,9 @@ impl Engine {
             if state.status != RunStatus::Running {
                 return Ok(());
             }
-            self.validate_run_continuation_policy(run_id, &state)?;
+            if let Some(org) = self.active_policy() {
+                self.validate_run_continuation_or_fault(run_id, &state, &org)?;
+            }
             if state.nodes.values().any(|ns| ns.in_flight) {
                 let resumed = EventBody::RunResumed {
                     runner_override: None,
@@ -15221,6 +15299,7 @@ impl Engine {
                 );
             }
         }
+        let mut restored_wfs: Vec<Workflow> = Vec::new();
         for (call_node, (sub_name, sub_digest, prompt_files)) in surviving {
             let sub_bytes = self.blobs.get(&sub_digest).map_err(|err| {
                 format!(
@@ -15282,8 +15361,16 @@ impl Engine {
                 ctx.called_workflow_errors.remove(&name);
                 ctx.called_workflow_prompts
                     .insert(name.clone(), prompt_meta);
-                ctx.called_workflows.insert(name, sub_wf);
+                ctx.called_workflows.insert(name, sub_wf.clone());
             }
+            restored_wfs.push(sub_wf);
+        }
+        if !restored_wfs.is_empty() {
+            // Traverse restored call definitions to discover still-valid unentered leaf
+            // dependencies when an intermediate workflow disappeared from disk after entry.
+            let seed_refs: Vec<&Workflow> = restored_wfs.iter().collect();
+            self.workflows
+                .discover_called_workflows_into(&seed_refs, !self.is_remote_mode(), ctx);
         }
         Ok(())
     }
@@ -15812,7 +15899,7 @@ impl Engine {
                 },
             ),
         ];
-        self.append_next_batch_raw(run_id, batch)?;
+        self.append_next_batch(run_id, batch)?;
         Ok(())
     }
 
@@ -16074,7 +16161,7 @@ impl Engine {
                 outputs,
             },
         ));
-        self.append_next_batch_raw(run_id, batch)?;
+        self.append_next_batch(run_id, batch)?;
         Ok(())
     }
 

@@ -1158,6 +1158,130 @@ pub fn project_decision_view<B: BlobStore>(
                 latest_plan_deliverer = latest_plan_digest
                     .as_ref()
                     .and_then(|d| resolve_digest_deliverer(d, contest_plan_session.as_ref()));
+                // Synchronize `latest_plan_seq` and `latest_plan_source` with the rebound contest
+                // plan so `started_tasks` never compares against an unrelated later sibling plan.
+                let mut rebound_plan_meta: Option<(u64, SelectedPlanSource)> = None;
+                if let Some(ref cp) = latest_plan_digest {
+                    if let Some(NodeKind::Tasks(t)) = effective_workflow
+                        .and_then(|wf| wf.nodes.get(&node.leaf()))
+                        .map(|n| &n.kind)
+                    {
+                        match &t.plan {
+                            yunta_domain::workflow::TaskPlanSource::SelfPlan => {
+                                rebound_plan_meta = accepted_docs_history
+                                    .iter()
+                                    .rev()
+                                    .find(|(s, doc_node, _, _, dk, d, _)| {
+                                        *s >= invocation_start_seq
+                                            && *s <= target_opened_seq
+                                            && doc_node == &node
+                                            && *dk == DocumentKind::Tasks
+                                            && d == cp
+                                            && !is_evicted(*s, doc_node)
+                                    })
+                                    .map(|(s, doc_node, _, out, _, _, _)| {
+                                        (
+                                            *s,
+                                            SelectedPlanSource::NodeOutput(
+                                                doc_node.clone(),
+                                                out.clone(),
+                                            ),
+                                        )
+                                    });
+                            }
+                            yunta_domain::workflow::TaskPlanSource::Ref(plan_ref) => {
+                                let trimmed = plan_ref.trim().trim_end_matches('?');
+                                if let Some(in_name) = trimmed.strip_prefix("inputs.") {
+                                    if active_call_entry
+                                        .and_then(|(_, _, _, docs)| docs.get(in_name))
+                                        .is_some_and(|d| {
+                                            d.doc_kind == DocumentKind::Tasks && &d.digest == cp
+                                        })
+                                    {
+                                        rebound_plan_meta = Some((
+                                            invocation_start_seq,
+                                            SelectedPlanSource::CallInput(in_name.to_string()),
+                                        ));
+                                    }
+                                } else if let Some((ref_node, ref_out)) = trimmed
+                                    .strip_prefix("nodes.")
+                                    .and_then(|r| r.split_once('.'))
+                                {
+                                    if let Ok(nid) = yunta_domain::id::NodeId::parse(ref_node) {
+                                        let full_src = match &call_parent {
+                                            Some(cp_node) => cp_node.join(&nid),
+                                            None => NodePath::from_node(&nid),
+                                        };
+                                        rebound_plan_meta = accepted_docs_history
+                                            .iter()
+                                            .rev()
+                                            .find(|(s, doc_node, _, out, dk, d, _)| {
+                                                *s >= invocation_start_seq
+                                                    && *s <= target_opened_seq
+                                                    && doc_node == &full_src
+                                                    && out.as_str() == ref_out
+                                                    && *dk == DocumentKind::Tasks
+                                                    && d == cp
+                                                    && !is_evicted(*s, doc_node)
+                                            })
+                                            .map(|(s, doc_node, _, out, _, _, _)| {
+                                                (
+                                                    *s,
+                                                    SelectedPlanSource::NodeOutput(
+                                                        doc_node.clone(),
+                                                        out.clone(),
+                                                    ),
+                                                )
+                                            });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if rebound_plan_meta.is_none() {
+                        rebound_plan_meta = accepted_docs_history
+                            .iter()
+                            .rev()
+                            .find(|(s, doc_node, _, _, dk, d, _)| {
+                                *s >= invocation_start_seq
+                                    && *s <= target_opened_seq
+                                    && doc_node.parent() == call_parent
+                                    && *dk == DocumentKind::Tasks
+                                    && d == cp
+                                    && !is_evicted(*s, doc_node)
+                            })
+                            .map(|(s, doc_node, _, out, _, _, _)| {
+                                (
+                                    *s,
+                                    SelectedPlanSource::NodeOutput(doc_node.clone(), out.clone()),
+                                )
+                            })
+                            .or_else(|| {
+                                active_call_entry.and_then(|(_, _, _, docs)| {
+                                    docs.iter()
+                                        .find(|(_, d)| {
+                                            d.doc_kind == DocumentKind::Tasks && &d.digest == cp
+                                        })
+                                        .map(|(in_name, _)| {
+                                            (
+                                                invocation_start_seq,
+                                                SelectedPlanSource::CallInput(in_name.clone()),
+                                            )
+                                        })
+                                })
+                            });
+                    }
+                }
+                match rebound_plan_meta {
+                    Some((seq, src)) => {
+                        latest_plan_seq = seq;
+                        latest_plan_source = Some(src);
+                    }
+                    None => {
+                        latest_plan_seq = invocation_start_seq;
+                        latest_plan_source = None;
+                    }
+                }
                 latest_spec_digest = contest_spec;
                 latest_spec_deliverer = latest_spec_digest
                     .as_ref()
@@ -1888,9 +2012,31 @@ pub fn verify_run_receipt<B: BlobStore>(
     }
 
     // Verify every cited object digest exists in BlobStore and matches its SHA-256 hash.
+    let cited_set: BTreeSet<&Digest> = receipt.cited_objects.iter().collect();
     for cited in &receipt.cited_objects {
         if let Err(err) = blobs.get(cited) {
             reasons.push(format!("cited object `{cited}` failed verification: {err}"));
+        }
+    }
+    for ev in &prefix {
+        if let EventBody::CallEntered {
+            workflow_digest,
+            prompt_files,
+            ..
+        } = &ev.body
+        {
+            if !cited_set.contains(workflow_digest) {
+                reasons.push(format!(
+                    "call workflow `{workflow_digest}` is missing from receipt `cited_objects`"
+                ));
+            }
+            for (path, digest) in prompt_files {
+                if !cited_set.contains(digest) {
+                    reasons.push(format!(
+                        "call prompt `{path}` (`{digest}`) is missing from receipt `cited_objects`"
+                    ));
+                }
+            }
         }
     }
 
@@ -2099,7 +2245,7 @@ nodes:
                     visit: 1,
                     output: OutputName::parse("tasks").unwrap(),
                     doc_kind: DocumentKind::Tasks,
-                    digest: digest_a,
+                    digest: digest_a.clone(),
                     session: None,
                 },
             ),
@@ -2122,7 +2268,7 @@ nodes:
                     visit: 1,
                     output: OutputName::parse("tasks").unwrap(),
                     doc_kind: DocumentKind::Tasks,
-                    digest: digest_b,
+                    digest: digest_b.clone(),
                     session: None,
                 },
             ),
@@ -2289,7 +2435,7 @@ nodes:
                     visit: 1,
                     output: OutputName::parse("tasks").unwrap(),
                     doc_kind: DocumentKind::Tasks,
-                    digest: digest_a,
+                    digest: digest_a.clone(),
                     session: None,
                 },
             ),
@@ -2543,7 +2689,7 @@ nodes:
                     visit: 1,
                     output: OutputName::parse("tasks").unwrap(),
                     doc_kind: DocumentKind::Tasks,
-                    digest: digest_b,
+                    digest: digest_b.clone(),
                     session: None,
                 },
             ),
@@ -2575,7 +2721,7 @@ nodes:
                         task: TaskId::parse("edit").unwrap(),
                     },
                     passage: None,
-                    text: Some(note_digest),
+                    text: Some(note_digest.clone()),
                 },
             ),
         ];
@@ -2599,6 +2745,212 @@ nodes:
                 .any(|r| r.target_kind == "no_session"),
             "exec-b starting Plan B's `edit` must still be recognized as started after sibling call-a exports identical bytes: {:?}",
             approve_3.note_routing
+        );
+
+        // Case 4 (Contest rebinding): Plan A accepted at seq 1, exec-a starts `edit` at seq 2,
+        // Plan B accepted at seq 3, exec-a opens a Contest decision on Plan A at seq 4.
+        // Rebinding `latest_plan_digest` to Plan A must also sync `latest_plan_seq` and
+        // `latest_plan_source` so `edit` remains in `started_tasks` (`no_session`).
+        let dec_contest = DecisionId::from_parts(1_750_000_000_000, 5);
+        let events_contest = vec![
+            ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest_a.clone(),
+                    session: None,
+                },
+            ),
+            ev(
+                2,
+                EventBody::TaskStarted {
+                    node: NodePath::parse("exec-a").unwrap(),
+                    task: TaskId::parse("edit").unwrap(),
+                    attempt: 1,
+                    base_commit: "abc1234".into(),
+                    isolated: false,
+                    repair: None,
+                    binding_seq: Some(1),
+                },
+            ),
+            ev(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest_b.clone(),
+                    session: None,
+                },
+            ),
+            ev(
+                4,
+                EventBody::CriterionContested {
+                    decision: Some(dec_contest.clone()),
+                    node: NodePath::parse("exec-a").unwrap(),
+                    task: Some(TaskId::parse("edit").unwrap()),
+                    criterion: "task:edit:c1".into(),
+                    reason: "contest".into(),
+                    plan_digest: Some(digest_a),
+                    plan_session: None,
+                    spec_digest: None,
+                    spec_session: None,
+                },
+            ),
+            ev(
+                5,
+                EventBody::DecisionOpened {
+                    decision: dec_contest.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: NodePath::parse("exec-a").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("accept").unwrap(),
+                        label: "Accept".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            ev(
+                6,
+                EventBody::DecisionNoted {
+                    decision: dec_contest.clone(),
+                    part: yunta_domain::document::Part::Task {
+                        task: TaskId::parse("edit").unwrap(),
+                    },
+                    passage: None,
+                    text: Some(note_digest),
+                },
+            ),
+        ];
+        let view_contest =
+            project_decision_view(&run_id, &dec_contest, &events_contest, Some(&wf), &blobs)
+                .unwrap();
+        let accept_opt = view_contest
+            .menu
+            .iter()
+            .find(|o| o.option.as_str() == "accept")
+            .expect("accept option");
+        assert!(
+            accept_opt
+                .note_routing
+                .iter()
+                .any(|r| r.target_kind == "no_session"),
+            "contested task `edit` on Plan A must remain started even after a later sibling Plan B was accepted: {:?}",
+            accept_opt.note_routing
+        );
+    }
+
+    #[test]
+    fn receipt_verification_fails_when_cited_call_prompt_blob_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = LocalBlobStore::open(tmp.path()).unwrap();
+        let wf_digest = blobs.put(b"version: 1\n", 65_536).unwrap();
+        let prompt_digest = blobs.put(b"Child prompt content", 65_536).unwrap();
+        let run_id = RunId::example();
+        let mut prompt_files = BTreeMap::new();
+        prompt_files.insert("prompts/child.md".to_string(), prompt_digest.clone());
+        let call_ev = Event {
+            run: run_id.clone(),
+            seq: Seq::new(1).unwrap(),
+            at: Timestamp::from_millis(5),
+            actor: Actor::engine(),
+            body: EventBody::CallEntered {
+                node: NodePath::parse("sub").unwrap(),
+                visit: 1,
+                workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                workflow_digest: wf_digest.clone(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                call_depth: 1,
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                input_documents: BTreeMap::new(),
+                prompt_files,
+            },
+        };
+        let log_json = serde_json::to_vec(&vec![&call_ev]).unwrap();
+        let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json))).unwrap();
+        let receipt = Receipt {
+            run: run_id.clone(),
+            through: Seq::new(1).unwrap(),
+            log_digest: log_digest.clone(),
+            delivered_commit: None,
+            accepted_without_evidence: Vec::new(),
+            sessions: Vec::new(),
+            tokens: yunta_domain::document::TokenTotals::default(),
+            cited_objects: vec![wf_digest.clone(), prompt_digest.clone()],
+            knowledge_pins: Vec::new(),
+            workflow_outputs: BTreeMap::new(),
+            created_at: Timestamp::from_millis(10),
+        };
+        let receipt_digest = blobs
+            .put(&serde_json::to_vec(&receipt).unwrap(), 65_536)
+            .unwrap();
+        let events = vec![
+            call_ev.clone(),
+            Event {
+                run: run_id.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(10),
+                actor: Actor::engine(),
+                body: EventBody::RunFinished {
+                    outcome: RunOutcome::NoChanges,
+                    receipt: receipt_digest,
+                },
+            },
+        ];
+
+        // With prompt blob present and cited, receipt verification succeeds.
+        assert!(verify_run_receipt(&run_id, &events, &blobs).ok);
+
+        // Omitting the call prompt digest from `cited_objects` also fails verification.
+        let omitted_receipt = Receipt {
+            cited_objects: vec![wf_digest],
+            ..receipt
+        };
+        let omitted_digest = blobs
+            .put(&serde_json::to_vec(&omitted_receipt).unwrap(), 65_536)
+            .unwrap();
+        let omitted_events = vec![
+            call_ev,
+            Event {
+                run: run_id.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(10),
+                actor: Actor::engine(),
+                body: EventBody::RunFinished {
+                    outcome: RunOutcome::NoChanges,
+                    receipt: omitted_digest,
+                },
+            },
+        ];
+        assert!(
+            !verify_run_receipt(&run_id, &omitted_events, &blobs).ok,
+            "omitting `CallEntered.prompt_files` from `cited_objects` must fail verification"
+        );
+
+        // Removing the cited `CallEntered.prompt_files` blob causes verification to fail.
+        let hex = prompt_digest
+            .as_str()
+            .strip_prefix("sha256:")
+            .unwrap_or(prompt_digest.as_str());
+        let blob_path = tmp.path().join(&hex[..2]).join(hex);
+        std::fs::remove_file(&blob_path).expect("remove prompt blob");
+        let report = verify_run_receipt(&run_id, &events, &blobs);
+        assert!(
+            !report.ok,
+            "missing cited call prompt blob must fail receipt verification"
         );
     }
 }

@@ -2785,3 +2785,549 @@ nodes:
         "pre-session evidence failure must not append a dangling NodeStarted for `worker`"
     );
 }
+
+#[tokio::test]
+async fn restored_middle_call_discovers_unentered_leaf_after_middle_deleted_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let leaf_wf = r#"version: 1
+description: Leaf workflow exporting text
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  result: nodes.echo.out
+nodes:
+  echo:
+    kind: command
+    outputs:
+      out: text
+    script: |
+      printf '{"out":"leaf-ok"}' > "$YUNTA_OUTPUTS"
+"#;
+    let mid_wf = r#"version: 1
+description: Middle workflow pausing before calling leaf
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  result: nodes.leaf.result
+nodes:
+  pause:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Continue }
+  leaf:
+    kind: call
+    after: [pause]
+    workflow: leaf-wf
+"#;
+    let root_wf = r#"version: 1
+description: Root calling middle workflow
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  final-out: nodes.mid.result
+nodes:
+  mid:
+    kind: call
+    workflow: mid-wf
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("leaf-wf", leaf_wf),
+            ("mid-wf", mid_wf),
+            ("root-wf", root_wf),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "mid/pause")
+        .expect("open mid/pause gate")
+        .id
+        .clone();
+
+    // Remove the entered middle workflow from disk while keeping the unentered leaf on disk,
+    // then restart the daemon (fresh dispatcher) and resume the run.
+    drop(disp);
+    std::fs::remove_file(repo.join(".yunta/workflows/mid-wf.yaml")).expect("delete mid-wf");
+    let restarted = build_dispatcher(&repo, &data, &person);
+
+    let finished: RunView = rpc_ok(
+        &restarted,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        finished.status,
+        RunStatus::Finished,
+        "restored middle workflow must discover its unentered leaf on disk across restart"
+    );
+}
+
+#[tokio::test]
+async fn byte_identical_sibling_plans_deliver_notes_only_to_reviewed_producer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let planner_wf = r#"version: 1
+description: Child workflow exporting a tasks plan
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  tasks: nodes.plan.tasks
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "Produce plan"
+    outputs:
+      tasks: tasks
+"#;
+    let root_wf = r#"version: 1
+description: Two sibling calls exporting byte-identical plans, gate reviews call-b only
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  call-a:
+    kind: call
+    workflow: planner-wf
+  call-b:
+    kind: call
+    after: [call-a]
+    workflow: planner-wf
+  review-b:
+    kind: gate
+    ask: always
+    after: [call-b]
+    shows: [nodes.call-b.tasks]
+    options:
+      - { id: approve, label: Approve }
+  exec-a:
+    kind: tasks
+    runner: coder
+    after: [review-b]
+    plan: nodes.call-a.tasks
+  exec-b:
+    kind: tasks
+    runner: coder
+    after: [exec-a]
+    plan: nodes.call-b.tasks
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[("planner-wf", planner_wf), ("root-wf", root_wf)],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+
+    let trace = yunta_testkit::agent_double::TestProviderTrace::new();
+    disp.engine()
+        .set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
+            yunta_testkit::agent_double::ProtocolTestMode::AutoFulfill,
+            Arc::clone(&trace),
+        ));
+
+    let admin = AuthContext::local_admin("alice".into());
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-b")
+        .expect("open review-b gate")
+        .id
+        .clone();
+
+    let note_marker = "UNIQUE_NOTE_FOR_CALL_B_ONLY";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": { "kind": "task", "task": "implement-change" },
+            "text": note_marker,
+        }),
+    )
+    .await;
+
+    let finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    // Prompts 0 & 1 are the two planner calls; prompt 2 is `exec-a` (call-a), prompt 3 is `exec-b` (call-b).
+    let prompts = trace.received_prompts.lock().unwrap();
+    assert!(
+        prompts.len() >= 4,
+        "expected at least 4 session prompts (2 planners + exec-a + exec-b), got {}",
+        prompts.len()
+    );
+    assert!(
+        !prompts[2].contains(note_marker),
+        "`exec-a` (consuming call-a's byte-identical plan) must NOT receive review-b's note"
+    );
+    assert!(
+        prompts[3].contains(note_marker),
+        "`exec-b` (consuming call-b's reviewed plan) MUST receive review-b's note"
+    );
+}
+
+#[tokio::test]
+async fn policy_enabled_interrupted_run_recovery_stops_on_missing_call_blob() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+commands:
+  noop: "true"
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let child_wf = r#"version: 1
+description: Child pausing at gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Continue }
+  finish:
+    kind: command
+    after: [hold]
+    run: noop
+"#;
+    let root_wf = r#"version: 1
+description: Root calling child
+nodes:
+  sub:
+    kind: call
+    workflow: child-wf
+"#;
+    init_git_repo(&repo, cfg, &[("child-wf", child_wf), ("root-wf", root_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+
+    // Find recorded `CallEntered.workflow_digest` and simulate a crash while `Running`
+    // by appending `RunResumed` directly after resolving isn't needed: append `DecisionResolved`
+    // directly into the store? Even simpler: resolve the gate via store or append `RunResumed`
+    // while keeping status `Running`, then delete the call workflow blob and run crash recovery
+    // with an active OrgPolicy.
+    let events_before: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let (call_wf_digest, open_dec_id, last_seq) = {
+        let mut wf_d = None;
+        let mut dec = None;
+        let mut seq = yunta_domain::id::Seq::FIRST;
+        for ev in &events_before.items {
+            seq = ev.seq;
+            if let EventBody::CallEntered {
+                workflow_digest, ..
+            } = &ev.body
+            {
+                wf_d = Some(workflow_digest.clone());
+            }
+            if let EventBody::DecisionOpened { decision, .. } = &ev.body {
+                dec = Some(decision.clone());
+            }
+        }
+        (
+            wf_d.expect("CallEntered digest"),
+            dec.expect("open decision"),
+            seq,
+        )
+    };
+
+    // Drop `disp` so the DB lock is released, then simulate a daemon crash right after
+    // `DecisionResolved` persisted (run is durably `Running`).
+    drop(disp);
+    {
+        let store = yunta_store::sqlite::SqliteStore::open(&data.join("yunta.db")).unwrap();
+        store
+            .append_checked_batch(
+                &paused.id,
+                last_seq.get(),
+                yunta_domain::id::Timestamp::from_millis(FIXED_NOW_MS + 1000),
+                vec![(
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::DecisionResolved {
+                        decision: open_dec_id,
+                        option: OptionId::parse("go").unwrap(),
+                        text: None,
+                        how: yunta_domain::event::DecisionResolutionHow::Person,
+                    },
+                )],
+            )
+            .expect("append simulated pre-crash DecisionResolved");
+    }
+
+    // Delete the recorded child workflow blob.
+    let hex = call_wf_digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(call_wf_digest.as_str());
+    let blob_path = data.join("objects").join(&hex[..2]).join(hex);
+    std::fs::remove_file(&blob_path).expect("remove recorded child workflow blob");
+
+    // Fresh restarted daemon with an active OrgPolicy runs `resume_interrupted_run`.
+    let restarted = build_dispatcher(&repo, &data, &person);
+    restarted
+        .engine()
+        .set_active_policy(Some(OrgPolicy::default()));
+    let _ = restarted
+        .engine()
+        .resume_interrupted_run(&paused.id, yunta_domain::event::Actor::engine())
+        .await;
+
+    let after: RunView = rpc_ok(
+        &restarted,
+        &admin,
+        "run.get",
+        json!({ "run_id": paused.id }),
+    )
+    .await;
+    assert_eq!(
+        after.status,
+        RunStatus::Stopped,
+        "policy-enabled crash recovery with missing call evidence must durably stop the run"
+    );
+}
+
+#[tokio::test]
+async fn child_prompt_file_is_cited_in_receipt_and_fails_run_verify_when_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let child_wf = r#"version: 1
+description: Child workflow using prompt_file
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  worker:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: { file: prompts/child.md }
+    outputs:
+      summary: text
+  done:
+    kind: gate
+    ask: when_needed
+    after: [worker]
+    shows: [findings]
+    options:
+      - { id: ok, label: Done }
+"#;
+    let root_wf = r#"version: 1
+description: Root invoking child with prompt_file
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child-wf
+"#;
+    std::fs::create_dir_all(repo.join(".yunta/prompts")).unwrap();
+    std::fs::write(
+        repo.join(".yunta/prompts/child.md"),
+        "Immutable child prompt content",
+    )
+    .unwrap();
+    init_git_repo(&repo, cfg, &[("child-wf", child_wf), ("root-wf", root_wf)]);
+
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    let mut finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    if finished.status == RunStatus::Waiting {
+        let dec_id = finished
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .expect("open done gate")
+            .id
+            .clone();
+        finished = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: finished.id.clone(),
+                decision_id: dec_id,
+                option: OptionId::parse("ok").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+    }
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    let report_ok: yunta_protocol::views::VerifyReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.verify",
+        json!({ "run_id": finished.id }),
+    )
+    .await;
+    assert!(
+        report_ok.ok,
+        "receipt verification should succeed while prompt blob exists: {:?}",
+        report_ok.reasons
+    );
+
+    let events: Page<Event> = rpc_ok(
+        &disp,
+        &admin,
+        "run.events",
+        json!({ "run_id": finished.id }),
+    )
+    .await;
+    let prompt_digest = events
+        .items
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::CallEntered { prompt_files, .. } => prompt_files.values().next().cloned(),
+            _ => None,
+        })
+        .expect("CallEntered must record child prompt_file digest");
+
+    // Delete the cited prompt blob and confirm `run.verify` fails.
+    let hex = prompt_digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(prompt_digest.as_str());
+    let blob_path = data.join("objects").join(&hex[..2]).join(hex);
+    std::fs::remove_file(&blob_path).expect("remove cited child prompt blob");
+
+    let report_missing: yunta_protocol::views::VerifyReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.verify",
+        json!({ "run_id": finished.id }),
+    )
+    .await;
+    assert!(
+        !report_missing.ok,
+        "deleting a cited `CallEntered.prompt_files` blob must fail `run.verify`"
+    );
+}
