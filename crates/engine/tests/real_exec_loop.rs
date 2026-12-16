@@ -8292,10 +8292,29 @@ nodes:
                     .as_deref()
                     .and_then(|m| m.strip_prefix("refuse-"))
                 {
-                    let usage = message.ends_with("-partial").then(|| Usage {
-                        uncertain: true,
-                        ..Usage::from_counters(35, 0, 0, 0, None)
-                    });
+                    let charge = Usage {
+                        cost_usd: Some(0.5),
+                        ..Default::default()
+                    };
+                    if message == "429-price-stream" {
+                        self.tx
+                            .send(SessionEvent::Usage(charge))
+                            .await
+                            .map_err(|_| ProviderError::Closed)?;
+                    }
+                    let usage = match message {
+                        "insufficient_quota-partial" => Some(Usage {
+                            uncertain: true,
+                            ..Usage::from_counters(35, 0, 0, 0, None)
+                        }),
+                        "429-price-end" => Some(Usage {
+                            uncertain: true,
+                            ..charge
+                        }),
+                        "429-price-only" => Some(charge),
+                        "429-price-known" => Some(Usage::from_counters(35, 0, 0, 0, Some(0.5))),
+                        _ => None,
+                    };
                     self.tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
@@ -8307,7 +8326,7 @@ nodes:
                         })
                         .await
                         .map_err(|_| ProviderError::Closed)?;
-                    if message != "429" {
+                    if !message.starts_with("429") {
                         self.tx
                             .send(SessionEvent::Ended(
                                 yunta_providers::port::SessionEnd::Failed(
@@ -8448,6 +8467,10 @@ nodes:
             "401",
             "429",
             "insufficient_quota-partial",
+            "429-price-stream",
+            "429-price-end",
+            "429-price-only",
+            "429-price-known",
         ] {
             let tmp = project(false);
             let config = tmp.path().join("repo/.yunta/config.yaml");
@@ -8467,6 +8490,12 @@ nodes:
             let run = open(&tmp).get_run(&blocked.id).unwrap();
             if message.ends_with("-partial") {
                 assert_eq!(run.pending_tokens(), (35, 65));
+                assert_eq!(run.available_tokens(), Some(0));
+            } else if message == "429-price-known" {
+                assert_eq!(run.pending_tokens(), (0, 0));
+                assert_eq!(run.available_tokens(), Some(65));
+            } else if message.starts_with("429-price-") {
+                assert_eq!(run.pending_tokens(), (0, 100), "{message}");
                 assert_eq!(run.available_tokens(), Some(0));
             } else {
                 assert_eq!(run.pending_tokens(), (0, 0), "{message}");

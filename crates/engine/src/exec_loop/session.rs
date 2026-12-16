@@ -1201,7 +1201,8 @@ impl OpenTaskSession {
 
             let previous_turns = self.session_usage;
             let mut turn_usage = Usage::default();
-            let mut reported = false;
+            let mut counters_reported = false;
+            let mut cost_reported = false;
             let mut received_total = false;
             let mut turn_stop: Option<ProviderStopReason> = None;
 
@@ -1296,7 +1297,8 @@ impl OpenTaskSession {
                         });
                     }
                     SessionEvent::Usage(u) => {
-                        reported |= !u.is_zero();
+                        cost_reported |= u.cost_usd.is_some_and(|cost| cost > 0.0);
+                        counters_reported |= !u.is_zero();
                         turn_usage.saturating_add_assign(u);
                         self.session_usage.weighted_tokens = previous_turns
                             .weighted_tokens
@@ -1359,9 +1361,16 @@ impl OpenTaskSession {
                         response_text,
                         ..
                     } => {
-                        if let Some(u) = usage.filter(|u| !u.uncertain || !u.is_zero()) {
+                        // A price proves spend but cannot replace token counters, even
+                        // when the transport uses zero as the default for a missing field.
+                        cost_reported |= usage
+                            .and_then(|u| u.cost_usd)
+                            .is_some_and(|cost| cost > 0.0);
+                        if let Some(u) =
+                            usage.filter(|u| !u.is_zero() || (!u.uncertain && !cost_reported))
+                        {
                             received_total = !u.uncertain;
-                            reported = true;
+                            counters_reported = true;
                             if !turn_usage.is_zero()
                                 && turn_usage.to_token_totals() != u.to_token_totals()
                             {
@@ -1428,10 +1437,11 @@ impl OpenTaskSession {
             // A clean end settles the observed counters even when their breakdown
             // is uncertain. An interruption needs an authoritative total.
             let confirmed = received_total
-                || (reported && matches!(turn_stop, Some(ProviderStopReason::EndTurn)));
-            metrics.unsettled = !confirmed && (reported || !refused);
+                || (counters_reported && matches!(turn_stop, Some(ProviderStopReason::EndTurn)));
+            let free_refusal = refused && !cost_reported && !counters_reported;
+            metrics.unsettled = !confirmed && !free_refusal;
             let unsettled = metrics.unsettled;
-            metrics.uncertain = turn_usage.uncertain || !reported || metrics.unsettled;
+            metrics.uncertain = turn_usage.uncertain || !counters_reported || metrics.unsettled;
             metrics.reasoning = turn_usage.reasoning.map(|n| n.min(turn_usage.output));
             // Re-check graceful daemon shutdown right after the turn stream ends so an
             // in-flight `shutdown_async` interrupt/close never writes `TurnFinished`,
