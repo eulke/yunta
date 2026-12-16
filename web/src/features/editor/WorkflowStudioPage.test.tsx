@@ -2166,7 +2166,7 @@ describe("WorkflowStudioPage", () => {
 
     // 1. Unqualified dirty round-trip: /editor/fragua (project) -> ?place=person (missing) -> /editor/fragua.
     const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v1 = renderStudio("fragua", {}, qc1);
+    const viewA = renderStudio("fragua", {}, qc1);
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /add node/i })).toBeTruthy();
     });
@@ -2175,7 +2175,7 @@ describe("WorkflowStudioPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
 
     await act(async () => {
-      await v1.router.navigate({
+      await viewA.router.navigate({
         to: "/editor/$workflow",
         params: { workflow: "fragua" },
         search: { place: "person" },
@@ -2188,7 +2188,7 @@ describe("WorkflowStudioPage", () => {
 
     // Return to unqualified /editor/fragua -> must restore savePlace to project and submit rev-proj-1.
     await act(async () => {
-      await v1.router.navigate({
+      await viewA.router.navigate({
         to: "/editor/$workflow",
         params: { workflow: "fragua" },
         search: {},
@@ -2222,7 +2222,7 @@ describe("WorkflowStudioPage", () => {
     });
     expect(screen.getByText(/non-conflict save failure/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /retry/i })).toBeTruthy();
-    v1.unmount();
+    viewA.unmount();
 
     // 2. Unqualified personal workflow disappearing on refresh preserves personal origin for Overwrite.
     failRefresh = false;
@@ -2338,7 +2338,7 @@ describe("WorkflowStudioPage", () => {
 
     // 1. With activeProject = "beta", edited other:beta -> missing unqualified URL must NOT mark beta absent or evict beta cache.
     const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v1 = renderStudio("fragua", { place: "other:beta" }, qc1, "beta");
+    const viewA = renderStudio("fragua", { place: "other:beta" }, qc1, "beta");
     await waitFor(() => {
       expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
         "other:beta",
@@ -2349,7 +2349,7 @@ describe("WorkflowStudioPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /insert agent node/i }));
 
     await act(async () => {
-      await v1.router.navigate({
+      await viewA.router.navigate({
         to: "/editor/$workflow",
         params: { workflow: "fragua" },
         search: {},
@@ -2361,12 +2361,12 @@ describe("WorkflowStudioPage", () => {
     });
     // Conflict and save destination must target default project (NEVER other:beta).
     expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe("project");
-    v1.unmount();
+    viewA.unmount();
 
     // 2. Manual destination selection (other:beta) survives a background unqualified project->person fallback.
     scenario = "background_fallback";
     const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v2 = renderStudio("fragua", {}, qc2);
+    const viewB = renderStudio("fragua", {}, qc2);
     await waitFor(() => {
       expect(screen.getByLabelText("Save destination")).toBeTruthy();
     });
@@ -2385,7 +2385,7 @@ describe("WorkflowStudioPage", () => {
     expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
       "other:beta",
     );
-    v2.unmount();
+    viewB.unmount();
 
     // 3. Clean project-to-person fallback drops inactive project cache on route switch.
     const qc2b = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -2728,13 +2728,13 @@ describe("WorkflowStudioPage", () => {
       return {} as never;
     });
     const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v1 = renderStudio("fragua", {}, qc1);
+    const viewA = renderStudio("fragua", {}, qc1);
     await waitFor(() => {
       expect(qc1.getQueryData(["workflowSource", "fragua", null])).toBeDefined();
     });
     currentDiskRev = "rev-proj-B";
     await act(async () => {
-      await v1.router.navigate({
+      await viewA.router.navigate({
         to: "/editor/$workflow",
         params: { workflow: "fragua" },
         search: { place: "project" },
@@ -2742,7 +2742,7 @@ describe("WorkflowStudioPage", () => {
       await Promise.resolve();
     });
     await act(async () => {
-      await v1.router.navigate({
+      await viewA.router.navigate({
         to: "/editor/$workflow",
         params: { workflow: "fragua" },
         search: {},
@@ -2754,7 +2754,7 @@ describe("WorkflowStudioPage", () => {
       expect(savedRevs).toHaveLength(1);
     });
     expect(savedRevs[0]).toEqual({ kind: "revision", sha256: "rev-proj-B" });
-    v1.unmount();
+    viewA.unmount();
 
     // 2. Missing ?place=project -> missing unqualified -> select other:beta -> project created -> keeps other:beta.
     let created = false;
@@ -2785,14 +2785,14 @@ describe("WorkflowStudioPage", () => {
       return {} as never;
     });
     const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const v2 = renderStudio("fragua", { place: "project" }, qc2);
+    const viewB = renderStudio("fragua", { place: "project" }, qc2);
     await waitFor(() => {
       expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
         "project",
       );
     });
     await act(async () => {
-      await v2.router.navigate({
+      await viewB.router.navigate({
         to: "/editor/$workflow",
         params: { workflow: "fragua" },
         search: {},
@@ -2810,7 +2810,7 @@ describe("WorkflowStudioPage", () => {
     expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
       "other:beta",
     );
-    v2.unmount();
+    viewB.unmount();
 
     // 3. Active other:beta conflict + fresh unqualified not_found evicts local project & person caches while keeping beta conflict.
     let localDeleted = false;
@@ -3002,6 +3002,70 @@ describe("WorkflowStudioPage", () => {
     expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
       "other:beta",
     );
+  });
+
+  it("surfaces workflow_draft_busy contention as a retryable save error rather than deletion", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let saveAttempts = 0;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-1",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        saveAttempts += 1;
+        if (saveAttempts === 1) {
+          throw new YuntaRpcError({
+            code: "conflict",
+            rule: "workflow_draft_busy",
+            data: { workflow: "fragua" },
+            fix: "another save is currently updating this workflow draft; retry shortly",
+          });
+        }
+        return { name: "fragua", place: { kind: "project" }, revision: "draft-pr#42" } as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/another save is currently updating this workflow draft/i),
+      ).toBeTruthy();
+    });
+    // Must NOT misclassify lock contention as deletion or disable normal Save.
+    expect(screen.queryByText(/rev absent/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /overwrite with my yaml/i })).toBeNull();
+    expect((screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(qc.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+
+    // Retrying normal Save succeeds directly.
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/saved to draft-pr#42/i)).toBeTruthy();
+    });
   });
 
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {

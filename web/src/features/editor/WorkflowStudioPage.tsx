@@ -26,12 +26,7 @@ import {
 } from "../../lib/domainWasm";
 import { shortRunId } from "../../lib/format";
 import { parseProjectEntry, useActiveProject, useProjectSwitchGuard } from "../../lib/project";
-import {
-  extractConflictFoundSha,
-  hasMinimumRole,
-  isConflictError,
-  yuntaClient,
-} from "../../protocol/client";
+import { extractConflictRevision, hasMinimumRole, yuntaClient } from "../../protocol/client";
 import type {
   Config,
   ConfigSourceView,
@@ -851,11 +846,11 @@ export function WorkflowStudioPage({
         },
         onError: (err) => {
           const sameRoute = mountedRef.current && currentPlaceSearchRef.current === placeAtStart;
-          if (isConflictError(err)) {
-            const foundSha = extractConflictFoundSha(err);
-            if (!sameRoute) {
-              return;
-            }
+          if (!sameRoute) {
+            return;
+          }
+          const conflictRev = extractConflictRevision(err);
+          if (conflictRev !== null) {
             const liveState = qc.getQueryState(sourceQueryKey);
             conflictFloorSeqRef.current = currentWorkflowSourceFetchSeq();
             conflictBaselineUpdateCountRef.current =
@@ -865,11 +860,8 @@ export function WorkflowStudioPage({
             void qc.cancelQueries({ queryKey: sourceQueryKey });
             setSaveError(err);
             setConflictActive(true);
-            setConflictSha(foundSha);
+            setConflictSha(conflictRev.kind === "revision" ? conflictRev.sha256 : null);
             setConflictPlace(targetSavePlace);
-            return;
-          }
-          if (!sameRoute) {
             return;
           }
           setSaveError(err);

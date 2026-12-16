@@ -128,13 +128,29 @@ export function isFeatureDisabledError(error: unknown): boolean {
 }
 
 export function extractConflictFoundSha(error: unknown): string | null {
+  const rev = extractConflictRevision(error);
+  return rev?.kind === "revision" ? rev.sha256 : null;
+}
+
+/**
+ * Extracts the compare-and-swap revision state from a conflict error:
+ * - `{ kind: "revision", sha256 }` when the server reports an existing revision (`found: "<sha>"`),
+ * - `{ kind: "absent" }` when the server explicitly reports deletion (`found: null`),
+ * - `null` when the conflict carries no `found` field (e.g., `workflow_draft_busy` contention).
+ */
+export function extractConflictRevision(
+  error: unknown,
+): { kind: "revision"; sha256: string } | { kind: "absent" } | null {
   if (!(error instanceof YuntaRpcError) || error.code !== "conflict") {
     return null;
   }
-  if (typeof error.data === "object" && error.data !== null) {
+  if (typeof error.data === "object" && error.data !== null && "found" in error.data) {
     const found = (error.data as Record<string, unknown>).found;
     if (typeof found === "string" && found.length > 0) {
-      return found;
+      return { kind: "revision", sha256: found };
+    }
+    if (found === null) {
+      return { kind: "absent" };
     }
   }
   return null;

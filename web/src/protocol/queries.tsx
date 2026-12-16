@@ -10,8 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
-  extractConflictFoundSha,
-  isConflictError,
+  extractConflictRevision,
   isUnauthenticatedError,
   type YuntaRpcError,
   yuntaClient,
@@ -1123,7 +1122,7 @@ export function useWorkflowMutations() {
         void qc.invalidateQueries({ queryKey: ["workflowGraph"] });
       },
       onError: (err, vars) => {
-        if (!isConflictError(err) || extractConflictFoundSha(err) !== null) {
+        if (extractConflictRevision(err)?.kind !== "absent") {
           return;
         }
         // Runs at the mutation level even after the initiating Studio instance unmounts:
