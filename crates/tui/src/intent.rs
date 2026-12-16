@@ -770,19 +770,35 @@ impl Effect {
                 expected_revision,
             } => {
                 let n = name.clone();
+                let label = format!("{name}.yaml");
                 let pl = place.clone();
                 let src = source.clone();
                 let exp = expected_revision.clone();
-                decode_or_err::<WorkflowCheckView>(val, |report| News::WorkflowChecked {
-                    name: n,
-                    place: pl,
-                    source: src,
-                    expected_revision: exp,
-                    report,
-                })
+                decode_or_map::<WorkflowCheckView>(
+                    val,
+                    |report| News::WorkflowChecked {
+                        name: n,
+                        place: pl,
+                        source: src,
+                        expected_revision: exp,
+                        report,
+                    },
+                    |error| News::EditorSaveFailed {
+                        label,
+                        scope: None,
+                        error,
+                    },
+                )
             }
-            Self::SaveWorkflow { .. } => {
-                decode_or_err::<WorkflowSaveResult>(val, News::WorkflowSaved)
+            Self::SaveWorkflow { name, .. } => {
+                let label = format!("{name}.yaml");
+                decode_or_map::<WorkflowSaveResult>(val, News::WorkflowSaved, |error| {
+                    News::EditorSaveFailed {
+                        label,
+                        scope: None,
+                        error,
+                    }
+                })
             }
             Self::GetMetricsSummary => decode_or_err::<MetricsSummaryView>(val, |m| {
                 News::MetricsSummaryLoaded(Box::new(m))
