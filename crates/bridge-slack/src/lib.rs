@@ -515,6 +515,33 @@ impl SlackCorrelationTable {
         rec
     }
 
+    /// Returns the highest-ranked retained run owning `(channel, thread_ts)`, ordering
+    /// live runs ahead of non-terminal inactive runs ahead of terminal runs, breaking ties
+    /// by newest `RunId`.
+    fn best_retained_thread_owner(
+        &self,
+        channel: &str,
+        thread_ts: &str,
+        terminal_runs: &BTreeSet<RunId>,
+    ) -> Option<RunId> {
+        let tier = |rid: &RunId, rec: &SlackRunRecord| -> u8 {
+            if terminal_runs.contains(rid) {
+                0
+            } else if rec.live {
+                2
+            } else {
+                1
+            }
+        };
+        self.runs
+            .iter()
+            .filter(|(_, rec)| rec.owns_thread(channel, thread_ts))
+            .max_by(|(rid_a, rec_a), (rid_b, rec_b)| {
+                (tier(rid_a, rec_a), *rid_a).cmp(&(tier(rid_b, rec_b), *rid_b))
+            })
+            .map(|(rid, _)| rid.clone())
+    }
+
     fn record_posted_root(
         &mut self,
         run_id: RunId,
@@ -524,41 +551,82 @@ impl SlackCorrelationTable {
         live: Option<bool>,
         terminal_runs: &BTreeSet<RunId>,
     ) -> (SlackRunRecord, bool) {
+        self.record_posted_root_inner(
+            run_id,
+            channel,
+            incoming_ts,
+            slack_origin,
+            live,
+            terminal_runs,
+            true,
+        )
+    }
+
+    fn record_posted_root_without_seq_bump(
+        &mut self,
+        run_id: RunId,
+        channel: String,
+        incoming_ts: Option<String>,
+        slack_origin: bool,
+        live: Option<bool>,
+        terminal_runs: &BTreeSet<RunId>,
+    ) -> (SlackRunRecord, bool) {
+        self.record_posted_root_inner(
+            run_id,
+            channel,
+            incoming_ts,
+            slack_origin,
+            live,
+            terminal_runs,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_posted_root_inner(
+        &mut self,
+        run_id: RunId,
+        channel: String,
+        incoming_ts: Option<String>,
+        slack_origin: bool,
+        live: Option<bool>,
+        terminal_runs: &BTreeSet<RunId>,
+        bump_lifecycle_seq: bool,
+    ) -> (SlackRunRecord, bool) {
         let incoming_clean = incoming_ts.filter(|ts| !ts.trim().is_empty());
         let empty = BTreeSet::new();
-        let merged = self.upsert_run(
-            run_id.clone(),
+        let merged = self.upsert_run_inner(
+            run_id,
             channel.clone(),
             incoming_clean.clone(),
             slack_origin,
             live,
             &empty,
             terminal_runs,
+            bump_lifecycle_seq,
         );
         let mut recorded_thread = false;
         if let Some(ts) = incoming_clean {
             if merged.owns_thread(&channel, &ts) {
-                let existing_outranks = self
-                    .thread_index
-                    .get(&(channel.clone(), ts.clone()))
-                    .is_some_and(|existing| {
-                        existing != &run_id
-                            && self
-                                .runs
-                                .get(existing)
-                                .is_some_and(|r| r.live && (!merged.live || existing > &run_id))
-                    });
-                if !existing_outranks {
-                    self.bind_thread(channel, ts, run_id.clone());
+                // Recompute the highest-ranked retained owner across ALL runs owning
+                // `(channel, ts)` so replacing a stopped indexed owner `C` when `A < B < C`
+                // with active `B` selects `B` rather than older `A`.
+                if let Some(winner) = self.best_retained_thread_owner(&channel, &ts, terminal_runs)
+                {
+                    self.bind_thread(channel, ts, winner);
                     recorded_thread = true;
                 }
             }
         }
         if let Some(ref primary_ts) = merged.primary_thread_ts {
             let key = (merged.channel.clone(), primary_ts.clone());
-            if let std::collections::btree_map::Entry::Vacant(e) = self.thread_index.entry(key) {
-                e.insert(run_id);
-                recorded_thread = true;
+            if !self.thread_index.contains_key(&key) {
+                if let Some(winner) =
+                    self.best_retained_thread_owner(&merged.channel, primary_ts, terminal_runs)
+                {
+                    self.bind_thread(merged.channel.clone(), primary_ts.clone(), winner);
+                    recorded_thread = true;
+                }
             }
         }
         (merged, recorded_thread)
@@ -1064,7 +1132,10 @@ struct SlackServerState {
 }
 
 impl SlackServerState {
-    async fn record_thread_mapping(
+    /// Records a newly submitted Slack run immediately after `ingestion.submit` returns
+    /// (before awaiting outbound Slack `chat.postMessage`), stamping its lifecycle sequence
+    /// at submission time rather than at delayed Slack delivery time.
+    async fn record_submitted_run(
         &self,
         channel: String,
         thread_ts: Option<String>,
@@ -1074,8 +1145,8 @@ impl SlackServerState {
             let recorded_thread = {
                 let mut table = self.correlations.lock().await;
                 let mut st = self.channel_state.lock().await;
-                // Do not resurrect a run already observed terminal or stopped while the slash
-                // introduction post was awaiting Slack delivery.
+                // Do not resurrect a run already observed terminal or stopped if a lifecycle
+                // event raced ahead of `ingestion.submit` returning.
                 let already_inactive =
                     st.terminal_runs.contains(&run_id) || table.stopped_seq.contains_key(&run_id);
                 let live = if already_inactive {
@@ -1090,6 +1161,40 @@ impl SlackServerState {
                     thread_ts,
                     true,
                     live,
+                    &st.terminal_runs,
+                );
+                recorded
+            };
+            if recorded_thread {
+                persist_slack_thread_store(
+                    self.config.thread_store_path.as_deref(),
+                    &self.thread_store_flush_lock,
+                    &self.correlations,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Attaches a Slack message root returned by `chat.postMessage` after slash-command
+    /// submission as a metadata-only write (`live = None`, no lifecycle sequence bump),
+    /// so delayed Slack delivery can never resurrect a stopped run or override recovery.
+    async fn attach_posted_thread_root(
+        &self,
+        channel: String,
+        thread_ts: Option<String>,
+        run_id: RunId,
+    ) {
+        if !channel.trim().is_empty() {
+            let recorded_thread = {
+                let mut table = self.correlations.lock().await;
+                let st = self.channel_state.lock().await;
+                let (_, recorded) = table.record_posted_root_without_seq_bump(
+                    run_id,
+                    channel,
+                    thread_ts,
+                    true,
+                    None,
                     &st.terminal_runs,
                 );
                 recorded
@@ -1548,16 +1653,19 @@ async fn record_poller_posted_root(
     let mut table = correlations.lock().await;
     let st = channel_state.lock().await;
     // Preserve stopped/terminal liveness when recording a notification root (e.g. `run_stopped`
-    // or a delayed post for a run already recorded in `stopped_seq` or `terminal_runs`) so
-    // outbound delivery never clears `stopped_seq` or resurrects an inactive run.
+    // or a delayed post for a run already recorded in `stopped_seq`, `terminal_runs`, or
+    // marked inactive), without advancing the run's lifecycle sequence so delayed Slack
+    // delivery never overrides a recovery snapshot.
     let live = if !is_live || st.terminal_runs.contains(&run_id) {
         Some(false)
-    } else if table.stopped_seq.contains_key(&run_id) {
+    } else if table.stopped_seq.contains_key(&run_id)
+        || table.get_run(&run_id).is_some_and(|r| !r.live)
+    {
         None
     } else {
         Some(true)
     };
-    table.record_posted_root(
+    table.record_posted_root_without_seq_bump(
         run_id,
         channel,
         Some(posted_ts),
@@ -1732,10 +1840,15 @@ impl SlackBridgeServer {
                                 )
                                 .await?;
                             if !is_final && !is_stopped && post.has_slack_correlation {
-                                cstate
-                                    .lock()
-                                    .await
-                                    .record_active(post.channel.clone(), ev.run_id.clone());
+                                let table = corr.lock().await;
+                                if !table.stopped_seq.contains_key(&ev.run_id)
+                                    && !table.get_run(&ev.run_id).is_some_and(|r| !r.live)
+                                {
+                                    cstate
+                                        .lock()
+                                        .await
+                                        .record_active(post.channel.clone(), ev.run_id.clone());
+                                }
                             }
                             if post.thread_ts.is_none() && !ts.is_empty() {
                                 record_poller_posted_root(
@@ -2358,6 +2471,18 @@ async fn handle_slack_commands(
             match res {
                 Ok(ingested) => {
                     if let Some(ref rid) = ingested.run_id {
+                        let initial_ts = form
+                            .thread_ts
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        state
+                            .record_submitted_run(
+                                target_channel.clone(),
+                                initial_ts.clone(),
+                                rid.clone(),
+                            )
+                            .await;
                         let posted_ts = if let Some(ref api) = state.api {
                             if !target_channel.is_empty() {
                                 let intro = format!(
@@ -2367,7 +2492,7 @@ async fn handle_slack_commands(
                                 let blocks = vec![markdown_section_block(intro.clone())];
                                 api.post_message(
                                     &target_channel,
-                                    form.thread_ts.as_deref(),
+                                    initial_ts.as_deref(),
                                     &intro,
                                     &blocks,
                                 )
@@ -2379,13 +2504,15 @@ async fn handle_slack_commands(
                         } else {
                             None
                         };
-                        let thread_ts = form
-                            .thread_ts
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| posted_ts.filter(|s| !s.is_empty()));
-                        state
-                            .record_thread_mapping(target_channel, thread_ts, rid.clone())
-                            .await;
+                        if initial_ts.is_none() {
+                            state
+                                .attach_posted_thread_root(
+                                    target_channel,
+                                    posted_ts.filter(|s| !s.is_empty()),
+                                    rid.clone(),
+                                )
+                                .await;
+                        }
                     }
                     (
                         StatusCode::OK,
@@ -3689,7 +3816,7 @@ mod tests {
             );
         }
 
-        // 3. Failed slash-command introduction (`record_thread_mapping(..., None, ...)`) must not
+        // 3. Failed slash-command introduction (`attach_posted_thread_root(..., None, ...)`) must not
         // erase a concurrently established decision-card root timestamp in `correlations`.
         let mut racing_corr = SlackCorrelationTable::default();
         racing_corr.upsert_run(
@@ -3718,7 +3845,7 @@ mod tests {
             confirm_seq: AtomicU64::new(1),
         };
         state
-            .record_thread_mapping("C-CHAN".into(), None, channel_run.clone())
+            .attach_posted_thread_root("C-CHAN".into(), None, channel_run.clone())
             .await;
         let stored = state
             .correlations
@@ -3731,7 +3858,7 @@ mod tests {
         assert_eq!(
             stored.primary_thread_ts.as_deref(),
             Some("1700000000.888888"),
-            "record_thread_mapping with None must preserve a concurrently established matching-channel root"
+            "attach_posted_thread_root with None must preserve a concurrently established matching-channel root"
         );
         assert_eq!(
             state
@@ -3740,14 +3867,14 @@ mod tests {
                 .await
                 .get_thread("C-CHAN", "1700000000.888888"),
             Some(&channel_run),
-            "record_thread_mapping must ensure thread_index points to the preserved root"
+            "attach_posted_thread_root must ensure thread_index points to the preserved root"
         );
 
         // 4. Concurrent slash-command intro and poller decision-card roots: in BOTH completion
         // orders, the winning outbound root stays stable while BOTH visible roots resolve inbound.
         // Order A: poller posts root first, then slash intro finishes with a second root.
         state
-            .record_thread_mapping(
+            .attach_posted_thread_root(
                 "C-CHAN".into(),
                 Some("1700000000.888889".into()),
                 channel_run.clone(),
@@ -3776,7 +3903,10 @@ mod tests {
         // Order B: slash intro posts root first, then poller finishes with a second root.
         let run_order_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG6").unwrap();
         state
-            .record_thread_mapping(
+            .record_submitted_run("C-CHAN".into(), None, run_order_b.clone())
+            .await;
+        state
+            .attach_posted_thread_root(
                 "C-CHAN".into(),
                 Some("1700000000.999901".into()),
                 run_order_b.clone(),
@@ -3816,7 +3946,10 @@ mod tests {
         // established outbound root for BOTH completion orders (earlier root wins vs later root wins).
         let run_later_first = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG7").unwrap();
         state
-            .record_thread_mapping(
+            .record_submitted_run("C-CHAN".into(), None, run_later_first.clone())
+            .await;
+        state
+            .attach_posted_thread_root(
                 "C-CHAN".into(),
                 Some("1700000000.999920".into()),
                 run_later_first.clone(),
@@ -5107,7 +5240,7 @@ mod tests {
         }
         r36_server.abort();
 
-        // 6. Delayed slash-command introduction (`record_thread_mapping`) completing while
+        // 6. Delayed slash-command introduction (`attach_posted_thread_root`) completing while
         // recovery is in flight after B already stopped must NOT clear `stopped_seq` or resurrect
         // B as live; recovery and `resolve_slack_target_run` must return active A instead.
         let r37_list_entered = Arc::new(tokio::sync::Notify::new());
@@ -5265,7 +5398,7 @@ mod tests {
         r37_list_entered.notified().await;
         // Delayed slash-command introduction for B completes now: must NOT resurrect B!
         r37_state
-            .record_thread_mapping(
+            .attach_posted_thread_root(
                 "C-SLASH".into(),
                 Some("1700000000.000500".into()),
                 stopped_mid_scan_b.clone(),
@@ -5290,7 +5423,7 @@ mod tests {
         r37_server.abort();
 
         // 7. Reverse scenario (B resumes after `run.get` observed it stopped, so `run.list`
-        // reports B `Running` while the delayed metadata-only `record_thread_mapping` for B
+        // reports B `Running` while the delayed metadata-only `attach_posted_thread_root` for B
         // runs mid-recovery): metadata-only write must NOT advance `updated_seq` or suppress B's
         // fresh `Running` result, AND an older active A's delayed introduction must NOT displace
         // newer active B on their shared thread.
@@ -5452,7 +5585,7 @@ mod tests {
         // Delayed slash introduction for B completes mid-recovery while B is already marked
         // stopped from `run.get`: must NOT advance `updated_seq` or override `run.list`'s Running B.
         r38_state
-            .record_thread_mapping(
+            .attach_posted_thread_root(
                 "C-RES".into(),
                 Some("1700000000.000600".into()),
                 stopped_mid_scan_b.clone(),
@@ -5477,7 +5610,11 @@ mod tests {
         // Older active A's delayed introduction arriving after newer active B owns their shared
         // thread must NOT displace newer active B.
         r38_state
-            .record_thread_mapping("C-RES".into(), Some("1700000000.000600".into()), active_a)
+            .attach_posted_thread_root(
+                "C-RES".into(),
+                Some("1700000000.000600".into()),
+                active_a.clone(),
+            )
             .await;
         assert_eq!(
             r38_state
@@ -5489,6 +5626,190 @@ mod tests {
             "older active A's delayed introduction must not displace newer active B on their shared thread"
         );
         r38_server.abort();
+
+        // 8. Cache-miss delayed introduction before any stop event arrives: start with an EMPTY
+        // correlation table while recovery fetches active A and newer stopped B. Completing B's
+        // delayed `attach_posted_thread_root` mid-recovery must NOT advance `updated_seq` or
+        // resurrect stopped B over active A.
+        let miss_list_entered = Arc::new(tokio::sync::Notify::new());
+        let miss_list_release = Arc::new(tokio::sync::Notify::new());
+        let miss_a_json = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-MISS:1700000000.000700",
+        );
+        let miss_b_stopped_json = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Stopped,
+            "slack:C-MISS:1700000000.000700",
+        );
+        let miss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let miss_addr = miss_listener.local_addr().unwrap();
+        let miss_app = Router::new().route(
+            "/rpc",
+            post({
+                let miss_list_entered = Arc::clone(&miss_list_entered);
+                let miss_list_release = Arc::clone(&miss_list_release);
+                move |Json(body): Json<Value>| {
+                    let miss_list_entered = Arc::clone(&miss_list_entered);
+                    let miss_list_release = Arc::clone(&miss_list_release);
+                    let miss_a_json = miss_a_json.clone();
+                    let miss_b_stopped_json = miss_b_stopped_json.clone();
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => {
+                                miss_list_entered.notify_one();
+                                miss_list_release.notified().await;
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "items": [miss_a_json, miss_b_stopped_json],
+                                            "next_cursor": null
+                                        }
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let miss_server = tokio::spawn(async move {
+            let _ = axum::serve(miss_listener, miss_app).await;
+        });
+        let miss_client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{miss_addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+        let miss_state = Arc::new(SlackServerState {
+            config: SlackBridgeConfig::default(),
+            client: Arc::clone(&miss_client),
+            api: None,
+            now_ms: Arc::new(|| 0),
+            wall_now_secs: Arc::new(|| 0),
+            correlations: Arc::new(Mutex::new(SlackCorrelationTable::default())),
+            channel_state: Arc::new(Mutex::new(ChannelRunState {
+                recovery_complete: true,
+                ..Default::default()
+            })),
+            thread_store_flush_lock: Arc::new(Mutex::new(())),
+            recovery_lock: Arc::new(Mutex::new(())),
+            opened_places: Arc::new(Mutex::new(BTreeMap::new())),
+            last_action_ms: Mutex::new(BTreeMap::new()),
+            in_flight_opens: Mutex::new(BTreeSet::new()),
+            pending_confirms: Mutex::new(BTreeMap::new()),
+            confirm_seq: AtomicU64::new(1),
+        });
+        let miss_resolve = tokio::spawn({
+            let miss_state = Arc::clone(&miss_state);
+            async move {
+                resolve_slack_target_run(&miss_state, None, "C-MISS", Some("1700000000.000700"))
+                    .await
+            }
+        });
+        miss_list_entered.notified().await;
+        // B's delayed intro completes on an empty correlation table before any stop event arrives.
+        miss_state
+            .attach_posted_thread_root(
+                "C-MISS".into(),
+                Some("1700000000.000700".into()),
+                stopped_mid_scan_b.clone(),
+            )
+            .await;
+        miss_list_release.notify_one();
+        let miss_resolved = miss_resolve.await.unwrap().unwrap();
+        assert_eq!(
+            miss_resolved,
+            Some(active_a.clone()),
+            "cache-miss delayed intro must not resurrect stopped B over active A"
+        );
+        assert!(
+            !miss_state
+                .correlations
+                .lock()
+                .await
+                .get_run(&stopped_mid_scan_b)
+                .is_some_and(|r| r.live),
+            "stopped B must remain inactive after cache-miss recovery"
+        );
+
+        // 9. Retained-owner selection when an indexed owner stops: given shared-thread runs
+        // A < B < C with B active and C indexed then stopped, completing A's delayed introduction
+        // must promote newer active B rather than binding older A.
+        let tri_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FHH").unwrap();
+        {
+            let mut tbl = miss_state.correlations.lock().await;
+            let empty_term = BTreeSet::new();
+            tbl.record_posted_root(
+                active_a.clone(),
+                "C-TRI".into(),
+                Some("1700000000.000800".into()),
+                true,
+                Some(true),
+                &empty_term,
+            );
+            tbl.record_posted_root(
+                stopped_mid_scan_b.clone(),
+                "C-TRI".into(),
+                Some("1700000000.000800".into()),
+                true,
+                Some(true),
+                &empty_term,
+            );
+            tbl.record_posted_root(
+                tri_c.clone(),
+                "C-TRI".into(),
+                Some("1700000000.000800".into()),
+                true,
+                Some(true),
+                &empty_term,
+            );
+            // C stops while remaining indexed; B stays active in `runs`.
+            tbl.set_live(&tri_c, false);
+        }
+        miss_state
+            .attach_posted_thread_root("C-TRI".into(), Some("1700000000.000800".into()), active_a)
+            .await;
+        assert_eq!(
+            miss_state
+                .correlations
+                .lock()
+                .await
+                .get_thread("C-TRI", "1700000000.000800"),
+            Some(&stopped_mid_scan_b),
+            "replacing stopped indexed owner C must select highest-ranked retained active owner B over older A"
+        );
+        miss_server.abort();
         server.abort();
     }
 
