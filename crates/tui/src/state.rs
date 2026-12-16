@@ -3751,19 +3751,34 @@ impl TuiApp {
                 // the currently open PlanReview or its draft composer.
                 self.notice = Some("Note saved.".to_string());
             }
-            News::DecisionResolved(run) => {
+            News::DecisionResolved { decision_id, run } => {
                 let same_run = self
                     .active_run
                     .as_ref()
                     .is_none_or(|current| current.id == run.id);
-                if self.upsert_run(run.clone()) && same_run {
-                    self.last_error = None;
+                let answered = same_run
+                    && self.plan_review.as_ref().is_some_and(|review| {
+                        review.decision.run == run.id && review.decision.id == decision_id
+                    })
+                    && !run.decisions.iter().any(|d| d.id == decision_id && d.open);
+
+                // A push can overtake the reply. Its newer snapshot and this
+                // acknowledgement of the submitted decision are both valid.
+                if self
+                    .run_revision_for(&run.id)
+                    .is_none_or(|rev| rev <= run.revision)
+                    && self.upsert_run(run.clone())
+                    && same_run
+                {
                     self.set_active_run(Some(run));
+                }
+                if answered {
                     self.plan_review = None;
-                    if !self.is_editor_recovery_locked() {
+                    if self.screen == ScreenId::PlanReview && !self.is_editor_recovery_locked() {
                         self.screen = ScreenId::RunMap;
+                        self.last_error = None;
+                        self.notice = Some("Decision recorded.".to_string());
                     }
-                    self.notice = Some("Decision recorded.".to_string());
                 }
             }
             News::DecisionPlaceMarked => {}
@@ -6681,8 +6696,30 @@ mod in_flight_graph_tests {
 }
 
 #[cfg(test)]
-mod voice_tests {
+mod decision_receipt_tests {
     use super::*;
+
+    /// Reached by: `crates/tui/src/intent.rs`, `crates/server/src/dispatch.rs`
+    #[test]
+    fn a_newer_push_before_the_receipt_still_closes_the_answered_review() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        let mut receipt = app.active_run.clone().unwrap();
+        receipt.revision += 1;
+        receipt.decisions[0].open = false;
+        let mut latest = receipt.clone();
+        latest.revision += 1;
+        app.apply_news(News::RunUpdated(latest.clone()));
+        app.apply_news(News::DecisionResolved {
+            decision_id: receipt.decisions[0].id.clone(),
+            run: receipt,
+        });
+        assert_eq!(app.active_run.as_ref(), Some(&latest));
+        assert!(app.plan_review.is_none());
+        assert_eq!(app.screen, ScreenId::RunMap);
+        assert!(app.connection.stale_notice.is_none());
+        assert_eq!(app.notice.as_deref(), Some("Decision recorded."));
+    }
 
     #[test]
     fn a_delayed_receipt_preserves_newer_runs_and_the_selected_run() {
@@ -6692,13 +6729,42 @@ mod voice_tests {
         latest.revision += 1;
         app.upsert_run(latest.clone());
         app.set_active_run(Some(latest.clone()));
-        app.apply_news(News::DecisionResolved(answer));
+        app.apply_news(News::DecisionResolved {
+            decision_id: answer.decisions[0].id.clone(),
+            run: answer,
+        });
         assert_eq!(app.active_run.as_ref(), Some(&latest));
         let other = app.runs[1].clone();
         app.set_active_run(Some(other.clone()));
-        app.apply_news(News::DecisionResolved(latest));
+        app.apply_news(News::DecisionResolved {
+            decision_id: latest.decisions[0].id.clone(),
+            run: latest,
+        });
         assert_eq!(app.active_run.as_ref(), Some(&other));
     }
+
+    #[test]
+    fn another_receipt_on_the_same_run_keeps_the_active_review() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        let mut receipt = app.active_run.clone().unwrap();
+        let original = receipt.decisions[0].id.clone();
+        let other = DecisionId::from_parts(43, 21);
+        assert_ne!(original, other);
+        receipt.revision += 1;
+        receipt.decisions.clear();
+        app.apply_news(News::DecisionResolved {
+            decision_id: other,
+            run: receipt,
+        });
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert_eq!(app.plan_review.unwrap().decision.id, original);
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
 
     #[test]
     fn live_shortcut_keeps_only_the_selected_runs_voice() {
@@ -7125,7 +7191,10 @@ mod voice_tests {
             ScreenId::EditorDiagnostics,
             "delayed RunStarted must not hijack EditorDiagnostics and strand recovery"
         );
-        let _ = app.apply_news(News::DecisionResolved(delayed_run));
+        let _ = app.apply_news(News::DecisionResolved {
+            decision_id: DecisionId::example(),
+            run: delayed_run,
+        });
         assert_eq!(
             app.screen,
             ScreenId::EditorDiagnostics,

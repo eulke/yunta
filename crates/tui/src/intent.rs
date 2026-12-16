@@ -687,7 +687,12 @@ impl Effect {
                     submission_id: sub_id,
                 })
             }
-            Self::ResolveDecision { .. } => decode_or_err::<RunView>(val, News::DecisionResolved),
+            Self::ResolveDecision { decision_id, .. } => {
+                decode_or_err::<RunView>(val, |run| News::DecisionResolved {
+                    decision_id: decision_id.clone(),
+                    run,
+                })
+            }
             Self::SteerSession { .. } => News::SessionSteered,
             Self::InterruptSession { .. } => News::SessionInterrupted,
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
@@ -944,7 +949,10 @@ pub enum News {
         scope: Option<SettingsScope>,
         error: ProtocolError,
     },
-    DecisionResolved(RunView),
+    DecisionResolved {
+        decision_id: DecisionId,
+        run: RunView,
+    },
     DecisionPlaceMarked,
     DecisionRequested {
         run_id: RunId,
