@@ -636,6 +636,7 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
                                 "tasks": task_ids,
                             });
                             state.accepted_tasks = Some(doc);
+                            state.accepted_tasks_digest = Some(digest.clone());
                             if declared_outputs.contains_key(output) || plan_self {
                                 state.accepted_outputs.insert(output.clone(), summary);
                             }
@@ -646,6 +647,7 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
                     if let Ok(bytes) = blobs.get(digest) {
                         if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
                             state.accepted_spec = Some(doc);
+                            state.accepted_spec_digest = Some(digest.clone());
                         }
                     }
                     if declared_outputs.contains_key(output) {

@@ -1968,20 +1968,34 @@ fn check_gate_rules(
 
     // `recommender-matches`
     if let Some((span, rec_id)) = &g.recommended_by {
-        if workflow.nodes.contains_key(rec_id) {
-            let has_rec_output = checked
-                .declared_outputs_for(rec_id)
-                .values()
-                .any(|ty| *ty == OutputType::Document(DocumentKind::Recommendation));
-            let is_earlier = checked.ancestors(id).contains(rec_id);
-            if !has_rec_output || !is_earlier {
+        if let Some(rec_node) = workflow.nodes.get(rec_id) {
+            if matches!(rec_node.kind, NodeKind::Call(_)) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::RecommenderMatches,
                     span: *span,
                     node: Some(id.clone()),
-                    message: format!("`recommended_by: {rec_id}` must name an earlier node with a `recommendation` output"),
-                    fix: format!("declare `outputs: {{ recommendation: recommendation }}` on `{rec_id}` before `{id}`"),
+                    message: format!(
+                        "`recommended_by: {rec_id}` cannot target `call` node `{rec_id}` because called workflows do not receive parent gate menus"
+                    ),
+                    fix: format!(
+                        "name an earlier `agent` node in this workflow with a `recommendation` output for gate `{id}`"
+                    ),
                 });
+            } else {
+                let has_rec_output = checked
+                    .declared_outputs_for(rec_id)
+                    .values()
+                    .any(|ty| *ty == OutputType::Document(DocumentKind::Recommendation));
+                let is_earlier = checked.ancestors(id).contains(rec_id);
+                if !has_rec_output || !is_earlier {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::RecommenderMatches,
+                        span: *span,
+                        node: Some(id.clone()),
+                        message: format!("`recommended_by: {rec_id}` must name an earlier node with a `recommendation` output"),
+                        fix: format!("declare `outputs: {{ recommendation: recommendation }}` on `{rec_id}` before `{id}`"),
+                    });
+                }
             }
         }
     }

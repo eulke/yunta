@@ -195,7 +195,9 @@ pub async fn execute_run_tasks(
                     plan_self: true,
                     current_task: None,
                     accepted_plan: None,
+                    accepted_plan_digest: None,
                     accepted_spec: None,
+                    accepted_spec_digest: None,
                     recommended_gate_menus: BTreeMap::new(),
                     node_criteria: Vec::new(),
                     carried_notes,
@@ -739,6 +741,7 @@ pub async fn execute_run_tasks(
                                                 &run_tree,
                                                 &tasks_to_verify,
                                                 accepted_spec.as_ref(),
+                                                spec_digest.as_ref(),
                                                 &accepted_contested,
                                                 Some(&plan_digest),
                                                 node.parent().as_ref(),
@@ -1330,6 +1333,7 @@ async fn run_single_plan_task(
             let crit_id = format!("task:{}:c{}", task.id, idx + 1);
             if accepted_contested.is_accepted_for_plan(
                 Some(plan_digest),
+                spec_digest,
                 node.parent().as_ref(),
                 &crit_id,
             ) {
@@ -1382,6 +1386,8 @@ async fn run_single_plan_task(
                                 task: Some(task.id.clone()),
                                 criterion: crit_id.clone(),
                                 reason: reason.clone(),
+                                plan_digest: Some(plan_digest.clone()),
+                                spec_digest: spec_digest.cloned(),
                             },
                         )?;
                         return Ok(TaskRunResult::Failed(Failure::Contested {
@@ -1481,7 +1487,9 @@ async fn run_single_plan_task(
             plan_self: false,
             current_task: Some(task.clone()),
             accepted_plan: Some(plan.clone()),
+            accepted_plan_digest: Some(plan_digest.clone()),
             accepted_spec: accepted_spec.cloned(),
+            accepted_spec_digest: spec_digest.cloned(),
             recommended_gate_menus: BTreeMap::new(),
             node_criteria: Vec::new(),
             carried_notes,
@@ -1567,6 +1575,7 @@ enum IntegrationJudgment {
     Inconclusive(Failure),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_integrated_tasks_hold(
     engine: &Engine,
     run_id: &RunId,
@@ -1574,6 +1583,7 @@ async fn verify_integrated_tasks_hold(
     run_tree: &Path,
     tasks_to_verify: &[TaskItem],
     accepted_spec: Option<&SpecDocument>,
+    spec_digest: Option<&yunta_domain::id::Digest>,
     accepted_contested: &crate::exec_loop::AcceptedContests,
     plan_digest: Option<&yunta_domain::id::Digest>,
     scope: Option<&NodePath>,
@@ -1583,13 +1593,18 @@ async fn verify_integrated_tasks_hold(
     for task in tasks_to_verify {
         for spec in task_check_specs(task, &state.config, accepted_spec) {
             if is_non_contestable_criterion(&spec.id, spec.is_guard)
-                || !accepted_contested.is_accepted_for_plan(plan_digest, scope, &spec.id)
+                || !accepted_contested.is_accepted_for_plan(
+                    plan_digest,
+                    spec_digest,
+                    scope,
+                    &spec.id,
+                )
             {
                 specs.push(spec);
             }
         }
         for g in task_gone_specs(task) {
-            if !accepted_contested.is_accepted_for_plan(plan_digest, scope, &g.0) {
+            if !accepted_contested.is_accepted_for_plan(plan_digest, None, scope, &g.0) {
                 gone_checks.push(g);
             }
         }

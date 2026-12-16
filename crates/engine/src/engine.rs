@@ -6444,6 +6444,27 @@ impl Engine {
                             .await
                         {
                             Ok(()) => {
+                                // Refresh the root checked workflow so any newly recorded child
+                                // workflow interface (including adoption-level approval rules)
+                                // takes effect immediately without requiring a daemon restart.
+                                if let Ok(mut map) = self.run_workflows.lock() {
+                                    map.remove(run_id);
+                                }
+                                let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault {
+                                            fault_id: "workflow_rehydration".into(),
+                                        },
+                                    )?;
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Internal,
+                                        Some("workflow_rehydration"),
+                                        "cannot rehydrate root workflow after call entry",
+                                    ));
+                                };
+                                checked = refreshed;
                                 break_to_outer = true;
                             }
                             Err(err) => {
@@ -6752,6 +6773,24 @@ impl Engine {
                                 &active_state,
                                 &active_checked,
                             )?;
+                            if let Ok(mut map) = self.run_workflows.lock() {
+                                map.remove(run_id);
+                            }
+                            let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
+                                crate::exec_loop::judge::emit_run_stopped(
+                                    self,
+                                    run_id,
+                                    StopReason::EngineFault {
+                                        fault_id: "workflow_rehydration".into(),
+                                    },
+                                )?;
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("workflow_rehydration"),
+                                    "cannot rehydrate root workflow after call completion",
+                                ));
+                            };
+                            checked = refreshed;
                             break_to_outer = true;
                         } else {
                             crate::exec_loop::judge::execute_finish_run(
@@ -8006,13 +8045,14 @@ impl Engine {
         // even after routing back to planning. Derive exact paths from the log instead of sweeping.
         if let Ok(events) = self.events_for_run(run_id) {
             let mut global_plan_seq = 0u64;
-            let mut doc_plan_seq_by_scope: BTreeMap<Option<NodePath>, u64> = BTreeMap::new();
-            let mut call_seq_by_scope: BTreeMap<NodePath, u64> = BTreeMap::new();
+            let mut doc_plan_seqs_by_scope: BTreeMap<Option<NodePath>, BTreeSet<u64>> =
+                BTreeMap::new();
+            let mut call_seqs_by_scope: BTreeMap<NodePath, BTreeSet<u64>> = BTreeMap::new();
             for event in events {
                 let seq = event.seq.get();
                 match event.body {
                     EventBody::CallEntered { node, .. } => {
-                        call_seq_by_scope.insert(node, seq);
+                        call_seqs_by_scope.entry(node).or_default().insert(seq);
                     }
                     EventBody::DocumentAccepted {
                         node,
@@ -8020,7 +8060,10 @@ impl Engine {
                         ..
                     } => {
                         global_plan_seq = seq;
-                        doc_plan_seq_by_scope.insert(node.parent(), seq);
+                        doc_plan_seqs_by_scope
+                            .entry(node.parent())
+                            .or_default()
+                            .insert(seq);
                     }
                     EventBody::TaskStarted {
                         node,
@@ -8031,12 +8074,12 @@ impl Engine {
                         let scope = node.parent();
                         let mut plan_seqs = BTreeSet::new();
                         plan_seqs.insert(global_plan_seq);
-                        if let Some(&s) = doc_plan_seq_by_scope.get(&scope) {
-                            plan_seqs.insert(s);
+                        if let Some(seqs) = doc_plan_seqs_by_scope.get(&scope) {
+                            plan_seqs.extend(seqs.iter().copied());
                         }
                         if let Some(cp) = &scope {
-                            if let Some(&s) = call_seq_by_scope.get(cp) {
-                                plan_seqs.insert(s);
+                            if let Some(seqs) = call_seqs_by_scope.get(cp) {
+                                plan_seqs.extend(seqs.iter().copied());
                             }
                         }
                         for pseq in plan_seqs {
@@ -11821,7 +11864,20 @@ impl Engine {
                         let accepted_contested =
                             crate::exec_loop::collect_accepted_contested_criteria(&events);
                         let multi_plan = active_plans.plans.len() > 1;
+                        let mut scope_counts: BTreeMap<Option<NodePath>, usize> = BTreeMap::new();
+                        for entry in &active_plans.plans {
+                            *scope_counts.entry(entry.scope.clone()).or_insert(0) += 1;
+                        }
                         for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
+                            let plan_prefix = match &entry.scope {
+                                None => format!("plan-{}", plan_idx + 1),
+                                Some(s)
+                                    if scope_counts.get(&entry.scope).copied().unwrap_or(0) > 1 =>
+                                {
+                                    format!("{}/plan-{}", s.as_str(), plan_idx + 1)
+                                }
+                                Some(s) => s.as_str().to_string(),
+                            };
                             let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
                             for task in &entry.plan.tasks {
                                 // Enforce criteria for every closed task (or all tasks if a
@@ -11851,6 +11907,7 @@ impl Engine {
                                                 &crit_id, *guard,
                                             ) && accepted_contested.is_accepted_for_plan(
                                                 Some(&entry.plan_digest),
+                                                None,
                                                 entry.scope.as_ref(),
                                                 &crit_id,
                                             );
@@ -11863,13 +11920,17 @@ impl Engine {
                                 }
                                 let multi_binding = bindings.len() > 1;
                                 for (bind_idx, binding) in bindings.iter().enumerate() {
-                                    let spec = match binding {
+                                    let (spec, bound_spec_digest) = match binding {
                                         crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(
                                             sd,
-                                        ) => sd.as_ref().and_then(|d| active_plans.spec_docs.get(d)),
-                                        crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => {
-                                            entry.default_spec.as_ref()
-                                        }
+                                        ) => (
+                                            sd.as_ref().and_then(|d| active_plans.spec_docs.get(d)),
+                                            sd.clone(),
+                                        ),
+                                        crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
+                                            entry.default_spec.as_ref(),
+                                            entry.default_spec_digest.clone(),
+                                        ),
                                     };
                                     for mut spec_item in crate::exec_loop::closing::task_check_specs(
                                         task, &cfg, spec,
@@ -11880,20 +11941,21 @@ impl Engine {
                                             spec_item.is_guard,
                                         ) && accepted_contested.is_accepted_for_plan(
                                             Some(&entry.plan_digest),
+                                            bound_spec_digest.as_ref(),
                                             entry.scope.as_ref(),
                                             &raw_id,
                                         ) {
                                             continue;
                                         }
                                         let scoped_id = if multi_plan {
-                                            let prefix = entry.scope.as_ref().map_or_else(
-                                                || format!("plan-{}", plan_idx + 1),
-                                                |s| s.as_str().to_string(),
-                                            );
                                             if multi_binding && raw_id.starts_with("spec:") {
-                                                format!("{prefix}/spec-{}/{}", bind_idx + 1, raw_id)
+                                                format!(
+                                                    "{plan_prefix}/spec-{}/{}",
+                                                    bind_idx + 1,
+                                                    raw_id
+                                                )
                                             } else {
-                                                format!("{prefix}/{raw_id}")
+                                                format!("{plan_prefix}/{raw_id}")
                                             }
                                         } else if multi_binding && raw_id.starts_with("spec:") {
                                             format!("spec-{}/{}", bind_idx + 1, raw_id)
@@ -11912,17 +11974,14 @@ impl Engine {
                                 {
                                     if accepted_contested.is_accepted_for_plan(
                                         Some(&entry.plan_digest),
+                                        None,
                                         entry.scope.as_ref(),
                                         &id,
                                     ) {
                                         continue;
                                     }
                                     let gone_id = if multi_plan {
-                                        let prefix = entry.scope.as_ref().map_or_else(
-                                            || format!("plan-{}", plan_idx + 1),
-                                            |s| s.as_str().to_string(),
-                                        );
-                                        format!("{prefix}/{id}")
+                                        format!("{plan_prefix}/{id}")
                                     } else {
                                         id
                                     };
@@ -14882,8 +14941,6 @@ impl Engine {
                         if let Ok(sub_wf) = parse_workflow(&sub_src) {
                             let name = sub_name.as_str().to_string();
                             ctx.known_workflows.insert(name.clone());
-                            ctx.called_workflow_errors.remove(&name);
-                            ctx.called_workflow_prompts.remove(&name);
                             let mut prompt_contents = BTreeMap::new();
                             let mut known_prompts = BTreeSet::new();
                             for (rel, d) in prompt_files {
@@ -14908,9 +14965,14 @@ impl Engine {
                                 .insert(call_node.clone(), prompt_meta.clone());
                             ctx.called_workflows_by_path
                                 .insert(call_node.clone(), sub_wf.clone());
-                            ctx.called_workflow_prompts
-                                .insert(name.clone(), prompt_meta);
-                            ctx.called_workflows.insert(name, sub_wf);
+                            // Preserve live on-disk definitions in name-keyed maps for unentered
+                            // paths; only populate name fallback when disk has no valid copy.
+                            if !ctx.called_workflows.contains_key(&name) {
+                                ctx.called_workflow_errors.remove(&name);
+                                ctx.called_workflow_prompts
+                                    .insert(name.clone(), prompt_meta);
+                                ctx.called_workflows.insert(name, sub_wf);
+                            }
                         }
                     }
                 }

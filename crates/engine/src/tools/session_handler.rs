@@ -94,8 +94,12 @@ pub struct SessionToolState {
     pub accepted_outputs: BTreeMap<OutputName, Value>,
     /// Accepted `TasksDocument` (when planner or `plan: self` submits `tasks`).
     pub accepted_tasks: Option<TasksDocument>,
+    /// Content digest of `accepted_tasks` when submitted during this session.
+    pub accepted_tasks_digest: Option<Digest>,
     /// Accepted `SpecDocument` (when spec writer submits `spec`).
     pub accepted_spec: Option<SpecDocument>,
+    /// Content digest of `accepted_spec` when submitted during this session.
+    pub accepted_spec_digest: Option<Digest>,
     /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
     pub last_submission: Option<(String, Value)>,
     /// Decision id currently parking this session (`ask`, `request_scope`, `contest`, `request_reopen`).
@@ -128,7 +132,9 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub plan_self: bool,
     pub current_task: Option<TaskItem>,
     pub accepted_plan: Option<TasksDocument>,
+    pub accepted_plan_digest: Option<Digest>,
     pub accepted_spec: Option<SpecDocument>,
+    pub accepted_spec_digest: Option<Digest>,
     pub recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub carried_notes: Vec<CarriedNoteInfo>,
     pub spec_protected_files: Vec<String>,
@@ -438,6 +444,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 });
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_tasks = Some(doc);
+                    st.accepted_tasks_digest = Some(digest.clone());
                     st.accepted_outputs.insert(out_name, output_summary);
                 }
                 Ok(json!({
@@ -470,6 +477,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_spec = Some(doc);
+                    st.accepted_spec_digest = Some(digest.clone());
                     st.accepted_outputs.insert(out_name, json!(digest.as_str()));
                 }
                 Ok(json!({
@@ -1058,12 +1066,35 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             st.contest_rounds = st.contest_rounds.saturating_add(1);
         }
         let dec_id = (self.rt.next_decision_id)();
+        let (bound_plan_digest, bound_spec_digest) = self
+            .rt
+            .state
+            .lock()
+            .ok()
+            .map(|st| {
+                (
+                    st.accepted_tasks_digest
+                        .clone()
+                        .or_else(|| self.rt.accepted_plan_digest.clone()),
+                    st.accepted_spec_digest
+                        .clone()
+                        .or_else(|| self.rt.accepted_spec_digest.clone()),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.rt.accepted_plan_digest.clone(),
+                    self.rt.accepted_spec_digest.clone(),
+                )
+            });
         self.emit(EventBody::CriterionContested {
             decision: Some(dec_id.clone()),
             node: self.rt.node.clone(),
             task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
             criterion,
             reason,
+            plan_digest: bound_plan_digest,
+            spec_digest: bound_spec_digest,
         })?;
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
@@ -1541,7 +1572,9 @@ mod tests {
             plan_self: false,
             current_task: None,
             accepted_plan: None,
+            accepted_plan_digest: None,
             accepted_spec: None,
+            accepted_spec_digest: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),
             spec_protected_files: Vec::new(),
@@ -1645,7 +1678,9 @@ mod tests {
             plan_self: false,
             current_task: None,
             accepted_plan: None,
+            accepted_plan_digest: None,
             accepted_spec: None,
+            accepted_spec_digest: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),
             spec_protected_files: Vec::new(),

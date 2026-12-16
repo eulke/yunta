@@ -712,7 +712,9 @@ export type EventBody = {
   decision?: DecisionId | null | undefined;
   kind: "criterion_contested";
   node: NodePath;
+  plan_digest?: Digest | null | undefined;
   reason: string;
+  spec_digest?: Digest | null | undefined;
   task?: TaskId | null | undefined;
 } | {
   accepted_criterion?: string | null | undefined;

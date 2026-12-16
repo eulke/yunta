@@ -1654,8 +1654,30 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
+            "plan_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the bound `TasksDocument` when contesting a task/spec criterion."
+            },
             "reason": {
               "type": "string"
+            },
+            "spec_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the bound `SpecDocument` when contesting a spec criterion."
             },
             "task": {
               "anyOf": [

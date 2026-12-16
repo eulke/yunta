@@ -4815,6 +4815,11 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
             plan_digest,
             spec_digest,
             ..
+        }
+        | EventBody::CriterionContested {
+            plan_digest,
+            spec_digest,
+            ..
         } => {
             if let Some(d) = plan_digest {
                 out.push(d);
@@ -4838,7 +4843,6 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::ToolRefused { .. }
         | EventBody::TaskStarted { .. }
         | EventBody::JudgmentStarted { .. }
-        | EventBody::CriterionContested { .. }
         | EventBody::ContestResolved { .. }
         | EventBody::ScopeRequested { .. }
         | EventBody::ScopeDecided { .. }

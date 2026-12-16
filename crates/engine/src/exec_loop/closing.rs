@@ -523,6 +523,18 @@ pub(crate) async fn evaluate_closing_judgment(
             NodeCriterion::Expect { .. } => {}
         }
     }
+    let (submitted_plan_digest, submitted_spec_digest) = tool_state
+        .lock()
+        .map(|g| {
+            (
+                g.accepted_tasks_digest.clone(),
+                g.accepted_spec_digest.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let bound_plan_digest = submitted_plan_digest.or_else(|| inv.accepted_plan_digest.clone());
+    let bound_spec_digest = submitted_spec_digest.or_else(|| inv.accepted_spec_digest.clone());
+
     if writes_tree {
         for closed_task in &inv.closed_task_guards {
             for mut spec in
@@ -530,7 +542,8 @@ pub(crate) async fn evaluate_closing_judgment(
             {
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                     && accepted_contested.is_accepted_for_plan(
-                        None,
+                        bound_plan_digest.as_ref(),
+                        bound_spec_digest.as_ref(),
                         contest_scope.as_ref(),
                         &spec.id,
                     )
@@ -541,7 +554,12 @@ pub(crate) async fn evaluate_closing_judgment(
                 specs.push(spec);
             }
             for g in task_gone_specs(closed_task) {
-                if !accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), &g.0) {
+                if !accepted_contested.is_accepted_for_plan(
+                    bound_plan_digest.as_ref(),
+                    None,
+                    contest_scope.as_ref(),
+                    &g.0,
+                ) {
                     guard_gone_checks.push(g);
                 }
             }
@@ -600,7 +618,12 @@ pub(crate) async fn evaluate_closing_judgment(
                 break;
             }
             if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                && accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), &spec.id)
+                && accepted_contested.is_accepted_for_plan(
+                    bound_plan_digest.as_ref(),
+                    bound_spec_digest.as_ref(),
+                    contest_scope.as_ref(),
+                    &spec.id,
+                )
             {
                 proof_results.push(CriterionJudgment {
                     name: spec.id,
@@ -826,7 +849,12 @@ pub(crate) async fn evaluate_closing_judgment(
         let mut runnable_specs = Vec::new();
         for spec in specs {
             if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                && accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), &spec.id)
+                && accepted_contested.is_accepted_for_plan(
+                    bound_plan_digest.as_ref(),
+                    bound_spec_digest.as_ref(),
+                    contest_scope.as_ref(),
+                    &spec.id,
+                )
             {
                 results.push(CriterionJudgment {
                     name: spec.id,
@@ -943,7 +971,12 @@ pub(crate) async fn evaluate_closing_judgment(
         }
 
         for (id, needle, glob_pat, proves) in gone_checks {
-            if accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), &id) {
+            if accepted_contested.is_accepted_for_plan(
+                bound_plan_digest.as_ref(),
+                None,
+                contest_scope.as_ref(),
+                &id,
+            ) {
                 results.push(CriterionJudgment {
                     name: id,
                     verdict: CriterionVerdict::Skipped {
@@ -1452,7 +1485,9 @@ pub(crate) async fn run_live_check(
     writes_tree: bool,
     current_task: Option<&TaskItem>,
     plan_self_tasks: Option<&TasksDocument>,
+    plan_digest: Option<&yunta_domain::id::Digest>,
     accepted_spec: Option<&SpecDocument>,
+    spec_digest: Option<&yunta_domain::id::Digest>,
     closed_task_guards: &[TaskItem],
     spec_protected_files: &[PathBuf],
     node_criteria: &[NodeCriterion],
@@ -1520,7 +1555,8 @@ pub(crate) async fn run_live_check(
             for mut spec in task_check_specs(closed_task, config, accepted_spec) {
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                     && accepted_contested.is_accepted_for_plan(
-                        None,
+                        plan_digest,
+                        spec_digest,
                         contest_scope.as_ref(),
                         &spec.id,
                     )
@@ -1531,7 +1567,12 @@ pub(crate) async fn run_live_check(
                 specs.push(spec);
             }
             for g in task_gone_specs(closed_task) {
-                if !accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), &g.0) {
+                if !accepted_contested.is_accepted_for_plan(
+                    plan_digest,
+                    None,
+                    contest_scope.as_ref(),
+                    &g.0,
+                ) {
                     gone_checks.push(g);
                 }
             }
@@ -1557,13 +1598,23 @@ pub(crate) async fn run_live_check(
     }
     specs.retain(|s| {
         is_non_contestable_criterion(&s.id, s.is_guard)
-            || !accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), &s.id)
+            || !accepted_contested.is_accepted_for_plan(
+                plan_digest,
+                spec_digest,
+                contest_scope.as_ref(),
+                &s.id,
+            )
     });
     gone_checks.retain(|(id, _, _, _)| {
-        !accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), id)
+        !accepted_contested.is_accepted_for_plan(plan_digest, None, contest_scope.as_ref(), id)
     });
     expect_checks.retain(|(id, _, _, _)| {
-        !accepted_contested.is_accepted_for_plan(None, contest_scope.as_ref(), id)
+        !accepted_contested.is_accepted_for_plan(
+            plan_digest,
+            spec_digest,
+            contest_scope.as_ref(),
+            id,
+        )
     });
     if let Some(f) = filter {
         specs.retain(|s| s.id == f || s.proves.contains(f));

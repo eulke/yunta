@@ -231,7 +231,10 @@ pub async fn execute_run_agent(
         Some((d, p)) => (Some(d), Some(p)),
         None => (None, None),
     };
-    let accepted_spec = accepted_spec_entry.map(|(_, s)| s);
+    let (accepted_spec_digest, accepted_spec) = match accepted_spec_entry {
+        Some((d, s)) => (Some(d), Some(s)),
+        None => (None, None),
+    };
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -304,7 +307,9 @@ pub async fn execute_run_agent(
                         plan_self: false,
                         current_task: None,
                         accepted_plan: accepted_plan.clone(),
+                        accepted_plan_digest: accepted_plan_digest.clone(),
                         accepted_spec: accepted_spec.clone(),
+                        accepted_spec_digest: accepted_spec_digest.clone(),
                         recommended_gate_menus: recommended_gate_menus.clone(),
                         node_criteria: agent_node.criteria.clone(),
                         carried_notes: carried_notes.clone(),
@@ -403,7 +408,9 @@ pub async fn execute_run_agent(
             plan_self: false,
             current_task: None,
             accepted_plan,
+            accepted_plan_digest,
             accepted_spec,
+            accepted_spec_digest,
             recommended_gate_menus,
             node_criteria: agent_node.criteria.clone(),
             carried_notes,
@@ -506,7 +513,9 @@ pub(crate) struct SessionInvocation {
     pub(crate) plan_self: bool,
     pub(crate) current_task: Option<TaskItem>,
     pub(crate) accepted_plan: Option<TasksDocument>,
+    pub(crate) accepted_plan_digest: Option<Digest>,
     pub(crate) accepted_spec: Option<SpecDocument>,
+    pub(crate) accepted_spec_digest: Option<Digest>,
     pub(crate) recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub(crate) node_criteria: Vec<NodeCriterion>,
     pub(crate) carried_notes: Vec<CarriedNoteInfo>,
@@ -1696,7 +1705,9 @@ pub(crate) async fn run_confined_session(
             let granted_scope_chk = inv.granted_scope.clone();
             let writes_chk = writes_tree;
             let task_chk = inv.current_task.clone();
+            let plan_digest_chk = inv.accepted_plan_digest.clone();
             let spec_chk = inv.accepted_spec.clone();
+            let spec_digest_chk = inv.accepted_spec_digest.clone();
             let closed_guards_chk = inv.closed_task_guards.clone();
             let spec_prot_chk = inv.spec_protected_files.clone();
             let node_criteria_chk = inv.node_criteria.clone();
@@ -1715,18 +1726,33 @@ pub(crate) async fn run_confined_session(
                 let scope_c = scope_chk.clone();
                 let granted_c = granted_scope_chk.clone();
                 let task_c = task_chk.clone();
+                let plan_digest_c = plan_digest_chk.clone();
                 let spec_c = spec_chk.clone();
+                let spec_digest_c = spec_digest_chk.clone();
                 let closed_guards_c = closed_guards_chk.clone();
                 let spec_prot_c = spec_prot_chk.clone();
                 let ncrit_c = node_criteria_chk.clone();
                 let approved_j_c = approved_judges_chk.clone();
                 let st_c = Arc::clone(&state_chk);
                 rt_chk.block_on(async move {
-                    let extra_scope = st_c
+                    let (
+                        extra_scope,
+                        plan_self_tasks,
+                        submitted_plan_digest,
+                        submitted_spec_digest,
+                    ) = st_c
                         .lock()
-                        .map(|g| g.granted_extra_scope.clone())
+                        .map(|g| {
+                            (
+                                g.granted_extra_scope.clone(),
+                                g.accepted_tasks.clone(),
+                                g.accepted_tasks_digest.clone(),
+                                g.accepted_spec_digest.clone(),
+                            )
+                        })
                         .unwrap_or_default();
-                    let plan_self_tasks = st_c.lock().ok().and_then(|g| g.accepted_tasks.clone());
+                    let effective_plan_digest = submitted_plan_digest.or(plan_digest_c);
+                    let effective_spec_digest = submitted_spec_digest.or(spec_digest_c);
                     let full_scope = effective_session_scope(
                         plan_self_chk,
                         &scope_c,
@@ -1746,7 +1772,9 @@ pub(crate) async fn run_confined_session(
                         writes_chk,
                         task_c.as_ref(),
                         plan_self_tasks.as_ref(),
+                        effective_plan_digest.as_ref(),
                         spec_c.as_ref(),
+                        effective_spec_digest.as_ref(),
                         &closed_guards_c,
                         &spec_prot_c,
                         &ncrit_c,
@@ -1951,7 +1979,9 @@ pub(crate) async fn run_confined_session(
                 plan_self: inv.plan_self,
                 current_task: inv.current_task.clone(),
                 accepted_plan: inv.accepted_plan.clone(),
+                accepted_plan_digest: inv.accepted_plan_digest.clone(),
                 accepted_spec: inv.accepted_spec.clone(),
+                accepted_spec_digest: inv.accepted_spec_digest.clone(),
                 recommended_gate_menus: inv.recommended_gate_menus.clone(),
                 carried_notes: inv.carried_notes.clone(),
                 spec_protected_files: spec_rel_paths,

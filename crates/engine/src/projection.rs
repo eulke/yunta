@@ -629,6 +629,7 @@ pub fn project_decision_view<B: BlobStore>(
                 criterion,
                 reason,
                 node,
+                ..
             } => {
                 contests.insert((node, decision.as_ref()), (task, criterion, reason));
             }
@@ -819,58 +820,105 @@ pub fn project_decision_view<B: BlobStore>(
             })
     });
 
-    let mut deliverers_by_digest: BTreeMap<Digest, DocumentDelivererView> = BTreeMap::new();
-    for (seq, doc_node, doc_visit, _doc_out, _doc_kind, digest, doc_session) in
-        &accepted_docs_history
-    {
-        if *seq > target_opened_seq {
-            continue;
+    let is_evicted = |seq: u64, doc_node: &NodePath| -> bool {
+        call_entries.iter().any(|(reenter_seq, call_node, _, _)| {
+            seq < *reenter_seq
+                && *reenter_seq <= target_opened_seq
+                && (doc_node == call_node || doc_node.strip_prefix(call_node).is_some())
+        })
+    };
+
+    let build_deliverer = |doc_node: &NodePath,
+                           doc_visit: u32,
+                           doc_session: Option<&SessionId>|
+     -> DocumentDelivererView {
+        let info = sessions_by_node_visit.get(&(doc_node.clone(), doc_visit));
+        DocumentDelivererView {
+            node: doc_node.clone(),
+            visit: doc_visit,
+            session_id: doc_session.cloned().or_else(|| info.map(|x| x.0.clone())),
+            runner: info.map(|x| x.1.clone()),
+            model: info.map(|x| x.2.clone()),
         }
-        let info = sessions_by_node_visit.get(&(doc_node.clone(), *doc_visit));
-        deliverers_by_digest
-            .entry(digest.clone())
-            .or_insert_with(|| DocumentDelivererView {
-                node: doc_node.clone(),
-                visit: *doc_visit,
-                session_id: doc_session.clone().or_else(|| info.map(|x| x.0.clone())),
-                runner: info.map(|x| x.1.clone()),
-                model: info.map(|x| x.2.clone()),
-            });
-    }
+    };
+
+    let resolve_lineage_deliverer = |seq: u64,
+                                     doc_node: &NodePath,
+                                     doc_visit: u32,
+                                     doc_session: Option<&SessionId>,
+                                     digest: &Digest|
+     -> DocumentDelivererView {
+        if doc_session.is_some()
+            || sessions_by_node_visit.contains_key(&(doc_node.clone(), doc_visit))
+        {
+            return build_deliverer(doc_node, doc_visit, doc_session);
+        }
+        // Re-exported from a `call` node: attribute to the latest non-evicted session-bearing
+        // producer inside this call's own subtree rather than any unrelated sibling producer.
+        if let Some((_, p, v, _, _, _, ds)) =
+            accepted_docs_history
+                .iter()
+                .rev()
+                .find(|(s, p, v, _, _, d, ds)| {
+                    *s <= seq
+                        && d == digest
+                        && !is_evicted(*s, p)
+                        && p.strip_prefix(doc_node).is_some()
+                        && (ds.is_some() || sessions_by_node_visit.contains_key(&(p.clone(), *v)))
+                })
+        {
+            return build_deliverer(p, *v, ds.as_ref());
+        }
+        build_deliverer(doc_node, doc_visit, doc_session)
+    };
+
+    let resolve_input_deliverer = |digest: &Digest| -> Option<DocumentDelivererView> {
+        accepted_docs_history
+            .iter()
+            .rev()
+            .find(|(s, p, v, _, _, d, ds)| {
+                *s < invocation_start_seq
+                    && d == digest
+                    && !is_evicted(*s, p)
+                    && (ds.is_some() || sessions_by_node_visit.contains_key(&(p.clone(), *v)))
+            })
+            .map(|(_, p, v, _, _, _, ds)| build_deliverer(p, *v, ds.as_ref()))
+    };
+
+    let mut latest_plan_deliverer: Option<DocumentDelivererView> = None;
+    let mut explicit_plan_deliverer: Option<DocumentDelivererView> = None;
+    let mut latest_spec_deliverer: Option<DocumentDelivererView> = None;
+    let mut explicit_spec_deliverer: Option<DocumentDelivererView> = None;
 
     for (seq, doc_node, doc_visit, doc_out, doc_kind, digest, doc_session) in &accepted_docs_history
     {
         if *seq < invocation_start_seq || *seq > target_opened_seq {
             continue;
         }
-        if doc_node.parent() != call_parent {
+        if doc_node.parent() != call_parent || is_evicted(*seq, doc_node) {
             continue;
         }
-        let info = sessions_by_node_visit.get(&(doc_node.clone(), *doc_visit));
-        document_deliverers.insert(
-            doc_out.to_string(),
-            DocumentDelivererView {
-                node: doc_node.clone(),
-                visit: *doc_visit,
-                session_id: doc_session.clone().or_else(|| info.map(|x| x.0.clone())),
-                runner: info.map(|x| x.1.clone()),
-                model: info.map(|x| x.2.clone()),
-            },
-        );
+        let deliverer =
+            resolve_lineage_deliverer(*seq, doc_node, *doc_visit, doc_session.as_ref(), digest);
+        document_deliverers.insert(doc_out.to_string(), deliverer.clone());
         let is_explicit_show = shown_node_outputs.contains(&(doc_node.clone(), doc_out.clone()));
         match doc_kind {
             DocumentKind::Tasks => {
                 prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
+                latest_plan_deliverer = Some(deliverer.clone());
                 if is_explicit_show {
                     explicit_prev_plan_digest = explicit_plan_digest.replace(digest.clone());
+                    explicit_plan_deliverer = Some(deliverer);
                 }
             }
             DocumentKind::Spec => {
                 latest_spec_digest = Some(digest.clone());
                 spec_writer_node = Some(doc_node.clone());
+                latest_spec_deliverer = Some(deliverer.clone());
                 if is_explicit_show {
                     explicit_spec_digest = Some(digest.clone());
                     explicit_spec_writer = Some(doc_node.clone());
+                    explicit_spec_deliverer = Some(deliverer);
                 }
             }
             DocumentKind::Recommendation => {
@@ -890,45 +938,55 @@ pub fn project_decision_view<B: BlobStore>(
                 match doc_ref.doc_kind {
                     DocumentKind::Tasks if explicit_plan_digest.is_none() => {
                         explicit_plan_digest = Some(doc_ref.digest.clone());
+                        explicit_plan_deliverer = resolve_input_deliverer(&doc_ref.digest);
                     }
                     DocumentKind::Spec if explicit_spec_digest.is_none() => {
                         explicit_spec_digest = Some(doc_ref.digest.clone());
+                        explicit_spec_deliverer = resolve_input_deliverer(&doc_ref.digest);
                     }
                     _ => {}
                 }
             }
         }
         if explicit_plan_digest.is_none() && latest_plan_digest.is_none() {
-            latest_plan_digest = input_docs
+            if let Some(doc_ref) = input_docs
                 .values()
                 .find(|d| d.doc_kind == DocumentKind::Tasks)
-                .map(|d| d.digest.clone());
+            {
+                latest_plan_digest = Some(doc_ref.digest.clone());
+                latest_plan_deliverer = resolve_input_deliverer(&doc_ref.digest);
+            }
         }
         if explicit_spec_digest.is_none() && latest_spec_digest.is_none() {
-            latest_spec_digest = input_docs
+            if let Some(doc_ref) = input_docs
                 .values()
                 .find(|d| d.doc_kind == DocumentKind::Spec)
-                .map(|d| d.digest.clone());
+            {
+                latest_spec_digest = Some(doc_ref.digest.clone());
+                latest_spec_deliverer = resolve_input_deliverer(&doc_ref.digest);
+            }
         }
     }
     if explicit_plan_digest.is_some() {
         latest_plan_digest = explicit_plan_digest;
         prev_round_plan_digest = explicit_prev_plan_digest;
+        latest_plan_deliverer = explicit_plan_deliverer;
     }
     if explicit_spec_digest.is_some() {
         latest_spec_digest = explicit_spec_digest;
         spec_writer_node = explicit_spec_writer;
+        latest_spec_deliverer = explicit_spec_deliverer;
     }
-    // Keep deliverer attribution synchronized with the exact selected plan/spec digest.
-    if let Some(pd) = &latest_plan_digest {
-        if let Some(deliv) = deliverers_by_digest.get(pd) {
-            document_deliverers.insert("tasks".to_string(), deliv.clone());
-        }
+    // Keep deliverer attribution synchronized with the exact selected plan/spec lineage.
+    if let Some(deliv) = latest_plan_deliverer {
+        document_deliverers.insert("tasks".to_string(), deliv);
+    } else if latest_plan_digest.is_none() {
+        document_deliverers.remove("tasks");
     }
-    if let Some(sd) = &latest_spec_digest {
-        if let Some(deliv) = deliverers_by_digest.get(sd) {
-            document_deliverers.insert("spec".to_string(), deliv.clone());
-        }
+    if let Some(deliv) = latest_spec_deliverer {
+        document_deliverers.insert("spec".to_string(), deliv);
+    } else if latest_spec_digest.is_none() {
+        document_deliverers.remove("spec");
     }
     let started_tasks: BTreeSet<TaskId> = started_tasks_history
         .into_iter()

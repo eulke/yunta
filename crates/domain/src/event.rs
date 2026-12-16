@@ -813,6 +813,12 @@ pub enum EventBody {
         task: Option<TaskId>,
         criterion: String,
         reason: String,
+        /// Content digest of the bound `TasksDocument` when contesting a task/spec criterion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_digest: Option<Digest>,
+        /// Content digest of the bound `SpecDocument` when contesting a spec criterion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_digest: Option<Digest>,
     },
     ContestResolved {
         decision: DecisionId,

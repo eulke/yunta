@@ -214,7 +214,9 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         plan_self: false,
         current_task: None,
         accepted_plan: None,
+        accepted_plan_digest: None,
         accepted_spec: None,
+        accepted_spec_digest: None,
         recommended_gate_menus: BTreeMap::new(),
         carried_notes: vec![CarriedNoteInfo {
             index: 1,
