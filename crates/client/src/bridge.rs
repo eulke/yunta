@@ -265,10 +265,18 @@ pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, Protoco
     Ok(None)
 }
 
-/// Parses the argument string following `/yunta` (for example Slack's `text` form field)
-/// using `shlex` tokenization and `clap` (`no_binary_name = true`).
+/// Parses the argument string following `/yunta` for surfaces already bound to a
+/// specific conversation (GitHub issue/PR, Jira issue, or Slack thread), rejecting
+/// explicit `--run <ref>` overrides so a command cannot silently hit the wrong run.
 pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, ProtocolError> {
-    parse_bridge_command_args_with_run(args_str).map(|(_, cmd)| cmd)
+    let (explicit_run, cmd) = parse_bridge_command_args_with_run(args_str)?;
+    if explicit_run.is_some() {
+        return Err(ProtocolError::invalid(
+            "unsupported_run_flag",
+            "`--run` is only supported in channel-level Slack `/yunta` slash commands; reply directly in the target issue, PR, or thread instead",
+        ));
+    }
+    Ok(cmd)
 }
 
 /// Parses the argument string following `/yunta` alongside an optional global `--run <ref>`
@@ -1210,6 +1218,14 @@ mod tests {
         assert!(parse_bridge_command("/yunta grant 10 --cap time").is_err());
         assert!(parse_bridge_command("/yunta grant 10 --cap bananas").is_err());
         assert!(parse_bridge_command("/yunta note plan").is_err());
+        assert!(
+            parse_bridge_command("/yunta --run 01ARZ3NDEKTSV4RRFFQ69G5FAV stop").is_err(),
+            "conversation-scoped surfaces must reject explicit --run overrides instead of silently discarding them"
+        );
+        let (run_ref, cmd) =
+            parse_bridge_command_args_with_run("--run 01ARZ3NDEKTSV4RRFFQ69G5FAV stop").unwrap();
+        assert_eq!(run_ref.as_deref(), Some("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert_eq!(cmd, BridgeCommand::Stop);
     }
 
     #[test]

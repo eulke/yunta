@@ -248,38 +248,81 @@ pub fn format_jira_decision_markdown(decision: &DecisionView, review_link: Optio
     let footer = review_link
         .map(|link| format!("\n\n[Review and decide in Yunta]({link})"))
         .unwrap_or_default();
-    const FENCE_CLOSE: &str = "\n```";
     let max_body = JIRA_COMMENT_LIMIT.saturating_sub(footer.len());
-    if md.len() > max_body {
-        let mut end = max_body;
-        while end > 0 && !md.is_char_boundary(end) {
-            end -= 1;
-        }
-        md.truncate(end);
-        // If truncation cut inside an open Markdown code fence, close it so ADF renders
-        // the appended review link footer as a clickable link rather than literal code text.
-        let open_fence = md
-            .lines()
-            .filter(|line| line.trim_start().starts_with("```"))
-            .count()
-            % 2
-            == 1;
-        if open_fence {
-            let max_with_fence = JIRA_COMMENT_LIMIT
-                .saturating_sub(footer.len())
-                .saturating_sub(FENCE_CLOSE.len());
-            if md.len() > max_with_fence {
-                let mut fenced_end = max_with_fence;
-                while fenced_end > 0 && !md.is_char_boundary(fenced_end) {
-                    fenced_end -= 1;
-                }
-                md.truncate(fenced_end);
-            }
-            md.push_str(FENCE_CLOSE);
-        }
-    }
+    md = truncate_jira_markdown_preserving_fences(&md, max_body);
     md.push_str(&footer);
     md
+}
+
+fn truncate_jira_markdown_preserving_fences(md: &str, max_bytes: usize) -> String {
+    let mut end = md.len().min(max_bytes);
+    while end > 0 && !md.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = md.get(..end).unwrap_or("").to_string();
+    if let Some(closing) = open_jira_code_fence_closer(&out) {
+        let needed = closing.len();
+        if max_bytes >= needed {
+            let max_with_fence = max_bytes - needed;
+            if out.len() > max_with_fence {
+                let mut fenced_end = max_with_fence;
+                while fenced_end > 0 && !out.is_char_boundary(fenced_end) {
+                    fenced_end -= 1;
+                }
+                out.truncate(fenced_end);
+            }
+            if let Some(rechecked) = open_jira_code_fence_closer(&out) {
+                let final_limit = max_bytes.saturating_sub(rechecked.len());
+                if out.len() > final_limit {
+                    let mut fenced_end = final_limit;
+                    while fenced_end > 0 && !out.is_char_boundary(fenced_end) {
+                        fenced_end -= 1;
+                    }
+                    out.truncate(fenced_end);
+                }
+                if let Some(final_closer) = open_jira_code_fence_closer(&out) {
+                    if out.len() + final_closer.len() <= max_bytes {
+                        out.push_str(&final_closer);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn open_jira_code_fence_closer(md: &str) -> Option<String> {
+    let mut open_fence: Option<(char, usize)> = None;
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim_start();
+        let first = trimmed.chars().next();
+        if let Some(ch @ ('`' | '~')) = first {
+            let run_len = trimmed.chars().take_while(|c| *c == ch).count();
+            if run_len >= 3 {
+                let rest = trimmed[run_len..].trim();
+                match open_fence {
+                    None => {
+                        if ch == '~' || !rest.contains('`') {
+                            open_fence = Some((ch, run_len));
+                        }
+                    }
+                    Some((open_ch, open_len)) => {
+                        if ch == open_ch && run_len >= open_len && rest.is_empty() {
+                            open_fence = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    open_fence.map(|(ch, len)| {
+        let mut closer = String::with_capacity(1 + len);
+        closer.push('\n');
+        for _ in 0..len {
+            closer.push(ch);
+        }
+        closer
+    })
 }
 
 /// Formats a [`Receipt`] as Jira Markdown (converted via [`markdown_to_adf`]).
@@ -371,10 +414,21 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
         .map(ToString::to_string);
 
     let comment = val.get("comment");
-    let comment_body = comment
-        .and_then(|c| c.get("body"))
-        .map(extract_jira_text)
-        .filter(|s| !s.trim().is_empty());
+    let is_comment_event = comment.is_some()
+        || val
+            .get("webhookEvent")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.starts_with("comment_"));
+    let comment_body = if is_comment_event {
+        Some(
+            comment
+                .and_then(|c| c.get("body"))
+                .map(extract_jira_text)
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
     let has_bridge_property = comment
         .and_then(|c| c.get("properties"))
         .and_then(Value::as_array)
@@ -572,19 +626,7 @@ fn bind_verified_jwt_actor(
     Ok(())
 }
 
-fn validate_jira_hmac_timestamp(
-    ev: &JiraWebhookEvent,
-    headers: &HeaderMap,
-    now_ms: i64,
-) -> Result<(), ProtocolError> {
-    let header_ts = headers
-        .get("x-jira-webhook-timestamp")
-        .or_else(|| headers.get("x-atlassian-webhook-timestamp"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<i64>().ok());
-    let Some(raw_ts) = header_ts.or(ev.event_timestamp_ms) else {
-        return Ok(());
-    };
+fn validate_jira_timestamp_value(raw_ts: i64, now_ms: i64) -> Result<(), ProtocolError> {
     let ts_secs = if raw_ts.abs() >= EPOCH_MILLIS_THRESHOLD {
         raw_ts / MILLIS_PER_SECOND
     } else {
@@ -597,6 +639,36 @@ fn validate_jira_hmac_timestamp(
             Some("stale_jira_timestamp"),
             "Jira webhook timestamp outside +/-5 minute replay window",
         ));
+    }
+    Ok(())
+}
+
+fn validate_jira_hmac_timestamp(
+    ev: &JiraWebhookEvent,
+    headers: &HeaderMap,
+    now_ms: i64,
+) -> Result<(), ProtocolError> {
+    // Always validate the HMAC-signed JSON body timestamp when present so an unsigned
+    // HTTP header can never shadow a stale signed body timestamp.
+    if let Some(body_ts) = ev.event_timestamp_ms {
+        validate_jira_timestamp_value(body_ts, now_ms)?;
+    }
+    if let Some(raw_header) = headers
+        .get("x-jira-webhook-timestamp")
+        .or_else(|| headers.get("x-atlassian-webhook-timestamp"))
+    {
+        let header_ts = raw_header
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("invalid_jira_timestamp"),
+                    "malformed Jira webhook timestamp header",
+                )
+            })?;
+        validate_jira_timestamp_value(header_ts, now_ms)?;
     }
     Ok(())
 }
@@ -677,7 +749,7 @@ async fn recover_jira_issue_mappings(
             )
             .await
         else {
-            return false;
+            break;
         };
         for run in page.items {
             if let Some(fp) = run.work_item_fingerprint.as_deref() {
@@ -702,6 +774,7 @@ async fn recover_jira_issue_mappings(
     if !discovered.is_empty() {
         let mut r2i = run_to_issue.lock().await;
         let mut i2r = issue_to_run.lock().await;
+        let mut selected_active = BTreeSet::new();
         for (issue_key, run_id, is_active) in discovered {
             if !r2i.contains_key(&run_id) {
                 insert_bounded(
@@ -711,7 +784,9 @@ async fn recover_jira_issue_mappings(
                     MAX_JIRA_CACHE_ENTRIES,
                 );
             }
-            if is_active || !i2r.contains_key(&issue_key) {
+            if (is_active && selected_active.insert(issue_key.clone()))
+                || !i2r.contains_key(&issue_key)
+            {
                 insert_bounded(&mut i2r, issue_key, run_id, MAX_JIRA_CACHE_ENTRIES);
             }
         }
@@ -926,11 +1001,14 @@ async fn build_jira_outbound_action(
         _ => return Ok(None),
     };
 
-    let pr_url = ev
-        .payload
-        .get("url")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let pr_url = if ev.kind == "pull_request_opened" {
+        ev.payload
+            .get("url")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    } else {
+        None
+    };
 
     let markdown = match ev.kind.as_str() {
         "decision_opened" => {
@@ -1036,7 +1114,27 @@ async fn deliver_jira_action(
     posted_comments: &Mutex<BTreeSet<(RunId, u64)>>,
 ) -> Result<(), ProtocolError> {
     let comment_key = (action.run_id.clone(), action.event_position);
-    let already_posted = posted_comments.lock().await.contains(&comment_key);
+    let mut already_posted = posted_comments.lock().await.contains(&comment_key);
+    if !already_posted
+        && matches!(
+            api.has_delivery_comment(
+                &action.issue_key,
+                action.run_id.as_str(),
+                action.event_position
+            )
+            .await,
+            Ok(true)
+        )
+    {
+        already_posted = true;
+        let mut posted = posted_comments.lock().await;
+        if posted.len() >= MAX_JIRA_CACHE_ENTRIES {
+            if let Some(oldest) = posted.iter().next().cloned() {
+                posted.remove(&oldest);
+            }
+        }
+        posted.insert(comment_key.clone());
+    }
     if !already_posted {
         api.post_comment(
             &action.issue_key,
@@ -1252,11 +1350,19 @@ impl JiraServerState {
             let flush_res = tokio::task::spawn_blocking(move || {
                 flush_jira_replay_store_blocking(&path, &entries)
             })
-            .await
-            .map_err(|e| ProtocolError::internal(format!("Jira replay flush join error: {e}")))?;
-            if let Err(err) = flush_res {
-                self.seen_deliveries.lock().await.abort(delivery);
-                return Err(err);
+            .await;
+            match flush_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.seen_deliveries.lock().await.abort(delivery);
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    self.seen_deliveries.lock().await.abort(delivery);
+                    return Err(ProtocolError::internal(format!(
+                        "Jira replay flush join error: {join_err}"
+                    )));
+                }
             }
         }
         self.seen_deliveries
@@ -1380,10 +1486,35 @@ impl JiraBridgeServer {
                     async move {
                         let mut maybe_issue = map.lock().await.get(&ev.run_id).cloned();
                         if maybe_issue.is_none() && !neg_cache.lock().await.contains(&ev.run_id) {
-                            let recovered_cleanly =
-                                recover_jira_issue_mappings(&c, &cfg, &rev_map, &map).await;
-                            maybe_issue = map.lock().await.get(&ev.run_id).cloned();
-                            if maybe_issue.is_none() && recovered_cleanly {
+                            let run: RunView = c
+                                .call(
+                                    "run.get",
+                                    &RunIdParams {
+                                        run_id: ev.run_id.clone(),
+                                    },
+                                )
+                                .await?;
+                            let prefix = format!("jira:{}:", cfg.site_id);
+                            maybe_issue = run
+                                .work_item_fingerprint
+                                .as_deref()
+                                .and_then(|fp| fp.strip_prefix(&prefix))
+                                .filter(|k| !k.is_empty())
+                                .map(ToString::to_string);
+                            if let Some(ref issue_key) = maybe_issue {
+                                insert_bounded(
+                                    &mut *map.lock().await,
+                                    ev.run_id.clone(),
+                                    issue_key.clone(),
+                                    MAX_JIRA_CACHE_ENTRIES,
+                                );
+                                insert_bounded(
+                                    &mut *rev_map.lock().await,
+                                    issue_key.clone(),
+                                    ev.run_id.clone(),
+                                    MAX_JIRA_CACHE_ENTRIES,
+                                );
+                            } else {
                                 let mut neg = neg_cache.lock().await;
                                 if neg.len() >= MAX_JIRA_CACHE_ENTRIES {
                                     neg.clear();
@@ -1644,5 +1775,70 @@ mod tests {
         assert_eq!(ev.reporter_groups, vec!["engineering"]);
         assert_eq!(ev.creator_groups, vec!["platform"]);
         assert_eq!(ev.event_timestamp_ms, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn unsigned_timestamp_header_cannot_bypass_stale_signed_body_timestamp() {
+        let now_ms = 1_700_001_000_000i64;
+        let stale_body_ms = now_ms - 600_000; // 10 minutes stale
+        let mut ev = JiraWebhookEvent {
+            webhook_event_id: "evt-stale-1".into(),
+            issue_key: "PAY-7".into(),
+            summary: "Replay".into(),
+            description_markdown: String::new(),
+            issue_type: None,
+            labels: vec!["ai-ready".into()],
+            status_name: None,
+            comment_body: None,
+            actor_account_id: "acct-1".into(),
+            actor_account_type: "atlassian".into(),
+            actor_groups: vec!["engineering".into()],
+            reporter_account_type: None,
+            reporter_groups: Vec::new(),
+            creator_account_type: None,
+            creator_groups: Vec::new(),
+            run_id: None,
+            decision_id: None,
+            has_bridge_property: false,
+            event_timestamp_ms: Some(stale_body_ms),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-jira-webhook-timestamp",
+            axum::http::HeaderValue::from_str(&now_ms.to_string()).unwrap(),
+        );
+        let err = validate_jira_hmac_timestamp(&ev, &headers, now_ms).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+        assert_eq!(err.rule.as_deref(), Some("stale_jira_timestamp"));
+
+        // Fresh body + fresh header passes.
+        ev.event_timestamp_ms = Some(now_ms);
+        assert!(validate_jira_hmac_timestamp(&ev, &headers, now_ms).is_ok());
+    }
+
+    #[test]
+    fn attachment_only_adf_comment_preserves_comment_presence_without_triggering_ingestion() {
+        let payload = json!({
+            "webhookEvent": "comment_created",
+            "issue": {
+                "key": "PAY-9",
+                "fields": {
+                    "summary": "Labeled issue",
+                    "labels": ["ai-ready"]
+                }
+            },
+            "comment": {
+                "id": "c-1",
+                "body": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{ "type": "mediaSingle", "content": [{ "type": "media" }] }]
+                },
+                "author": { "accountId": "acct-bob", "accountType": "atlassian" }
+            }
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let ev = parse_jira_webhook_payload(&raw).unwrap();
+        assert_eq!(ev.comment_body.as_deref(), Some(""));
     }
 }

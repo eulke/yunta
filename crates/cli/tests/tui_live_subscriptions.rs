@@ -473,6 +473,16 @@ nodes:
 
         let disk_after = std::fs::read_to_string(proj.join(".yunta/config.yaml")).unwrap();
         assert!(disk_after.contains("# updated via tui"));
+        let rev2 = app.project_config.revision.clone().unwrap();
+
+        // Make a dirty local draft in Settings, then receive an external edit + reconnect reload.
+        // A dirty draft MUST keep its base revision so CAS detects the conflict instead of overwriting disk.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "# unsaved dirty draft".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(app.project_config.dirty);
 
         // External concurrent edit invalidates cached revision -> CAS save fails cleanly with Conflict.
         std::fs::write(
@@ -480,6 +490,37 @@ nodes:
             "version: 1\nproject:\n  base: develop\n",
         )
         .unwrap();
+        // Simulate lag recovery completing while Settings holds a dirty draft.
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: true,
+            resyncing: true,
+            detail: None,
+        });
+        let reconnect_effects = app.apply_news(News::ConnectionChanged {
+            connected: true,
+            resyncing: false,
+            detail: None,
+        });
+        performer.dispatch_all(reconnect_effects, &news_tx);
+        // Drain the reconnect ConfigLoaded response and confirm dirty source + base revision stayed intact.
+        let mut saw_config_loaded = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_config_loaded && std::time::Instant::now() < deadline {
+            if let Ok(Some(news)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), news_rx.recv()).await
+            {
+                if matches!(news, News::ConfigLoaded { .. }) {
+                    saw_config_loaded = true;
+                }
+                let more = app.apply_news(news);
+                performer.dispatch_all(more, &news_tx);
+            }
+        }
+        assert!(saw_config_loaded, "expected reconnect ConfigLoaded reply");
+        assert!(app.project_config.dirty);
+        assert_eq!(app.project_config.revision.as_deref(), Some(rev2.as_str()));
+        assert!(app.project_config.source.contains("# unsaved dirty draft"));
+
         let conflict_step = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
         performer.dispatch_all(conflict_step.effects, &news_tx);
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
@@ -497,7 +538,7 @@ nodes:
             "stale CAS save must not overwrite concurrent disk changes"
         );
         // Inline Settings 409 Conflict must open the EditorDiagnostics conflict recovery screen,
-        // and dismissing it returns cleanly to Settings.
+        // and confirming discard clears dirty state and reloads the current server revision.
         assert_eq!(app.screen, ScreenId::EditorDiagnostics);
         assert!(app
             .editor_recovery
@@ -505,8 +546,15 @@ nodes:
             .and_then(|r| r.conflict_notice.as_deref())
             .is_some());
         app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let discard_step = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
         assert_eq!(app.screen, ScreenId::Settings);
+        assert!(!app.project_config.dirty);
+        performer.dispatch_all(discard_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
+            a.project_config.source.contains("base: develop")
+                && a.project_config.revision.as_deref() != Some(rev2.as_str())
+        })
+        .await;
 
         // Switching to Organization scope (`Tab`) loads read-only policy via `policy.status` cleanly
         // with zero Invalid("config_scope") error and clears the prior error banner!

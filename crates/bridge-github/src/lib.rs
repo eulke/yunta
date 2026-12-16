@@ -94,14 +94,12 @@ pub fn verify_github_signature(secret: &str, body: &[u8], header_value: &str) ->
     verify_prefixed_hmac_sha256(secret, "sha256=", body, header_value)
 }
 
-/// Truncates `md` to at most `max_bytes` UTF-8 bytes, closing any unclosed fenced code block
-/// (` ``` ` or `~~~`) so appended links or HTML markers remain outside code blocks.
+/// Truncates `md` to at most `max_bytes` UTF-8 bytes and closes any unclosed fenced code block
+/// (` ``` ` or `~~~`, matching delimiter length) so appended links or HTML markers stay outside
+/// code blocks even on short bodies.
 #[must_use]
 pub fn truncate_markdown_preserving_fences(md: &str, max_bytes: usize) -> String {
-    if md.len() <= max_bytes {
-        return md.to_string();
-    }
-    let mut end = max_bytes;
+    let mut end = md.len().min(max_bytes);
     while end > 0 && !md.is_char_boundary(end) {
         end -= 1;
     }
@@ -118,8 +116,18 @@ pub fn truncate_markdown_preserving_fences(md: &str, max_bytes: usize) -> String
                 out.truncate(fenced_end);
             }
             if let Some(rechecked) = open_code_fence_closer(&out) {
-                if out.len() + rechecked.len() <= max_bytes {
-                    out.push_str(rechecked);
+                let final_limit = max_bytes.saturating_sub(rechecked.len());
+                if out.len() > final_limit {
+                    let mut fenced_end = final_limit;
+                    while fenced_end > 0 && !out.is_char_boundary(fenced_end) {
+                        fenced_end -= 1;
+                    }
+                    out.truncate(fenced_end);
+                }
+                if let Some(final_closer) = open_code_fence_closer(&out) {
+                    if out.len() + final_closer.len() <= max_bytes {
+                        out.push_str(&final_closer);
+                    }
                 }
             }
         }
@@ -127,29 +135,88 @@ pub fn truncate_markdown_preserving_fences(md: &str, max_bytes: usize) -> String
     out
 }
 
-fn open_code_fence_closer(md: &str) -> Option<&'static str> {
-    let mut open_fence: Option<char> = None;
+fn open_code_fence_closer(md: &str) -> Option<String> {
+    let mut open_fence: Option<(char, usize)> = None;
     for raw_line in md.lines() {
         let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("```") {
-            match open_fence {
-                None => open_fence = Some('`'),
-                Some('`') => open_fence = None,
-                Some(_) => {}
-            }
-        } else if trimmed.starts_with("~~~") {
-            match open_fence {
-                None => open_fence = Some('~'),
-                Some('~') => open_fence = None,
-                Some(_) => {}
+        let first = trimmed.chars().next();
+        if let Some(ch @ ('`' | '~')) = first {
+            let run_len = trimmed.chars().take_while(|c| *c == ch).count();
+            if run_len >= 3 {
+                let rest = trimmed[run_len..].trim();
+                match open_fence {
+                    None => {
+                        if ch == '~' || !rest.contains('`') {
+                            open_fence = Some((ch, run_len));
+                        }
+                    }
+                    Some((open_ch, open_len)) => {
+                        if ch == open_ch && run_len >= open_len && rest.is_empty() {
+                            open_fence = None;
+                        }
+                    }
+                }
             }
         }
     }
-    match open_fence {
-        Some('`') => Some("\n```"),
-        Some('~') => Some("\n~~~"),
-        _ => None,
+    open_fence.map(|(ch, len)| {
+        let mut closer = String::with_capacity(1 + len);
+        closer.push('\n');
+        for _ in 0..len {
+            closer.push(ch);
+        }
+        closer
+    })
+}
+
+fn github_repo_from_pr_url(url: &str) -> Option<String> {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let mut parts = after_scheme.split('/');
+    let _host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    let kind = parts.next()?;
+    if owner.is_empty() || repo.is_empty() || (kind != "pull" && kind != "issues") {
+        return None;
     }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn resolve_github_run_target(
+    run: &RunView,
+    cached_issue: Option<u64>,
+    configured_repo: Option<&str>,
+) -> Option<u64> {
+    let fp = run
+        .work_item_fingerprint
+        .as_deref()
+        .and_then(parse_github_fingerprint);
+    let pr_repo = run
+        .pull_request
+        .as_ref()
+        .and_then(|pr| github_repo_from_pr_url(&pr.url));
+    if let Some(expected) = configured_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((ref fp_repo, _)) = fp {
+            if !fp_repo.eq_ignore_ascii_case(expected) {
+                return None;
+            }
+        }
+        if let Some(ref repo) = pr_repo {
+            if !repo.eq_ignore_ascii_case(expected) {
+                return None;
+            }
+        }
+        if cached_issue.is_none() && fp.is_none() && pr_repo.is_none() {
+            return None;
+        }
+    }
+    run.pull_request
+        .as_ref()
+        .map(|pr| pr.number)
+        .or(cached_issue)
+        .or(fp.map(|(_, num)| num))
 }
 
 /// Formats a [`DecisionView`] alongside optional live [`RunView`] PR and check status
@@ -288,6 +355,7 @@ pub(crate) async fn prepare_github_public_event(
     ev: &PublicEventRecord,
     run_to_issue: &Mutex<BTreeMap<RunId, u64>>,
     public_url: Option<&str>,
+    configured_repo: Option<&str>,
 ) -> Result<Option<(u64, String)>, ProtocolError> {
     match ev.kind.as_str() {
         "decision_opened" => {
@@ -311,18 +379,8 @@ pub(crate) async fn prepare_github_public_event(
                 )
                 .await?;
             let cached_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
-            let fp_issue = run
-                .work_item_fingerprint
-                .as_deref()
-                .and_then(parse_github_fingerprint)
-                .map(|(_, num)| num);
-            let target_number = run
-                .pull_request
-                .as_ref()
-                .map(|pr| pr.number)
-                .or(cached_issue)
-                .or(fp_issue);
-            let Some(number) = target_number else {
+            let Some(number) = resolve_github_run_target(&run, cached_issue, configured_repo)
+            else {
                 return Ok(None);
             };
             if cached_issue.is_none() {
@@ -369,18 +427,8 @@ pub(crate) async fn prepare_github_public_event(
                 )
                 .await?;
             let cached_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
-            let fp_issue = run
-                .work_item_fingerprint
-                .as_deref()
-                .and_then(parse_github_fingerprint)
-                .map(|(_, num)| num);
-            let target_number = run
-                .pull_request
-                .as_ref()
-                .map(|pr| pr.number)
-                .or(cached_issue)
-                .or(fp_issue);
-            let Some(number) = target_number else {
+            let Some(number) = resolve_github_run_target(&run, cached_issue, configured_repo)
+            else {
                 return Ok(None);
             };
             if cached_issue.is_none() {
@@ -419,22 +467,39 @@ pub(crate) async fn prepare_github_public_event(
                 .get("url")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
+            let expected_repo = configured_repo.map(str::trim).filter(|s| !s.is_empty());
+            if let Some(expected) = expected_repo {
+                if let Some(pr_repo) = github_repo_from_pr_url(pr_url) {
+                    if !pr_repo.eq_ignore_ascii_case(expected) {
+                        return Ok(None);
+                    }
+                }
+            }
             let mut source_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
             if source_issue.is_none() {
-                if let Ok(run) = client
-                    .call::<_, RunView>(
+                let run: RunView = client
+                    .call(
                         "run.get",
                         &RunIdParams {
                             run_id: ev.run_id.clone(),
                         },
                     )
-                    .await
+                    .await?;
+                if let Some((fp_repo, fp_num)) = run
+                    .work_item_fingerprint
+                    .as_deref()
+                    .and_then(parse_github_fingerprint)
                 {
-                    source_issue = run
-                        .work_item_fingerprint
+                    if expected_repo.is_some_and(|exp| !fp_repo.eq_ignore_ascii_case(exp)) {
+                        return Ok(None);
+                    }
+                    source_issue = Some(fp_num);
+                } else if expected_repo.is_some()
+                    && github_repo_from_pr_url(pr_url)
                         .as_deref()
-                        .and_then(parse_github_fingerprint)
-                        .map(|(_, num)| num);
+                        .is_none_or(|repo| !repo.eq_ignore_ascii_case(expected_repo.unwrap_or("")))
+                {
+                    return Ok(None);
                 }
             }
             if let Some(issue_num) = source_issue {
@@ -457,28 +522,27 @@ pub(crate) async fn prepare_github_public_event(
             Ok(None)
         }
         "merge_queue_merged" | "merge_queue_evicted" => {
+            let expected_repo = configured_repo.map(str::trim).filter(|s| !s.is_empty());
+            let cached_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
             let mut pr_number = ev
                 .payload
                 .get("pr_number")
                 .and_then(serde_json::Value::as_u64)
-                .or(run_to_issue.lock().await.get(&ev.run_id).copied());
-            if pr_number.is_none() {
-                if let Ok(run) = client
-                    .call::<_, RunView>(
+                .or(cached_issue);
+            if expected_repo.is_some() || pr_number.is_none() {
+                let run: RunView = client
+                    .call(
                         "run.get",
                         &RunIdParams {
                             run_id: ev.run_id.clone(),
                         },
                     )
-                    .await
-                {
-                    pr_number = run.pull_request.as_ref().map(|pr| pr.number).or_else(|| {
-                        run.work_item_fingerprint
-                            .as_deref()
-                            .and_then(parse_github_fingerprint)
-                            .map(|(_, num)| num)
-                    });
+                    .await?;
+                let verified = resolve_github_run_target(&run, cached_issue, expected_repo);
+                if expected_repo.is_some() && verified.is_none() {
+                    return Ok(None);
                 }
+                pr_number = pr_number.or(verified);
             }
             let Some(number) = pr_number else {
                 return Ok(None);
@@ -514,7 +578,26 @@ pub(crate) async fn post_comment_async(
     tokio::task::spawn_blocking(move || forge_c.post_comment(number, &body))
         .await
         .map_err(|e| ProtocolError::internal(format!("forge comment task join error: {e}")))?
-        .map_err(|e| ProtocolError::internal(format!("forge post_comment failed: {e}")))
+        .map_err(|err| match err {
+            yunta_forge::port::ForgeError::NotFound { number } => {
+                ProtocolError::not_found("github_issue_or_pr", &number.to_string())
+            }
+            yunta_forge::port::ForgeError::AuthRefused(msg) => ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Forbidden,
+                Some("forge_auth_refused"),
+                msg,
+            ),
+            yunta_forge::port::ForgeError::Conflict(msg) => ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Conflict,
+                Some("forge_conflict"),
+                msg,
+            ),
+            yunta_forge::port::ForgeError::Transport(msg) => ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("forge_transport"),
+                msg,
+            ),
+        })
 }
 
 #[cfg(test)]

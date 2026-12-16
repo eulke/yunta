@@ -24,6 +24,9 @@ const JIRA_API_RETRY_MAX_SECS: u64 = 4;
 /// Maximum `Retry-After` wait respected on Jira 429 / 503 responses (`60` seconds).
 const JIRA_API_MAX_RETRY_AFTER_SECS: u64 = 60;
 
+/// Maximum number of recent comments fetched when reconciling ambiguous Jira comment deliveries.
+const JIRA_COMMENT_RECONCILE_LIMIT: usize = 50;
+
 /// Hidden Jira comment property key marking comments written by this bridge for anti-loop immunity.
 pub const JIRA_BRIDGE_PROPERTY_KEY: &str = "yunta.bridge";
 
@@ -90,7 +93,80 @@ impl JiraApiClient {
         })
     }
 
+    /// Checks whether a comment carrying `yunta.bridge` metadata for `(run_id, event_position)`
+    /// already exists on `issue_key` so retries after ambiguous POST failures or restarts do not
+    /// post duplicate comments.
+    pub async fn has_delivery_comment(
+        &self,
+        issue_key: &str,
+        run_id: &str,
+        event_position: u64,
+    ) -> Result<bool, ProtocolError> {
+        let mut url = self.issue_endpoint(issue_key, "comment")?;
+        url.query_pairs_mut()
+            .append_pair("expand", "properties")
+            .append_pair("orderBy", "-created")
+            .append_pair("maxResults", &JIRA_COMMENT_RECONCILE_LIMIT.to_string());
+
+        let mut req = self.http.get(url.clone());
+        if let Some(ref email) = self.email {
+            req = req.basic_auth(email, Some(&self.api_token));
+        } else if !self.api_token.is_empty() {
+            req = req.bearer_auth(&self.api_token);
+        }
+
+        let resp = req.send().await.map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("jira_api_network"),
+                format!("Jira comment lookup error on {url}: {err}"),
+            )
+        })?;
+        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("jira_api_unavailable"),
+                format!("Jira comment lookup on {url} failed ({status}): {body}"),
+            ));
+        }
+        let body: Value = resp.json().await.map_err(|err| {
+            ProtocolError::internal(format!("failed to decode Jira comments response: {err}"))
+        })?;
+        let Some(comments) = body.get("comments").and_then(Value::as_array) else {
+            return Ok(false);
+        };
+        Ok(comments.iter().any(|comment| {
+            comment
+                .get("properties")
+                .and_then(Value::as_array)
+                .is_some_and(|props| {
+                    props.iter().any(|prop| {
+                        prop.get("key").and_then(Value::as_str) == Some(JIRA_BRIDGE_PROPERTY_KEY)
+                            && prop
+                                .get("value")
+                                .and_then(|v| v.get("run_id"))
+                                .and_then(Value::as_str)
+                                == Some(run_id)
+                            && prop
+                                .get("value")
+                                .and_then(|v| v.get("event_position"))
+                                .and_then(Value::as_u64)
+                                == Some(event_position)
+                    })
+                })
+        }))
+    }
+
     /// Posts an Atlassian Document Format (ADF) comment with hidden anti-loop metadata property.
+    ///
+    /// When `event_position` is present, reconciles existing comments before retrying an ambiguous
+    /// 5xx or network error so a committed comment whose response was dropped is never duplicated.
     pub async fn post_comment(
         &self,
         issue_key: &str,
@@ -117,7 +193,8 @@ impl JiraApiClient {
                 }
             ]
         });
-        self.post_json(&url, &payload).await
+        let reconcile = event_position.map(|pos| (issue_key, run_id, pos));
+        self.post_json(&url, &payload, reconcile).await
     }
 
     /// Transitions a Jira issue to `transition_id`.
@@ -130,7 +207,7 @@ impl JiraApiClient {
         let payload = json!({
             "transition": { "id": transition_id }
         });
-        self.post_json(&url, &payload).await
+        self.post_json(&url, &payload, None).await
     }
 
     /// Attaches a remote pull request link to `issue_key`.
@@ -147,7 +224,7 @@ impl JiraApiClient {
                 "title": title
             }
         });
-        self.post_json(&url, &payload).await
+        self.post_json(&url, &payload, None).await
     }
 
     fn issue_endpoint(&self, issue_key: &str, suffix: &str) -> Result<Url, ProtocolError> {
@@ -166,7 +243,12 @@ impl JiraApiClient {
         Ok(url)
     }
 
-    async fn post_json(&self, url: &Url, payload: &Value) -> Result<(), ProtocolError> {
+    async fn post_json(
+        &self,
+        url: &Url,
+        payload: &Value,
+        reconcile_comment: Option<(&str, &str, u64)>,
+    ) -> Result<(), ProtocolError> {
         let mut backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_millis(JIRA_API_RETRY_MIN_MS))
             .with_max_delay(Duration::from_secs(JIRA_API_RETRY_MAX_SECS))
@@ -189,6 +271,16 @@ impl JiraApiClient {
                         || resp.status().is_server_error() =>
                 {
                     let status = resp.status();
+                    if status.is_server_error() {
+                        if let Some((issue_key, run_id, pos)) = reconcile_comment {
+                            if matches!(
+                                self.has_delivery_comment(issue_key, run_id, pos).await,
+                                Ok(true)
+                            ) {
+                                return Ok(());
+                            }
+                        }
+                    }
                     let retry_after = parse_retry_after_header(
                         resp.headers()
                             .get(reqwest::header::RETRY_AFTER)
@@ -228,6 +320,14 @@ impl JiraApiClient {
                     ));
                 }
                 Err(err) => {
+                    if let Some((issue_key, run_id, pos)) = reconcile_comment {
+                        if matches!(
+                            self.has_delivery_comment(issue_key, run_id, pos).await,
+                            Ok(true)
+                        ) {
+                            return Ok(());
+                        }
+                    }
                     if let Some(delay) = backoff.next() {
                         tokio::time::sleep(delay).await;
                         continue;
@@ -277,5 +377,71 @@ mod tests {
             "https://jira.acme.test/ctx/rest/api/3/issue/PAY-42/comment"
         );
         assert!(client.issue_endpoint("../secret", "comment").is_err());
+    }
+
+    #[tokio::test]
+    async fn post_comment_reconciles_ambiguous_server_error_without_duplicating() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let comments: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let post_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct WireState {
+            comments: Arc<Mutex<Vec<Value>>>,
+            post_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        let app = Router::new()
+            .route(
+                "/rest/api/3/issue/{key}/comment",
+                post(
+                    |State(st): State<WireState>, Json(body): Json<Value>| async move {
+                        let attempt = st
+                            .post_attempts
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        st.comments.lock().unwrap().push(body);
+                        if attempt == 0 {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "ambiguous gateway drop")
+                        } else {
+                            (StatusCode::CREATED, "ok")
+                        }
+                    },
+                )
+                .get(|State(st): State<WireState>| async move {
+                    let stored = st.comments.lock().unwrap().clone();
+                    (StatusCode::OK, Json(json!({ "comments": stored })))
+                }),
+            )
+            .with_state(WireState {
+                comments: Arc::clone(&comments),
+                post_attempts: Arc::clone(&post_attempts),
+            });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = JiraApiClient::new(JiraApiConfig {
+            base_url: format!("http://{addr}"),
+            email: Some("bot@acme.test".into()),
+            api_token: "tok".into(),
+        })
+        .unwrap();
+        client
+            .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", Some(7))
+            .await
+            .expect("ambiguous 500 should reconcile via GET /comment and succeed");
+
+        assert_eq!(
+            post_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "committed comment must not be posted a second time after reconciliation"
+        );
+        assert_eq!(comments.lock().unwrap().len(), 1);
+        server.abort();
     }
 }

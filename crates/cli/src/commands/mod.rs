@@ -1195,12 +1195,13 @@ fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
             Some(out)
         }
         Method::ProviderList | Method::ProviderStatus => {
-            let page = serde_json::from_value::<
-                yunta_protocol::views::Page<yunta_protocol::views::ProviderStatusView>,
-            >(val.clone())
-            .ok()?;
+            let providers =
+                serde_json::from_value::<Vec<yunta_protocol::views::ProviderStatusView>>(
+                    val.clone(),
+                )
+                .ok()?;
             let mut out = String::new();
-            for p in page.items {
+            for p in providers {
                 out.push_str(&tsv_line(&[
                     p.id,
                     p.binary,
@@ -1266,10 +1267,23 @@ fn format_generic_tsv(val: &Value) -> String {
 }
 
 fn format_generic_tsv_array(items: &[Value]) -> String {
+    let mut columns: Vec<String> = Vec::new();
+    for item in items {
+        if let Some(obj) = item.as_object() {
+            for key in obj.keys() {
+                if !columns.contains(key) {
+                    columns.push(key.clone());
+                }
+            }
+        }
+    }
     let mut out = String::new();
     for item in items {
         if let Some(obj) = item.as_object() {
-            let fields: Vec<String> = obj.values().map(tsv_scalar).collect();
+            let fields: Vec<String> = columns
+                .iter()
+                .map(|key| obj.get(key).map(tsv_scalar).unwrap_or_default())
+                .collect();
             out.push_str(&tsv_line(&fields));
         } else {
             out.push_str(&tsv_line(&[tsv_scalar(item)]));

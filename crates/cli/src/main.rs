@@ -645,6 +645,8 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
     use yunta_client::http::HttpClient;
     use yunta_domain::event::Surface;
 
+    let _log_guard = yunta_server::logging::init_daemon_logging(&default_data_dir()).ok();
+
     let Some((server, token)) = resolve_remote_target(flags) else {
         eprintln!(
             "yunta bridge: configure `--server <url>` (or `YUNTA_SERVER`) and `--token <service-token>` (or `YUNTA_TOKEN`)"
@@ -990,6 +992,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
+                thread_store_path: Some(default_data_dir().join("bridge-slack-threads.json")),
             };
             match yunta_bridge_slack::run_slack_bridge_server(cfg, client, api, shutdown_rx).await {
                 Ok(()) => ExitCode::SUCCESS,

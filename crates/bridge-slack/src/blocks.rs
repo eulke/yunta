@@ -2,7 +2,7 @@
 //!
 //! Renders `yunta-render` documents through `surco-markdown::chat(&doc, Limits::SLACK)`
 //! into validated `slack_blocks::Block` payloads (markdown sections + option action
-//! buttons + optional single-use `gate_link` URL button) alongside stripped plain-text
+//! buttons + optional bookmarkable `review_link` URL button) alongside stripped plain-text
 //! fallback strings for Slack notifications and screen readers.
 
 use std::collections::BTreeSet;
@@ -94,8 +94,8 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
 }
 
 /// Formats a [`DecisionView`] as a [`SlackDecisionCard`] with validated `slack-blocks`
-/// Block Kit blocks, option buttons (bounded to 24 characters), optional single-use
-/// `gate_link` URL button, and plain-text notification fallback.
+/// Block Kit blocks, option buttons (bounded to 24 characters), optional bookmarkable
+/// `review_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
     let doc = yunta_render::plan::render_decision(decision);

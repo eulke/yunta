@@ -294,7 +294,8 @@ fn render_runs_list_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme:
     let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
     let scope_label = if app.show_all_runs { "All" } else { "Active" };
     let filter_display = if app.filter_active {
-        format!("/ {}|", app.run_filter.as_str())
+        let (before, after) = app.run_filter.split_at_cursor();
+        format!("/ {before}|{after}")
     } else if !app.run_filter.is_empty() {
         format!("/ {}", app.run_filter.as_str())
     } else {

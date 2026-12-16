@@ -669,18 +669,20 @@ impl EditorRecoveryState {
         self.diagnostics.first().map(|d| d.line).filter(|&l| l > 0)
     }
 
-    /// Estimates the maximum scroll offset for `viewport_rows` so keyboard scroll
-    /// stays bounded even before the next Ratatui frame clamps it exactly.
+    /// Estimates the maximum scroll offset for `viewport` `(cols, rows)` so keyboard scroll
+    /// stays bounded while still reaching wrapped error messages and long diagnostic lists.
     #[must_use]
-    pub fn estimated_max_scroll(&self, viewport_rows: u16) -> usize {
-        // Reserve 2 header rows, 1 status row, and 2 box border rows (5 chrome rows).
-        let visible_h = usize::from(viewport_rows.saturating_sub(5)).max(1);
+    pub fn estimated_max_scroll(&self, viewport: (u16, u16)) -> usize {
+        // Reserve 2 box border columns and 5 chrome rows (2 header + 1 status + 2 borders).
+        let inner_w = usize::from(viewport.0.saturating_sub(2)).max(1);
+        let visible_h = usize::from(viewport.1.saturating_sub(5)).max(1);
         let mut total = 0usize;
-        if self.conflict_notice.is_some()
-            || self.editor_error.is_some()
-            || (self.ready_to_save && self.diagnostics.is_empty())
-        {
-            total += 4;
+        if let Some(conflict) = &self.conflict_notice {
+            total += crate::geometry::hard_wrap_tokens(conflict, inner_w).len() + 2;
+        } else if let Some(err_msg) = &self.editor_error {
+            total += crate::geometry::hard_wrap_tokens(err_msg, inner_w).len() + 2;
+        } else if self.ready_to_save && self.diagnostics.is_empty() {
+            total += 2;
         }
         if !self.diagnostics.is_empty() {
             total += 2;

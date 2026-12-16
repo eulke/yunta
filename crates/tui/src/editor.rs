@@ -338,6 +338,22 @@ fn merge_daemon_and_local_diagnostics(
     local_spans: &[EditorSpanDiagnostic],
 ) -> Vec<EditorSpanDiagnostic> {
     let mut used = vec![false; local_spans.len()];
+    // Reserve local spans that already match positioned daemon diagnostics so repeated
+    // rule/message pairs do not reuse the first span.
+    for d in daemon_diags {
+        if let (Some(line), Some(column)) = (d.line, d.column) {
+            if let Some((idx, _)) = local_spans.iter().enumerate().find(|(idx, l)| {
+                !used.get(*idx).copied().unwrap_or(false)
+                    && l.rule == d.rule
+                    && l.line == line.max(1)
+                    && l.column == column.max(1)
+            }) {
+                if let Some(slot) = used.get_mut(idx) {
+                    *slot = true;
+                }
+            }
+        }
+    }
     let mut out = Vec::with_capacity(daemon_diags.len());
     for d in daemon_diags {
         if let (Some(line), Some(column)) = (d.line, d.column) {

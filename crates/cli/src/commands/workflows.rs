@@ -277,6 +277,33 @@ fn merge_json_diagnostic_spans(
         return;
     };
     let mut used = vec![false; enriched.len()];
+    // Reserve spans already claimed by positioned daemon diagnostics so duplicate
+    // rule/message entries do not reuse the first span.
+    for slot in arr.iter() {
+        let Some(obj) = slot.as_object() else {
+            continue;
+        };
+        let (Some(line), Some(column)) = (
+            obj.get("line").and_then(serde_json::Value::as_u64),
+            obj.get("column").and_then(serde_json::Value::as_u64),
+        ) else {
+            continue;
+        };
+        let rule = obj
+            .get("rule")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if let Some((idx, _)) = enriched.iter().enumerate().find(|(idx, d)| {
+            !used.get(*idx).copied().unwrap_or(false)
+                && d.rule == rule
+                && d.line as u64 == line
+                && d.column as u64 == column
+        }) {
+            if let Some(flag) = used.get_mut(idx) {
+                *flag = true;
+            }
+        }
+    }
     for slot in arr.iter_mut() {
         let Some(obj) = slot.as_object_mut() else {
             continue;

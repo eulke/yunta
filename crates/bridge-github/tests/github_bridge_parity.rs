@@ -438,13 +438,21 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
         loop {
             tick.tick().await;
-            if !forge_b.comments_for(77).is_empty() || !forge_b.comments_for(1).is_empty() {
+            if forge_b.comments_for(1).iter().any(|c| {
+                c.contains("### Yunta gate waiting: `wait-pr`")
+                    && c.contains("Pull request:** [#1]")
+            }) {
                 break;
             }
         }
     })
     .await
-    .expect("bridge poller should post comment on issue/PR");
+    .unwrap_or_else(|_| {
+        panic!(
+            "bridge poller should post wait-pr gate comment on PR #1; comments(1)={:?}",
+            forge_b.comments_for(1)
+        )
+    });
 
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
     let pr_url = disp_b

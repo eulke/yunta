@@ -393,7 +393,7 @@ pub enum BridgeTarget {
         /// Default workflow invoked on ingested issues.
         #[arg(long, default_value = "yunta/bugfix-repro", value_name = "WORKFLOW")]
         workflow: String,
-        /// Public Yunta Web base URL for single-use gate links (or `YUNTA_PUBLIC_URL`).
+        /// Public Yunta Web base URL for bookmarkable decision links (or `YUNTA_PUBLIC_URL`).
         #[arg(long, value_name = "URL")]
         public_url: Option<String>,
         /// Polling interval in milliseconds for `events.since`.
@@ -456,7 +456,7 @@ pub enum BridgeTarget {
         /// Jira transition id applied when a decision waits on a person.
         #[arg(long, value_name = "ID")]
         transition_needs_human: Option<String>,
-        /// Public Yunta Web base URL for single-use gate links (or `YUNTA_PUBLIC_URL`).
+        /// Public Yunta Web base URL for bookmarkable decision links (or `YUNTA_PUBLIC_URL`).
         #[arg(long, value_name = "URL")]
         public_url: Option<String>,
         /// Polling interval in milliseconds for `events.since`.
@@ -495,7 +495,7 @@ pub enum BridgeTarget {
         /// Default workflow invoked on `/yunta run`.
         #[arg(long, default_value = "yunta/bugfix-repro", value_name = "WORKFLOW")]
         workflow: String,
-        /// Public Yunta Web base URL for single-use gate links (or `YUNTA_PUBLIC_URL`).
+        /// Public Yunta Web base URL for bookmarkable decision links (or `YUNTA_PUBLIC_URL`).
         #[arg(long, value_name = "URL")]
         public_url: Option<String>,
         /// Polling interval in milliseconds for `events.since`.

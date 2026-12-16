@@ -27,8 +27,8 @@ use yunta_render::views::ordered_runs;
 const MAX_UNVERIFIED_DECISION_RETRIES: u8 = 2;
 
 use crate::editor::{
-    enrich_workflow_daemon_diagnostics, extract_config_span_diagnostics, EditorOutcome,
-    EditorRequest, EditorSpanDiagnostic, EditorTarget,
+    enrich_config_daemon_diagnostics, enrich_workflow_daemon_diagnostics, EditorOutcome,
+    EditorRequest, EditorTarget,
 };
 use crate::intent::{fuzzy_rank, Effect, News, SettingsScope, TextEditBuffer};
 use crate::plan_review_state::{PlanPlaceKind, PlanReviewState, MIN_FULL_COLS, MIN_FULL_ROWS};
@@ -3484,12 +3484,13 @@ impl TuiApp {
                 if explicitly_requested {
                     self.pending_open_decision = None;
                 }
-                // Never let a background decision for a different run clobber active PlanReview,
-                // and never yank the operator onto PlanReview unless explicitly requested!
+                // Never let an unsolicited decision for a different decision clobber active
+                // PlanReview (and its draft), and never yank the operator onto PlanReview
+                // unless explicitly requested.
                 if let Some(existing) = &mut self.plan_review {
                     if self.screen == ScreenId::PlanReview
                         && !explicitly_requested
-                        && existing.decision.run != dec.run
+                        && existing.decision.id != dec.id
                     {
                         return effects;
                     }
@@ -3865,8 +3866,8 @@ impl TuiApp {
                 {
                     let cfg = self.config_state_mut(target_scope);
                     cfg.loaded = true;
-                    cfg.revision = revision.clone();
                     if !cfg.dirty {
+                        cfg.revision = revision.clone();
                         cfg.source = source.clone();
                     }
                 }
@@ -3953,21 +3954,8 @@ impl TuiApp {
                         expected_revision,
                     });
                 } else {
-                    let mut diags = extract_config_span_diagnostics(&source, scope);
-                    if diags.is_empty() {
-                        diags = report
-                            .diagnostics
-                            .into_iter()
-                            .map(|d| EditorSpanDiagnostic {
-                                rule: d.rule,
-                                message: d.message,
-                                fix: d.fix,
-                                line: 1,
-                                column: 1,
-                                length: 1,
-                            })
-                            .collect();
-                    }
+                    let diags =
+                        enrich_config_daemon_diagnostics(&source, scope, &report.diagnostics);
                     self.editor_recovery = Some(EditorRecoveryState {
                         target: EditorTarget::Config { scope },
                         label: format!("{}.config.yaml", scope.as_str()),
@@ -5925,10 +5913,16 @@ impl TuiApp {
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
-                    self.editor_recovery = None;
+                    let discarded_target = self.editor_recovery.take().map(|r| r.target);
                     self.screen = self.previous_screen_before_editor;
                     self.notice = Some("Discarded unsaved edits.".to_string());
-                    UpdateOutcome::handled(Vec::new())
+                    let mut effects = Vec::new();
+                    if let Some(EditorTarget::Config { scope }) = discarded_target {
+                        let cfg = self.config_state_mut(scope);
+                        cfg.dirty = false;
+                        effects.push(self.fetch_effect_for_settings_scope(scope));
+                    }
+                    UpdateOutcome::handled(effects)
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
                     if let Some(r) = &mut self.editor_recovery {
@@ -5993,14 +5987,14 @@ impl TuiApp {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(r) = &mut self.editor_recovery {
-                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
                     r.scroll = r.scroll.saturating_add(1).min(max_scroll);
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if let Some(r) = &mut self.editor_recovery {
-                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
                     r.scroll = r.scroll.saturating_sub(1).min(max_scroll);
                 }
                 UpdateOutcome::handled(Vec::new())
@@ -6008,7 +6002,7 @@ impl TuiApp {
             KeyCode::PageDown => {
                 let step = usize::from((self.viewport.1 / 2).max(4));
                 if let Some(r) = &mut self.editor_recovery {
-                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
                     r.scroll = r.scroll.saturating_add(step).min(max_scroll);
                 }
                 UpdateOutcome::handled(Vec::new())
@@ -6016,7 +6010,7 @@ impl TuiApp {
             KeyCode::PageUp => {
                 let step = usize::from((self.viewport.1 / 2).max(4));
                 if let Some(r) = &mut self.editor_recovery {
-                    let max_scroll = r.estimated_max_scroll(self.viewport.1);
+                    let max_scroll = r.estimated_max_scroll(self.viewport);
                     r.scroll = r.scroll.saturating_sub(step).min(max_scroll);
                 }
                 UpdateOutcome::handled(Vec::new())
@@ -6029,7 +6023,7 @@ impl TuiApp {
             }
             KeyCode::End | KeyCode::Char('G') => {
                 if let Some(r) = &mut self.editor_recovery {
-                    r.scroll = r.estimated_max_scroll(self.viewport.1);
+                    r.scroll = r.estimated_max_scroll(self.viewport);
                 }
                 UpdateOutcome::handled(Vec::new())
             }

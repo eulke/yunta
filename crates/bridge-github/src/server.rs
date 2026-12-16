@@ -221,13 +221,19 @@ impl BridgeState {
         if let Some((Some(path), entries)) = staged {
             let flush_res =
                 tokio::task::spawn_blocking(move || flush_replay_store_blocking(&path, &entries))
-                    .await
-                    .map_err(|e| {
-                        ProtocolError::internal(format!("GitHub replay flush join error: {e}"))
-                    })?;
-            if let Err(err) = flush_res {
-                self.seen_deliveries.lock().await.abort(delivery);
-                return Err(err);
+                    .await;
+            match flush_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.seen_deliveries.lock().await.abort(delivery);
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    self.seen_deliveries.lock().await.abort(delivery);
+                    return Err(ProtocolError::internal(format!(
+                        "GitHub replay flush join error: {join_err}"
+                    )));
+                }
             }
         }
         self.seen_deliveries
@@ -331,6 +337,7 @@ impl GitHubBridgeServer {
         let poll_reader = config.reader_name.clone();
         let poll_interval = config.poll_interval;
         let poll_public_url = config.public_url.clone();
+        let poll_configured_repo = config.configured_repo.clone();
 
         let poll_run_to_issue = Arc::clone(&run_to_issue);
         let poll_task = tokio::spawn(async move {
@@ -344,9 +351,16 @@ impl GitHubBridgeServer {
                     let f = Arc::clone(&poll_forge);
                     let map = Arc::clone(&poll_run_to_issue);
                     let pub_url = poll_public_url.clone();
+                    let cfg_repo = poll_configured_repo.clone();
                     async move {
-                        let prepared =
-                            prepare_github_public_event(&c, &ev, &map, pub_url.as_deref()).await?;
+                        let prepared = prepare_github_public_event(
+                            &c,
+                            &ev,
+                            &map,
+                            pub_url.as_deref(),
+                            cfg_repo.as_deref(),
+                        )
+                        .await?;
                         if let Some((number, comment)) = prepared {
                             post_comment_async(&f, number, comment).await?;
                         }
