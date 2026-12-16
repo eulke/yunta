@@ -25,7 +25,7 @@ use yunta_protocol::views::{ExpectedRevision, WorkflowCheckView, WorkflowPlace};
 
 use crate::actions::{EditRedo, EditUndo};
 use crate::connection::DaemonConnection;
-use crate::syntax::{highlight_lines_for_language, LanguageId};
+use crate::syntax::{highlight_lines_for_language, LanguageId, SyntaxSpan};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{DesktopStore, StatusNotice, CONFIRMATION_ARM_LOCK_MS};
@@ -118,6 +118,7 @@ struct CanvasRenderSnapshot {
     can_undo: bool,
     can_redo: bool,
     check_view: Option<WorkflowCheckView>,
+    check_is_server: bool,
     conflict_notice: Option<String>,
     selected_node: Option<String>,
     connect_from_node: Option<String>,
@@ -587,6 +588,8 @@ pub struct WorkflowCanvasView {
     last_synced_yaml: String,
     cached_graph_sig: Option<(u64, usize)>,
     cached_graph: WorkflowGraph,
+    cached_yaml_sig: Option<(u64, usize)>,
+    cached_yaml_lines: Vec<Vec<SyntaxSpan>>,
 }
 
 impl Focusable for WorkflowCanvasView {
@@ -671,6 +674,8 @@ impl WorkflowCanvasView {
             last_synced_yaml: String::new(),
             cached_graph_sig: None,
             cached_graph: WorkflowGraph::default(),
+            cached_yaml_sig: None,
+            cached_yaml_lines: Vec::new(),
         }
     }
 
@@ -729,6 +734,14 @@ impl WorkflowCanvasView {
         }
     }
 
+    fn ensure_cached_yaml(&mut self, source: &str) {
+        let sig = source_sig(source);
+        if self.cached_yaml_sig != Some(sig) {
+            self.cached_yaml_lines = highlight_lines_for_language(LanguageId::Yaml, source);
+            self.cached_yaml_sig = Some(sig);
+        }
+    }
+
     fn perform_undo(&mut self, cx: &mut Context<Self>) {
         if self.store.read(cx).is_read_only() {
             return;
@@ -777,6 +790,9 @@ impl WorkflowCanvasView {
             self.disarm_conflict_overwrite();
             self.last_synced_yaml.clear();
             self.cached_graph_sig = None;
+            self.cached_yaml_sig = None;
+            self.cached_yaml_lines.clear();
+            self.yaml_input.update(cx, |inp, cx| inp.clear(cx));
         }
         self.sync_inputs_from_store(cx);
     }
@@ -1244,9 +1260,15 @@ impl WorkflowCanvasView {
                                 theme.tone_danger_fg()
                             })
                             .child(SharedString::from(if check_ok {
-                                "valid".to_string()
+                                if ed.check_is_server {
+                                    "valid".to_string()
+                                } else {
+                                    "valid (local)".to_string()
+                                }
+                            } else if diag_count == 1 {
+                                "1 issue".to_string()
                             } else {
-                                format!("{diag_count} issue")
+                                format!("{diag_count} issues")
                             })),
                     )
                     .child(toolbar_btn(
@@ -1597,6 +1619,7 @@ impl WorkflowCanvasView {
                 "gate" => theme.tone_warning_fg(),
                 "command" => theme.tone_success_fg(),
                 "tasks" => theme.tone_info_fg(),
+                "call" => theme.tone_info_fg(),
                 "pull_request" => theme.tone_accent_fg(),
                 _ => theme.ink_primary(),
             };
@@ -1933,9 +1956,10 @@ impl WorkflowCanvasView {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap(theme.space(surco_tokens::Space::Xs))
                         .children(
-                            ["agent", "gate", "tasks", "command", "pull_request"]
+                            ["agent", "gate", "tasks", "command", "call", "pull_request"]
                                 .into_iter()
                                 .map(|kind| {
                                     let active = self.add_node_kind == kind;
@@ -1985,6 +2009,7 @@ impl WorkflowCanvasView {
                             match this.add_node_kind {
                                 "command" => "test".to_string(),
                                 "gate" => "Approve step?".to_string(),
+                                "call" => "sub-workflow".to_string(),
                                 "pull_request" => "Open pull request".to_string(),
                                 _ => "Describe step work.".to_string(),
                             }
@@ -2447,7 +2472,6 @@ impl WorkflowCanvasView {
         ed: &CanvasRenderSnapshot,
         theme: &DesktopTheme,
     ) -> gpui::AnyElement {
-        let highlighted = highlight_lines_for_language(LanguageId::Yaml, &ed.draft_source);
         let diags = ed
             .check_view
             .as_ref()
@@ -2466,8 +2490,9 @@ impl WorkflowCanvasView {
             .font_family(mono_font_family())
             .text_size(theme.type_px(surco_tokens::TypeRole::Caption));
 
-        for (idx, spans) in highlighted
-            .into_iter()
+        for (idx, spans) in self
+            .cached_yaml_lines
+            .iter()
             .take(MAX_YAML_PREVIEW_LINES)
             .enumerate()
         {
@@ -2487,8 +2512,11 @@ impl WorkflowCanvasView {
                     .role
                     .map(|r| theme.syntax_color(r))
                     .unwrap_or_else(|| theme.ink_body());
-                line_runs =
-                    line_runs.child(div().text_color(col).child(SharedString::from(sp.text)));
+                line_runs = line_runs.child(
+                    div()
+                        .text_color(col)
+                        .child(SharedString::from(sp.text.clone())),
+                );
             }
             row = row.child(line_runs);
             preview_col = preview_col.child(row);
@@ -2565,6 +2593,7 @@ impl Render for WorkflowCanvasView {
                     can_undo: !ed.undo_stack.is_empty(),
                     can_redo: !ed.redo_stack.is_empty(),
                     check_view: ed.check_view.clone(),
+                    check_is_server: ed.check_is_server,
                     conflict_notice: ed.conflict_notice.clone(),
                     selected_node: ed.selected_node.clone(),
                     connect_from_node: ed.connect_from_node.clone(),
@@ -2611,6 +2640,9 @@ impl Render for WorkflowCanvasView {
         };
 
         self.ensure_cached_graph(&ed.draft_source);
+        if ed.show_yaml_pane {
+            self.ensure_cached_yaml(&ed.draft_source);
+        }
         let graph = self.cached_graph.clone();
         let toolbar = self.render_toolbar(&ed, &theme, is_readonly, cx);
         if ed.conflict_notice.is_none() && self.confirm_overwrite_armed_at.is_some() {

@@ -8,13 +8,14 @@ import { splitNumberedLines } from "../../lib/diff";
 import { useDecisionDraft } from "../../lib/drafts";
 import { formatLinesParam, parseLinesParam, partKey, shortRunId } from "../../lib/format";
 import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
-import { hasMinimumRole } from "../../protocol/client";
+import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
 import type { NoteView, Part, Passage } from "../../protocol/generated";
 import {
   useDecision,
   useDecisionMutations,
   useMaintenanceState,
   useOpenedPlaces,
+  useOptionalRealtimeConnectionState,
   useRecordOpenedPlace,
   useRun,
   useRunEvents,
@@ -47,6 +48,28 @@ export interface DecisionSearchParams {
   lines?: string;
 }
 
+const PERMANENT_OPENED_PLACE_ERRORS = new Set([
+  "invalid",
+  "forbidden",
+  "not_found",
+  "refused",
+  "conflict",
+  "unauthenticated",
+  "unauthorized",
+  "feature_disabled",
+]);
+/** Bounds transient `decision.mark_opened` retry attempts per place to three exponential-backoff tries (2s, 4s, 8s). */
+const MAX_OPENED_PLACE_RETRIES = 3;
+/** Base delay in milliseconds for transient `decision.mark_opened` backoff before doubling per retry attempt. */
+const OPENED_PLACE_RETRY_BASE_MS = 2_000;
+
+function isTransientOpenedPlaceError(err: unknown): boolean {
+  if (err instanceof YuntaRpcError) {
+    return !PERMANENT_OPENED_PLACE_ERRORS.has(err.code);
+  }
+  return true;
+}
+
 function isProofPart(part: Part): boolean {
   if (part.kind === "proof" || part.kind === "proof_file") {
     return true;
@@ -67,6 +90,7 @@ export function DecisionDeskPage({
   search: DecisionSearchParams;
 }) {
   const navigate = useNavigate();
+  const connectionState = useOptionalRealtimeConnectionState();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const runQuery = useRun(runId, workspaceReady);
   const decisionQuery = useDecision({ run_id: runId, decision_id: decisionId }, workspaceReady);
@@ -143,29 +167,65 @@ export function DecisionDeskPage({
     setSelectedRange(parseLinesParam(search.lines));
   }, [search.lines]);
 
-  // Reset reading scroll whenever the active place changes.
+  // Reset reading scroll whenever the active place changes unless an explicit line range is targeted.
+  const hasExplicitRangeRef = useRef(Boolean(search.lines));
+  hasExplicitRangeRef.current = Boolean(search.lines) || selectedRange !== null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional scroll reset on place transition
   useEffect(() => {
-    if (cardScrollRef.current) {
+    if (cardScrollRef.current && !hasExplicitRangeRef.current) {
       cardScrollRef.current.scrollTop = 0;
     }
   }, [activePlaceId]);
 
-  // Mark active place opened in persistent actor draft state and synchronize it
-  // with `/internal/opened-places` (deduplicated per decision visit) for cross-surface
-  // parity with Slack modals and browser reloads.
+  // Mark active place opened in persistent actor draft state and synchronize all
+  // actor-scoped opened places via `decision.mark_opened` JSON-RPC, retrying after
+  // transient failures or WebSocket reconnects.
   const decisionIdLoaded = decision?.id;
   const markPlaceOpened = draft.markPlaceOpened;
   const lastDecisionIdRef = useRef<string | undefined>(undefined);
   const visitedReviewableRef = useRef<Set<string>>(new Set());
   const syncedPlacesRef = useRef<Set<string>>(new Set());
+  const terminalFailedPlacesRef = useRef<Set<string>>(new Set());
+  const placeRetriesRef = useRef<
+    Map<string, { retriesFailed: number; nextRetryAt: number | null }>
+  >(new Map());
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerDeadlineRef = useRef<number | null>(null);
+  const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
+  const prevConnRef = useRef(connectionState);
+  useEffect(() => {
+    const prev = prevConnRef.current;
+    prevConnRef.current = connectionState;
+    if (prev !== "connected" && connectionState === "connected") {
+      placeRetriesRef.current.clear();
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+        retryTimerDeadlineRef.current = null;
+      }
+      setOpenedSyncNonce((n) => n + 1);
+    }
+  }, [connectionState]);
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+        retryTimerDeadlineRef.current = null;
+      }
+    };
+  }, []);
   const recordOpenedPlaceMutateAsync = recordOpenedPlace.mutateAsync;
   const openedPlacesFetched = openedPlacesQuery.isFetched;
+  const draftOpenedPlaces = draft.state.openedPlaces;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: openedSyncNonce intentionally triggers retry reconciliation
   useEffect(() => {
     if (lastDecisionIdRef.current !== decisionIdLoaded) {
       lastDecisionIdRef.current = decisionIdLoaded;
       visitedReviewableRef.current.clear();
       syncedPlacesRef.current.clear();
+      terminalFailedPlacesRef.current.clear();
+      placeRetriesRef.current.clear();
     }
     if (!activePlaceId || !decisionIdLoaded || !actorId) {
       return;
@@ -177,43 +237,119 @@ export function DecisionDeskPage({
     if (!openedPlacesFetched) {
       return;
     }
-    for (const place of visitedReviewableRef.current) {
+    const pendingPlaces = new Set<string>(visitedReviewableRef.current);
+    for (const draftPlace of draftOpenedPlaces) {
+      if (isReviewablePlace({ id: draftPlace })) {
+        pendingPlaces.add(draftPlace);
+      }
+    }
+    const scheduleTimerAt = (targetMs: number) => {
+      // Never push back an existing earlier deadline when another place schedules a longer backoff.
+      if (
+        retryTimerRef.current !== null &&
+        retryTimerDeadlineRef.current !== null &&
+        retryTimerDeadlineRef.current <= targetMs
+      ) {
+        return;
+      }
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+      }
+      retryTimerDeadlineRef.current = targetMs;
+      const delayMs = Math.max(50, targetMs - Date.now());
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        retryTimerDeadlineRef.current = null;
+        setOpenedSyncNonce((n) => n + 1);
+      }, delayMs);
+    };
+    const scheduleTransientRetry = (syncKey: string) => {
+      const priorFailures = placeRetriesRef.current.get(syncKey)?.retriesFailed ?? 0;
+      if (priorFailures >= MAX_OPENED_PLACE_RETRIES) {
+        // Exhausted all 3 retries (2s, 4s, 8s); wait for WebSocket reconnect to reset backoff.
+        placeRetriesRef.current.set(syncKey, {
+          retriesFailed: priorFailures + 1,
+          nextRetryAt: null,
+        });
+        return;
+      }
+      const nextRetryAt = Date.now() + OPENED_PLACE_RETRY_BASE_MS * 2 ** priorFailures;
+      placeRetriesRef.current.set(syncKey, {
+        retriesFailed: priorFailures + 1,
+        nextRetryAt,
+      });
+      scheduleTimerAt(nextRetryAt);
+    };
+    let earliestPendingRetryAt: number | null = null;
+    const now = Date.now();
+    for (const place of pendingPlaces) {
       const syncKey = `${decisionIdLoaded}:${place}`;
-      if (syncedPlacesRef.current.has(syncKey)) {
+      if (syncedPlacesRef.current.has(syncKey) || terminalFailedPlacesRef.current.has(syncKey)) {
         continue;
       }
       if (openedPlacesQuery.data?.includes(place)) {
         syncedPlacesRef.current.add(syncKey);
+        placeRetriesRef.current.delete(syncKey);
         continue;
       }
+      const retryState = placeRetriesRef.current.get(syncKey);
+      if (retryState) {
+        if (retryState.nextRetryAt === null) {
+          continue;
+        }
+        if (now < retryState.nextRetryAt) {
+          if (earliestPendingRetryAt === null || retryState.nextRetryAt < earliestPendingRetryAt) {
+            earliestPendingRetryAt = retryState.nextRetryAt;
+          }
+          continue;
+        }
+      }
       syncedPlacesRef.current.add(syncKey);
-      void recordOpenedPlaceMutateAsync({ decisionId: decisionIdLoaded, place })
-        .then((places) => {
-          if (places === null) {
+      void recordOpenedPlaceMutateAsync({
+        run_id: runId,
+        decision_id: decisionIdLoaded,
+        place,
+      })
+        .then((ack) => {
+          if (ack.ok) {
+            placeRetriesRef.current.delete(syncKey);
+          } else {
             syncedPlacesRef.current.delete(syncKey);
+            terminalFailedPlacesRef.current.add(syncKey);
           }
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           syncedPlacesRef.current.delete(syncKey);
+          if (isTransientOpenedPlaceError(err)) {
+            scheduleTransientRetry(syncKey);
+          } else {
+            terminalFailedPlacesRef.current.add(syncKey);
+          }
         });
     }
+    if (earliestPendingRetryAt !== null) {
+      scheduleTimerAt(earliestPendingRetryAt);
+    }
   }, [
+    runId,
     activePlaceId,
     decisionIdLoaded,
     actorId,
     markPlaceOpened,
+    draftOpenedPlaces,
     openedPlacesFetched,
     openedPlacesQuery.data,
+    openedSyncNonce,
     recordOpenedPlaceMutateAsync,
   ]);
 
   const selectPlace = useCallback(
     (nextPlaceId: string, preserveLines?: Passage | null, targetBlockKey?: string | null) => {
-      // Clear stale selection and orphaned inline composers; reset reading scroll.
+      // Clear stale selection and orphaned inline composers; reset reading scroll unless jumping to lines.
       setSelectedBlockKey(targetBlockKey ?? null);
       setSelectedRange(preserveLines ?? null);
       setMobileShowPlaces(false);
-      if (cardScrollRef.current) {
+      if (cardScrollRef.current && !preserveLines) {
         cardScrollRef.current.scrollTop = 0;
       }
       const nextLines = formatLinesParam(preserveLines);
@@ -506,6 +642,9 @@ export function DecisionDeskPage({
             className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
           >
             <div className="mx-auto w-full max-w-[76ch] space-y-5">
+              {runQuery.isError ? (
+                <ErrorBanner error={runQuery.error} onRetry={() => void runQuery.refetch()} />
+              ) : null}
               {mutations.addNote.isError ? <ErrorBanner error={mutations.addNote.error} /> : null}
 
               {activePlaceId === "overview" ? (
@@ -634,6 +773,9 @@ export function DecisionDeskPage({
         onJumpToPlace={(id) => selectPlace(id)}
         onConfirmOpenChange={handleConfirmOpenChange}
         onResolve={(option, text) => {
+          if (run?.revision === undefined) {
+            return;
+          }
           const answersPayload =
             questions.length > 0
               ? buildSubmitAnswers(questions, draft.state.questionAnswers)
@@ -644,7 +786,7 @@ export function DecisionDeskPage({
               decision_id: decisionId,
               option,
               text,
-              ...(run?.revision !== undefined ? { expected_revision: run.revision } : {}),
+              expected_revision: run.revision,
               ...(answersPayload ? { answers: answersPayload } : {}),
             },
             {

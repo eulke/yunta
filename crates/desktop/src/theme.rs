@@ -40,7 +40,10 @@ const SPACING_ATOMIC_PX: f32 = 2.0;
 const RADIUS_ATOMIC_PX: f32 = 1.0;
 
 /// User-selectable theme polarity mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Unknown serialized variants fall back cleanly to [`ThemeMode::System`] so
+/// forward-versioned geometry files never discard the rest of the user's layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     /// Track the operating system appearance (`Light` / `Dark`) live.
@@ -54,6 +57,23 @@ pub enum ThemeMode {
     HighContrastDark,
     /// Force WCAG AAA high-contrast light palette.
     HighContrastLight,
+}
+
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "system" => Self::System,
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            "high_contrast_dark" => Self::HighContrastDark,
+            "high_contrast_light" => Self::HighContrastLight,
+            _ => Self::System,
+        })
+    }
 }
 
 impl ThemeMode {
@@ -540,5 +560,13 @@ mod tests {
         assert_eq!(zoomed.zoom, MIN_ZOOM);
         zoomed.reset_zoom();
         assert_eq!(zoomed.zoom_percent_label(), "100%");
+    }
+
+    #[test]
+    fn theme_mode_unknown_variant_deserializes_to_system() {
+        let known: ThemeMode = serde_json::from_str(r#""high_contrast_dark""#).expect("known");
+        assert_eq!(known, ThemeMode::HighContrastDark);
+        let unknown: ThemeMode = serde_json::from_str(r#""solarized_future""#).expect("unknown");
+        assert_eq!(unknown, ThemeMode::System);
     }
 }

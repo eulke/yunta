@@ -195,6 +195,10 @@ export function DecisionBar({
               <Lock className="h-3.5 w-3.5" />
               <span>Read-only session — approver role required to sign this decision.</span>
             </div>
+          ) : runRevision === undefined ? (
+            <div className="flex items-center gap-2 text-caption text-ink-muted">
+              <span>Loading run revision before signing is enabled…</span>
+            </div>
           ) : null}
 
           <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
@@ -257,7 +261,7 @@ export function DecisionBar({
                   <Button
                     key={entry.option}
                     variant={isPrimary ? "primary" : "secondary"}
-                    disabled={!canResolve}
+                    disabled={!canResolve || runRevision === undefined}
                     onClick={() => openConfirmFor(entry.option)}
                     className="h-auto py-1.5"
                   >
@@ -303,6 +307,7 @@ export function DecisionBar({
               e.preventDefault();
               const canSign =
                 armed &&
+                runRevision !== undefined &&
                 !resolving &&
                 !staleConfirm &&
                 !blockedByQuestions &&
@@ -498,6 +503,7 @@ export function DecisionBar({
                 size="sm"
                 disabled={
                   !armed ||
+                  runRevision === undefined ||
                   resolving ||
                   staleConfirm ||
                   blockedByQuestions ||

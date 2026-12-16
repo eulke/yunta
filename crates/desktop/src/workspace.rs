@@ -266,12 +266,6 @@ pub struct PlanReviewUiState {
     pub active_place: PlanPlace,
     pub diff_mode: DiffViewMode,
     pub show_proof: bool,
-    pub active_diff_file: Option<String>,
-    pub selected_line_anchor: Option<usize>,
-    pub selected_line_end: Option<usize>,
-    pub note_composer_open: bool,
-    pub note_composer_text: String,
-    pub rail_window_offset: usize,
 }
 
 impl Default for PlanReviewUiState {
@@ -280,12 +274,6 @@ impl Default for PlanReviewUiState {
             active_place: PlanPlace::Summary,
             diff_mode: DiffViewMode::Unified,
             show_proof: true,
-            active_diff_file: None,
-            selected_line_anchor: None,
-            selected_line_end: None,
-            note_composer_open: false,
-            note_composer_text: String::new(),
-            rail_window_offset: 0,
         }
     }
 }
@@ -299,6 +287,9 @@ pub struct WorkflowEditorState {
     pub draft_source: String,
     pub revision: Option<String>,
     pub check_view: Option<WorkflowCheckView>,
+    pub check_is_server: bool,
+    pub server_checked_source: Option<String>,
+    pub last_server_check: Option<WorkflowCheckView>,
     pub selected_node: Option<String>,
     pub connect_from_node: Option<String>,
     pub zoom: f32,
@@ -322,6 +313,9 @@ impl WorkflowEditorState {
             draft_source: view.source,
             revision: Some(view.revision),
             check_view: None,
+            check_is_server: false,
+            server_checked_source: None,
+            last_server_check: None,
             selected_node: None,
             connect_from_node: None,
             zoom: 1.0,
@@ -406,14 +400,45 @@ impl WorkflowEditorState {
         }
     }
 
-    /// Runs instant client-side workflow validation via `yunta_domain::workflow::parse_workflow`.
+    /// Applies an authoritative daemon `workflow.check` result for `checked_source`.
+    ///
+    /// Ignores stale responses when `draft_source` has already changed, and caches the
+    /// server result so subsequent local syntax checks never overwrite server diagnostics
+    /// with a false green `"valid"` badge.
+    pub fn apply_server_check(&mut self, checked_source: String, check: WorkflowCheckView) {
+        if checked_source != self.draft_source {
+            return;
+        }
+        self.server_checked_source = Some(checked_source);
+        self.last_server_check = Some(check.clone());
+        self.check_view = Some(check);
+        self.check_is_server = true;
+    }
+
+    /// Runs instant client-side workflow syntax validation via `yunta_domain::workflow::parse_workflow`
+    /// while preserving prior server-reported semantic diagnostics until re-checked by the daemon.
     pub fn run_local_check(&mut self) {
         match yunta_domain::workflow::parse_workflow(&self.draft_source) {
             Ok(_) => {
+                if self.server_checked_source.as_deref() == Some(self.draft_source.as_str()) {
+                    if let Some(ref server) = self.last_server_check {
+                        self.check_view = Some(server.clone());
+                        self.check_is_server = true;
+                        return;
+                    }
+                }
+                if let Some(ref server) = self.last_server_check {
+                    if !server.ok {
+                        self.check_view = Some(server.clone());
+                        self.check_is_server = false;
+                        return;
+                    }
+                }
                 self.check_view = Some(WorkflowCheckView {
                     ok: true,
                     diagnostics: Vec::new(),
                 });
+                self.check_is_server = false;
             }
             Err(err) => {
                 let (line, column, length) = err.span.to_caret(&self.draft_source);
@@ -429,6 +454,7 @@ impl WorkflowEditorState {
                         length: Some(length),
                     }],
                 });
+                self.check_is_server = false;
             }
         }
     }
@@ -484,6 +510,26 @@ pub struct DaemonOption {
     pub label: String,
     pub is_remote: bool,
     pub is_preview: bool,
+}
+
+impl DaemonOption {
+    /// Stable identifier used when no server or local daemon target is configured yet.
+    pub const UNCONFIGURED_ID: &'static str = "unconfigured";
+
+    /// Returns `true` when the desktop has no configured server yet (for example Windows
+    /// launched without `--server` or `--preview`).
+    #[must_use]
+    pub fn is_unconfigured(&self) -> bool {
+        self.id == Self::UNCONFIGURED_ID
+    }
+}
+
+/// Pending explicit program launch inside the embedded Unix PTY (used for terminal `$EDITOR`s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLaunchRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
 }
 
 /// Registered repository project returned by `project.list`.
@@ -808,7 +854,7 @@ pub struct SessionContinuity {
     pub steer_draft: String,
     pub note_drafts: BTreeMap<String, String>,
     pub question_answers: BTreeMap<String, String>,
-    pub opened_places: BTreeSet<String>,
+    pub opened_places: BTreeMap<DecisionId, BTreeSet<String>>,
     pub worktree_path: Option<PathBuf>,
 }
 
@@ -839,6 +885,17 @@ impl SessionContinuity {
             }
         }
         if let Some(idx) = self.open_tabs.iter().position(|t| t.id == tab.id) {
+            if let TabKind::File { line: Some(ln), .. } = tab.kind {
+                if let Some(existing) = self.open_tabs.get_mut(idx) {
+                    if let TabKind::File {
+                        line: ref mut existing_line,
+                        ..
+                    } = existing.kind
+                    {
+                        *existing_line = Some(ln);
+                    }
+                }
+            }
             self.active_tab_index = idx;
         } else {
             self.open_tabs.push(tab);
@@ -958,9 +1015,7 @@ pub fn read_only_role_notice(role: Role) -> Option<String> {
         Role::Deployer => "deployer",
         Role::Runner | Role::Approver | Role::Admin => return None,
     };
-    Some(format!(
-        "Read-only role ({label}): mutations are disabled."
-    ))
+    Some(format!("Read-only role ({label}): mutations are disabled."))
 }
 
 /// Exact reason why a Layer 2 confirmation submission was refused.
@@ -1097,6 +1152,11 @@ pub struct DesktopStore {
     pub geometry_path: Option<PathBuf>,
     pub main_window_geometry: WindowGeometry,
     pub tearoff_window_geometry: WindowGeometry,
+    pub last_project_root: Option<String>,
+    pub needs_project_picker: bool,
+    pub pending_terminal_launch: Option<TerminalLaunchRequest>,
+    pub last_committed_note: Option<(RunId, DecisionId, String, String, u64)>,
+    pub committed_note_seq: u64,
 
     pub active_daemon: DaemonOption,
     pub available_daemons: Vec<DaemonOption>,
@@ -1161,6 +1221,10 @@ pub struct DesktopStore {
     pub plan_review_ui: PlanReviewUiState,
     pub pending_plan_jump: Option<(WindowOrigin, PlanPlace, Option<String>)>,
     pub stale_decisions: BTreeSet<DecisionId>,
+    pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
+    pub run_mutation_seq: u64,
+    deleted_run_seqs: BTreeMap<RunId, u64>,
+    created_run_seqs: BTreeMap<RunId, u64>,
     pub health_policy_off: Option<String>,
     pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
     pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
@@ -1171,10 +1235,12 @@ pub struct DesktopStore {
     pub knowledge_sources: Vec<KnowledgeSourceSpec>,
     pub knowledge_hits: Vec<KnowledgeSearchHit>,
     pub knowledge_query: String,
+    pub knowledge_error: Option<String>,
     pub learning_proposals: Vec<LearningProposal>,
     pub merge_queue: Option<MergeQueueStatusView>,
     pub initiatives: Vec<InitiativeView>,
     pub packs: Vec<PackSummary>,
+    pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
     pub provider_models: Vec<ProviderModelCatalogView>,
     pub work_subtab: WorkSubtab,
@@ -1193,6 +1259,7 @@ impl DesktopStore {
     ) -> Self {
         let geom = geometry.sanitized();
         let is_preview = active_daemon.is_preview;
+        let is_unconfigured = active_daemon.is_unconfigured();
         let theme = DesktopTheme::new(geom.theme_mode, gpui::WindowAppearance::Dark, geom.zoom);
 
         let mut store = Self {
@@ -1201,10 +1268,17 @@ impl DesktopStore {
             geometry_path,
             main_window_geometry: geom.main_window,
             tearoff_window_geometry: geom.tearoff_window,
+            last_project_root: geom.last_project_root.clone(),
+            needs_project_picker: false,
+            pending_terminal_launch: None,
+            last_committed_note: None,
+            committed_note_seq: 0,
             active_daemon,
             available_daemons,
             connection_state: if is_preview {
                 ConnectionState::Preview
+            } else if is_unconfigured {
+                ConnectionState::Disconnected("No remote server configured".to_string())
             } else {
                 ConnectionState::Connecting
             },
@@ -1225,7 +1299,7 @@ impl DesktopStore {
             init_submitting: false,
             init_show_yaml: false,
             migration_applying: false,
-            operational_state: if is_preview {
+            operational_state: if is_preview || is_unconfigured {
                 OperationalState::Normal
             } else {
                 OperationalState::Loading
@@ -1266,6 +1340,10 @@ impl DesktopStore {
             plan_review_ui: PlanReviewUiState::default(),
             pending_plan_jump: None,
             stale_decisions: BTreeSet::new(),
+            decision_invalidation_seq: BTreeMap::new(),
+            run_mutation_seq: 0,
+            deleted_run_seqs: BTreeMap::new(),
+            created_run_seqs: BTreeMap::new(),
             health_policy_off: None,
             workflow_editors: BTreeMap::new(),
             config_editors: BTreeMap::new(),
@@ -1276,10 +1354,12 @@ impl DesktopStore {
             knowledge_sources: Vec::new(),
             knowledge_hits: Vec::new(),
             knowledge_query: String::new(),
+            knowledge_error: None,
             learning_proposals: Vec::new(),
             merge_queue: None,
             initiatives: Vec::new(),
             packs: Vec::new(),
+            global_packs: Vec::new(),
             providers: Vec::new(),
             provider_models: Vec::new(),
             work_subtab: WorkSubtab::Runs,
@@ -1529,6 +1609,7 @@ impl DesktopStore {
             theme_mode: self.theme.mode,
             open_sessions: self.session_tabs.clone(),
             active_session: Some(self.active_session_id.clone()),
+            last_project_root: self.last_project_root.clone(),
         }
     }
 
@@ -1583,6 +1664,48 @@ impl DesktopStore {
             .find(|r| r.id.as_str() == self.active_session_id.as_str())
     }
 
+    /// Returns the local git worktree path for `run_id` explicitly (safe in tear-off windows).
+    #[must_use]
+    pub fn local_worktree_for_run(&self, run_id: &RunId) -> Option<PathBuf> {
+        if self.active_daemon.is_remote {
+            return None;
+        }
+        if let Some(run) = self.runs.iter().find(|r| &r.id == run_id) {
+            if let Some(tree) = run.trees.first() {
+                let p = PathBuf::from(&tree.path);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+            if let Some(ref proj_name) = run.project {
+                if let Some(proj) = self
+                    .projects
+                    .iter()
+                    .find(|p| &p.name == proj_name || &p.path == proj_name)
+                {
+                    let p = PathBuf::from(&proj.path);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        if let Some(session) = self.sessions.get(run_id.as_str()) {
+            if let Some(ref p) = session.worktree_path {
+                if p.is_dir() {
+                    return Some(p.clone());
+                }
+            }
+        }
+        if let Some(project) = self.projects.first() {
+            let p = PathBuf::from(&project.path);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     /// Returns the local git worktree path of the active run when connected locally.
     #[must_use]
     pub fn active_local_worktree(&self) -> Option<PathBuf> {
@@ -1590,12 +1713,7 @@ impl DesktopStore {
             return None;
         }
         if let Some(run) = self.active_run() {
-            if let Some(tree) = run.trees.first() {
-                let p = PathBuf::from(&tree.path);
-                if p.is_dir() {
-                    return Some(p);
-                }
-            }
+            return self.local_worktree_for_run(&run.id);
         }
         if let Some(session) = self.active_session() {
             if let Some(ref p) = session.worktree_path {
@@ -1613,6 +1731,19 @@ impl DesktopStore {
         None
     }
 
+    /// Records the last opened local project root (ignoring `/`) and persists geometry.
+    pub fn record_last_project_root(&mut self, root: &Path) {
+        if root == Path::new("/") || !root.is_dir() {
+            return;
+        }
+        let next = root.to_string_lossy().into_owned();
+        self.needs_project_picker = false;
+        if self.last_project_root.as_deref() != Some(next.as_str()) {
+            self.last_project_root = Some(next);
+            self.persist_geometry();
+        }
+    }
+
     /// Switches active session to `session_id`, preserving all state of the outgoing
     /// session (open tabs, open file, scroll, cursor, drafts) and restoring the target's state.
     pub fn switch_session(&mut self, session_id: &str) {
@@ -1628,7 +1759,6 @@ impl DesktopStore {
         }
         self.active_session_id = session_id.to_string();
         self.context_menu_run = None;
-        self.refresh_active_worktree_files();
         self.persist_geometry();
     }
 
@@ -1647,12 +1777,68 @@ impl DesktopStore {
         }
     }
 
+    /// Resolves the canonical local worktree directory for `session_id` (shared across
+    /// `open_file_tab`, `file_content_for_session`, diff fallbacks, and palette previews).
+    #[must_use]
+    pub fn worktree_for_session(&self, session_id: &str) -> Option<PathBuf> {
+        if self.active_daemon.is_remote {
+            return None;
+        }
+        if let Some(run) = self.runs.iter().find(|r| r.id.as_str() == session_id) {
+            return self.local_worktree_for_run(&run.id);
+        }
+        if let Some(sess) = self.sessions.get(session_id) {
+            if let Some(ref p) = sess.worktree_path {
+                if p.is_dir() {
+                    return Some(p.clone());
+                }
+            }
+        }
+        if let Some(project) = self.projects.first() {
+            let p = PathBuf::from(&project.path);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// Builds a worktree-scoped cache key for `cached_file_contents` so repositories sharing
+    /// identical relative paths (such as `src/lib.rs`) never collide across sessions.
+    #[must_use]
+    pub fn scoped_file_cache_key(worktree: Option<&Path>, rel_path: &str) -> String {
+        match worktree {
+            Some(wt) => format!("{}\0{rel_path}", wt.display()),
+            None => rel_path.to_string(),
+        }
+    }
+
+    /// Looks up cached file preview text scoped to `session_id`'s resolved worktree, falling
+    /// back to unscoped preview fixtures only when no local worktree is bound or in preview mode.
+    #[must_use]
+    pub fn file_content_for_session(&self, session_id: &str, rel_path: &str) -> Option<&str> {
+        let worktree = self.worktree_for_session(session_id);
+        if let Some(ref wt) = worktree {
+            let scoped = Self::scoped_file_cache_key(Some(wt.as_path()), rel_path);
+            if let Some(content) = self.cached_file_contents.get(&scoped) {
+                return Some(content.as_str());
+            }
+        }
+        if worktree.is_none() || self.active_daemon.is_preview {
+            return self.cached_file_contents.get(rel_path).map(String::as_str);
+        }
+        None
+    }
+
     /// Opens a file tab inside the active session and records it in continuity state.
     pub fn open_file_tab(&mut self, path: String, line: Option<u32>) {
-        let worktree = self.active_local_worktree();
-        if !self.cached_file_contents.contains_key(&path) {
+        let worktree = self.worktree_for_session(&self.active_session_id);
+        let cache_key = Self::scoped_file_cache_key(worktree.as_deref(), &path);
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.cached_file_contents.entry(cache_key)
+        {
             if let Some(content) = read_worktree_file_preview(worktree.as_deref(), &path) {
-                self.cached_file_contents.insert(path.clone(), content);
+                entry.insert(content);
             }
         }
         let session = self.active_session_mut();
@@ -1811,6 +1997,11 @@ impl DesktopStore {
         if self.is_read_only() {
             return Err("Read-only role: signing decisions is disabled.".to_string());
         }
+        if self.stale_decisions.contains(decision_id) {
+            return Err(
+                "Decision is refreshing; wait for latest state before signing.".to_string(),
+            );
+        }
         if let Some(dec) = self.loaded_decisions.get(decision_id) {
             if !dec.open {
                 return Err("Decision is already resolved.".to_string());
@@ -1842,12 +2033,61 @@ impl DesktopStore {
         }
     }
 
-    /// Marks `place` as opened/viewed for the active session.
-    pub fn mark_place_opened(&mut self, place: impl Into<String>) {
-        self.active_session_mut().opened_places.insert(place.into());
+    /// Marks `place` as opened/viewed for a specific `(run_id, decision_id)`.
+    ///
+    /// Returns `true` when `place` was newly recorded so callers can emit
+    /// `Method::DecisionMarkOpened` once per `(decision_id, place)`.
+    pub fn mark_place_opened_for_decision(
+        &mut self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        place: impl Into<String>,
+    ) -> bool {
+        let key = run_id.as_str().to_string();
+        let sess = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionContinuity::new(key));
+        sess.opened_places
+            .entry(decision_id.clone())
+            .or_default()
+            .insert(place.into())
     }
 
-    /// Updates a passage-keyed note draft and invalidates any armed confirmation.
+    /// Returns the set of opened places recorded specifically for `(run_id, decision_id)`.
+    #[must_use]
+    pub fn opened_places_for_decision(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+    ) -> BTreeSet<String> {
+        self.sessions
+            .get(run_id.as_str())
+            .and_then(|s| s.opened_places.get(decision_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Updates a passage-keyed note draft for `run_id` explicitly (safe in tear-off windows)
+    /// and invalidates any armed confirmation.
+    pub fn set_note_draft_for_run(&mut self, run_id: &RunId, passage_key: String, text: String) {
+        let key = run_id.as_str().to_string();
+        self.sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionContinuity::new(key))
+            .note_drafts
+            .insert(passage_key, text);
+        self.invalidate_review_arm();
+    }
+
+    /// Removes a passage-keyed note draft for `run_id` after `decision.note` succeeds.
+    pub fn remove_note_draft_for_run(&mut self, run_id: &RunId, passage_key: &str) {
+        if let Some(sess) = self.sessions.get_mut(run_id.as_str()) {
+            sess.note_drafts.remove(passage_key);
+        }
+    }
+
+    /// Updates a passage-keyed note draft on the active session and invalidates any armed confirmation.
     pub fn set_note_draft(&mut self, passage_key: String, text: String) {
         self.active_session_mut()
             .note_drafts
@@ -1855,31 +2095,82 @@ impl DesktopStore {
         self.invalidate_review_arm();
     }
 
-    /// Updates a structured question answer scoped to `decision_id` and invalidates any armed confirmation.
-    pub fn set_question_answer_for_decision(
+    /// Updates a structured question answer scoped to `(run_id, decision_id)` explicitly
+    /// (safe in multi-window tear-offs) and invalidates any armed confirmation.
+    pub fn set_question_answer_for_run_decision(
         &mut self,
+        run_id: &RunId,
         decision_id: &DecisionId,
         question_id: &str,
         answer: String,
     ) {
+        let run_key = run_id.as_str().to_string();
         let key = scoped_question_key(decision_id, question_id);
-        self.active_session_mut()
+        self.sessions
+            .entry(run_key.clone())
+            .or_insert_with(|| SessionContinuity::new(run_key))
             .question_answers
             .insert(key, answer);
         self.invalidate_review_arm();
     }
 
-    /// Updates a structured question answer and invalidates any armed confirmation.
-    pub fn set_question_answer(&mut self, question_id: String, answer: String) {
-        self.active_session_mut()
-            .question_answers
-            .insert(question_id, answer);
-        self.invalidate_review_arm();
+    /// Updates the unsent steer composer draft for a specific `run_id`.
+    pub fn set_steer_draft_for_run(&mut self, run_id: &RunId, text: String) {
+        let run_key = run_id.as_str().to_string();
+        self.sessions
+            .entry(run_key.clone())
+            .or_insert_with(|| SessionContinuity::new(run_key))
+            .steer_draft = text;
     }
 
     /// Updates the unsent steer composer draft for the active session.
     pub fn set_steer_draft(&mut self, text: String) {
         self.active_session_mut().steer_draft = text;
+    }
+
+    /// Rolls back an optimistic steer voice entry when `session.steer` fails and restores
+    /// the unsent draft text if the run still exists and the operator has not typed a replacement.
+    pub fn rollback_optimistic_steer(&mut self, run_id: &RunId, seq: u64, message: &str) {
+        if let Some(stream) = self.voice_streams.get_mut(run_id) {
+            if let Some(pos) = stream.iter().rposition(|entry| {
+                entry.seq == seq
+                    && matches!(entry.kind, VoiceEntryKind::OperatorSteer)
+                    && entry.text == message
+            }) {
+                stream.remove(pos);
+            }
+        }
+        if !self.runs.iter().any(|r| r.id == *run_id) {
+            return;
+        }
+        if let Some(sess) = self.sessions.get_mut(run_id.as_str()) {
+            if sess.steer_draft.trim().is_empty() {
+                sess.steer_draft = message.to_string();
+            }
+        }
+    }
+
+    /// Updates scroll and cursor position for a specific `session_id` explicitly (safe in split
+    /// panes and tear-off windows).
+    pub fn set_scroll_and_cursor_for_session(
+        &mut self,
+        session_id: &str,
+        open_file: Option<String>,
+        scroll_offset: usize,
+        line: usize,
+        col: usize,
+    ) {
+        let key = session_id.to_string();
+        let session = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionContinuity::new(key));
+        if let Some(path) = open_file {
+            session.open_file = Some(path);
+        }
+        session.scroll_offset = scroll_offset;
+        session.cursor_line = line.max(1);
+        session.cursor_col = col.max(1);
     }
 
     /// Updates scroll and cursor position for the active session.
@@ -1890,17 +2181,222 @@ impl DesktopStore {
         session.cursor_col = col.max(1);
     }
 
-    /// Applies a full `run.list` snapshot while preserving every session's continuity state
-    /// (open tabs, open file, scroll offset, cursor, steer drafts, and note drafts).
-    pub fn apply_runs_snapshot(&mut self, runs: Vec<RunView>) {
-        self.runs = runs;
-        self.open_decisions.clear();
+    /// Returns the monotonic invalidation sequence for `decision_id` so an in-flight
+    /// `decision.get` that raced with a newer run summary cannot overwrite fresher state.
+    #[must_use]
+    pub fn decision_invalidation_seq(&self, decision_id: &DecisionId) -> u64 {
+        self.decision_invalidation_seq
+            .get(decision_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn mark_decision_stale(&mut self, decision_id: DecisionId) {
+        let entry = self
+            .decision_invalidation_seq
+            .entry(decision_id.clone())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.stale_decisions.insert(decision_id);
+    }
+
+    /// Applies a full `run.list` snapshot while preserving surviving sessions' continuity state,
+    /// reconciling departed runs (cleaning sessions, voice streams, decisions, and torn-off
+    /// windows), and marking changed reviews stale.
+    pub fn apply_runs_snapshot(&mut self, runs: Vec<RunView>) -> Vec<AnyWindowHandle> {
+        self.apply_runs_snapshot_reconciling(runs, true)
+    }
+
+    /// Applies a `run.list` snapshot. When `exhaustive` is `true` (all pages collected), runs
+    /// absent from the snapshot are reconciled as deleted; when `false` (truncated pagination),
+    /// existing continuity for runs on unfetched pages is preserved.
+    pub fn apply_runs_snapshot_reconciling(
+        &mut self,
+        runs: Vec<RunView>,
+        exhaustive: bool,
+    ) -> Vec<AnyWindowHandle> {
+        let base_seq = self.run_mutation_seq;
+        self.apply_runs_snapshot_from(runs, exhaustive, base_seq)
+    }
+
+    /// Applies a `run.list` snapshot started at `base_mutation_seq`, fencing against intervening
+    /// `RunDeleted` / `RunChanged` pushes so a slower full refresh can never resurrect a deleted
+    /// run, delete a newly pushed run, or regress a newer revision.
+    pub fn apply_runs_snapshot_from(
+        &mut self,
+        runs: Vec<RunView>,
+        exhaustive: bool,
+        base_mutation_seq: u64,
+    ) -> Vec<AnyWindowHandle> {
+        let existing_by_id: BTreeMap<RunId, RunView> = self
+            .runs
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+
+        // Filter out runs deleted after this refresh began and keep newer local revisions.
+        let mut normalized_runs: Vec<RunView> = Vec::with_capacity(runs.len());
+        let mut seen_incoming: BTreeSet<RunId> = BTreeSet::new();
+        for incoming in runs {
+            if self
+                .deleted_run_seqs
+                .get(&incoming.id)
+                .is_some_and(|&del_seq| del_seq > base_mutation_seq)
+            {
+                continue;
+            }
+            if !seen_incoming.insert(incoming.id.clone()) {
+                continue;
+            }
+            if let Some(prev) = existing_by_id.get(&incoming.id) {
+                if prev.revision > incoming.revision {
+                    normalized_runs.push(prev.clone());
+                    continue;
+                }
+            }
+            normalized_runs.push(incoming);
+        }
+
+        // Preserve runs created by live push after this refresh began (even when exhaustive),
+        // and preserve runs on unfetched pages when pagination was non-exhaustive.
+        for prev in &self.runs {
+            if seen_incoming.contains(&prev.id) {
+                continue;
+            }
+            let created_after_base = self
+                .created_run_seqs
+                .get(&prev.id)
+                .is_some_and(|&seq| seq > base_mutation_seq);
+            if !exhaustive || created_after_base {
+                normalized_runs.push(prev.clone());
+            }
+        }
+
+        let merged_run_ids: BTreeSet<RunId> =
+            normalized_runs.iter().map(|r| r.id.clone()).collect();
+        let merged_ids: BTreeSet<String> = normalized_runs
+            .iter()
+            .map(|r| r.id.as_str().to_string())
+            .collect();
+
+        let mut closed_handles: Vec<AnyWindowHandle> = Vec::new();
+        if exhaustive {
+            // Collect departed runs so a full resync cleans up missed `RunDeleted` pushes.
+            let mut departed: BTreeSet<RunId> = self
+                .runs
+                .iter()
+                .filter(|r| !merged_run_ids.contains(&r.id))
+                .map(|r| r.id.clone())
+                .collect();
+            for rid in self.voice_streams.keys() {
+                if !merged_run_ids.contains(rid) {
+                    departed.insert(rid.clone());
+                }
+            }
+            for dec in self.loaded_decisions.values() {
+                if !merged_run_ids.contains(&dec.run) {
+                    departed.insert(dec.run.clone());
+                }
+            }
+            for rid in departed {
+                closed_handles.extend(self.apply_run_deleted(&rid));
+            }
+
+            // Sweep persisted orphan sessions that never appeared in the authoritative snapshot.
+            let orphan_sessions: Vec<String> = self
+                .sessions
+                .keys()
+                .filter(|id| id.as_str() != OVERVIEW_SESSION_ID && !merged_ids.contains(*id))
+                .cloned()
+                .collect();
+            for sid in orphan_sessions {
+                self.sessions.remove(&sid);
+                self.file_trees.remove(&sid);
+            }
+
+            // Close any orphaned tear-off whose session_id is no longer present in `runs`,
+            // cleaning up window-scoped confirmations and palette state identically to close.
+            let orphan_tear_ids: Vec<u64> = self
+                .torn_off_tabs
+                .iter()
+                .filter(|(_, t)| {
+                    t.session_id != OVERVIEW_SESSION_ID && !merged_ids.contains(&t.session_id)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for tid in orphan_tear_ids {
+                if let Some(torn) = self.torn_off_tabs.remove(&tid) {
+                    if let Some(handle) = torn.window_handle {
+                        closed_handles.push(handle);
+                    }
+                }
+                let origin = WindowOrigin::TearOff(tid);
+                if self
+                    .armed_confirmation
+                    .as_ref()
+                    .is_some_and(|a| a.source_window == origin)
+                {
+                    self.invalidate_review_arm();
+                }
+                if self
+                    .armed_migration_confirmation
+                    .as_ref()
+                    .is_some_and(|a| a.source_window == origin)
+                {
+                    self.armed_migration_confirmation = None;
+                }
+                if self.palette_window == Some(origin) {
+                    self.close_palette();
+                }
+            }
+        }
+
+        let prev_open_map = if exhaustive {
+            std::mem::take(&mut self.open_decisions)
+        } else {
+            self.open_decisions.clone()
+        };
+        self.runs = normalized_runs;
+        let mut invalidate_arm = false;
+        let mut stale_ids: Vec<DecisionId> = Vec::new();
         for run in &self.runs {
             let open: Vec<DecisionSummaryView> =
                 run.decisions.iter().filter(|d| d.open).cloned().collect();
-            if !open.is_empty() {
+            let prev_open = prev_open_map.get(&run.id).cloned().unwrap_or_default();
+            let decisions_changed = prev_open != open;
+            if open.is_empty() {
+                self.open_decisions.remove(&run.id);
+            } else {
                 self.open_decisions.insert(run.id.clone(), open);
             }
+            for summary in &run.decisions {
+                let loaded_mismatch =
+                    self.loaded_decisions
+                        .get(&summary.id)
+                        .is_some_and(|loaded| {
+                            loaded.open != summary.open
+                                || loaded.notes.len() != summary.note_count
+                                || loaded.resolved_option != summary.resolved_option
+                        });
+                let prev_summary_changed = prev_open
+                    .iter()
+                    .find(|d| d.id == summary.id)
+                    .is_some_and(|p| p != summary);
+                if loaded_mismatch || prev_summary_changed {
+                    stale_ids.push(summary.id.clone());
+                }
+            }
+            let armed_stale = self.armed_confirmation.as_ref().is_some_and(|arm| {
+                arm.run_id == run.id
+                    && (decisions_changed
+                        || arm
+                            .expected_run_revision
+                            .is_some_and(|rev| rev != run.revision))
+            });
+            if armed_stale {
+                invalidate_arm = true;
+            }
+
             let key = run.id.as_str().to_string();
             let entry = self
                 .sessions
@@ -1916,13 +2412,16 @@ impl DesktopStore {
                 self.session_tabs.push(key);
             }
         }
+        for id in stale_ids {
+            self.mark_decision_stale(id);
+        }
+        if invalidate_arm {
+            self.invalidate_review_arm();
+        }
 
-        let live_ids: BTreeSet<String> = self
-            .runs
-            .iter()
-            .map(|r| r.id.as_str().to_string())
-            .collect();
-        self.session_tabs.retain(|id| live_ids.contains(id));
+        if exhaustive {
+            self.session_tabs.retain(|id| merged_ids.contains(id));
+        }
 
         let overview_has_active_tab = self.active_session_id == OVERVIEW_SESSION_ID
             && self
@@ -1932,7 +2431,7 @@ impl DesktopStore {
 
         if !overview_has_active_tab
             && (self.active_session_id == OVERVIEW_SESSION_ID
-                || !live_ids.contains(&self.active_session_id))
+                || !merged_ids.contains(&self.active_session_id))
         {
             let preserved_factory_tab = self
                 .sessions
@@ -1971,11 +2470,31 @@ impl DesktopStore {
         ) {
             self.operational_state = OperationalState::Normal;
         }
-        self.refresh_active_worktree_files();
+        closed_handles
     }
 
-    /// Applies a single live `RunView` update without clobbering any local editor/draft continuity.
+    /// Applies a single live `RunView` update without clobbering any local editor/draft continuity,
+    /// inserting the run if it is newly created (such as `run.start` or live subscription pushes).
     pub fn apply_run_update(&mut self, run: RunView) {
+        self.apply_run_update_inner(run, true);
+    }
+
+    /// Applies an update strictly to an already-tracked run (used by late lifecycle and resolve
+    /// RPC responses so a response racing with `RunDeleted` can never resurrect a deleted run).
+    pub fn apply_existing_run_update(&mut self, run: RunView) {
+        self.apply_run_update_inner(run, false);
+    }
+
+    fn apply_run_update_inner(&mut self, run: RunView, allow_insert: bool) {
+        if let Some(existing) = self.runs.iter().find(|r| r.id == run.id) {
+            // Reject stale out-of-order updates before mutating any derived state.
+            if run.revision < existing.revision {
+                return;
+            }
+        } else if !allow_insert {
+            return;
+        }
+
         let prev_open = self
             .open_decisions
             .get(&run.id)
@@ -1989,15 +2508,26 @@ impl DesktopStore {
         } else {
             self.open_decisions.insert(run.id.clone(), open);
         }
+        let mut stale_ids: Vec<DecisionId> = Vec::new();
         for summary in &run.decisions {
-            if let Some(loaded) = self.loaded_decisions.get(&summary.id) {
-                if loaded.open != summary.open
-                    || loaded.notes.len() != summary.note_count
-                    || loaded.resolved_option != summary.resolved_option
-                {
-                    self.stale_decisions.insert(summary.id.clone());
-                }
+            let loaded_mismatch = self
+                .loaded_decisions
+                .get(&summary.id)
+                .is_some_and(|loaded| {
+                    loaded.open != summary.open
+                        || loaded.notes.len() != summary.note_count
+                        || loaded.resolved_option != summary.resolved_option
+                });
+            let prev_summary_changed = prev_open
+                .iter()
+                .find(|d| d.id == summary.id)
+                .is_some_and(|p| p != summary);
+            if loaded_mismatch || prev_summary_changed {
+                stale_ids.push(summary.id.clone());
             }
+        }
+        for id in stale_ids {
+            self.mark_decision_stale(id);
         }
         if decisions_changed
             && self
@@ -2010,10 +2540,12 @@ impl DesktopStore {
 
         let key = run.id.as_str().to_string();
         if let Some(existing) = self.runs.iter_mut().find(|r| r.id == run.id) {
-            if run.revision >= existing.revision {
-                *existing = run.clone();
-            }
+            *existing = run.clone();
         } else {
+            self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
+            self.deleted_run_seqs.remove(&run.id);
+            self.created_run_seqs
+                .insert(run.id.clone(), self.run_mutation_seq);
             self.runs.insert(0, run.clone());
         }
 
@@ -2070,6 +2602,97 @@ impl DesktopStore {
         self.loaded_decisions.insert(decision.id.clone(), decision);
     }
 
+    /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
+    /// returning any GPUI tear-off window handles that belonged to the deleted run so the caller
+    /// can close those native windows cleanly.
+    pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
+        let id_str = run_id.as_str().to_string();
+        self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
+        self.created_run_seqs.remove(run_id);
+        self.deleted_run_seqs
+            .insert(run_id.clone(), self.run_mutation_seq);
+        self.runs.retain(|r| &r.id != run_id);
+        self.open_decisions.remove(run_id);
+        let removed_decs: Vec<DecisionId> = self
+            .loaded_decisions
+            .iter()
+            .filter_map(|(did, dec)| (&dec.run == run_id).then_some(did.clone()))
+            .collect();
+        for did in removed_decs {
+            self.loaded_decisions.remove(&did);
+            self.stale_decisions.remove(&did);
+        }
+        self.voice_streams.remove(run_id);
+        self.file_trees.remove(&id_str);
+        self.sessions.remove(&id_str);
+        self.session_tabs.retain(|sid| sid != &id_str);
+
+        let torn_ids: Vec<u64> = self
+            .torn_off_tabs
+            .iter()
+            .filter_map(|(&tid, entry)| {
+                let matches_run = entry.session_id == id_str
+                    || matches!(
+                        entry.tab.kind,
+                        TabKind::Session { run_id: ref r }
+                            | TabKind::PlanReview { run_id: ref r, .. }
+                            if r == run_id
+                    );
+                matches_run.then_some(tid)
+            })
+            .collect();
+        let mut closed_handles = Vec::new();
+        for tid in torn_ids {
+            if let Some(removed) = self.torn_off_tabs.remove(&tid) {
+                let origin = WindowOrigin::TearOff(tid);
+                if self
+                    .armed_confirmation
+                    .as_ref()
+                    .is_some_and(|arm| arm.source_window == origin)
+                {
+                    self.armed_confirmation = None;
+                }
+                if self
+                    .armed_migration_confirmation
+                    .as_ref()
+                    .is_some_and(|arm| arm.source_window == origin)
+                {
+                    self.armed_migration_confirmation = None;
+                }
+                if self.palette_window == Some(origin) {
+                    self.close_palette();
+                }
+                if let Some(h) = removed.window_handle {
+                    closed_handles.push(h);
+                }
+            }
+        }
+
+        if self.active_session_id == id_str {
+            self.active_session_id = self
+                .session_tabs
+                .first()
+                .cloned()
+                .or_else(|| self.runs.first().map(|r| r.id.as_str().to_string()))
+                .unwrap_or_else(|| OVERVIEW_SESSION_ID.to_string());
+        }
+        if self.context_menu_run.as_ref() == Some(run_id) {
+            self.context_menu_run = None;
+        }
+        if self
+            .armed_confirmation
+            .as_ref()
+            .is_some_and(|arm| &arm.run_id == run_id)
+        {
+            self.invalidate_review_arm();
+        }
+        if self.runs.is_empty() && !self.active_daemon.is_preview && !self.is_read_only() {
+            self.operational_state = OperationalState::Empty;
+        }
+        self.persist_geometry();
+        closed_handles
+    }
+
     /// Applies one decoded server-pushed [`SubscriptionEvent`].
     pub fn apply_subscription_event(&mut self, event: SubscriptionEvent) {
         match event {
@@ -2082,17 +2705,44 @@ impl DesktopStore {
                 self.append_voice_entry(run_id, VoiceEntry::from_protocol(message));
             }
             SubscriptionEvent::DecisionsChanged {
-                run_id, decisions, ..
+                run_id,
+                revision,
+                decisions,
+                ..
             } => {
+                if self
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .is_some_and(|existing| revision < existing.revision)
+                {
+                    return;
+                }
+                let prev_open = self
+                    .open_decisions
+                    .get(&run_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut stale_ids: Vec<DecisionId> = Vec::new();
                 for summary in &decisions {
-                    if let Some(loaded) = self.loaded_decisions.get(&summary.id) {
-                        if loaded.open != summary.open
-                            || loaded.notes.len() != summary.note_count
-                            || loaded.resolved_option != summary.resolved_option
-                        {
-                            self.stale_decisions.insert(summary.id.clone());
-                        }
+                    let loaded_mismatch =
+                        self.loaded_decisions
+                            .get(&summary.id)
+                            .is_some_and(|loaded| {
+                                loaded.open != summary.open
+                                    || loaded.notes.len() != summary.note_count
+                                    || loaded.resolved_option != summary.resolved_option
+                            });
+                    let prev_summary_changed = prev_open
+                        .iter()
+                        .find(|d| d.id == summary.id)
+                        .is_some_and(|p| p != summary);
+                    if loaded_mismatch || prev_summary_changed {
+                        stale_ids.push(summary.id.clone());
                     }
+                }
+                for id in stale_ids {
+                    self.mark_decision_stale(id);
                 }
                 let open: Vec<DecisionSummaryView> =
                     decisions.into_iter().filter(|d| d.open).collect();
@@ -2110,21 +2760,8 @@ impl DesktopStore {
                 }
             }
             SubscriptionEvent::RunDeleted { run_id, .. } => {
-                self.runs.retain(|r| r.id != run_id);
-                self.open_decisions.remove(&run_id);
-                self.loaded_decisions.retain(|_, dec| dec.run != run_id);
-                self.voice_streams.remove(&run_id);
-                self.file_trees.remove(run_id.as_str());
-                if self.context_menu_run.as_ref() == Some(&run_id) {
-                    self.context_menu_run = None;
-                }
-                if self
-                    .armed_confirmation
-                    .as_ref()
-                    .is_some_and(|arm| arm.run_id == run_id)
-                {
-                    self.invalidate_review_arm();
-                }
+                // Tear-off handles are closed by the subscription pump caller when present.
+                let _closed = self.apply_run_deleted(&run_id);
             }
             SubscriptionEvent::MergeQueueChanged { .. }
             | SubscriptionEvent::InitiativesChanged { .. }
@@ -2186,6 +2823,7 @@ impl DesktopStore {
         self.invalidate_review_arm();
         self.armed_migration_confirmation = None;
         self.active_daemon = daemon.clone();
+        self.latency_ms = None;
         self.daemon_status = None;
         self.connected_role = None;
         self.maintenance_reason = None;
@@ -2202,6 +2840,12 @@ impl DesktopStore {
         self.init_submitting = false;
         self.init_show_yaml = false;
         self.migration_applying = false;
+        self.status_notice = None;
+        self.pending_terminal_launch = None;
+        self.last_committed_note = None;
+        self.close_palette();
+        self.palette_query.clear();
+        self.palette_selected_index = 0;
         self.daemon_popover_open = false;
         self.pending_popover_open = false;
         self.context_menu_run = None;
@@ -2217,17 +2861,28 @@ impl DesktopStore {
         self.config_editors.clear();
         self.config_scope_seq.clear();
         self.stale_decisions.clear();
+        self.decision_invalidation_seq.clear();
+        self.run_mutation_seq = 0;
+        self.deleted_run_seqs.clear();
+        self.created_run_seqs.clear();
         self.health_policy_off = None;
         self.pending_plan_jump = None;
         self.metrics_summary = None;
         self.knowledge_sources.clear();
         self.knowledge_hits.clear();
+        self.knowledge_query.clear();
+        self.knowledge_error = None;
         self.learning_proposals.clear();
         self.merge_queue = None;
         self.initiatives.clear();
         self.packs.clear();
+        self.global_packs.clear();
         self.providers.clear();
         self.provider_models.clear();
+        self.work_status_filter = None;
+        self.needs_project_picker = false;
+        self.focused_pane = FocusedPane::Center;
+        self.bottom_dock_maximized = false;
         self.sessions.clear();
         self.session_tabs.clear();
         self.sessions.insert(
@@ -2237,6 +2892,10 @@ impl DesktopStore {
         self.active_session_id = OVERVIEW_SESSION_ID.to_string();
         if daemon.is_preview {
             self.load_preview_dataset();
+        } else if daemon.is_unconfigured() {
+            self.connection_state =
+                ConnectionState::Disconnected("No remote server configured".to_string());
+            self.operational_state = OperationalState::Normal;
         } else {
             self.connection_state = ConnectionState::Connecting;
             self.operational_state = OperationalState::Loading;
@@ -2244,7 +2903,8 @@ impl DesktopStore {
         closed_handles
     }
 
-    /// Updates registered projects from `project.list` `"name=path"` items.
+    /// Updates registered projects from `project.list` `"name=path"` items without dismissing
+    /// an active Finder/Dock project picker (only explicit user selection dismisses it).
     pub fn apply_projects_list(&mut self, items: Vec<String>) {
         self.projects = items
             .into_iter()
@@ -2354,9 +3014,13 @@ impl DesktopStore {
     }
 
     /// Associates a created GPUI `AnyWindowHandle` with `tear_off_id`.
-    pub fn register_tear_off_handle(&mut self, tear_off_id: u64, handle: AnyWindowHandle) {
+    /// Returns `false` if `tear_off_id` was already closed or removed while the window opened.
+    pub fn register_tear_off_handle(&mut self, tear_off_id: u64, handle: AnyWindowHandle) -> bool {
         if let Some(entry) = self.torn_off_tabs.get_mut(&tear_off_id) {
             entry.window_handle = Some(handle);
+            true
+        } else {
+            false
         }
     }
 
@@ -2422,11 +3086,7 @@ impl DesktopStore {
             });
             return;
         }
-        let opened = self
-            .sessions
-            .get(run_id.as_str())
-            .map(|s| s.opened_places.clone())
-            .unwrap_or_default();
+        let opened = self.opened_places_for_decision(&run_id, &decision_id);
 
         let (
             unopened_places,
@@ -2847,8 +3507,27 @@ impl DesktopStore {
         self.persist_geometry();
     }
 
-    /// Scans the active local worktree (when not already populated by preview) so the left
-    /// Files dock and `Cmd+K` fuzzy file search operate on real worktree files.
+    /// Applies asynchronously scanned worktree files for `session_id`, discarding stale
+    /// completions for deleted sessions or superseded worktrees.
+    pub fn apply_scanned_worktree_files(
+        &mut self,
+        session_id: String,
+        scanned_root: &Path,
+        files: Vec<WorktreeFileEntry>,
+    ) {
+        if session_id != OVERVIEW_SESSION_ID && !self.sessions.contains_key(&session_id) {
+            return;
+        }
+        if let Some(expected_root) = self.worktree_for_session(&session_id) {
+            if expected_root != scanned_root {
+                return;
+            }
+        }
+        self.file_trees.insert(session_id, files);
+    }
+
+    /// Synchronously scans the active local worktree (used in deterministic tests; live UI
+    /// updates scan off-thread via `DaemonConnection::refresh_worktree_files`).
     pub fn refresh_active_worktree_files(&mut self) {
         if self.active_daemon.is_preview || self.active_daemon.is_remote {
             return;
@@ -2971,10 +3650,21 @@ impl DesktopStore {
         }
 
         if let Some(files) = self.file_trees.get(&self.active_session_id) {
+            let active_worktree = self.worktree_for_session(&self.active_session_id);
             for f in files {
-                let preview_lines = self
-                    .cached_file_contents
-                    .get(&f.path)
+                let preview_lines = active_worktree
+                    .as_deref()
+                    .and_then(|wt| {
+                        let key = Self::scoped_file_cache_key(Some(wt), &f.path);
+                        self.cached_file_contents.get(&key)
+                    })
+                    .or_else(|| {
+                        if active_worktree.is_none() || self.active_daemon.is_preview {
+                            self.cached_file_contents.get(&f.path)
+                        } else {
+                            None
+                        }
+                    })
                     .map(|body| {
                         body.lines()
                             .take(MAX_PALETTE_PREVIEW_LINES)
@@ -3221,7 +3911,10 @@ fn read_worktree_file_preview(worktree: Option<&Path>, rel_path: &str) -> Option
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn scan_worktree_files(root: &Path) -> Vec<WorktreeFileEntry> {
+/// Walks `root` bounded by `MAX_SCANNED_WORKTREE_DIRS` and `MAX_SCANNED_WORKTREE_FILES`
+/// without following symlinks, returning sorted [`WorktreeFileEntry`] items.
+#[must_use]
+pub fn scan_worktree_files(root: &Path) -> Vec<WorktreeFileEntry> {
     let mut out: Vec<WorktreeFileEntry> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited_dirs = 0usize;

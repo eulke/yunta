@@ -47,6 +47,7 @@ export interface HealthDerivedData {
   selectedRepo: string | null;
   availableRepos: string[];
   outcomes: OutcomeCounts;
+  outcomesAvailable: boolean;
   byRepo: RepoDeliveryBreakdown[];
   dailySeries: Array<{
     day: string;
@@ -61,13 +62,27 @@ export interface HealthDerivedData {
   usingRunFilter: boolean;
 }
 
-export function extractRepoName(run: RunView): string {
-  const wf = run.workflow?.trim();
-  return wf && wf.length > 0 ? wf : "default";
+export function extractProjectName(run: RunView): string {
+  const proj = run.project?.trim();
+  return proj && proj.length > 0 ? proj : "default";
 }
 
 function isDeliveredRun(run: RunView): boolean {
   return (run.status === "finished" || run.status === "closed") && run.outcome === "delivered";
+}
+
+function isStoppedOrCancelledRun(run: RunView): boolean {
+  if (run.status === "stopped") {
+    return true;
+  }
+  if (run.status === "closed" && !run.outcome && run.stop_reason?.kind !== "engine_fault") {
+    return true;
+  }
+  return false;
+}
+
+function isFinishedRun(run: RunView): boolean {
+  return run.status === "finished" || Boolean(run.outcome);
 }
 
 function dayKeyFromMs(epochMs: number): string {
@@ -79,8 +94,8 @@ function dayKeyFromMs(epochMs: number): string {
 }
 
 /**
- * Reconciles daemon `metrics.summary` with `run.list` + `metrics.flaky` while
- * guaranteeing exact arithmetic invariants across all ranges and filters:
+ * Reconciles filtered daemon `metrics.summary` with `run.list` + `metrics.flaky` while
+ * guaranteeing exact arithmetic invariants across all ranges and project filters:
  * - `delivered <= total`
  * - `sum(byRepo.delivered) === outcomes.delivered`
  * - `delivered + waiting + running + stopped + failed === total`
@@ -88,7 +103,9 @@ function dayKeyFromMs(epochMs: number): string {
 export function buildHealthData(args: {
   summary: MetricsSummaryView | undefined;
   runs: readonly RunView[];
+  runsAvailable?: boolean;
   flakyTests: readonly FlakyTestRecord[];
+  knownProjects?: readonly string[];
   range: HealthRange;
   repo: string | null;
   nowMs?: number;
@@ -97,22 +114,28 @@ export function buildHealthData(args: {
   const days = HEALTH_RANGE_DAYS[args.range];
   const cutoffMs = nowMs - days * 24 * 60 * 60 * 1000;
 
-  const repoSet = new Set<string>();
+  const projectSet = new Set<string>();
+  for (const projectId of args.knownProjects ?? []) {
+    const trimmed = projectId.trim();
+    if (trimmed.length > 0) {
+      projectSet.add(trimmed);
+    }
+  }
   for (const run of args.runs) {
-    repoSet.add(extractRepoName(run));
+    projectSet.add(extractProjectName(run));
   }
   for (const flaky of args.flakyTests) {
     if (flaky.project_id) {
-      repoSet.add(flaky.project_id);
+      projectSet.add(flaky.project_id);
     }
   }
-  const availableRepos = Array.from(repoSet).sort((a, b) => a.localeCompare(b));
+  const availableRepos = Array.from(projectSet).sort((a, b) => a.localeCompare(b));
 
   const selectedRepo = args.repo && args.repo.trim().length > 0 ? args.repo.trim() : null;
 
   const filteredRuns = args.runs.filter((run) => {
-    const inRepo = !selectedRepo || extractRepoName(run) === selectedRepo;
-    if (!inRepo) return false;
+    const inProject = !selectedRepo || extractProjectName(run) === selectedRepo;
+    if (!inProject) return false;
     const ts = decodeUlidTimestampMs(run.id);
     if (ts !== null) {
       return ts >= cutoffMs;
@@ -140,16 +163,20 @@ export function buildHealthData(args: {
     return entry;
   };
 
+  let finishedCount = 0;
   for (const run of filteredRuns) {
-    const bucket = ensureRepo(extractRepoName(run));
+    const bucket = ensureRepo(extractProjectName(run));
     bucket.runs += 1;
+    if (isFinishedRun(run)) {
+      finishedCount += 1;
+    }
     if (isDeliveredRun(run)) {
       bucket.delivered += 1;
     } else if (run.status === "waiting") {
       bucket.waiting += 1;
     } else if (run.status === "running") {
       bucket.running += 1;
-    } else if (run.status === "stopped") {
+    } else if (isStoppedOrCancelledRun(run)) {
       bucket.stopped += 1;
     } else {
       bucket.failed += 1;
@@ -164,7 +191,8 @@ export function buildHealthData(args: {
 
   const byRepo = Array.from(repoMap.values()).sort((a, b) => b.runs - a.runs);
 
-  const usingRunFilter = Boolean(selectedRepo) || args.runs.length > 0;
+  const runsAvailable = args.runsAvailable ?? true;
+  const usingRunFilter = runsAvailable && (Boolean(selectedRepo) || args.runs.length > 0);
   let outcomes: OutcomeCounts;
   if (usingRunFilter) {
     let delivered = 0;
@@ -187,36 +215,29 @@ export function buildHealthData(args: {
       running,
       stopped,
       failed,
-      finished: delivered + failed,
+      finished: Math.min(finishedCount, total),
     };
   } else if (args.summary?.flow) {
     const f = args.summary.flow;
     const delivered = Math.min(f.delivered_runs, f.total_runs);
     const waiting = Math.min(f.waiting_runs, Math.max(0, f.total_runs - delivered));
     const running = Math.min(f.running_runs, Math.max(0, f.total_runs - delivered - waiting));
-    const remaining = Math.max(0, f.total_runs - delivered - waiting - running);
+    const finished = Math.min(f.finished_runs, f.total_runs);
+    const failedFinished = Math.max(
+      0,
+      Math.min(finished - delivered, f.total_runs - delivered - waiting - running),
+    );
+    const stopped = Math.max(0, f.total_runs - delivered - waiting - running - failedFinished);
     outcomes = {
       total: f.total_runs,
       delivered,
       waiting,
       running,
-      stopped: 0,
-      failed: remaining,
-      finished: Math.min(f.finished_runs, f.total_runs),
+      stopped,
+      failed: failedFinished,
+      finished,
     };
-    if (f.total_runs > 0) {
-      byRepo.push({
-        repo: "workspace",
-        runs: outcomes.total,
-        delivered: outcomes.delivered,
-        waiting: outcomes.waiting,
-        running: outcomes.running,
-        stopped: outcomes.stopped,
-        failed: outcomes.failed,
-        reroutes: args.summary.quality_rework?.total_reroutes ?? 0,
-        weightedTokens: args.summary.economics?.total_weighted_tokens ?? 0,
-      });
-    }
+    // Omit per-project breakdown when run details are unavailable rather than fabricating a project bucket.
   } else {
     outcomes = {
       total: 0,
@@ -256,21 +277,41 @@ export function buildHealthData(args: {
     ? args.flakyTests.filter((t) => t.project_id === selectedRepo)
     : [...args.flakyTests];
 
+  const outcomesAvailable = usingRunFilter || Boolean(args.summary?.flow);
+  // Preserve populated summary quadrants whenever runs exist in the window OR run details are unavailable.
+  const includeSummaryQuadrants = outcomes.total > 0 || !runsAvailable;
   return {
     range: args.range,
     days,
     selectedRepo,
     availableRepos,
     outcomes,
+    outcomesAvailable,
     byRepo,
     dailySeries,
-    flow: args.summary?.flow ?? null,
-    quality: args.summary?.quality_rework ?? null,
-    harness: args.summary?.harness_health ?? null,
-    economics: args.summary?.economics ?? null,
+    flow: includeSummaryQuadrants ? (args.summary?.flow ?? null) : null,
+    quality: includeSummaryQuadrants ? (args.summary?.quality_rework ?? null) : null,
+    harness: includeSummaryQuadrants ? (args.summary?.harness_health ?? null) : null,
+    economics: includeSummaryQuadrants ? (args.summary?.economics ?? null) : null,
     flakyTests,
     usingRunFilter,
   };
+}
+
+export function computeCleanDeliveryPct(data: HealthDerivedData): number | null {
+  if (data.usingRunFilter) {
+    if (data.outcomes.finished <= 0) {
+      return null;
+    }
+    return Math.min(100, (data.outcomes.delivered / data.outcomes.finished) * 100);
+  }
+  if (data.quality && (data.outcomes.finished > 0 || !data.outcomesAvailable)) {
+    return Math.min(100, data.quality.clean_delivery_rate_bps / 100);
+  }
+  if (data.outcomes.finished <= 0) {
+    return null;
+  }
+  return Math.min(100, (data.outcomes.delivered / data.outcomes.finished) * 100);
 }
 
 export function formatDurationMs(ms: number): string {

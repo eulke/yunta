@@ -155,13 +155,26 @@ impl TrayHandle {
                 out.push(TrayCommand::QuitApp);
             }
         }
+        #[cfg(not(target_os = "macos"))]
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if matches!(
                 ev,
-                TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                }
             ) {
                 out.push(TrayCommand::ShowMainWindow);
             }
+        }
+        #[cfg(target_os = "macos")]
+        while TrayIconEvent::receiver().try_recv().is_ok() {
+            // On macOS, clicking the NSStatusItem opens the attached dropdown menu natively;
+            // raising the main window on that same click steals focus away from the menu.
         }
         out
     }

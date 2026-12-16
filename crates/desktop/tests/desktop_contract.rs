@@ -93,6 +93,7 @@ fn menus_keybindings_and_atomic_geometry_roundtrip_hold() {
         theme_mode: yunta_desktop::theme::ThemeMode::HighContrastDark,
         open_sessions: vec!["01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()],
         active_session: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()),
+        last_project_root: None,
     };
     save_workspace_geometry(&geom_path, &custom).unwrap();
     assert_eq!(load_workspace_geometry(&geom_path), custom);
@@ -713,7 +714,7 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
     for place in PlanPlace::ALL {
         store.update(&mut main_cx, |s, cx| {
             s.plan_review_ui.active_place = place;
-            s.mark_place_opened(place.place_key());
+            s.mark_place_opened_for_decision(&run_id, &dec_id, place.place_key());
             cx.notify();
         });
         main_cx.run_until_parked();
@@ -763,7 +764,12 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
             s.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
             Err(ConfirmationBlockReason::UnansweredRequiredQuestions)
         );
-        s.set_question_answer("rollback-window".to_string(), "15m".to_string());
+        s.set_question_answer_for_run_decision(
+            &run_id,
+            &dec_id,
+            "rollback-window",
+            "15m".to_string(),
+        );
         // Answering invalidates the prior arm (review_rev bump); re-arming now permits approval.
         assert!(s.armed_confirmation.is_none());
         s.arm_confirmation(
@@ -1066,7 +1072,12 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
     );
 
     // Answer scoped strictly to dec_q must never leak into dec_other.
-    live_store.set_question_answer_for_decision(&dec_q, "target-env", "staging".to_string());
+    live_store.set_question_answer_for_run_decision(
+        &run_id,
+        &dec_q,
+        "target-env",
+        "staging".to_string(),
+    );
     assert!(live_store.armed_confirmation.is_none());
     let ans_q = live_store.answers_for_decision(&run_id, &dec_q);
     assert_eq!(
@@ -1864,6 +1875,7 @@ async fn gpui_daemon_connection_routes_all_mutations_exclusively_via_protocol_me
                     text: "Looks sharp".into(),
                     delegated_actor: None,
                 },
+                None,
                 cx,
             );
             conn.resolve_decision(
@@ -2896,7 +2908,10 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         if disarmed_and_reloaded {
             break;
         }
-        assert!(Instant::now() < deadline_conflict, "CAS conflict handling timed out");
+        assert!(
+            Instant::now() < deadline_conflict,
+            "CAS conflict handling timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -2924,7 +2939,10 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         if done_partial {
             break;
         }
-        assert!(Instant::now() < deadline_partial, "partial blocking apply timed out");
+        assert!(
+            Instant::now() < deadline_partial,
+            "partial blocking apply timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -2932,12 +2950,23 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
     }
     store.read_with(&main_cx, |s, _| {
         assert!(s.maintenance_reason.is_some());
-        let notice = s.status_notice.as_ref().expect("partial apply success notice");
-        assert!(!notice.is_error, "partial apply notice must not be clobbered by error: {}", notice.message);
+        let notice = s
+            .status_notice
+            .as_ref()
+            .expect("partial apply success notice");
+        assert!(
+            !notice.is_error,
+            "partial apply notice must not be clobbered by error: {}",
+            notice.message
+        );
         assert!(notice.message.contains("Applied 1 migration"));
     });
     assert!(
-        !recorded.lock().unwrap().iter().any(|(m, _)| *m == Method::ConfigGet),
+        !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| *m == Method::ConfigGet),
         "partial apply in maintenance mode must never fire ConfigGet"
     );
 
@@ -2950,9 +2979,11 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         s.arm_migration_confirmation(remaining_items, false, WindowOrigin::Main, past);
         cx.notify();
     });
-    main_cx.update_window(main_handle.into(), |_, window, cx| {
-        sheet.update(cx, |sh, cx| sh.focus_dialog(window, cx));
-    }).unwrap();
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| {
+            sheet.update(cx, |sh, cx| sh.focus_dialog(window, cx));
+        })
+        .unwrap();
     main_cx.run_until_parked();
 
     let apply_count_before_keys = recorded
@@ -2987,7 +3018,11 @@ async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2
         let cleared = store.read_with(&main_cx, |s, _| {
             s.maintenance_reason.is_none()
                 && s.connection_state == ConnectionState::Connected
-                && recorded.lock().unwrap().iter().any(|(m, _)| *m == Method::RunList)
+                && recorded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| *m == Method::RunList)
         });
         if cleared {
             break;
@@ -3166,7 +3201,10 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
         }) {
             break;
         }
-        assert!(Instant::now() < deadline, "initial poll maintenance refresh timed out");
+        assert!(
+            Instant::now() < deadline,
+            "initial poll maintenance refresh timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -3189,7 +3227,10 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
         {
             break;
         }
-        assert!(Instant::now() < deadline_rec, "5s maintenance auto-recovery poll timed out");
+        assert!(
+            Instant::now() < deadline_rec,
+            "5s maintenance auto-recovery poll timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -3204,7 +3245,7 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
         );
     });
 
-    // Phase 2: re-enter Maintenance Mode, then fail the next poll with Unauthenticated -> must stop polling.
+    // Re-enter Maintenance Mode, then fail the next poll with Unauthenticated -> must stop polling.
     mode.store(0, Ordering::Release);
     connection.update(cx, |c, cx| c.refresh_all(cx));
     let deadline_re = Instant::now() + Duration::from_secs(5);
@@ -3213,7 +3254,10 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
         if store.read_with(cx, |s, _| s.maintenance_reason.is_some()) {
             break;
         }
-        assert!(Instant::now() < deadline_re, "re-entering maintenance mode timed out");
+        assert!(
+            Instant::now() < deadline_re,
+            "re-entering maintenance mode timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -3229,14 +3273,18 @@ async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &m
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_auth, "401 maintenance poll disconnect timed out");
+        assert!(
+            Instant::now() < deadline_auth,
+            "401 maintenance poll disconnect timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
         });
     }
     let polls_after_401 = status_polls.load(Ordering::SeqCst);
-    cx.background_executor.advance_clock(Duration::from_secs(12));
+    cx.background_executor
+        .advance_clock(Duration::from_secs(12));
     cx.run_until_parked();
     assert_eq!(
         status_polls.load(Ordering::SeqCst),
@@ -3486,7 +3534,10 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_org, "policy.status load timed out");
+        assert!(
+            Instant::now() < deadline_org,
+            "policy.status load timed out"
+        );
         let n = Arc::clone(&runner_notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -3559,7 +3610,10 @@ async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_
             if ro_store.read_with(cx, |s, _| s.connected_role == Some(ro_role)) {
                 break;
             }
-            assert!(Instant::now() < deadline_ro, "{ro_role:?} refresh timed out");
+            assert!(
+                Instant::now() < deadline_ro,
+                "{ro_role:?} refresh timed out"
+            );
             let n = Arc::clone(&ro_notify);
             let _ = rt.block_on(async move {
                 tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -3641,9 +3695,9 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
     use yunta_protocol::methods::Role;
     use yunta_protocol::views::{
         AppliedMigrationView, ConfigSourceView, DaemonStatusView, MigrationApplyResult,
-        MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-        PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
-        RemediationAction, WorkflowPlace, WorkflowSummaryView,
+        MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, PendingMigrationView,
+        PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView, RemediationAction,
+        WorkflowPlace, WorkflowSummaryView,
     };
 
     struct OnboardingTransport {
@@ -3975,7 +4029,9 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
             "apply_runs_snapshot must not hijack OVERVIEW_SESSION_ID while a Settings tab is open"
         );
         assert!(matches!(
-            s.active_session().and_then(|sess| sess.active_tab()).map(|t| &t.kind),
+            s.active_session()
+                .and_then(|sess| sess.active_tab())
+                .map(|t| &t.kind),
             Some(TabKind::FactoryView {
                 section: FactorySection::Settings
             })
@@ -4013,7 +4069,10 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
         {
             break;
         }
-        assert!(Instant::now() < deadline3, "advisory migration apply timed out");
+        assert!(
+            Instant::now() < deadline3,
+            "advisory migration apply timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -4310,7 +4369,10 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_seq, "fast fragua preflight timed out");
+        assert!(
+            Instant::now() < deadline_seq,
+            "fast fragua preflight timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -4373,10 +4435,15 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     let deadline_start = Instant::now() + Duration::from_secs(5);
     loop {
         main_cx.run_until_parked();
-        if store.read_with(&main_cx, |s, _| !s.start_run_submitting && !s.runs.is_empty()) {
+        if store.read_with(&main_cx, |s, _| {
+            !s.start_run_submitting && !s.runs.is_empty()
+        }) {
             break;
         }
-        assert!(Instant::now() < deadline_start, "start_run completion timed out");
+        assert!(
+            Instant::now() < deadline_start,
+            "start_run completion timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -4410,7 +4477,10 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
         if rechecked {
             break;
         }
-        assert!(Instant::now() < deadline_race, "raced run.start re-preflight timed out");
+        assert!(
+            Instant::now() < deadline_race,
+            "raced run.start re-preflight timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -4923,7 +4993,10 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
                         ok: true,
-                        workflow: params["workflow"].as_str().unwrap_or("yunta/fix").to_string(),
+                        workflow: params["workflow"]
+                            .as_str()
+                            .unwrap_or("yunta/fix")
+                            .to_string(),
                         base_sha: "abc1234".to_string(),
                         errors: Vec::new(),
                         warnings: Vec::new(),
@@ -4983,7 +5056,10 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         if store.read_with(&main_cx, |s, _| s.connected_role == Some(Role::Admin)) {
             break;
         }
-        assert!(Instant::now() < deadline, "push test initial refresh timed out");
+        assert!(
+            Instant::now() < deadline,
+            "push test initial refresh timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5008,7 +5084,10 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_cfg, "project config load timed out");
+        assert!(
+            Instant::now() < deadline_cfg,
+            "project config load timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5068,15 +5147,17 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_voice, "voice push delivery timed out");
+        assert!(
+            Instant::now() < deadline_voice,
+            "voice push delivery timed out"
+        );
         rt.block_on(async { tokio::task::yield_now().await });
     }
     main_cx.run_until_parked();
     store.read_with(&main_cx, |s, _| {
         let ed = s.config_editors.get(&ConfigScope::Project).unwrap();
         assert_eq!(
-            ed.draft_source,
-            "runners:\n  builder:\n    provider: codex\n",
+            ed.draft_source, "runners:\n  builder:\n    provider: codex\n",
             "live push frames must never overwrite a dirty Settings YAML draft"
         );
         assert_eq!(
@@ -5113,7 +5194,10 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_pf, "Start Run preflight timed out");
+        assert!(
+            Instant::now() < deadline_pf,
+            "Start Run preflight timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5151,7 +5235,10 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_voice2, "second voice push timed out");
+        assert!(
+            Instant::now() < deadline_voice2,
+            "second voice push timed out"
+        );
         rt.block_on(async { tokio::task::yield_now().await });
     }
     main_cx.run_until_parked();
@@ -5278,7 +5365,10 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
                         ok: true,
-                        workflow: params["workflow"].as_str().unwrap_or("yunta/fix").to_string(),
+                        workflow: params["workflow"]
+                            .as_str()
+                            .unwrap_or("yunta/fix")
+                            .to_string(),
                         base_sha: "abc1234".to_string(),
                         errors: Vec::new(),
                         warnings: Vec::new(),
@@ -5345,7 +5435,10 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         }) {
             break;
         }
-        assert!(Instant::now() < deadline0, "initial maintenance refresh timed out");
+        assert!(
+            Instant::now() < deadline0,
+            "initial maintenance refresh timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5401,7 +5494,10 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_clear, "maintenance clear refresh timed out");
+        assert!(
+            Instant::now() < deadline_clear,
+            "maintenance clear refresh timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5416,7 +5512,8 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
 
     // 3. Switch back to background Start Run tab via tab strip reveal (`hydrate_active_tab_if_missing`):
     //    must immediately run live `run.preflight` and become green for `yunta/fix`!
-    let start_run_tab_id = yunta_desktop::workspace::EditorTab::factory_view(FactorySection::StartRun).id;
+    let start_run_tab_id =
+        yunta_desktop::workspace::EditorTab::factory_view(FactorySection::StartRun).id;
     store.update(&mut main_cx, |s, cx| {
         assert!(s.active_session_mut().select_tab_by_id(&start_run_tab_id));
         cx.notify();
@@ -5432,7 +5529,10 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_sr, "background Start Run live preflight timed out");
+        assert!(
+            Instant::now() < deadline_sr,
+            "background Start Run live preflight timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5441,7 +5541,8 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
 
     // 4. Switch to background Settings tab via tab strip reveal (`hydrate_active_tab_if_missing`):
     //    must immediately load live Project YAML instead of staying stuck on Loading!
-    let settings_tab_id = yunta_desktop::workspace::EditorTab::factory_view(FactorySection::Settings).id;
+    let settings_tab_id =
+        yunta_desktop::workspace::EditorTab::factory_view(FactorySection::Settings).id;
     store.update(&mut main_cx, |s, cx| {
         assert!(s.active_session_mut().select_tab_by_id(&settings_tab_id));
         cx.notify();
@@ -5458,7 +5559,10 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
         }) {
             break;
         }
-        assert!(Instant::now() < deadline_set, "background Settings live reload timed out");
+        assert!(
+            Instant::now() < deadline_set,
+            "background Settings live reload timed out"
+        );
         let n = Arc::clone(&notify);
         let _ = rt.block_on(async move {
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
@@ -5868,14 +5972,18 @@ fn desktop_dedupes_in_flight_workflow_get_and_guards_config_scope_edits_with_seq
             .expect("config.get must start");
     });
     store.update(cx, |s, cx| {
-        assert!(s.edit_config_draft(ConfigScope::Project, "version: 1\n# local user edit\n".into()));
+        assert!(s.edit_config_draft(
+            ConfigScope::Project,
+            "version: 1\n# local user edit\n".into()
+        ));
         cx.notify();
     });
     cfg_release.notify_one();
     let n = Arc::clone(&done_notify);
-    let _ = rt.block_on(async move {
+    // best-effort: timeout only bounds how long we wait before pumping GPUI tasks
+    drop(rt.block_on(async move {
         tokio::time::timeout(Duration::from_millis(50), n.notified()).await
-    });
+    }));
     cx.run_until_parked();
 
     let preserved = store.read_with(cx, |s, _| {
@@ -5891,4 +5999,1130 @@ fn desktop_dedupes_in_flight_workflow_get_and_guards_config_scope_edits_with_seq
         )),
         "stale in-flight load_config_scope response must not overwrite edits started after dispatch"
     );
+}
+
+fn make_test_run(
+    id: yunta_domain::id::RunId,
+    status: yunta_domain::event::RunStatus,
+    workflow: &str,
+) -> yunta_protocol::views::RunView {
+    let preview = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let s = DesktopStore::new(
+        preview.clone(),
+        vec![preview],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    let mut run = s.runs[0].clone();
+    run.id = id;
+    run.status = status;
+    run.workflow = workflow.to_string();
+    run.trees.clear();
+    run.project = None;
+    run
+}
+
+#[gpui::test]
+fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut TestAppContext) {
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use yunta_desktop::connection::EpochNotification;
+    use yunta_domain::document::{PackManifest, Part};
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::{DecisionId, RunId};
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::DecisionNoteParams;
+    use yunta_protocol::views::{RunView, SubscriptionEvent};
+
+    struct HardeningTransport {
+        calls: Mutex<Vec<(Method, Value)>>,
+        runs: Mutex<Vec<RunView>>,
+        steer_should_fail: AtomicBool,
+        note_should_fail: AtomicBool,
+        note_malformed: AtomicBool,
+        note_mismatch: AtomicBool,
+        knowledge_should_fail: AtomicBool,
+        resync_run_list_calls: AtomicUsize,
+        notify_tx: tokio::sync::broadcast::Sender<EpochNotification>,
+        done: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for HardeningTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push((method, params.clone()));
+                let out = match method {
+                    Method::SessionSteer => {
+                        if self.steer_should_fail.load(Ordering::SeqCst) {
+                            Err(ProtocolError::new(
+                                ErrorCode::Unavailable,
+                                Some("session_busy"),
+                                "session unavailable",
+                            ))
+                        } else {
+                            Ok(json!(yunta_protocol::methods::AckResult {
+                                ok: true,
+                                detail: None,
+                            }))
+                        }
+                    }
+                    Method::RunDelete => {
+                        let p: yunta_protocol::methods::RunDeleteParams =
+                            serde_json::from_value(params).unwrap();
+                        self.runs.lock().unwrap().retain(|r| r.id != p.run_id);
+                        Ok(json!(yunta_protocol::methods::RunDeleteResult {
+                            run_id: p.run_id,
+                            deleted: true,
+                            removed_trees: Vec::new(),
+                            removed_branch: None,
+                            removed_blobs: 0,
+                            reclaimed_bytes: 0,
+                        }))
+                    }
+                    Method::DecisionMarkOpened => Ok(json!(yunta_protocol::methods::AckResult {
+                        ok: true,
+                        detail: None,
+                    })),
+                    Method::DecisionNote => {
+                        if self.note_should_fail.load(Ordering::SeqCst) {
+                            Err(ProtocolError::new(
+                                ErrorCode::Conflict,
+                                Some("note_rejected"),
+                                "note rejected",
+                            ))
+                        } else if self.note_malformed.load(Ordering::SeqCst) {
+                            Ok(json!(yunta_protocol::methods::AckResult {
+                                ok: true,
+                                detail: None,
+                            }))
+                        } else {
+                            let p: DecisionNoteParams = serde_json::from_value(params).unwrap();
+                            let resp_id = if self.note_mismatch.load(Ordering::SeqCst) {
+                                DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap()
+                            } else {
+                                p.decision_id
+                            };
+                            Ok(json!(yunta_protocol::views::DecisionView {
+                                id: resp_id,
+                                run: p.run_id,
+                                node: yunta_domain::id::NodePath::parse("review").unwrap(),
+                                kind: yunta_domain::event::DecisionKind::Questions,
+                                open: true,
+                                resolved_option: None,
+                                resolved_text: None,
+                                question: "Review plan".to_string(),
+                                menu: Vec::new(),
+                                recommendation: None,
+                                plan: None,
+                                document_deliverers: std::collections::BTreeMap::new(),
+                                base_criteria: Vec::new(),
+                                previous_round: None,
+                                findings: Vec::new(),
+                                diff_files: std::collections::BTreeMap::new(),
+                                proof_files: std::collections::BTreeMap::new(),
+                                notes: vec![yunta_protocol::views::NoteView {
+                                    index: 1,
+                                    author: "operator".to_string(),
+                                    part: p.part,
+                                    passage: p.passage,
+                                    quoted_lines: Vec::new(),
+                                    text: p.text,
+                                    state: yunta_protocol::views::NoteState::Pending,
+                                    answers: Vec::new(),
+                                    passage_status: None,
+                                }],
+                                questions: None,
+                            }))
+                        }
+                    }
+                    Method::KnowledgeSources => {
+                        if self.knowledge_should_fail.load(Ordering::SeqCst) {
+                            Err(ProtocolError::new(
+                                ErrorCode::Unavailable,
+                                Some("mirror_offline"),
+                                "knowledge mirror offline",
+                            ))
+                        } else {
+                            Ok(json!(yunta_protocol::methods::KnowledgeSourcesResult {
+                                sources: Vec::new(),
+                            }))
+                        }
+                    }
+                    Method::LearningProposals => {
+                        Ok(json!(yunta_protocol::methods::LearningProposalsResult {
+                            proposals: Vec::new(),
+                        }))
+                    }
+                    Method::PackList => {
+                        let p: yunta_protocol::methods::PackParams =
+                            serde_json::from_value(params).unwrap();
+                        let pack_name = if p.global { "global-pack" } else { "proj-pack" };
+                        let mut manifest = PackManifest::example();
+                        manifest.name = pack_name.to_string();
+                        let summary = yunta_protocol::views::PackSummary {
+                            publisher: "acme".to_string(),
+                            name: pack_name.to_string(),
+                            version: "1.0.0".to_string(),
+                            source: "local".to_string(),
+                            manifest,
+                        };
+                        Ok(json!(yunta_protocol::views::Page {
+                            items: vec![summary],
+                            next_cursor: None,
+                        }))
+                    }
+                    Method::DaemonStatus => Ok(json!(yunta_protocol::views::DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 1,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/hardening.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })),
+                    Method::RunList => {
+                        self.resync_run_list_calls.fetch_add(1, Ordering::SeqCst);
+                        let items = self.runs.lock().unwrap().clone();
+                        Ok(json!(yunta_protocol::views::Page::<RunView> {
+                            items,
+                            next_cursor: None,
+                        }))
+                    }
+                    Method::WorkflowList => Ok(json!(yunta_protocol::views::Page::<
+                        yunta_protocol::views::WorkflowSummaryView,
+                    > {
+                        items: Vec::new(),
+                        next_cursor: None,
+                    })),
+                    Method::ProjectList => Ok(json!(Vec::<String>::new())),
+                    Method::MigrationPlan => Ok(json!(yunta_protocol::views::MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })),
+                    _ => Ok(json!({})),
+                };
+                self.done.notify_waiters();
+                out
+            })
+        }
+
+        fn notifications(&self) -> Option<tokio::sync::broadcast::Receiver<EpochNotification>> {
+            Some(self.notify_tx.subscribe())
+        }
+    }
+
+    let run_stopped_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let run_live_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
+    let dec_id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCX").unwrap();
+
+    let mut stopped_seed = make_test_run(run_stopped_id.clone(), RunStatus::Stopped, "ship");
+    stopped_seed.revision = 3;
+    let mut live_seed = make_test_run(run_live_id.clone(), RunStatus::Running, "ship");
+    live_seed.revision = 4;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (notify_tx, _) = tokio::sync::broadcast::channel(32);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let tx = Arc::new(HardeningTransport {
+        calls: Mutex::new(Vec::new()),
+        runs: Mutex::new(vec![stopped_seed.clone(), live_seed.clone()]),
+        steer_should_fail: AtomicBool::new(true),
+        note_should_fail: AtomicBool::new(true),
+        note_malformed: AtomicBool::new(false),
+        note_mismatch: AtomicBool::new(false),
+        knowledge_should_fail: AtomicBool::new(true),
+        resync_run_list_calls: AtomicUsize::new(0),
+        notify_tx: notify_tx.clone(),
+        done: Arc::clone(&done),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local:hardening".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, conn) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            let mut s = DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            );
+            s.apply_runs_snapshot(vec![stopped_seed, live_seed]);
+            s.switch_session(run_live_id.as_str());
+            s
+        });
+        let conn = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::clone(&tx) as Arc<dyn DesktopTransport>,
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, conn)
+    });
+
+    let wait_until = |cx: &mut TestAppContext, pred: &dyn Fn(&DesktopStore) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            if store.read_with(cx, |s, _| pred(s)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for condition");
+            let n = Arc::clone(&done);
+            drop(rt.block_on(async move {
+                tokio::time::timeout(Duration::from_millis(20), n.notified()).await
+            }));
+        }
+    };
+
+    // 1. Failing steer rolls back optimistic turn and restores steer_draft cleanly.
+    conn.update(cx, |c, cx| {
+        c.steer_session(run_live_id.clone(), "Check edge cases".to_string(), cx);
+    });
+    wait_until(cx, &|s| {
+        s.status_notice.as_ref().is_some_and(|n| n.is_error)
+    });
+    store.read_with(cx, |s, _| {
+        assert!(
+            s.voice_streams
+                .get(&run_live_id)
+                .is_none_or(|v| v.is_empty()),
+            "optimistic steer turn must roll back on RPC failure"
+        );
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .map(|se| se.steer_draft.as_str()),
+            Some("Check edge cases")
+        );
+    });
+
+    // 2. Stopped run delete sends `force: true`, decodes RunDeleteResult, and removes the run.
+    conn.update(cx, |c, cx| {
+        c.run_lifecycle_action(Method::RunDelete, run_stopped_id.clone(), cx);
+    });
+    wait_until(cx, &|s| !s.runs.iter().any(|r| r.id == run_stopped_id));
+    {
+        let calls = tx.calls.lock().unwrap();
+        let delete_call = calls
+            .iter()
+            .find(|(m, _)| *m == Method::RunDelete)
+            .expect("run.delete RPC");
+        assert_eq!(delete_call.1["force"], json!(true));
+    }
+
+    // 3. DecisionMarkOpened emits the exact protocol method.
+    conn.update(cx, |c, cx| {
+        c.mark_decision_place_opened(run_live_id.clone(), dec_id.clone(), "diff".to_string(), cx);
+    });
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            if tx
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| *m == Method::DecisionMarkOpened)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "decision.mark_opened timed out");
+            let n = Arc::clone(&done);
+            drop(rt.block_on(async move {
+                tokio::time::timeout(Duration::from_millis(20), n.notified()).await
+            }));
+        }
+    }
+
+    // 4. Inline note draft survives RPC failure and clears strictly on RPC success.
+    let draft_key = format!("{dec_id}:12@src/lib.rs");
+    store.update(cx, |s, _| {
+        s.set_note_draft_for_run(&run_live_id, draft_key.clone(), "Fix race".to_string());
+    });
+    let note_params = DecisionNoteParams {
+        run_id: run_live_id.clone(),
+        decision_id: dec_id.clone(),
+        part: Part::Plan,
+        passage: None,
+        text: "Fix race".to_string(),
+        delegated_actor: None,
+    };
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| {
+        s.status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("note rejected"))
+    });
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race"),
+            "draft must remain intact when decision.note fails"
+        );
+        assert!(s.last_committed_note.is_none());
+    });
+
+    // 4b. Malformed decision.note payload (AckResult instead of DecisionView) must NOT clear draft.
+    tx.note_should_fail.store(false, Ordering::SeqCst);
+    tx.note_malformed.store(true, Ordering::SeqCst);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| {
+        s.status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && !n.message.contains("note rejected"))
+    });
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race"),
+            "malformed decision.note response must never clear the draft"
+        );
+        assert!(s.last_committed_note.is_none());
+    });
+
+    // 4b-2. Mismatched decision.note payload (different decision_id) must NOT clear draft.
+    tx.note_malformed.store(false, Ordering::SeqCst);
+    tx.note_mismatch.store(true, Ordering::SeqCst);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| {
+        s.status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("mismatched"))
+    });
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race"),
+            "mismatched decision.note response must never clear the draft"
+        );
+        assert!(s.last_committed_note.is_none());
+    });
+
+    // 4c. Newer edits (including whitespace-only edits) typed while decision.note is in flight
+    // must not be clobbered on RPC success.
+    tx.note_mismatch.store(false, Ordering::SeqCst);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    store.update(cx, |s, _| {
+        s.set_note_draft_for_run(&run_live_id, draft_key.clone(), "Fix race\n  ".to_string());
+    });
+    wait_until(cx, &|s| s.last_committed_note.is_some());
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race\n  "),
+            "whitespace-only edits must survive completion of an earlier submitted note"
+        );
+    });
+
+    // 4d. Unchanged draft clears strictly on decoded matching DecisionView success.
+    let updated_note_params = DecisionNoteParams {
+        text: "Fix race".to_string(),
+        ..note_params
+    };
+    let prev_seq = store.read_with(cx, |s, _| s.committed_note_seq);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(updated_note_params, Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| s.committed_note_seq > prev_seq);
+    store.read_with(cx, |s, _| {
+        assert!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .is_none(),
+            "matching draft must clear after decision.note succeeds"
+        );
+    });
+
+    // 5. Knowledge load error surfaces into `knowledge_error` and clears on recovery.
+    conn.update(cx, |c, cx| c.load_knowledge_data(cx));
+    wait_until(cx, &|s| s.knowledge_error.is_some());
+    tx.knowledge_should_fail.store(false, Ordering::SeqCst);
+    conn.update(cx, |c, cx| c.load_knowledge_data(cx));
+    wait_until(cx, &|s| s.knowledge_error.is_none());
+
+    // 6. Local daemon loads both project and global packs via PackParams { global }.
+    conn.update(cx, |c, cx| c.load_packs(cx));
+    wait_until(cx, &|s| !s.packs.is_empty() && !s.global_packs.is_empty());
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.packs[0].name, "proj-pack");
+        assert_eq!(s.global_packs[0].name, "global-pack");
+    });
+
+    // 7. SubscriptionEvent::RunDeleted removes the run; ResyncRequired triggers full refresh.
+    assert!(
+        notify_tx
+            .send(EpochNotification {
+                generation: 0,
+                notification: SubscriptionEvent::RunDeleted {
+                    topic: "runs".to_string(),
+                    run_id: run_live_id.clone(),
+                    project_id: None,
+                }
+                .into_notification(),
+            })
+            .is_ok(),
+        "subscription receiver must accept RunDeleted push"
+    );
+    wait_until(cx, &|s| !s.runs.iter().any(|r| r.id == run_live_id));
+
+    let before_resync = tx.resync_run_list_calls.load(Ordering::SeqCst);
+    assert!(
+        notify_tx
+            .send(EpochNotification {
+                generation: 0,
+                notification: SubscriptionEvent::ResyncRequired {
+                    topic: "runs".to_string(),
+                    reason: "lagged".to_string(),
+                }
+                .into_notification(),
+            })
+            .is_ok(),
+        "subscription receiver must accept ResyncRequired push"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        cx.run_until_parked();
+        if tx.resync_run_list_calls.load(Ordering::SeqCst) > before_resync {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ResyncRequired refresh timed out"
+        );
+        let n = Arc::clone(&done);
+        drop(rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(20), n.notified()).await
+        }));
+    }
+}
+
+#[gpui::test]
+fn gpui_text_input_undo_reset_multiline_nav_and_tab_hold(cx: &mut TestAppContext) {
+    use yunta_desktop::theme::{DesktopTheme, ThemeMode};
+
+    let theme = DesktopTheme::new(ThemeMode::Dark, gpui::WindowAppearance::Dark, 1.0);
+    let input = cx.update(|cx| {
+        cx.new(|cx| {
+            yunta_desktop::views::text_input::TextInput::new("YAML", true, theme, cx)
+                .with_submit_on_enter(false)
+        })
+    });
+
+    // 1. Editing then calling set_text / reset_text clears undo/redo history across tab switches.
+    input.update(cx, |inp, cx| {
+        inp.set_text("tab-one".to_string(), cx);
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "tab-one  ");
+        inp.set_text("tab-two".to_string(), cx);
+        inp.undo(cx);
+        assert_eq!(
+            inp.text(),
+            "tab-two",
+            "Cmd+Z after set_text must never restore prior tab contents"
+        );
+    });
+
+    // 2. Multiline Up/Down preserves preferred_col across short middle lines, and Shift+Tab outdents.
+    input.update(cx, |inp, cx| {
+        inp.reset_text("abcdef\nxy\n123456".to_string(), cx);
+        // Cursor starts at end of line 3 (col 6 -> byte 16).
+        assert_eq!(inp.cursor(), 16);
+        inp.move_up(false, cx);
+        // Line 2 ("xy") has length 2 -> clamps to end of line 2 (byte 9).
+        assert_eq!(inp.cursor(), 9);
+        inp.move_up(false, cx);
+        // Line 1 ("abcdef") restores preferred column 6 -> byte 6.
+        assert_eq!(inp.cursor(), 6);
+        inp.move_down(false, cx);
+        assert_eq!(inp.cursor(), 9);
+        inp.move_down(false, cx);
+        assert_eq!(inp.cursor(), 16);
+
+        inp.move_line_start(false, cx);
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "abcdef\nxy\n  123456");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "abcdef\nxy\n123456");
+
+        // Multiline selection Tab / Shift+Tab indents and outdents each selected line individually.
+        inp.select_all(cx);
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "  abcdef\n  xy\n  123456");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "abcdef\nxy\n123456");
+
+        // Selecting `"a\n"` in `"a\nb"` must only indent `"a"`, not the unselected `"b"` line,
+        // and repeated Tab / Shift+Tab must keep indenting/outdenting without erasing text.
+        inp.reset_text("a\nb".to_string(), cx);
+        inp.move_up(false, cx);
+        inp.move_line_start(false, cx);
+        inp.move_right(true, false, cx);
+        inp.move_right(true, false, cx);
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "  a\nb");
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "    a\nb");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "  a\nb");
+        inp.handle_tab(true, cx);
+        assert_eq!(inp.text(), "a\nb");
+    });
+}
+
+#[test]
+fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping_hold() {
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::{DecisionId, RunId};
+
+    let preview = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let mut store = DesktopStore::new(
+        preview.clone(),
+        vec![preview],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    let run_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let run_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
+    let dec_a = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCX").unwrap();
+    let dec_b = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap();
+    store.apply_runs_snapshot(vec![
+        make_test_run(run_a.clone(), RunStatus::Waiting, "ship"),
+        make_test_run(run_b.clone(), RunStatus::Running, "ship"),
+    ]);
+    // Main window is focused on run_b while tear-off operates on run_a.
+    store.switch_session(run_b.as_str());
+
+    // 1. opened_places are keyed by DecisionId inside the targeted run.
+    assert!(store.mark_place_opened_for_decision(&run_a, &dec_a, "diff"));
+    assert!(store
+        .opened_places_for_decision(&run_a, &dec_a)
+        .contains("diff"));
+    assert!(!store
+        .opened_places_for_decision(&run_a, &dec_b)
+        .contains("diff"));
+    assert!(!store
+        .opened_places_for_decision(&run_b, &dec_a)
+        .contains("diff"));
+
+    // 2. Scoped note drafts, question answers, and file cursor never mutate the active session.
+    store.set_note_draft_for_run(&run_a, "k1".to_string(), "draft-a".to_string());
+    store.set_question_answer_for_run_decision(&run_a, &dec_a, "q1", "yes".to_string());
+    store.set_scroll_and_cursor_for_session(
+        run_a.as_str(),
+        Some("src/a.rs".to_string()),
+        10,
+        11,
+        1,
+    );
+    assert!(store
+        .sessions
+        .get(run_b.as_str())
+        .unwrap()
+        .note_drafts
+        .is_empty());
+    assert_eq!(store.question_answer(&run_a, &dec_a, "q1"), Some("yes"));
+    assert_eq!(store.question_answer(&run_b, &dec_a, "q1"), None);
+    assert_eq!(store.sessions.get(run_a.as_str()).unwrap().cursor_line, 11);
+    assert_eq!(store.sessions.get(run_b.as_str()).unwrap().cursor_line, 1);
+
+    // 3. Canvas preserves server diagnostics across subsequent local checks and supports `call` nodes.
+    let base_yaml = "version: 1\nnodes:\n  work:\n    kind: agent\n    prompt: hi\n";
+    let mut ed = yunta_desktop::workspace::WorkflowEditorState::from_source_view(
+        yunta_protocol::views::WorkflowSourceView {
+            name: "ship".to_string(),
+            place: yunta_protocol::views::WorkflowPlace::Project,
+            source: base_yaml.to_string(),
+            revision: "rev1".to_string(),
+            inputs: Vec::new(),
+            gates: Default::default(),
+        },
+    );
+    ed.apply_server_check(
+        base_yaml.to_string(),
+        yunta_protocol::views::WorkflowCheckView {
+            ok: false,
+            diagnostics: vec![yunta_protocol::views::WorkflowDiagnosticView {
+                rule: "unknown_runner".to_string(),
+                message: "runner not configured".to_string(),
+                fix: "configure runner".to_string(),
+                line: Some(3),
+                column: None,
+                length: None,
+            }],
+        },
+    );
+    assert!(ed.check_is_server);
+    assert!(!ed.check_view.as_ref().unwrap().ok);
+    // Editing YAML locally must NOT replace server error with green valid.
+    ed.set_draft_source(format!("{base_yaml}# comment\n"));
+    assert!(
+        !ed.check_view.as_ref().unwrap().ok,
+        "local edit must preserve prior server check failure until re-checked by daemon"
+    );
+
+    // Adding a `call` node parses cleanly into NodeKind::Call in the graph and triggers the
+    // expected fail-closed domain check diagnostic.
+    let with_call = yunta_domain::edit::apply_edit(
+        base_yaml,
+        &yunta_domain::edit::WorkflowEdit::AddNode {
+            id: "sub".to_string(),
+            kind: "call".to_string(),
+            detail: "helper".to_string(),
+        },
+    )
+    .expect("AddNode kind=call must succeed");
+    let graph = yunta_desktop::views::canvas::build_workflow_graph(&with_call);
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.id == "sub" && n.kind_label == "call"),
+        "workflow graph must render call nodes"
+    );
+    let parsed_call = yunta_domain::workflow::parse_workflow(&with_call).expect("parse call wf");
+    let check_res = yunta_domain::check::check_workflow(
+        parsed_call,
+        &yunta_domain::config::Config::default(),
+        &yunta_domain::check::CheckContext::default(),
+    );
+    assert!(
+        check_res.is_err(),
+        "fail-closed check_workflow must flag call node until runtime call execution lands"
+    );
+
+    // 4. Left Dock project grouping matches run.project and isolates unmatched runs.
+    let proj_a = yunta_desktop::workspace::ProjectEntry {
+        name: "alpha".to_string(),
+        path: "/repos/alpha".to_string(),
+    };
+    let proj_b = yunta_desktop::workspace::ProjectEntry {
+        name: "beta".to_string(),
+        path: "/repos/beta".to_string(),
+    };
+    let mut r1 = make_test_run(run_a, RunStatus::Running, "ship");
+    r1.project = Some("/repos/alpha".to_string());
+    let mut r2 = make_test_run(run_b, RunStatus::Waiting, "ship");
+    r2.project = Some("/repos/other".to_string());
+    let projects = vec![proj_a, proj_b];
+    let runs = vec![r1, r2];
+    let (grouped, unmatched) =
+        yunta_desktop::windows::main_window::group_runs_by_project(&projects, &runs);
+    assert_eq!(grouped[0].1.len(), 1);
+    assert!(grouped[1].1.is_empty());
+    assert_eq!(unmatched.len(), 1);
+
+    // 5. apply_daemon_switched clears all transient UI/daemon state cleanly.
+    store.status_notice = Some(yunta_desktop::workspace::StatusNotice {
+        message: "old".to_string(),
+        is_error: true,
+    });
+    store.latency_ms = Some(42);
+    store.palette_query = "stale".to_string();
+    store.knowledge_query = "stale-q".to_string();
+    store.knowledge_error = Some("stale-err".to_string());
+    store.work_status_filter = Some(RunStatus::Running);
+    let next_daemon = DaemonOption {
+        id: "remote:https://other.example".to_string(),
+        label: "other.example".to_string(),
+        is_remote: true,
+        is_preview: false,
+    };
+    assert!(store.apply_daemon_switched(next_daemon).is_empty());
+    assert!(store.status_notice.is_none());
+    assert!(store.latency_ms.is_none());
+    assert!(store.palette_query.is_empty());
+    assert!(store.knowledge_query.is_empty());
+    assert!(store.knowledge_error.is_none());
+    assert!(store.global_packs.is_empty());
+    assert!(store.work_status_filter.is_none());
+    assert!(store.pending_terminal_launch.is_none());
+    assert!(store.last_committed_note.is_none());
+    assert!(!store.needs_project_picker);
+    assert!(!store.bottom_dock_maximized);
+    assert_eq!(
+        store.focused_pane,
+        yunta_desktop::workspace::FocusedPane::Center
+    );
+}
+
+#[test]
+fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
+    use yunta_domain::event::RunStatus;
+    use yunta_domain::id::RunId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let alpha_dir = tmp.path().join("alpha");
+    let beta_dir = tmp.path().join("beta");
+    std::fs::create_dir_all(alpha_dir.join("src")).unwrap();
+    std::fs::create_dir_all(beta_dir.join("src")).unwrap();
+    std::fs::write(alpha_dir.join("src/lib.rs"), "alpha\n").unwrap();
+    std::fs::write(beta_dir.join("src/lib.rs"), "beta\n").unwrap();
+
+    let live = DaemonOption {
+        id: "local:test".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut store = DesktopStore::new(
+        live.clone(),
+        vec![live],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    let run_a = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let run_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
+    let mut r_a = make_test_run(run_a.clone(), RunStatus::Running, "ship");
+    r_a.trees.push(yunta_protocol::views::TreeView {
+        holder: "main".to_string(),
+        mode: "worktree".to_string(),
+        path: alpha_dir.display().to_string(),
+    });
+    let mut r_b = make_test_run(run_b.clone(), RunStatus::Running, "ship");
+    r_b.trees.push(yunta_protocol::views::TreeView {
+        holder: "main".to_string(),
+        mode: "worktree".to_string(),
+        path: beta_dir.display().to_string(),
+    });
+    store.apply_runs_snapshot(vec![r_a, r_b.clone()]);
+
+    // Two repositories with the same relative path stay isolated in cached_file_contents.
+    store.switch_session(run_a.as_str());
+    store.open_file_tab("src/lib.rs".to_string(), Some(10));
+    store.switch_session(run_b.as_str());
+    store.open_file_tab("src/lib.rs".to_string(), Some(20));
+    assert_eq!(
+        store.file_content_for_session(run_a.as_str(), "src/lib.rs"),
+        Some("alpha\n")
+    );
+    assert_eq!(
+        store.file_content_for_session(run_b.as_str(), "src/lib.rs"),
+        Some("beta\n")
+    );
+
+    // Reopening the same file tab at a new line updates the tab metadata.
+    store.open_file_tab("src/lib.rs".to_string(), Some(42));
+    let tab_line = store
+        .sessions
+        .get(run_b.as_str())
+        .and_then(|se| se.active_tab())
+        .and_then(|t| match t.kind {
+            yunta_desktop::workspace::TabKind::File { line, .. } => line,
+            _ => None,
+        });
+    assert_eq!(tab_line, Some(42));
+
+    // Non-exhaustive paginated snapshot preserves runs AND active session focus on unfetched pages.
+    store.switch_session(run_a.as_str());
+    let mut r_b_updated = r_b.clone();
+    r_b_updated.revision = 5;
+    let _ = store.apply_runs_snapshot_reconciling(vec![r_b_updated.clone()], false);
+    assert!(
+        store.sessions.contains_key(run_a.as_str()),
+        "incomplete paginated snapshot must preserve sessions on unfetched pages"
+    );
+    assert_eq!(
+        store.active_session_id,
+        run_a.as_str(),
+        "incomplete paginated snapshot must keep focus on an active run on an unfetched page"
+    );
+
+    // Exhaustive authoritative resync snapshot missing run_a (without prior local RunDeleted)
+    // cleans up its session and voice stream cleanly.
+    store.voice_streams.insert(
+        run_a.clone(),
+        vec![yunta_desktop::workspace::VoiceEntry::steer(
+            1,
+            "queued steer",
+        )],
+    );
+    let _closed = store.apply_runs_snapshot(vec![r_b_updated.clone()]);
+    assert!(!store.sessions.contains_key(run_a.as_str()));
+    assert!(!store.voice_streams.contains_key(&run_a));
+
+    // Independently verify a late full refresh captured before a RunDeleted push never resurrects
+    // the deleted run or regresses a newer local revision.
+    let run_c = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FCX").unwrap();
+    let r_c = make_test_run(run_c.clone(), RunStatus::Running, "ship");
+    store.apply_run_update(r_c.clone());
+    assert!(store.runs.iter().any(|r| r.id == run_c));
+    let pre_delete_seq = store.run_mutation_seq;
+    let mut stale_run_b = r_b.clone();
+    stale_run_b.revision = 2;
+    let _ = store.apply_run_deleted(&run_c);
+    let _ = store.apply_runs_snapshot_from(vec![r_c, stale_run_b], true, pre_delete_seq);
+    assert!(
+        !store.runs.iter().any(|r| r.id == run_c),
+        "late full refresh must never resurrect a run deleted after refresh began"
+    );
+    assert_eq!(
+        store
+            .runs
+            .iter()
+            .find(|r| r.id == run_b)
+            .map(|r| r.revision),
+        Some(5),
+        "late full refresh must never regress a newer local run revision"
+    );
+
+    // Late failed steer rollback and late existing-run update for deleted run_a must NOT resurrect it.
+    store.rollback_optimistic_steer(&run_a, 1, "queued steer");
+    let late_deleted = make_test_run(run_a.clone(), RunStatus::Stopped, "ship");
+    store.apply_existing_run_update(late_deleted);
+    assert!(
+        !store.sessions.contains_key(run_a.as_str()),
+        "late steer rollback or lifecycle update must not recreate a deleted session"
+    );
+    assert!(
+        !store.runs.iter().any(|r| r.id == run_a),
+        "apply_existing_run_update must never re-insert a deleted run"
+    );
+
+    // Out-of-order older revision update must be rejected BEFORE mutating worktree metadata.
+    let mut stale_rev = r_b;
+    stale_rev.revision = 1;
+    stale_rev.trees = vec![yunta_protocol::views::TreeView {
+        holder: "main".to_string(),
+        mode: "worktree".to_string(),
+        path: alpha_dir.display().to_string(),
+    }];
+    store.apply_existing_run_update(stale_rev);
+    assert_eq!(
+        store
+            .sessions
+            .get(run_b.as_str())
+            .and_then(|s| s.worktree_path.as_deref()),
+        Some(beta_dir.as_path()),
+        "stale older-revision run update must not regress session worktree_path"
+    );
+}
+
+#[gpui::test]
+fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{div, prelude::*, FocusHandle, Focusable};
+
+    cx.update(|cx| {
+        cx.bind_keys(yunta_desktop::actions::build_keybindings());
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote = DaemonOption {
+        id: "remote:https://test.example".to_string(),
+        label: "remote".to_string(),
+        is_remote: true,
+        is_preview: false,
+    };
+    let (store, conn) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                remote.clone(),
+                vec![remote],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport) as Arc<dyn DesktopTransport>,
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, conn)
+    });
+    let (main_view, main_cx) = cx.add_window_view(|window, cx| {
+        yunta_desktop::windows::main_window::MainWindow::new(
+            store.clone(),
+            conn.clone(),
+            window,
+            cx,
+        )
+    });
+    main_cx.run_until_parked();
+
+    // 1. Focus Workspace root -> !Terminal Escape dismisses popover and Shift+Escape maximizes dock.
+    store.update(main_cx, |s, cx| {
+        s.daemon_popover_open = true;
+        s.bottom_dock_open = true;
+        s.bottom_dock_maximized = false;
+        cx.notify();
+    });
+    main_cx.update(|window, cx| {
+        let focus = main_view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    main_cx.run_until_parked();
+    main_cx.simulate_keystrokes("escape");
+    main_cx.run_until_parked();
+    assert!(
+        !store.read_with(main_cx, |s, _| s.daemon_popover_open),
+        "!Terminal Escape must dispatch when MainWindow carries Workspace key context"
+    );
+
+    // 2. Focus remote TerminalPane fallback (tracked focus, no Terminal context) -> Escape STILL works!
+    store.update(main_cx, |s, cx| {
+        s.daemon_popover_open = true;
+        cx.notify();
+    });
+    main_cx.update(|window, cx| {
+        let term = main_view.read(cx).terminal_pane.clone();
+        let term_focus = term.read(cx).focus_handle(cx);
+        window.focus(&term_focus, cx);
+    });
+    main_cx.run_until_parked();
+    main_cx.simulate_keystrokes("escape");
+    main_cx.run_until_parked();
+    assert!(
+        !store.read_with(main_cx, |s, _| s.daemon_popover_open),
+        "remote TerminalPane fallback must keep focus mounted so Workspace shortcuts still dispatch"
+    );
+
+    // 3. Dedicated Workspace -> Terminal context hierarchy matching Unix PTY viewport:
+    //    !Terminal Escape yields in Terminal context, while Shift+Escape (MaximizeTerminal) and
+    //    Ctrl+` (ToggleTerminal) still bubble up to Workspace!
+    struct ContextHarness {
+        workspace_focus: FocusHandle,
+        terminal_focus: FocusHandle,
+        dismiss_count: usize,
+        maximize_count: usize,
+        toggle_terminal_count: usize,
+    }
+    impl gpui::Render for ContextHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+                .key_context("Workspace")
+                .track_focus(&self.workspace_focus)
+                .on_action(
+                    cx.listener(|this, _: &yunta_desktop::actions::DismissOverlay, _, _| {
+                        this.dismiss_count += 1;
+                    }),
+                )
+                .on_action(cx.listener(
+                    |this, _: &yunta_desktop::actions::MaximizeTerminal, _, _| {
+                        this.maximize_count += 1;
+                    },
+                ))
+                .on_action(
+                    cx.listener(|this, _: &yunta_desktop::actions::ToggleTerminal, _, _| {
+                        this.toggle_terminal_count += 1;
+                    }),
+                )
+                .child(
+                    div()
+                        .key_context("Terminal")
+                        .track_focus(&self.terminal_focus),
+                )
+        }
+    }
+
+    let (harness, harness_cx) = cx.add_window_view(|_, cx| ContextHarness {
+        workspace_focus: cx.focus_handle(),
+        terminal_focus: cx.focus_handle(),
+        dismiss_count: 0,
+        maximize_count: 0,
+        toggle_terminal_count: 0,
+    });
+    harness_cx.run_until_parked();
+
+    // Focused in Workspace -> Escape dispatches DismissOverlay.
+    harness_cx.update(|window, cx| {
+        let wf = harness.read(cx).workspace_focus.clone();
+        window.focus(&wf, cx);
+    });
+    harness_cx.run_until_parked();
+    harness_cx.simulate_keystrokes("escape");
+    harness_cx.run_until_parked();
+    assert_eq!(harness.read_with(harness_cx, |h, _| h.dismiss_count), 1);
+
+    // Focused in Terminal -> !Terminal Escape yields, while Shift+Escape and Ctrl+` still dispatch.
+    harness_cx.update(|window, cx| {
+        let tf = harness.read(cx).terminal_focus.clone();
+        window.focus(&tf, cx);
+    });
+    harness_cx.run_until_parked();
+    harness_cx.simulate_keystrokes("escape");
+    harness_cx.simulate_keystrokes("shift-escape");
+    harness_cx.simulate_keystrokes("ctrl-`");
+    harness_cx.run_until_parked();
+    harness.read_with(harness_cx, |h, _| {
+        assert_eq!(
+            h.dismiss_count, 1,
+            "!Terminal Escape must not dispatch while a mounted Terminal context has focus"
+        );
+        assert_eq!(
+            h.maximize_count, 1,
+            "Shift+Escape must still dispatch MaximizeTerminal from inside Terminal context"
+        );
+        assert_eq!(
+            h.toggle_terminal_count, 1,
+            "Ctrl+` must still dispatch ToggleTerminal from inside Terminal context"
+        );
+    });
 }

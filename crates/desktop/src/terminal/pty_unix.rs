@@ -38,6 +38,8 @@ pub struct StyledCell {
     pub bold: bool,
     pub underline: bool,
     pub inverse: bool,
+    pub is_wide: bool,
+    pub is_wide_continuation: bool,
 }
 
 /// Platform-neutral terminal cell color decoded from `vt100::Color`.
@@ -87,14 +89,113 @@ pub struct UnixPtySession {
     reader_thread: Option<JoinHandle<()>>,
 }
 
+/// Returns login-shell arguments (`["-l"]`) for recognized interactive Unix shells.
+#[must_use]
+pub fn login_shell_args(shell: &str) -> &'static [&'static str] {
+    let basename = Path::new(shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(shell);
+    if matches!(
+        basename,
+        "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "tcsh" | "csh"
+    ) {
+        &["-l"]
+    } else {
+        &[]
+    }
+}
+
+/// Builds a Finder/Dock-safe `PATH` by preserving existing entries first and appending
+/// standard user and package-manager bin directories if absent.
+#[must_use]
+pub fn enriched_pty_path(current: Option<&str>, home: Option<&Path>) -> String {
+    let mut entries: Vec<String> = current
+        .unwrap_or("")
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut extras: Vec<String> = Vec::new();
+    if let Some(h) = home {
+        extras.push(h.join(".local/bin").to_string_lossy().into_owned());
+        extras.push(h.join(".cargo/bin").to_string_lossy().into_owned());
+    }
+    extras.extend(
+        [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    for dir in extras {
+        if !entries.iter().any(|e| e == &dir) {
+            entries.push(dir);
+        }
+    }
+    entries.join(":")
+}
+
+fn is_utf8_locale(val: &str) -> bool {
+    let upper = val.trim().to_ascii_uppercase();
+    upper.contains("UTF-8") || upper.contains("UTF8")
+}
+
+/// Computes `(lang_override, lc_ctype_override, lc_all_override)` so the PTY always runs
+/// under a UTF-8 character locale even when launched with `LC_ALL=C` or unset `LANG`.
+#[must_use]
+pub fn normalize_utf8_locale_env(
+    lang: Option<&str>,
+    lc_ctype: Option<&str>,
+    lc_all: Option<&str>,
+) -> (
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
+    let lc_all_non_utf8 = lc_all
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !is_utf8_locale(s));
+    let lc_all_utf8 = lc_all.is_some_and(is_utf8_locale);
+    let lang_utf8 = lang.is_some_and(is_utf8_locale);
+    let lc_ctype_utf8 = lc_ctype.is_some_and(is_utf8_locale);
+
+    let set_lc_all = if lc_all_non_utf8 {
+        Some("en_US.UTF-8")
+    } else {
+        None
+    };
+    let set_lang = if !lang_utf8 {
+        Some("en_US.UTF-8")
+    } else {
+        None
+    };
+    let set_lc_ctype = if !lc_all_utf8 && !lc_ctype_utf8 {
+        Some("en_US.UTF-8")
+    } else {
+        None
+    };
+    (set_lang, set_lc_ctype, set_lc_all)
+}
+
 impl UnixPtySession {
-    /// Spawns the user's `$SHELL` (falling back to `/bin/sh`) inside `cwd` at `(rows, cols)`.
+    /// Spawns the user's `$SHELL` (falling back to `/bin/sh`) as a login shell (`-l`)
+    /// inside `cwd` at `(rows, cols)` with UTF-8 locale and enriched `PATH`.
     pub fn spawn(cwd: &Path, rows: u16, cols: u16) -> Result<Self, String> {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
             .unwrap_or_else(|| "/bin/sh".to_string());
-        Self::spawn_program(&shell, &[], cwd, rows, cols)
+        let args = login_shell_args(&shell);
+        Self::spawn_program(&shell, args, cwd, rows, cols)
     }
 
     /// Spawns an explicit `program` with `args` inside `cwd` attached to a real Unix PTY.
@@ -130,6 +231,29 @@ impl UnixPtySession {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        let cur_lang = std::env::var("LANG").ok();
+        let cur_lc_ctype = std::env::var("LC_CTYPE").ok();
+        let cur_lc_all = std::env::var("LC_ALL").ok();
+        let (set_lang, set_lc_ctype, set_lc_all) = normalize_utf8_locale_env(
+            cur_lang.as_deref(),
+            cur_lc_ctype.as_deref(),
+            cur_lc_all.as_deref(),
+        );
+        if let Some(v) = set_lang {
+            cmd.env("LANG", v);
+        }
+        if let Some(v) = set_lc_ctype {
+            cmd.env("LC_CTYPE", v);
+        }
+        if let Some(v) = set_lc_all {
+            cmd.env("LC_ALL", v);
+        }
+        let cur_path = std::env::var("PATH").ok();
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        cmd.env(
+            "PATH",
+            enriched_pty_path(cur_path.as_deref(), home_dir.as_deref()),
+        );
 
         let mut child = pair
             .slave
@@ -297,11 +421,15 @@ impl UnixPtySession {
         Ok(())
     }
 
-    /// Adjusts the scrollback viewport offset (`0` = live bottom).
-    pub fn set_scrollback(&self, offset: usize) {
+    /// Adjusts the scrollback viewport offset (`0` = live bottom) and returns the actual
+    /// clamped offset retained by the VT100 scrollback buffer.
+    #[must_use]
+    pub fn set_scrollback(&self, offset: usize) -> usize {
         if let Ok(mut parser) = self.parser.lock() {
             parser.screen_mut().set_scrollback(offset);
+            return parser.screen().scrollback();
         }
+        0
     }
 
     /// Captures the visible screen text for copy-to-clipboard and testing.
@@ -346,12 +474,18 @@ impl UnixPtySession {
             let mut plain = String::with_capacity(usize::from(cols));
             for c in 0..cols {
                 if let Some(cell) = screen.cell(r, c) {
-                    let text = if cell.has_contents() {
+                    let is_wide = cell.is_wide();
+                    let is_wide_continuation = cell.is_wide_continuation();
+                    let text = if is_wide_continuation {
+                        String::new()
+                    } else if cell.has_contents() {
                         cell.contents().to_string()
                     } else {
                         " ".to_string()
                     };
-                    plain.push_str(&text);
+                    if !is_wide_continuation {
+                        plain.push_str(&text);
+                    }
                     row_cells.push(StyledCell {
                         text,
                         fg: CellColor::from(cell.fgcolor()),
@@ -359,6 +493,8 @@ impl UnixPtySession {
                         bold: cell.bold(),
                         underline: cell.underline(),
                         inverse: cell.inverse(),
+                        is_wide,
+                        is_wide_continuation,
                     });
                 }
             }
@@ -561,6 +697,78 @@ mod tests {
             "PTY must output worktree pwd and marker, got:\n{}",
             session.contents()
         );
+        drop(session);
+    }
+
+    #[test]
+    fn login_shell_path_enrichment_wide_cjk_and_scrollback_clamping_hold() {
+        assert_eq!(login_shell_args("/bin/zsh"), &["-l"]);
+        assert_eq!(login_shell_args("/bin/sh"), &["-l"]);
+        assert_eq!(login_shell_args("/usr/local/bin/nu"), &[] as &[&str]);
+        assert_eq!(
+            normalize_utf8_locale_env(Some("en_US.UTF-8"), None, Some("C")),
+            (None, Some("en_US.UTF-8"), Some("en_US.UTF-8"))
+        );
+        assert_eq!(
+            normalize_utf8_locale_env(Some("en_US.UTF-8"), Some("en_US.UTF-8"), None),
+            (None, None, None)
+        );
+        assert_eq!(
+            normalize_utf8_locale_env(Some("en_US.ISO8859-1"), None, None),
+            (Some("en_US.UTF-8"), Some("en_US.UTF-8"), None)
+        );
+
+        let enriched = enriched_pty_path(Some("/custom/bin"), Some(Path::new("/Users/tester")));
+        assert!(enriched.starts_with("/custom/bin"));
+        assert!(enriched.contains("/Users/tester/.cargo/bin"));
+        assert!(enriched.contains("/usr/local/bin"));
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canonical dir");
+        let session = UnixPtySession::spawn_program(
+            "/bin/sh",
+            &["-c", "printf 'A漢字B\\n'"],
+            &canonical,
+            12,
+            40,
+        )
+        .expect("spawn cjk printer");
+        let mut updates = session.subscribe_updates();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        let seen = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if session.contents().contains("A漢字B") {
+                    return true;
+                }
+                if tokio::time::timeout(Duration::from_millis(50), updates.changed())
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            false
+        });
+        assert!(
+            seen,
+            "expected wide CJK output, got: {}",
+            session.contents()
+        );
+        let snap = session.snapshot();
+        let row = snap.lines.first().expect("first row");
+        assert!(row.iter().any(|c| c.is_wide && c.text == "漢"));
+        assert!(row
+            .iter()
+            .any(|c| c.is_wide_continuation && c.text.is_empty()));
+        assert_eq!(snap.plain_lines.first().map(String::as_str), Some("A漢字B"));
+
+        // Requesting scrollback far beyond buffer depth returns the clamped depth.
+        let clamped = session.set_scrollback(99_999);
+        assert_eq!(clamped, 0);
         drop(session);
     }
 }

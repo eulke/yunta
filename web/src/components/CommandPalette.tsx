@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
 import { shortRunId } from "../lib/format";
+import { useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { useMaintenanceState, useRuns } from "../protocol/queries";
 
@@ -29,8 +30,9 @@ export function CommandPalette({
   onOpenStartRun?: () => void;
 }) {
   const navigate = useNavigate();
+  const { activeProject } = useActiveProject();
   const { workspaceReady } = useMaintenanceState();
-  const { data: runsData } = useRuns(false, open && workspaceReady);
+  const { data: runsData } = useRuns(false, open && workspaceReady, activeProject);
   const { cycleTheme, theme } = useTheme();
   const runs = runsData?.items ?? [];
 

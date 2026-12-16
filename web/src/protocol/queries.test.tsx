@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { yuntaClient } from "./client";
 import type { InitializeResult } from "./generated";
 import {
+  queryKeys,
   RealtimeProvider,
+  useRecordOpenedPlace,
   useRunTopicSubscription,
   useVoiceMessages,
   voiceBufferStore,
@@ -197,6 +199,194 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
 
     expect(initSpy.mock.calls.length).toBeGreaterThan(initialCalls);
     vi.useRealTimers();
+  });
+
+  it("preserves other projects on project-scoped merge_queue_changed, invalidates receipt/metrics on run_changed, and evicts run_deleted immediately", async () => {
+    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    const sockets: MockWebSocket[] = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const runA = {
+      id: "01JTESTRUN0000000000000001",
+      base_sha: "a",
+      head_commit: "b",
+      workflow: "fragua",
+      project: "proj-a",
+      revision: 1,
+      status: "running",
+      route: { nodes: [] },
+      decisions: [],
+      delivery: [],
+      findings: [],
+      sessions: [],
+      tasks: [],
+      trees: [],
+      usage: {
+        cache_hit_rate: 0,
+        cap: 100,
+        weighted_tokens: 10,
+        tokens: {
+          uncached_input: 5,
+          output: 5,
+          cache_read: 0,
+          cache_write: 0,
+          weighted_tokens: 10,
+        },
+      },
+    };
+    queryClient.setQueryData(queryKeys.runs(false), { items: [runA] });
+    queryClient.setQueryData(queryKeys.mergeQueue(undefined), {
+      mode: "pr_api_strict",
+      paused: false,
+      items: [
+        { item_id: "mq-a", project_id: "proj-a", pr_number: 1, state: "queued" },
+        { item_id: "mq-b", project_id: "proj-b", pr_number: 2, state: "queued" },
+      ],
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider
+          wsFactory={() => {
+            const sock = new MockWebSocket();
+            sockets.push(sock);
+            return sock as unknown as WebSocket;
+          }}
+        >
+          <div />
+        </RealtimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const sock = sockets[0];
+    act(() => {
+      sock?.open();
+      const initFrame = JSON.parse(sock?.sent[0] ?? "{}") as { id: number };
+      sock?.receive({ jsonrpc: "2.0", id: initFrame.id, result: { protocol_version: 1 } });
+    });
+
+    // Project-scoped merge_queue_changed must preserve proj-b items in global cache.
+    act(() => {
+      sock?.receive({
+        jsonrpc: "2.0",
+        method: "subscription.event",
+        params: {
+          kind: "merge_queue_changed",
+          topic: "merge_queue",
+          project_id: "proj-a",
+          status: {
+            mode: "pr_api_strict",
+            paused: false,
+            items: [{ item_id: "mq-a-2", project_id: "proj-a", pr_number: 10, state: "syncing" }],
+          },
+        },
+      });
+    });
+
+    const globalMq = queryClient.getQueryData<{ items: Array<{ item_id: string }> }>(
+      queryKeys.mergeQueue(undefined),
+    );
+    expect(globalMq?.items.map((i) => i.item_id)).toEqual(["mq-b", "mq-a-2"]);
+
+    // run_changed invalidates receipt, verify, metrics, and daemon status.
+    act(() => {
+      sock?.receive({
+        jsonrpc: "2.0",
+        method: "subscription.event",
+        params: {
+          kind: "run_changed",
+          topic: "runs",
+          change: {
+            run_id: runA.id,
+            revision: 2,
+            snapshot: { ...runA, revision: 2, status: "finished", outcome: "delivered" },
+          },
+        },
+      });
+    });
+
+    const keysAfterChange = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
+    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runReceipt(runA.id)));
+    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.runVerify(runA.id)));
+    expect(keysAfterChange).toContain(JSON.stringify(["metricsSummary"]));
+    expect(keysAfterChange).toContain(JSON.stringify(queryKeys.daemonStatus));
+    expect(keysAfterChange).toContain(JSON.stringify(["packs"]));
+    expect(keysAfterChange).toContain(JSON.stringify(["config"]));
+
+    // run_deleted immediately evicts the run from cached runs lists and clears its voice buffer.
+    queryClient.setQueryData(queryKeys.runs(true), { items: [runA] });
+    voiceBufferStore.push(runA.id, {
+      run_id: runA.id,
+      session_id: "s1",
+      seq: 1,
+      text: "hello",
+      kind: "voice",
+    });
+    expect(voiceBufferStore.get(runA.id)).toHaveLength(1);
+    act(() => {
+      sock?.receive({
+        jsonrpc: "2.0",
+        method: "subscription.event",
+        params: {
+          kind: "run_deleted",
+          topic: "runs",
+          run_id: runA.id,
+        },
+      });
+    });
+    const allRunsAfterDelete = queryClient.getQueryData<{ items: Array<{ id: string }> }>(
+      queryKeys.runs(true),
+    );
+    expect(allRunsAfterDelete?.items).toEqual([]);
+    expect(voiceBufferStore.get(runA.id)).toEqual([]);
+
+    // resync_required invalidates workflowSource and preflight alongside workspace caches.
+    invalidateSpy.mockClear();
+    act(() => {
+      sock?.receive({
+        jsonrpc: "2.0",
+        method: "subscription.event",
+        params: {
+          kind: "resync_required",
+          topic: "runs",
+        },
+      });
+    });
+    const keysAfterResync = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
+    expect(keysAfterResync).toContain(JSON.stringify(["workflowSource"]));
+    expect(keysAfterResync).toContain(JSON.stringify(["preflight"]));
+    expect(keysAfterResync).toContain(JSON.stringify(["packs"]));
+    expect(keysAfterResync).toContain(JSON.stringify(["config"]));
+  });
+
+  it("records opened places via typed decision.mark_opened JSON-RPC", async () => {
+    const callSpy = vi.spyOn(yuntaClient, "call").mockResolvedValue({ ok: true } as never);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useRecordOpenedPlace(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({
+        run_id: "01JTESTRUN0000000000000001",
+        decision_id: "D-42",
+        place: "task:auth",
+      });
+    });
+
+    expect(callSpy).toHaveBeenCalledWith("decision.mark_opened", {
+      run_id: "01JTESTRUN0000000000000001",
+      decision_id: "D-42",
+      place: "task:auth",
+    });
+    expect(queryClient.getQueryData(queryKeys.openedPlaces("D-42"))).toEqual(["task:auth"]);
   });
 });
 

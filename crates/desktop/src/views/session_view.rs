@@ -30,7 +30,10 @@ pub struct AgentDockView {
     list_state: ListState,
     focus: FocusHandle,
     synced_session_id: String,
-    synced_list_sig: (Option<String>, usize, u64),
+    synced_run_id: Option<String>,
+    synced_count: usize,
+    synced_last_len: usize,
+    synced_expanded: Vec<usize>,
 }
 
 impl Focusable for AgentDockView {
@@ -133,7 +136,9 @@ impl AgentDockView {
             this.composer.update(cx, |input, cx| {
                 input.set_theme(theme);
                 input.set_disabled(disabled, Some(placeholder));
-                if switched || input.text() != draft {
+                if switched {
+                    input.reset_text(draft, cx);
+                } else if input.text() != draft {
                     input.set_text(draft, cx);
                 }
             });
@@ -148,7 +153,10 @@ impl AgentDockView {
             list_state: ListState::new(0, ListAlignment::Bottom, px(VOICE_LIST_OVERDRAW_PX)),
             focus: cx.focus_handle(),
             synced_session_id: initial_session,
-            synced_list_sig: (None, 0, 0),
+            synced_run_id: None,
+            synced_count: 0,
+            synced_last_len: 0,
+            synced_expanded: Vec::new(),
         }
     }
 
@@ -165,28 +173,36 @@ impl AgentDockView {
 
 impl Render for AgentDockView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, active_run, entries_count, expanded_sig, is_focused_pane, is_readonly) = {
+        let (
+            theme,
+            active_run,
+            entries_count,
+            last_len,
+            expanded_rows,
+            is_focused_pane,
+            is_readonly,
+        ) = {
             let s = self.store.read(cx);
             let run = s.active_run().cloned();
-            let (count, sig) = run
+            let (count, last_len, expanded) = run
                 .as_ref()
                 .and_then(|r| s.voice_streams.get(&r.id))
                 .map(|entries| {
-                    // The last row can grow without changing the list length.
-                    let mut hash = entries.last().map_or(0, |row| row.text.len() as u64);
-                    for (i, e) in entries.iter().enumerate() {
-                        if e.expanded {
-                            hash = hash.wrapping_mul(31).wrapping_add(i as u64 + 1);
-                        }
-                    }
-                    (entries.len(), hash)
+                    let last_len = entries.last().map_or(0, |row| row.text.len());
+                    let expanded: Vec<usize> = entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, e)| e.expanded.then_some(i))
+                        .collect();
+                    (entries.len(), last_len, expanded)
                 })
-                .unwrap_or((0, 0));
+                .unwrap_or_default();
             (
                 s.theme,
                 run,
                 count,
-                sig,
+                last_len,
+                expanded,
                 s.focused_pane == FocusedPane::Agent,
                 s.is_read_only(),
             )
@@ -196,14 +212,44 @@ impl Render for AgentDockView {
                 .as_ref()
                 .is_some_and(|r| !matches!(r.status, RunStatus::Finished | RunStatus::Closed));
 
-        let next_sig = (
-            active_run.as_ref().map(|r| r.id.as_str().to_string()),
-            entries_count,
-            expanded_sig,
-        );
-        if self.synced_list_sig != next_sig {
-            self.synced_list_sig = next_sig;
+        let next_run_id = active_run.as_ref().map(|r| r.id.as_str().to_string());
+        if self.synced_run_id != next_run_id || entries_count < self.synced_count {
             self.list_state.reset(entries_count);
+            self.synced_run_id = next_run_id;
+            self.synced_count = entries_count;
+            self.synced_last_len = last_len;
+            self.synced_expanded = expanded_rows;
+        } else {
+            if entries_count > self.synced_count {
+                let added = entries_count - self.synced_count;
+                self.list_state
+                    .splice(self.synced_count..self.synced_count, added);
+                self.synced_count = entries_count;
+                self.synced_last_len = last_len;
+            } else if last_len != self.synced_last_len && entries_count > 0 {
+                let last_idx = entries_count - 1;
+                self.list_state.splice(last_idx..entries_count, 1);
+                self.synced_last_len = last_len;
+            }
+            if expanded_rows != self.synced_expanded {
+                let mut changed: Vec<usize> = Vec::new();
+                for &idx in &expanded_rows {
+                    if !self.synced_expanded.contains(&idx) {
+                        changed.push(idx);
+                    }
+                }
+                for &idx in &self.synced_expanded {
+                    if !expanded_rows.contains(&idx) {
+                        changed.push(idx);
+                    }
+                }
+                for idx in changed {
+                    if idx < entries_count {
+                        self.list_state.splice(idx..(idx + 1), 1);
+                    }
+                }
+                self.synced_expanded = expanded_rows;
+            }
         }
 
         let header_title = active_run

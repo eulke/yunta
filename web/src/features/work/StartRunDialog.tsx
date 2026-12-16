@@ -3,7 +3,8 @@ import { AlertTriangle, Check, ChevronRight, Lock, Wrench } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
-import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
+import { useActiveProject } from "../../lib/project";
+import { hasMinimumRole, isReadOnlyRole, YuntaRpcError } from "../../protocol/client";
 import type {
   ConfigSourceView,
   PreflightIssue,
@@ -40,13 +41,14 @@ export function StartRunDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
+  const { activeProject } = useActiveProject();
   const { initQuery, maintenanceReason } = useMaintenanceState(open);
   const role = initQuery.data?.role;
-  const isReadOnly = !hasMinimumRole(role, "runner");
+  const isReadOnly = isReadOnlyRole(role) || !hasMinimumRole(role, "runner");
   const isAdmin = hasMinimumRole(role, "admin");
   const dialogActive = open && !isReadOnly && !maintenanceReason;
 
-  const workflowsQuery = useWorkflows(dialogActive);
+  const workflowsQuery = useWorkflows(dialogActive, activeProject);
   const { startRun } = useRunMutations();
   const initProjectMutation = useProjectInitMutation();
 
@@ -60,10 +62,12 @@ export function StartRunDialog({
   const preflightQuery = useRunPreflight(
     effectiveWorkflow,
     dialogActive && Boolean(effectiveWorkflow),
+    activeProject,
   );
   const projectConfigQuery = useConfig(
     "project",
     dialogActive && workflowsQuery.isSuccess && workflows.length === 0,
+    activeProject,
   );
   const projectConfigView = isConfigSourceView(projectConfigQuery.data)
     ? projectConfigQuery.data
@@ -80,7 +84,10 @@ export function StartRunDialog({
       issue.kind.code === "project_not_initialized" || issue.remediation?.kind === "init_project",
   );
   const needsProjectInit = preflightNeedsProjectInit || uninitWithoutWorkflows;
-  const initPreviewQuery = useProjectInitPreview(dialogActive && isAdmin && needsProjectInit);
+  const initPreviewQuery = useProjectInitPreview(
+    dialogActive && isAdmin && needsProjectInit,
+    activeProject,
+  );
 
   const resetStartRun = startRun.reset;
   const resetInitProject = initProjectMutation.reset;
@@ -92,31 +99,65 @@ export function StartRunDialog({
     }
   }, [open, resetStartRun, resetInitProject]);
 
+  const mutationBusy = startRun.isPending || initProjectMutation.isPending;
+
   const closeAndOpenSettings = (scope: "project" | "person") => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/settings/$scope", params: { scope } });
   };
 
   const closeAndOpenDaemon = () => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/daemon" });
   };
 
   const closeAndOpenProviders = () => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/providers" });
   };
 
   const closeAndOpenWorkflow = (workflowName: string, exists: boolean) => {
+    if (mutationBusy) return;
     onOpenChange(false);
     if (exists) {
-      void navigate({ to: "/editor/$workflow", params: { workflow: workflowName } });
+      if (workflowName.includes("/")) {
+        if (activeProject) {
+          void navigate({ to: "/editor" });
+          return;
+        }
+        void navigate({ to: "/editor/$workflow", params: { workflow: workflowName }, search: {} });
+        return;
+      }
+      const summary = workflows.find((w) => w.name === workflowName);
+      let placeParam: string | undefined;
+      if (summary) {
+        if (summary.place.kind === "other_project") {
+          placeParam = `other:${summary.place.project}`;
+        } else if (summary.place.kind === "person") {
+          placeParam = "person";
+        } else if (activeProject) {
+          placeParam = `other:${activeProject}`;
+        } else {
+          placeParam = "project";
+        }
+      } else if (activeProject) {
+        placeParam = `other:${activeProject}`;
+      }
+      void navigate({
+        to: "/editor/$workflow",
+        params: { workflow: workflowName },
+        search: placeParam ? { place: placeParam } : {},
+      });
     } else {
       void navigate({ to: "/editor" });
     }
   };
 
   const closeAndOpenPacks = () => {
+    if (mutationBusy) return;
     onOpenChange(false);
     void navigate({ to: "/packs" });
   };
@@ -124,7 +165,7 @@ export function StartRunDialog({
   const handleInitProject = () => {
     setInitSuccessNotice(null);
     initProjectMutation.mutate(
-      { dry_run: false },
+      activeProject ? { dry_run: false, project: activeProject } : { dry_run: false },
       {
         onSuccess: (view) => {
           startRun.reset();
@@ -156,6 +197,7 @@ export function StartRunDialog({
         workflow: effectiveWorkflow,
         request: request.trim() || null,
         ask_always: askAlways,
+        ...(activeProject ? { project: activeProject } : {}),
       },
       {
         onSuccess: (run) => {
@@ -209,18 +251,24 @@ export function StartRunDialog({
   return (
     <ModalDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (!next && mutationBusy) {
+          return;
+        }
+        onOpenChange(next);
+      }}
+      dismissDisabled={mutationBusy}
       title="Start a run"
       description="Launch a workflow on the current repository."
       maxWidthClass="max-w-[38rem]"
       footer={
         <>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+          <Button variant="secondary" disabled={mutationBusy} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           <Button
             variant="primary"
-            disabled={!effectiveWorkflow || preflightBlocksStart || startRun.isPending}
+            disabled={!effectiveWorkflow || preflightBlocksStart || mutationBusy}
             onClick={(e) => handleSubmit(e)}
           >
             {startRun.isPending ? "Starting…" : "Start run"}
@@ -272,8 +320,9 @@ export function StartRunDialog({
           <select
             id="start-workflow"
             value={effectiveWorkflow}
-            disabled={Boolean(maintenanceReason) || workflowsQuery.isLoading}
+            disabled={Boolean(maintenanceReason) || workflowsQuery.isLoading || mutationBusy}
             onChange={(e) => {
+              if (mutationBusy) return;
               setSelectedWorkflow(e.target.value);
               startRun.reset();
               setInitSuccessNotice(null);
@@ -629,7 +678,12 @@ function ProjectSetupCard({
             <Button variant="primary" size="sm" disabled={initPending} onClick={onInitProject}>
               {initPending ? "Initializing…" : "Initialize project config"}
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={initPending}
+              onClick={() => onOpenSettings("project")}
+            >
               Open Project Settings
             </Button>
           </div>

@@ -17,19 +17,26 @@ import {
   SunMoon,
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import yuntaLogo from "../brand/yunta.svg?no-inline";
-import { StartRunDialog } from "../features/work/StartRunDialog";
+import { parseProjectEntry, useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
-import { hasMinimumRole, isUnauthenticatedError, type YuntaRpcError } from "../protocol/client";
+import {
+  hasMinimumRole,
+  isReadOnlyRole,
+  isUnauthenticatedError,
+  type YuntaRpcError,
+} from "../protocol/client";
 import {
   queryKeys,
   useDaemonStatus,
   useInitialize,
+  useProjects,
   useRealtime,
   useRuns,
 } from "../protocol/queries";
+import { ConfirmModal } from "./ConfirmModal";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
@@ -37,6 +44,11 @@ import { ModalDialog } from "./ui";
 const LazyCommandPalette = lazy(async () => {
   const mod = await import("./CommandPalette");
   return { default: mod.CommandPalette };
+});
+
+const LazyStartRunDialog = lazy(async () => {
+  const mod = await import("../features/work/StartRunDialog");
+  return { default: mod.StartRunDialog };
 });
 
 const PRIMARY_NAV = [
@@ -59,7 +71,20 @@ export function AppShell({ children }: { children: ReactNode }) {
       ? (daemonStatusQuery.data.maintenance_reason ?? null)
       : (initQuery.data?.maintenance_reason ?? null);
   const workspaceReady = initQuery.isSuccess && !authError && !maintenanceReason;
-  const activeRunsQuery = useRuns(false, workspaceReady);
+  const { activeProject, setActiveProject, checkSwitchGuard } = useActiveProject();
+  const [pendingProjectSwitch, setPendingProjectSwitch] = useState<{
+    next: string | null;
+    message: string;
+  } | null>(null);
+  const projectsQuery = useProjects(workspaceReady);
+  const registeredProjects = useMemo(
+    () =>
+      (projectsQuery.data?.items ?? [])
+        .map(parseProjectEntry)
+        .filter((entry) => entry.id.length > 0),
+    [projectsQuery.data?.items],
+  );
+  const activeRunsQuery = useRuns(false, workspaceReady, activeProject);
   const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [startRunOpen, setStartRunOpen] = useState(false);
@@ -72,20 +97,26 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (prev !== null && maintenanceReason === null) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
       void queryClient.invalidateQueries({ queryKey: ["migrationPlan"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.runs(false) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.runs(true) });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
       void queryClient.invalidateQueries({ queryKey: ["run"] });
       void queryClient.invalidateQueries({ queryKey: ["decision"] });
       void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
       void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
       void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
       void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflowSource"] });
+      void queryClient.invalidateQueries({ queryKey: ["preflight"] });
       void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
       void queryClient.invalidateQueries({ queryKey: ["knowledgeSearch"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.config(undefined) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.config("project") });
+      void queryClient.invalidateQueries({ queryKey: ["knowledgeDoc"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+      void queryClient.invalidateQueries({ queryKey: ["config"] });
+      void queryClient.invalidateQueries({ queryKey: ["adoptionStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["packs"] });
+      void queryClient.invalidateQueries({ queryKey: ["metricsSummary"] });
+      void queryClient.invalidateQueries({ queryKey: ["metricsFlaky"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
@@ -153,7 +184,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   }
 
   const role = initQuery.data?.role;
-  const isReadOnly = Boolean(role) && !hasMinimumRole(role, "runner");
+  const isReadOnly = isReadOnlyRole(role);
   const isDecisionRoute = pathname.includes("/decisions/");
   const isStudioCanvasRoute = pathname.startsWith("/editor/");
   const isFocusRoute = isDecisionRoute || isStudioCanvasRoute;
@@ -213,6 +244,36 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <div className="flex items-center gap-2">
+          {registeredProjects.length > 0 || activeProject ? (
+            <select
+              aria-label="Active project"
+              value={activeProject ?? ""}
+              onChange={(e) => {
+                const next = e.target.value || null;
+                if (next === activeProject) {
+                  return;
+                }
+                const warning = checkSwitchGuard();
+                if (warning) {
+                  setPendingProjectSwitch({ next, message: warning });
+                } else {
+                  setActiveProject(next);
+                }
+              }}
+              className="max-w-[140px] sm:max-w-[180px] rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
+            >
+              <option value="">Default workspace</option>
+              {activeProject && !registeredProjects.some((p) => p.id === activeProject) ? (
+                <option value={activeProject}>{activeProject}</option>
+              ) : null}
+              {registeredProjects.map((proj) => (
+                <option key={proj.id} value={proj.id}>
+                  {proj.id}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -329,13 +390,13 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <div className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-16 md:pb-8"}`}>{children}</div>
 
-      {/* Mobile bottom navigation (< 768px): Today · Work · Health · Jump (no Studio on phone) */}
+      {/* Mobile bottom navigation (< 768px): Today · Work · Health · Knowledge · More */}
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 left-0 right-0 z-30 flex md:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-2 py-1.5"
+          className="fixed bottom-0 left-0 right-0 z-30 flex md:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-1 py-1.5"
         >
-          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[3]].map((item) => {
+          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[3], PRIMARY_NAV[4]].map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.to ||
@@ -345,7 +406,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <Link
                 key={item.to}
                 to={item.to}
-                className={`flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption ${
+                className={`flex flex-col items-center gap-0.5 rounded-sm px-2 py-1 text-caption ${
                   active ? "text-tone-accent-fg font-medium" : "text-ink-muted"
                 }`}
               >
@@ -357,7 +418,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption text-ink-muted cursor-pointer"
+            className="flex flex-col items-center gap-0.5 rounded-sm px-2 py-1 text-caption text-ink-muted cursor-pointer"
           >
             <Search className="h-4 w-4" />
             <span>More</span>
@@ -377,7 +438,33 @@ export function AppShell({ children }: { children: ReactNode }) {
         </Suspense>
       ) : null}
 
-      {startRunOpen ? <StartRunDialog open={startRunOpen} onOpenChange={setStartRunOpen} /> : null}
+      {startRunOpen ? (
+        <Suspense fallback={null}>
+          <LazyStartRunDialog open={startRunOpen} onOpenChange={setStartRunOpen} />
+        </Suspense>
+      ) : null}
+
+      <ConfirmModal
+        open={pendingProjectSwitch !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingProjectSwitch(null);
+          }
+        }}
+        title="Discard unsaved changes?"
+        description={
+          pendingProjectSwitch?.message ??
+          "Switching projects discards your unsaved edits on this page."
+        }
+        confirmLabel="Discard and switch"
+        confirmTone="danger"
+        onConfirm={() => {
+          if (pendingProjectSwitch) {
+            setActiveProject(pendingProjectSwitch.next);
+            setPendingProjectSwitch(null);
+          }
+        }}
+      />
 
       <ModalDialog
         open={shortcutsOpen}

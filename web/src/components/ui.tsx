@@ -78,6 +78,7 @@ export function ModalDialog({
   description,
   children,
   footer,
+  dismissDisabled = false,
   maxWidthClass = "max-w-[32rem]",
 }: {
   open: boolean;
@@ -86,14 +87,31 @@ export function ModalDialog({
   description?: string;
   children: ReactNode;
   footer?: ReactNode;
+  dismissDisabled?: boolean;
   maxWidthClass?: string;
 }) {
+  const handleOpenChange = (next: boolean) => {
+    if (!next && dismissDisabled) {
+      return;
+    }
+    onOpenChange(next);
+  };
   return (
-    <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
+    <RadixDialog.Root open={open} onOpenChange={handleOpenChange}>
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="fixed inset-0 z-50 bg-surface-scrim" />
         <RadixDialog.Content
           {...(description ? {} : { "aria-describedby": undefined })}
+          onEscapeKeyDown={(e) => {
+            if (dismissDisabled) {
+              e.preventDefault();
+            }
+          }}
+          onPointerDownOutside={(e) => {
+            if (dismissDisabled) {
+              e.preventDefault();
+            }
+          }}
           className={`fixed left-1/2 top-1/2 z-50 w-[min(94vw,100%)] ${maxWidthClass} -translate-x-1/2 -translate-y-1/2 rounded-md border border-border-default bg-surface-overlay p-5 shadow-lg focus:outline-none max-h-[88dvh] flex flex-col`}
         >
           <div className="flex items-start justify-between gap-3">
@@ -111,7 +129,8 @@ export function ModalDialog({
               <button
                 type="button"
                 aria-label="Close dialog"
-                className="rounded-sm p-1 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer"
+                disabled={dismissDisabled}
+                className="rounded-sm p-1 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
