@@ -197,6 +197,13 @@ pub fn validate_part_exists_in_decision(
     }
 }
 
+fn unwrap_qualified_shown(mut part: &Part) -> &Part {
+    while let Part::QualifiedShown { inner, .. } = part {
+        part = inner;
+    }
+    part
+}
+
 /// Extracts the exact lines addressed by `passage` within `part`, refusing unknown
 /// parts, passages on non-passage parts, passages beyond the end of the part
 /// (reporting line count), or lines absent from a diff view.
@@ -222,7 +229,7 @@ pub fn extract_passage(
     let start = usize::try_from(pass.start).unwrap_or(1);
     let end = usize::try_from(pass.end).unwrap_or(start);
 
-    if matches!(part, Part::ChangedFile { .. }) {
+    if matches!(unwrap_qualified_shown(part), Part::ChangedFile { .. }) {
         // Diff hunks carry non-contiguous original line numbers; every line in [start..=end] must exist.
         let mut selected = Vec::new();
         for target_no in start..=end {
@@ -309,7 +316,7 @@ pub fn route_note_for_option(
     spec_writer_node: Option<&NodePath>,
     unstarted_tasks: &BTreeSet<TaskId>,
 ) -> NoteDestination {
-    let is_proof_file = matches!(part, Part::ProofFile { .. });
+    let is_proof_file = matches!(unwrap_qualified_shown(part), Part::ProofFile { .. });
 
     if let Some(target_path) = option_to {
         // Row 1: ProofFile routes to the node that re-writes the spec when that node runs again.

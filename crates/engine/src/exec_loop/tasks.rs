@@ -446,6 +446,8 @@ pub async fn execute_run_tasks(
                 Some((sd, ss, s)) => (Some(sd), ss, Some(s)),
                 None => (None, None, None),
             };
+            let resolved_plan_source = resolved_docs.plan_source;
+            let resolved_spec_source = resolved_docs.spec_source;
 
             // Canonical consuming `tasks` entry validation boundary: validate every resolved
             // `(plan, spec)` pair (direct, forwarded `inputs`, or child `exports`) against
@@ -697,10 +699,12 @@ pub async fn execute_run_tasks(
                                 &plan,
                                 &plan_digest,
                                 plan_origin,
+                                resolved_plan_source.as_ref(),
                                 plan_session.as_ref(),
                                 accepted_spec.as_ref(),
                                 spec_digest.as_ref(),
                                 spec_origin,
+                                resolved_spec_source.as_ref(),
                                 spec_session.as_ref(),
                                 &run_tree,
                                 &current_head,
@@ -808,10 +812,12 @@ pub async fn execute_run_tasks(
                                     &plan,
                                     &plan_digest,
                                     plan_origin,
+                                    resolved_plan_source.as_ref(),
                                     plan_session.as_ref(),
                                     accepted_spec.as_ref(),
                                     spec_digest.as_ref(),
                                     spec_origin,
+                                    resolved_spec_source.as_ref(),
                                     spec_session.as_ref(),
                                     task_tree,
                                     saved_base(task).unwrap_or(&current_head),
@@ -1542,10 +1548,12 @@ async fn run_single_plan_task(
     plan: &TasksDocument,
     plan_digest: &yunta_domain::id::Digest,
     plan_origin: Option<u64>,
+    plan_source: Option<&crate::exec_loop::prompt::PlanSource>,
     plan_session: Option<&yunta_domain::id::SessionId>,
     accepted_spec: Option<&SpecDocument>,
     spec_digest: Option<&yunta_domain::id::Digest>,
     spec_origin: Option<u64>,
+    spec_source: Option<&crate::exec_loop::prompt::PlanSource>,
     spec_session: Option<&yunta_domain::id::SessionId>,
     tree: &Path,
     base_commit: &str,
@@ -1733,12 +1741,37 @@ async fn run_single_plan_task(
         .get(&node.leaf())
         .and_then(|n| n.common.timeout)
         .map(|d| Duration::from_secs(d.0.max(1)));
-    let bound_plan_source = match &tasks_node.plan {
+    let bound_plan_source = plan_source.cloned().or_else(|| match &tasks_node.plan {
         TaskPlanSource::Ref(plan_ref) => {
             crate::exec_loop::prompt::PlanSource::from_plan_ref(node.parent().as_ref(), plan_ref)
         }
         TaskPlanSource::SelfPlan => None,
-    };
+    });
+    let bound_spec_source = spec_source.cloned().or_else(|| {
+        tasks_node
+            .spec
+            .as_ref()
+            .and_then(|(_, read_kind)| match read_kind {
+                yunta_domain::workflow::ReadKind::Input { name, .. } => Some(
+                    crate::exec_loop::prompt::PlanSource::CallInput(name.as_str().to_string()),
+                ),
+                yunta_domain::workflow::ReadKind::NodeOutput {
+                    node: src_node,
+                    output,
+                    ..
+                } => {
+                    let full_node = match node.parent() {
+                        Some(cp) => cp.join(src_node),
+                        None => NodePath::from_node(src_node),
+                    };
+                    Some(crate::exec_loop::prompt::PlanSource::NodeOutput(
+                        full_node,
+                        output.clone(),
+                    ))
+                }
+                _ => None,
+            })
+    });
     let carried_notes = collect_carried_notes(
         engine,
         run_id,
@@ -1747,8 +1780,10 @@ async fn run_single_plan_task(
         checked,
         node,
         Some(&task.id),
-        Some((plan_digest, bound_plan_source.as_ref(), plan)),
-        spec_digest.zip(accepted_spec),
+        Some((plan_digest, plan_origin, bound_plan_source.as_ref(), plan)),
+        spec_digest
+            .zip(accepted_spec)
+            .map(|(sd, s)| (sd, spec_origin, bound_spec_source.as_ref(), s)),
     );
     let context_sections = resolve_context_reads(
         engine,

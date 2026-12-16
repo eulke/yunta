@@ -3726,3 +3726,798 @@ nodes:
         events_after.items
     );
 }
+
+#[tokio::test]
+async fn policy_enabled_root_runner_override_survives_first_drive_and_continuation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  denied-runner:
+    provider: codex
+    model: gpt-5.3-codex
+  allowed-runner:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let root_wf = r#"version: 1
+description: Root workflow declaring a policy-denied runner overridden at start
+defaults:
+  runner: denied-runner
+  on_failure: { "*": ask }
+nodes:
+  work-a:
+    kind: agent
+    runner: denied-runner
+    permissions: read
+    prompt: "First step"
+    outputs:
+      note: text
+  pause:
+    kind: gate
+    ask: always
+    after: [work-a]
+    options:
+      - { id: go, label: Continue }
+  work-b:
+    kind: agent
+    permissions: read
+    after: [pause]
+    prompt: "Second step"
+    outputs:
+      summary: text
+"#;
+    init_git_repo(&repo, cfg, &[("root-wf", root_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine().set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
+    let mut pol = OrgPolicy::default();
+    pol.providers_allow = vec!["claude".into()];
+    disp.engine().set_active_policy(Some(pol));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let mut runners = BTreeMap::new();
+    runners.insert(
+        "*".to_string(),
+        yunta_domain::id::RunnerName::parse("allowed-runner").unwrap(),
+    );
+    runners.insert(
+        "work-a".to_string(),
+        yunta_domain::id::RunnerName::parse("allowed-runner").unwrap(),
+    );
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            runners,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        paused.status,
+        RunStatus::Waiting,
+        "root workflow with allowed runner override must pass start and first drive under policy"
+    );
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "pause")
+        .expect("open pause gate")
+        .id
+        .clone();
+
+    let finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        finished.status,
+        RunStatus::Finished,
+        "policy-enabled continuation must preserve root runner overrides and finish cleanly"
+    );
+}
+
+#[cfg(unix)]
+mod scripted_note_provider {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::mpsc;
+    use yunta_providers::declaration::{CapabilitySet, ProviderKind};
+    use yunta_providers::port::{
+        BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+        SessionEvent, SessionSpec, StopReason, Turn, Usage,
+    };
+    use yunta_sandbox::confinement::SandboxBackend;
+
+    pub type TurnSubmitFn = Arc<dyn Fn(&Path, &str) -> Vec<(String, Value)> + Send + Sync>;
+
+    struct ScriptedControl {
+        turns_tx: mpsc::Sender<Turn>,
+    }
+
+    impl SessionControl for ScriptedControl {
+        fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+            let tx = self.turns_tx.clone();
+            Box::pin(async move {
+                tx.send(turn)
+                    .await
+                    .map_err(|e| ProviderError::Protocol(format!("send turn: {e}")))
+            })
+        }
+
+        fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resume_handle(&self) -> Option<String> {
+            None
+        }
+    }
+
+    pub struct ScriptedProvider {
+        kind: ProviderKind,
+        prompts: Arc<Mutex<Vec<String>>>,
+        on_turn: TurnSubmitFn,
+    }
+
+    impl ScriptedProvider {
+        pub fn factory(
+            prompts: Arc<Mutex<Vec<String>>>,
+            on_turn: TurnSubmitFn,
+        ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+            Arc::new(move |kind| {
+                Box::new(Self {
+                    kind,
+                    prompts: Arc::clone(&prompts),
+                    on_turn: Arc::clone(&on_turn),
+                })
+            })
+        }
+    }
+
+    impl ProviderRuntime for ScriptedProvider {
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+
+        fn open(&self, spec: SessionSpec) -> BoxFuture<'_, Result<Session, ProviderError>> {
+            let prompts = Arc::clone(&self.prompts);
+            let on_turn = Arc::clone(&self.on_turn);
+            Box::pin(async move {
+                let (turns_tx, mut turns_rx) = mpsc::channel::<Turn>(8);
+                let (events_tx, events_rx) = mpsc::channel::<SessionEvent>(32);
+                let ctrl: Arc<dyn SessionControl> = Arc::new(ScriptedControl { turns_tx });
+                tokio::spawn(async move {
+                    while let Some(turn) = turns_rx.recv().await {
+                        prompts.lock().unwrap().push(turn.prompt.clone());
+                        let submissions = (on_turn)(&spec.tree, &turn.prompt);
+                        if let Some(sock) = &spec.mcp_socket {
+                            if let Ok(stream) = tokio::net::UnixStream::connect(sock).await {
+                                let (rd, mut wr) = stream.into_split();
+                                let mut reader = BufReader::new(rd);
+                                let mut id = 1u64;
+                                let mut call = |method: &str, params: Value| {
+                                    let req_id = id;
+                                    id += 1;
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "method": method,
+                                        "params": params,
+                                    })
+                                };
+                                async fn send_rpc(
+                                    wr: &mut tokio::net::unix::OwnedWriteHalf,
+                                    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+                                    req: Value,
+                                ) {
+                                    let line = format!("{req}\n");
+                                    let _ = wr.write_all(line.as_bytes()).await;
+                                    let _ = wr.flush().await;
+                                    let mut resp = String::new();
+                                    let _ = reader.read_line(&mut resp).await;
+                                }
+                                let init_req = call(
+                                    "initialize",
+                                    json!({
+                                        "protocolVersion": "2025-06-18",
+                                        "capabilities": {},
+                                        "clientInfo": { "name": "scripted", "version": "0.1.0" }
+                                    }),
+                                );
+                                send_rpc(&mut wr, &mut reader, init_req).await;
+                                let _ = wr
+                                    .write_all(
+                                        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                                    )
+                                    .await;
+                                let _ = wr.flush().await;
+
+                                // Answer every carried note listed in the prompt.
+                                for line in turn.prompt.lines() {
+                                    if let Some(rest) = line.trim().strip_prefix("- Note #") {
+                                        let digits: String = rest
+                                            .chars()
+                                            .take_while(|c| c.is_ascii_digit())
+                                            .collect();
+                                        if let Ok(n) = digits.parse::<usize>() {
+                                            if n > 0 {
+                                                let req = call(
+                                                    "tools/call",
+                                                    json!({
+                                                        "name": "answer_note",
+                                                        "arguments": {
+                                                            "note": n,
+                                                            "followed": true,
+                                                            "answer": "Addressed."
+                                                        }
+                                                    }),
+                                                );
+                                                send_rpc(&mut wr, &mut reader, req).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                for (out_name, val) in submissions {
+                                    let req = call(
+                                        "tools/call",
+                                        json!({
+                                            "name": "submit",
+                                            "arguments": {
+                                                "output": out_name,
+                                                "value": val
+                                            }
+                                        }),
+                                    );
+                                    send_rpc(&mut wr, &mut reader, req).await;
+                                }
+                            }
+                        }
+                        let _ = events_tx
+                            .send(SessionEvent::Usage(Usage::from_counters(
+                                10, 0, 0, 10, None,
+                            )))
+                            .await;
+                        let _ = events_tx
+                            .send(SessionEvent::TurnEnded {
+                                turn_id: turn.id,
+                                stop_reason: StopReason::EndTurn,
+                                usage: None,
+                                response_text: "done".to_string(),
+                            })
+                            .await;
+                    }
+                    let _ = events_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;
+                });
+                Ok(Session {
+                    control: ctrl,
+                    events: events_rx,
+                    backend: SandboxBackend::External,
+                    capabilities: CapabilitySet::default(),
+                })
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qualified_shown_notes_validate_quote_and_route_disjoint_sibling_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let planner_a = r#"version: 1
+description: Child workflow A exporting plan with task alpha
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  tasks: nodes.plan.tasks
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "PLAN_ALPHA"
+    outputs:
+      tasks: tasks
+"#;
+    let planner_b = r#"version: 1
+description: Child workflow B exporting plan with task beta
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  tasks: nodes.plan.tasks
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "PLAN_BETA"
+    outputs:
+      tasks: tasks
+"#;
+    let root_wf = r#"version: 1
+description: Two sibling calls exporting disjoint task plans reviewed at one gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  call-a:
+    kind: call
+    workflow: planner-a
+  call-b:
+    kind: call
+    after: [call-a]
+    workflow: planner-b
+  review-both:
+    kind: gate
+    ask: always
+    after: [call-b]
+    shows: [nodes.call-a.tasks, nodes.call-b.tasks]
+    options:
+      - { id: approve, label: Approve }
+  exec-a:
+    kind: tasks
+    runner: coder
+    after: [review-both]
+    plan: nodes.call-a.tasks
+  exec-b:
+    kind: tasks
+    runner: coder
+    after: [exec-a]
+    plan: nodes.call-b.tasks
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("planner-a", planner_a),
+            ("planner-b", planner_b),
+            ("root-wf", root_wf),
+        ],
+    );
+
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let disp = build_dispatcher(&repo, &data, &person);
+    disp.engine()
+        .set_provider_factory(scripted_note_provider::ScriptedProvider::factory(
+            Arc::clone(&prompts),
+            Arc::new(|_tree, prompt| {
+                let make_plan = |tid: &str, code: &str| {
+                    json!({
+                        "summary": format!("Plan for {tid}"),
+                        "tasks": [{
+                            "id": tid,
+                            "title": format!("Work {tid}"),
+                            "scope": ["**"],
+                            "criteria": [{ "cmd": "true", "proves": "ok", "guard": true }],
+                            "changes": [{ "at": "README.md", "what": "edit", "code": code }],
+                            "unproven": "test guard"
+                        }]
+                    })
+                };
+                if prompt.contains("PLAN_ALPHA") {
+                    vec![(
+                        "tasks".into(),
+                        make_plan("alpha", "alpha-line-1\nalpha-line-2"),
+                    )]
+                } else if prompt.contains("PLAN_BETA") {
+                    vec![(
+                        "tasks".into(),
+                        make_plan("beta", "beta-line-1\nbeta-line-2"),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }),
+        ));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-both")
+        .expect("open review-both gate")
+        .id
+        .clone();
+
+    // Slot 1 (`call-a`) owns `alpha` (not `beta`); cross-slot `shown:1#task:beta` must be rejected.
+    let cross_err = rpc_err(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": { "kind": "qualified_shown", "index": 1, "inner": { "kind": "task", "task": "beta" } },
+            "text": "should fail",
+        }),
+    )
+    .await;
+    assert_eq!(cross_err.code, yunta_protocol::error::ErrorCode::NotFound);
+
+    // Valid slot-1 passage note on `alpha` (even though slot 2 supplied the projected plan!)
+    // and valid slot-2 note on `beta`.
+    let note_alpha = "SLOT_1_ALPHA_PASSAGE_NOTE";
+    let note_beta = "SLOT_2_BETA_NOTE";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 1,
+                "inner": { "kind": "change", "task": "alpha", "path": "README.md" }
+            },
+            "passage": { "start": 2, "end": 2 },
+            "text": note_alpha,
+        }),
+    )
+    .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "qualified_shown",
+                "index": 2,
+                "inner": { "kind": "task", "task": "beta" }
+            },
+            "text": note_beta,
+        }),
+    )
+    .await;
+
+    // Decision projection must quote line 2 of slot 1's `alpha` change AND route both notes
+    // to their respective unstarted tasks under `approve`.
+    let view: yunta_protocol::views::DecisionView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.get",
+        json!({ "run_id": paused.id, "decision_id": dec_id }),
+    )
+    .await;
+    let alpha_view = view
+        .notes
+        .iter()
+        .find(|n| n.text == note_alpha)
+        .expect("alpha note present in DecisionView");
+    assert_eq!(
+        alpha_view.quoted_lines,
+        vec![(2usize, "alpha-line-2".to_string())],
+        "slot 1 passage must quote lines from slot 1's plan rather than slot 2's"
+    );
+    let approve_entry = view
+        .menu
+        .iter()
+        .find(|m| m.option.as_str() == "approve")
+        .expect("approve menu entry");
+    assert!(
+        approve_entry
+            .note_routing
+            .iter()
+            .any(|r| r.target_kind == "task" && r.target_name.as_deref() == Some("alpha")),
+        "slot 1 alpha note must route to task `alpha`: {:?}",
+        approve_entry.note_routing
+    );
+    assert!(
+        approve_entry
+            .note_routing
+            .iter()
+            .any(|r| r.target_kind == "task" && r.target_name.as_deref() == Some("beta")),
+        "slot 2 beta note must route to task `beta`: {:?}",
+        approve_entry.note_routing
+    );
+
+    let finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    let recorded = prompts.lock().unwrap();
+    assert!(recorded.len() >= 4);
+    assert!(
+        recorded[2].contains(note_alpha) && !recorded[2].contains(note_beta),
+        "`exec-a` (alpha) must receive only slot 1 note"
+    );
+    assert!(
+        recorded[3].contains(note_beta) && !recorded[3].contains(note_alpha),
+        "`exec-b` (beta) must receive only slot 2 note"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn byte_identical_sibling_specs_isolate_qualified_proof_file_notes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let spec_wf = r#"version: 1
+description: Child workflow exporting a spec for a shared plan
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan:
+    type: tasks
+outputs:
+  spec: nodes.write-spec.spec
+nodes:
+  write-spec:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "WRITE_SPEC"
+    outputs:
+      spec: spec
+"#;
+    let root_wf = r#"version: 1
+description: Two sibling calls exporting byte-identical specs bound to one shared plan
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "WRITE_SHARED_PLAN"
+    outputs:
+      tasks: tasks
+  spec-a:
+    kind: call
+    after: [plan]
+    workflow: spec-wf
+    inputs:
+      plan: "${nodes.plan.tasks}"
+  spec-b:
+    kind: call
+    after: [spec-a]
+    workflow: spec-wf
+    inputs:
+      plan: "${nodes.plan.tasks}"
+  review-specs:
+    kind: gate
+    ask: always
+    after: [spec-b]
+    shows: [nodes.spec-a.spec, nodes.spec-b.spec]
+    options:
+      - { id: approve-a, label: Approve A }
+      - { id: approve-b, label: Approve B }
+  exec-a:
+    kind: tasks
+    runner: coder
+    after: [review-specs]
+    when: gates.review-specs == "approve-a"
+    plan: nodes.plan.tasks
+    spec: nodes.spec-a.spec
+  exec-b:
+    kind: tasks
+    runner: coder
+    after: [review-specs]
+    when: gates.review-specs == "approve-b"
+    plan: nodes.plan.tasks
+    spec: nodes.spec-b.spec
+"#;
+    init_git_repo(&repo, cfg, &[("spec-wf", spec_wf), ("root-wf", root_wf)]);
+
+    let note_spec_a = "SPEC_SLOT_1_ONLY_NOTE";
+    let note_spec_b = "SPEC_SLOT_2_ONLY_NOTE";
+    for (chosen_opt, expected_note, forbidden_note) in [
+        ("approve-a", note_spec_a, note_spec_b),
+        ("approve-b", note_spec_b, note_spec_a),
+    ] {
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let disp = build_dispatcher(&repo, &data, &person);
+        disp.engine()
+            .set_provider_factory(scripted_note_provider::ScriptedProvider::factory(
+                Arc::clone(&prompts),
+                Arc::new(|tree, prompt| {
+                    if prompt.contains("WRITE_SHARED_PLAN") {
+                        vec![(
+                            "tasks".into(),
+                            json!({
+                                "summary": "Shared plan",
+                                "tasks": [{
+                                    "id": "edit",
+                                    "title": "Edit marker",
+                                    "scope": ["**"],
+                                    "criteria": [{ "cmd": "true", "proves": "baseline", "guard": true }],
+                                    "changes": [{ "at": "README.md", "what": "touch" }],
+                                    "unproven": "covered by spec"
+                                }]
+                            }),
+                        )]
+                    } else if prompt.contains("WRITE_SPEC") {
+                        vec![(
+                            "spec".into(),
+                            json!({
+                                "tasks": {
+                                    "edit": {
+                                        "files": [{
+                                            "path": "tests/proof.txt",
+                                            "content": "proof-line-1\nproof-line-2\n"
+                                        }],
+                                        "tests": [{
+                                            "cmd": "test -f done.marker",
+                                            "proves": "done marker created"
+                                        }]
+                                    }
+                                }
+                            }),
+                        )]
+                    } else {
+                        // Task session: satisfy the spec's red-on-base proof criterion.
+                        let _ = std::fs::write(tree.join("done.marker"), "ok\n");
+                        Vec::new()
+                    }
+                }),
+            ));
+        let admin = AuthContext::local_admin("alice".into());
+
+        let paused: RunView = rpc_ok(
+            &disp,
+            &admin,
+            "run.start",
+            json!(RunRequest {
+                workflow: "root-wf".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(paused.status, RunStatus::Waiting);
+        let dec_id = paused
+            .decisions
+            .iter()
+            .find(|d| d.open && d.node.as_str() == "review-specs")
+            .expect("open review-specs gate")
+            .id
+            .clone();
+
+        let _: serde_json::Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.note",
+            json!({
+                "run_id": paused.id,
+                "decision_id": dec_id,
+                "part": {
+                    "kind": "qualified_shown",
+                    "index": 1,
+                    "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+                },
+                "passage": { "start": 1, "end": 1 },
+                "text": note_spec_a,
+            }),
+        )
+        .await;
+        let _: serde_json::Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.note",
+            json!({
+                "run_id": paused.id,
+                "decision_id": dec_id,
+                "part": {
+                    "kind": "qualified_shown",
+                    "index": 2,
+                    "inner": { "kind": "proof_file", "task": "edit", "path": "tests/proof.txt" }
+                },
+                "passage": { "start": 2, "end": 2 },
+                "text": note_spec_b,
+            }),
+        )
+        .await;
+
+        let finished: RunView = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: paused.id.clone(),
+                decision_id: dec_id,
+                option: OptionId::parse(chosen_opt).unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            finished.status,
+            RunStatus::Finished,
+            "run for {chosen_opt} must finish cleanly"
+        );
+
+        // Prompts: 0=plan, 1=spec-a/write-spec, 2=spec-b/write-spec, 3=exec-{a|b}.
+        let recorded = prompts.lock().unwrap();
+        assert!(
+            recorded.len() >= 4,
+            "expected at least 4 session prompts for {chosen_opt}, got {}",
+            recorded.len()
+        );
+        assert!(
+            recorded[3].contains(expected_note) && !recorded[3].contains(forbidden_note),
+            "under {chosen_opt}, task session must receive ONLY `{expected_note}` and NOT `{forbidden_note}`"
+        );
+        drop(recorded);
+        drop(disp);
+    }
+}

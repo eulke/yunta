@@ -249,6 +249,7 @@ pub async fn execute_run_agent(
     let accepted_plan_origin = resolved_docs.plan_origin;
     let accepted_spec_origin = resolved_docs.spec_origin;
     let accepted_plan_source = resolved_docs.plan_source;
+    let accepted_spec_source = resolved_docs.spec_source;
     let carried_notes = collect_carried_notes(
         engine,
         run_id,
@@ -260,8 +261,11 @@ pub async fn execute_run_agent(
         accepted_plan_digest
             .as_ref()
             .zip(accepted_plan.as_ref())
-            .map(|(d, p)| (d, accepted_plan_source.as_ref(), p)),
-        accepted_spec_digest.as_ref().zip(accepted_spec.as_ref()),
+            .map(|(d, p)| (d, accepted_plan_origin, accepted_plan_source.as_ref(), p)),
+        accepted_spec_digest
+            .as_ref()
+            .zip(accepted_spec.as_ref())
+            .map(|(d, s)| (d, accepted_spec_origin, accepted_spec_source.as_ref(), s)),
     );
     let context_sections = resolve_context_reads(
         engine,
@@ -1826,8 +1830,10 @@ pub(crate) async fn run_confined_session(
                         extra_scope,
                         plan_self_tasks,
                         submitted_plan_digest,
+                        submitted_plan_origin,
                         submitted_spec,
                         submitted_spec_digest,
+                        submitted_spec_origin,
                     ) = st_c
                         .lock()
                         .map(|g| {
@@ -1835,8 +1841,10 @@ pub(crate) async fn run_confined_session(
                                 g.granted_extra_scope.clone(),
                                 g.accepted_tasks.clone(),
                                 g.accepted_tasks_digest.clone(),
+                                g.accepted_tasks_origin,
                                 g.accepted_spec.clone(),
                                 g.accepted_spec_digest.clone(),
+                                g.accepted_spec_origin,
                             )
                         })
                         .unwrap_or_default();
@@ -1864,10 +1872,12 @@ pub(crate) async fn run_confined_session(
                     let (effective_plan_digest, effective_plan_origin) = match submitted_plan_digest
                     {
                         Some(d) => {
-                            let orig = resolve_submitted_origin(
-                                yunta_domain::document::DocumentKind::Tasks,
-                                &d,
-                            );
+                            let orig = submitted_plan_origin.or_else(|| {
+                                resolve_submitted_origin(
+                                    yunta_domain::document::DocumentKind::Tasks,
+                                    &d,
+                                )
+                            });
                             (Some(d), orig)
                         }
                         None => (plan_digest_c, plan_origin_chk),
@@ -1876,10 +1886,12 @@ pub(crate) async fn run_confined_session(
                     let (effective_spec_digest, effective_spec_origin) = match submitted_spec_digest
                     {
                         Some(d) => {
-                            let orig = resolve_submitted_origin(
-                                yunta_domain::document::DocumentKind::Spec,
-                                &d,
-                            );
+                            let orig = submitted_spec_origin.or_else(|| {
+                                resolve_submitted_origin(
+                                    yunta_domain::document::DocumentKind::Spec,
+                                    &d,
+                                )
+                            });
                             (Some(d), orig)
                         }
                         None => (spec_digest_c, spec_origin_chk),

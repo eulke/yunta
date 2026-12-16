@@ -55,8 +55,9 @@ pub struct CommandEvalOutcome {
     pub output_digest: Option<Digest>,
 }
 
-/// Callback supplied by the engine to append an event to the run log from inside a tool call.
-pub type AppendEventFn = Arc<dyn Fn(EventBody) -> Result<(), String> + Send + Sync>;
+/// Callback supplied by the engine to append an event to the run log from inside a tool call,
+/// returning the assigned event sequence number.
+pub type AppendEventFn = Arc<dyn Fn(EventBody) -> Result<u64, String> + Send + Sync>;
 
 /// Callback supplied by the engine to run live closing judgment when the agent calls `check`.
 pub type LiveCheckFn = Arc<dyn Fn(Option<&str>) -> Result<Value, ToolRefusal> + Send + Sync>;
@@ -96,10 +97,14 @@ pub struct SessionToolState {
     pub accepted_tasks: Option<TasksDocument>,
     /// Content digest of `accepted_tasks` when submitted during this session.
     pub accepted_tasks_digest: Option<Digest>,
+    /// Sequence number of the `DocumentAccepted` event for `accepted_tasks`.
+    pub accepted_tasks_origin: Option<u64>,
     /// Accepted `SpecDocument` (when spec writer submits `spec`).
     pub accepted_spec: Option<SpecDocument>,
     /// Content digest of `accepted_spec` when submitted during this session.
     pub accepted_spec_digest: Option<Digest>,
+    /// Sequence number of the `DocumentAccepted` event for `accepted_spec`.
+    pub accepted_spec_origin: Option<u64>,
     /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
     pub last_submission: Option<(String, Value)>,
     /// Decision id currently parking this session (`ask`, `request_scope`, `contest`, `request_reopen`).
@@ -183,7 +188,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         KnowledgeRunToolHandler::new(registry, project_id, actor_groups)
     }
 
-    fn emit(&self, body: EventBody) -> Result<(), ToolRefusal> {
+    fn emit(&self, body: EventBody) -> Result<u64, ToolRefusal> {
         (self.rt.append_event)(body).map_err(|e| ToolRefusal {
             rule: RuleId::Shape,
             why: format!("engine could not record event: {e}"),
@@ -432,7 +437,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 }
 
                 let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
+                let accepted_seq = self.emit(EventBody::DocumentAccepted {
                     node: self.rt.node.clone(),
                     visit: self.rt.visit,
                     output: out_name.clone(),
@@ -450,6 +455,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_tasks = Some(doc);
                     st.accepted_tasks_digest = Some(digest.clone());
+                    st.accepted_tasks_origin = (accepted_seq > 0).then_some(accepted_seq);
                     st.accepted_outputs.insert(out_name, output_summary);
                 }
                 Ok(json!({
@@ -479,7 +485,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 self.validate_spec_red_at_base(&doc)?;
 
                 let digest = self.put_blob(&raw_bytes)?;
-                self.emit(EventBody::DocumentAccepted {
+                let accepted_seq = self.emit(EventBody::DocumentAccepted {
                     node: self.rt.node.clone(),
                     visit: self.rt.visit,
                     output: out_name.clone(),
@@ -491,6 +497,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_spec = Some(doc);
                     st.accepted_spec_digest = Some(digest.clone());
+                    st.accepted_spec_origin = (accepted_seq > 0).then_some(accepted_seq);
                     st.accepted_outputs.insert(out_name, json!(digest.as_str()));
                 }
                 Ok(json!({
@@ -1114,7 +1121,11 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .ok()
             .map(|st| {
                 let (pd, po, ps) = if let Some(d) = st.accepted_tasks_digest.clone() {
-                    (Some(d), None, Some(self.rt.session_id.clone()))
+                    (
+                        Some(d),
+                        st.accepted_tasks_origin,
+                        Some(self.rt.session_id.clone()),
+                    )
                 } else {
                     (
                         self.rt.accepted_plan_digest.clone(),
@@ -1123,7 +1134,11 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     )
                 };
                 let (sd, so, ss) = if let Some(d) = st.accepted_spec_digest.clone() {
-                    (Some(d), None, Some(self.rt.session_id.clone()))
+                    (
+                        Some(d),
+                        st.accepted_spec_origin,
+                        Some(self.rt.session_id.clone()),
+                    )
                 } else {
                     (
                         self.rt.accepted_spec_digest.clone(),
@@ -1653,7 +1668,7 @@ mod tests {
             blobs,
             knowledge: None,
             rag_search: None,
-            append_event: Arc::new(|_| Ok(())),
+            append_event: Arc::new(|_| Ok(1)),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
             eval_command: Arc::new(|_, _, _| {
@@ -1765,7 +1780,7 @@ mod tests {
             rag_search: None,
             append_event: Arc::new(move |body| {
                 emitted_cb.lock().unwrap().push(body);
-                Ok(())
+                Ok(1)
             }),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
@@ -1853,7 +1868,7 @@ mod tests {
             blobs,
             knowledge: None,
             rag_search: None,
-            append_event: Arc::new(|_| Ok(())),
+            append_event: Arc::new(|_| Ok(1)),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
             eval_command: Arc::new(|_, _, _| {
@@ -1901,6 +1916,164 @@ mod tests {
                 "tests/extra.rs".to_string(),
                 "tests/more.rs".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn submit_tasks_and_spec_capture_assigned_origin_seq_for_contest_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("lib.rs"), "pub fn f() {}\n").unwrap();
+        let blobs =
+            Arc::new(yunta_store::blobs::LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
+        let emitted: Arc<Mutex<Vec<EventBody>>> = Arc::new(Mutex::new(Vec::new()));
+        let seq_counter = Arc::new(std::sync::atomic::AtomicU64::new(40));
+
+        let mut declared_outputs = BTreeMap::new();
+        declared_outputs.insert(
+            OutputName::parse("tasks").unwrap(),
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Tasks),
+        );
+        declared_outputs.insert(
+            OutputName::parse("spec").unwrap(),
+            yunta_domain::workflow::OutputType::Document(DocumentKind::Spec),
+        );
+
+        let state = Arc::new(Mutex::new(SessionToolState::default()));
+        let emitted_c = Arc::clone(&emitted);
+        let seq_c = Arc::clone(&seq_counter);
+        let tasks_payload = json!({
+            "summary": "Plan summary",
+            "tasks": [{
+                "id": "edit",
+                "title": "Edit lib",
+                "scope": ["lib.rs", "tests/**"],
+                "criteria": [{ "cmd": "false", "proves": "needs impl", "proof": [], "guard": false }],
+                "changes": [{ "at": "lib.rs", "what": "update" }]
+            }]
+        });
+        let base_plan: TasksDocument = serde_json::from_value(tasks_payload.clone()).unwrap();
+        let rt = SessionToolRuntime {
+            node: NodePath::parse("plan-self").unwrap(),
+            visit: 1,
+            session_id: SessionId::example(),
+            tree: tmp.path().to_path_buf(),
+            max_object_bytes: 1_000_000,
+            config: Config::default(),
+            declared_outputs,
+            plan_self: true,
+            current_task: None,
+            accepted_plan: Some(base_plan),
+            accepted_plan_digest: None,
+            accepted_plan_origin: None,
+            accepted_plan_session: None,
+            accepted_spec: None,
+            accepted_spec_digest: None,
+            accepted_spec_origin: None,
+            accepted_spec_session: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: None,
+            has_tasks_exec_node: false,
+            is_merge_repair: false,
+            gate_approvers: BTreeMap::new(),
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(move |body| {
+                let assigned = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                emitted_c.lock().unwrap().push(body);
+                Ok(assigned)
+            }),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|cmd, _, _| {
+                let passed = cmd == "true";
+                Ok(CommandEvalOutcome {
+                    passed,
+                    exit_code: Some(if passed { 0 } else { 1 }),
+                    distilled: if passed { "ok" } else { "red on base" }.to_string(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| Ok(())),
+            state: Arc::clone(&state),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+
+        handler
+            .handle(
+                RunTool::Submit,
+                json!({
+                    "output": "tasks",
+                    "value": tasks_payload
+                }),
+            )
+            .expect("submit tasks");
+
+        handler
+            .handle(
+                RunTool::Submit,
+                json!({
+                    "output": "spec",
+                    "value": {
+                        "tasks": {
+                            "edit": {
+                                "files": [{ "path": "tests/t.rs", "content": "// test" }],
+                                "tests": [{ "cmd": "false", "proves": "red on base" }]
+                            }
+                        }
+                    }
+                }),
+            )
+            .expect("submit spec");
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.accepted_tasks_origin,
+                Some(41),
+                "tasks submit must capture the exact assigned DocumentAccepted seq"
+            );
+            assert_eq!(
+                st.accepted_spec_origin,
+                Some(42),
+                "spec submit must capture the exact assigned DocumentAccepted seq"
+            );
+        }
+
+        handler
+            .handle(
+                RunTool::Contest,
+                json!({
+                    "criterion": "task:edit:c1",
+                    "reason": "criterion needs waiver"
+                }),
+            )
+            .expect("contest criterion");
+
+        let events = emitted.lock().unwrap();
+        let contested = events
+            .iter()
+            .find_map(|body| match body {
+                EventBody::CriterionContested {
+                    plan_origin,
+                    spec_origin,
+                    ..
+                } => Some((*plan_origin, *spec_origin)),
+                _ => None,
+            })
+            .expect("CriterionContested emitted");
+        assert_eq!(
+            contested,
+            (Some(41), Some(42)),
+            "in-session contest must carry exact submitted plan_origin and spec_origin"
         );
     }
 }

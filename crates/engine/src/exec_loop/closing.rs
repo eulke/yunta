@@ -531,12 +531,19 @@ pub(crate) async fn evaluate_closing_judgment(
             NodeCriterion::Expect { .. } => {}
         }
     }
-    let (submitted_plan_digest, submitted_spec_digest) = tool_state
+    let (
+        submitted_plan_digest,
+        submitted_plan_origin,
+        submitted_spec_digest,
+        submitted_spec_origin,
+    ) = tool_state
         .lock()
         .map(|g| {
             (
                 g.accepted_tasks_digest.clone(),
+                g.accepted_tasks_origin,
                 g.accepted_spec_digest.clone(),
+                g.accepted_spec_origin,
             )
         })
         .unwrap_or_default();
@@ -557,14 +564,18 @@ pub(crate) async fn evaluate_closing_judgment(
         };
     let (bound_plan_digest, bound_plan_origin) = match submitted_plan_digest {
         Some(d) => {
-            let orig = latest_submitted_origin(yunta_domain::document::DocumentKind::Tasks, &d);
+            let orig = submitted_plan_origin.or_else(|| {
+                latest_submitted_origin(yunta_domain::document::DocumentKind::Tasks, &d)
+            });
             (Some(d), orig)
         }
         None => (inv.accepted_plan_digest.clone(), inv.accepted_plan_origin),
     };
     let (bound_spec_digest, bound_spec_origin) = match submitted_spec_digest {
         Some(d) => {
-            let orig = latest_submitted_origin(yunta_domain::document::DocumentKind::Spec, &d);
+            let orig = submitted_spec_origin.or_else(|| {
+                latest_submitted_origin(yunta_domain::document::DocumentKind::Spec, &d)
+            });
             (Some(d), orig)
         }
         None => (inv.accepted_spec_digest.clone(), inv.accepted_spec_origin),

@@ -224,7 +224,18 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
                 for doc_ref in input_documents.values() {
-                    let id = (doc_ref.digest.clone(), doc_ref.origin_seq);
+                    let resolved_origin = doc_ref.origin_seq.or_else(|| match doc_ref.doc_kind {
+                        yunta_domain::document::DocumentKind::Tasks => tasks_by_producer
+                            .values()
+                            .find(|(d, _)| d == &doc_ref.digest)
+                            .and_then(|(_, o)| *o),
+                        yunta_domain::document::DocumentKind::Spec => specs_by_producer
+                            .values()
+                            .find(|(d, _)| d == &doc_ref.digest)
+                            .and_then(|(_, o)| *o),
+                        _ => None,
+                    });
+                    let id = (doc_ref.digest.clone(), resolved_origin);
                     match doc_ref.doc_kind {
                         yunta_domain::document::DocumentKind::Tasks => {
                             latest_plan_by_scope.insert(Some(call_node.clone()), id);
@@ -744,14 +755,14 @@ impl EngineRuntimeHandle {
             .map_err(crate::engine::store_error_to_protocol)
     }
 
-    /// Appends `body` atomically as the next sequential event on `run_id`, refusing writes
-    /// once graceful daemon shutdown has begun.
+    /// Appends `body` atomically as the next sequential event on `run_id`, returning its assigned
+    /// sequence number and refusing writes once graceful daemon shutdown has begun.
     pub fn append_next_event(
         &self,
         run_id: &RunId,
         actor: Actor,
         body: EventBody,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<u64, ProtocolError> {
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
@@ -763,18 +774,19 @@ impl EngineRuntimeHandle {
             ));
         }
         let at = (self.clock)();
-        let appended = self
+        let Some(appended) = self
             .store
             .append_next_batch(run_id, at, vec![(actor, body)])
-            .map_err(crate::engine::store_error_to_protocol)?;
-        if appended.is_none() {
+            .map_err(crate::engine::store_error_to_protocol)?
+        else {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
-        }
+        };
+        let seq = appended.last().map_or(0, |ev| ev.seq.get());
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
         }
-        Ok(())
+        Ok(seq)
     }
 }
 

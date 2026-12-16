@@ -424,6 +424,38 @@ pub fn project_run_view(
     }
 }
 
+/// Resolved per-slot documents for a gate decision's 1-based `shows:` list.
+#[derive(Clone, Default)]
+pub(crate) struct ShownSlotDocs {
+    pub(crate) plan: Option<TasksDocument>,
+    pub(crate) proof_files: BTreeMap<String, String>,
+    pub(crate) spec_writer_node: Option<NodePath>,
+    pub(crate) unstarted_tasks: Option<BTreeSet<TaskId>>,
+}
+
+/// Resolves the `(plan, proof_files)` pair that `part` addresses: for `Part::QualifiedShown`,
+/// returns the exact 1-based `shows` slot's documents when `shown_slots` is non-empty;
+/// otherwise returns the decision's default `(plan, proof_files)`.
+pub(crate) fn resolve_part_docs<'a>(
+    part: &yunta_domain::document::Part,
+    default_plan: Option<&'a TasksDocument>,
+    default_proof_files: &'a BTreeMap<String, String>,
+    shown_slots: &'a [ShownSlotDocs],
+) -> (Option<&'a TasksDocument>, &'a BTreeMap<String, String>) {
+    if let yunta_domain::document::Part::QualifiedShown { index, .. } = part {
+        if !shown_slots.is_empty() {
+            if let Some(slot) = usize::try_from(*index)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| shown_slots.get(i))
+            {
+                return (slot.plan.as_ref(), &slot.proof_files);
+            }
+        }
+    }
+    (default_plan, default_proof_files)
+}
+
 /// Hydrates a complete [`DecisionView`] for `decision_id` by folding `events` and
 /// reading referenced documents and notes from `blobs`.
 pub fn project_decision_view<B: BlobStore>(
@@ -433,6 +465,19 @@ pub fn project_decision_view<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
 ) -> Result<DecisionView, ProtocolError> {
+    project_decision_view_with_slots(run_id, decision_id, events, workflow, blobs)
+        .map(|(view, _)| view)
+}
+
+/// Projects [`DecisionView`] alongside the per-slot resolved documents for a gate's 1-based
+/// `shows:` list so note validation, passage quoting, and note routing share one resolver.
+pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
+    run_id: &RunId,
+    decision_id: &DecisionId,
+    events: &[Event],
+    workflow: Option<&Workflow>,
+    blobs: &B,
+) -> Result<(DecisionView, Vec<ShownSlotDocs>), ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
@@ -1376,43 +1421,183 @@ pub fn project_decision_view<B: BlobStore>(
                 }
             }
         };
-    let started_tasks: BTreeSet<TaskId> = started_tasks_history
-        .into_iter()
-        .filter(|(seq, task_node, _)| {
-            if *seq < invocation_start_seq
-                || *seq > target_opened_seq
-                || task_node.parent() != call_parent
-            {
-                return false;
-            }
-            if let Some(ref sel_digest) = latest_plan_digest {
-                if *seq < selected_plan_seq {
+    let started_tasks_for_plan = |cutoff_seq: u64,
+                                  plan_seq: u64,
+                                  sel_digest: Option<&Digest>,
+                                  sel_source: Option<&SelectedPlanSource>|
+     -> BTreeSet<TaskId> {
+        started_tasks_history
+            .iter()
+            .filter(|(seq, task_node, _)| {
+                if *seq < invocation_start_seq
+                    || *seq > cutoff_seq
+                    || task_node.parent() != call_parent
+                {
                     return false;
                 }
-                let known_tasks_node = effective_workflow.is_some_and(|wf| {
-                    wf.nodes
-                        .get(&task_node.leaf())
-                        .is_some_and(|n| matches!(n.kind, NodeKind::Tasks(_)))
-                });
-                if known_tasks_node {
-                    match plan_binding_for_task_start(*seq, task_node) {
-                        Some((started_src, started_digest)) => {
-                            &started_digest == sel_digest
-                                && latest_plan_source
-                                    .as_ref()
-                                    .is_none_or(|sel_src| &started_src == sel_src)
+                if let Some(sel_digest) = sel_digest {
+                    if *seq < plan_seq {
+                        return false;
+                    }
+                    let known_tasks_node = effective_workflow.is_some_and(|wf| {
+                        wf.nodes
+                            .get(&task_node.leaf())
+                            .is_some_and(|n| matches!(n.kind, NodeKind::Tasks(_)))
+                    });
+                    if known_tasks_node {
+                        match plan_binding_for_task_start(*seq, task_node) {
+                            Some((started_src, started_digest)) => {
+                                &started_digest == sel_digest
+                                    && sel_source.is_none_or(|s| &started_src == s)
+                            }
+                            None => false,
                         }
-                        None => false,
+                    } else {
+                        true
                     }
                 } else {
                     true
                 }
-            } else {
-                true
+            })
+            .map(|(_, _, tid)| tid.clone())
+            .collect()
+    };
+    let started_tasks: BTreeSet<TaskId> = started_tasks_for_plan(
+        target_opened_seq,
+        selected_plan_seq,
+        latest_plan_digest.as_ref(),
+        latest_plan_source.as_ref(),
+    );
+
+    let resolve_shown_slots_at = |cutoff_seq: u64| -> Vec<ShownSlotDocs> {
+        let Some(g) = gate_node_def else {
+            return Vec::new();
+        };
+        let mut slots = Vec::with_capacity(g.shows.len());
+        for read_spec in &g.shows {
+            let mut slot = ShownSlotDocs::default();
+            match &read_spec.kind {
+                yunta_domain::workflow::ReadKind::NodeOutput {
+                    node: src_nid,
+                    output: src_out,
+                    ..
+                } => {
+                    let full_src = match &call_parent {
+                        Some(cp) => cp.join(src_nid),
+                        None => NodePath::from_node(src_nid),
+                    };
+                    if let Some((doc_seq, _, _, _, doc_kind, digest, _)) = accepted_docs_history
+                        .iter()
+                        .rev()
+                        .find(|(s, doc_node, _, doc_out, _, _, _)| {
+                            *s >= invocation_start_seq
+                                && *s <= cutoff_seq
+                                && doc_node == &full_src
+                                && doc_out == src_out
+                                && !is_evicted_at(*s, doc_node, cutoff_seq)
+                        })
+                    {
+                        match doc_kind {
+                            DocumentKind::Tasks => {
+                                if let Ok(bytes) = blobs.get(digest) {
+                                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes)
+                                    {
+                                        let src = SelectedPlanSource::NodeOutput(
+                                            full_src.clone(),
+                                            src_out.clone(),
+                                        );
+                                        let started = started_tasks_for_plan(
+                                            cutoff_seq,
+                                            *doc_seq,
+                                            Some(digest),
+                                            Some(&src),
+                                        );
+                                        let unstarted: BTreeSet<TaskId> = doc
+                                            .tasks
+                                            .iter()
+                                            .map(|t| t.id.clone())
+                                            .filter(|id| !started.contains(id))
+                                            .collect();
+                                        slot.plan = Some(doc);
+                                        slot.unstarted_tasks = Some(unstarted);
+                                    }
+                                }
+                            }
+                            DocumentKind::Spec => {
+                                if let Ok(bytes) = blobs.get(digest) {
+                                    if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes)
+                                    {
+                                        for task_spec in spec.tasks.values() {
+                                            for file in &task_spec.files {
+                                                slot.proof_files.insert(
+                                                    file.path.clone(),
+                                                    file.content.clone(),
+                                                );
+                                            }
+                                        }
+                                        slot.spec_writer_node = Some(full_src);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                yunta_domain::workflow::ReadKind::Input { name, .. } => {
+                    if let Some(doc_ref) =
+                        active_call_entry.and_then(|(_, _, _, docs)| docs.get(name.as_str()))
+                    {
+                        match doc_ref.doc_kind {
+                            DocumentKind::Tasks => {
+                                if let Ok(bytes) = blobs.get(&doc_ref.digest) {
+                                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes)
+                                    {
+                                        let src = SelectedPlanSource::CallInput(
+                                            name.as_str().to_string(),
+                                        );
+                                        let started = started_tasks_for_plan(
+                                            cutoff_seq,
+                                            invocation_start_seq,
+                                            Some(&doc_ref.digest),
+                                            Some(&src),
+                                        );
+                                        let unstarted: BTreeSet<TaskId> = doc
+                                            .tasks
+                                            .iter()
+                                            .map(|t| t.id.clone())
+                                            .filter(|id| !started.contains(id))
+                                            .collect();
+                                        slot.plan = Some(doc);
+                                        slot.unstarted_tasks = Some(unstarted);
+                                    }
+                                }
+                            }
+                            DocumentKind::Spec => {
+                                if let Ok(bytes) = blobs.get(&doc_ref.digest) {
+                                    if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes)
+                                    {
+                                        for task_spec in spec.tasks.values() {
+                                            for file in &task_spec.files {
+                                                slot.proof_files.insert(
+                                                    file.path.clone(),
+                                                    file.content.clone(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
-        })
-        .map(|(_, _, tid)| tid)
-        .collect();
+            slots.push(slot);
+        }
+        slots
+    };
+    let shown_slots = resolve_shown_slots_at(target_opened_seq);
 
     let plan: Option<TasksDocument> = latest_plan_digest.as_ref().and_then(|d| {
         blobs
@@ -1558,14 +1743,34 @@ pub fn project_decision_view<B: BlobStore>(
             raw_notes
                 .keys()
                 .map(|k| {
+                    let (route_plan, route_spec_writer, route_unstarted) = match &k.part {
+                        yunta_domain::document::Part::QualifiedShown { index, .. }
+                            if !shown_slots.is_empty() =>
+                        {
+                            if let Some(slot) = usize::try_from(*index)
+                                .ok()
+                                .and_then(|n| n.checked_sub(1))
+                                .and_then(|i| shown_slots.get(i))
+                            {
+                                (
+                                    slot.plan.as_ref(),
+                                    slot.spec_writer_node.as_ref().or(spec_writer_node.as_ref()),
+                                    slot.unstarted_tasks.as_ref().unwrap_or(&unstarted_tasks),
+                                )
+                            } else {
+                                (plan.as_ref(), spec_writer_node.as_ref(), &unstarted_tasks)
+                            }
+                        }
+                        _ => (plan.as_ref(), spec_writer_node.as_ref(), &unstarted_tasks),
+                    };
                     let mut dest = route_note_for_option(
                         &k.part,
                         k.passage,
                         opt.to.as_ref(),
                         wf,
-                        plan.as_ref(),
-                        spec_writer_node.as_ref(),
-                        &unstarted_tasks,
+                        route_plan,
+                        route_spec_writer,
+                        route_unstarted,
                     );
                     if dest.target_kind == "node" {
                         if let Some(ref target_str) = dest.target_name {
@@ -1647,8 +1852,10 @@ pub fn project_decision_view<B: BlobStore>(
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .unwrap_or_default();
+            let (part_plan, part_proofs) =
+                resolve_part_docs(&k.part, plan.as_ref(), &proof_files, &shown_slots);
             let quoted_lines =
-                extract_passage(&k.part, k.passage, plan.as_ref(), &proof_files, &diff_files)
+                extract_passage(&k.part, k.passage, part_plan, part_proofs, &diff_files)
                     .unwrap_or_default();
             let answers = note_answers.get(k).cloned().unwrap_or_default();
             let dest = chosen_entry.and_then(|e| {
@@ -1763,6 +1970,7 @@ pub fn project_decision_view<B: BlobStore>(
                     }
                 }
             }
+            let prev_shown_slots = resolve_shown_slots_at(prev_opened_seq);
             let prev_diff_files = decision_diff_files(&prev_id, events, blobs);
             let prev_raw = notes_by_decision.get(&prev_id).cloned().unwrap_or_default();
             let prev_notes: Vec<NoteView> = prev_raw
@@ -1774,15 +1982,18 @@ pub fn project_decision_view<B: BlobStore>(
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok())
                         .unwrap_or_default();
-                    let old_lines = extract_passage(
+                    let (old_plan, old_proofs) = resolve_part_docs(
                         &k.part,
-                        k.passage,
                         effective_prev_plan.as_ref(),
                         &prev_proof_files,
-                        &prev_diff_files,
-                    )
-                    .unwrap_or_default();
-                    let part_res = part_lines(&k.part, plan.as_ref(), &proof_files, &diff_files);
+                        &prev_shown_slots,
+                    );
+                    let old_lines =
+                        extract_passage(&k.part, k.passage, old_plan, old_proofs, &prev_diff_files)
+                            .unwrap_or_default();
+                    let (new_plan, new_proofs) =
+                        resolve_part_docs(&k.part, plan.as_ref(), &proof_files, &shown_slots);
+                    let part_res = part_lines(&k.part, new_plan, new_proofs, &diff_files);
                     let new_part_lines = part_res.ok();
                     let pstatus = Some(compare_passage_across_rounds(
                         &old_lines,
@@ -1831,27 +2042,30 @@ pub fn project_decision_view<B: BlobStore>(
         format!("Decision on `{node}`")
     };
 
-    Ok(DecisionView {
-        id: decision_id.clone(),
-        run: run_id.clone(),
-        kind,
-        node: node.clone(),
-        open,
-        question,
-        menu: menu_entries,
-        recommendation,
-        plan,
-        questions,
-        document_deliverers,
-        base_criteria,
-        proof_files,
-        diff_files,
-        findings,
-        notes,
-        previous_round,
-        resolved_option,
-        resolved_text,
-    })
+    Ok((
+        DecisionView {
+            id: decision_id.clone(),
+            run: run_id.clone(),
+            kind,
+            node: node.clone(),
+            open,
+            question,
+            menu: menu_entries,
+            recommendation,
+            plan,
+            questions,
+            document_deliverers,
+            base_criteria,
+            proof_files,
+            diff_files,
+            findings,
+            notes,
+            previous_round,
+            resolved_option,
+            resolved_text,
+        },
+        shown_slots,
+    ))
 }
 
 /// Loads the [`QuestionsDocument`] associated with `decision_id`, preferring the document

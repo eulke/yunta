@@ -133,7 +133,6 @@ pub struct RunState {
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
     pub delivered_judged_commits: BTreeSet<String>,
     /// Commits judged green including all enclosing invariants (equals `delivered_judged_commits` at root).
-    #[serde(default)]
     pub delivered_pr_judged_commits: BTreeSet<String>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
@@ -1032,5 +1031,77 @@ mod tests {
         assert_eq!(reset.last_finished_visit, None);
         assert!(reset.outputs.is_empty());
         assert!(reset.documents.is_empty());
+    }
+
+    #[test]
+    fn prior_snapshot_missing_delivered_pr_judged_commits_fails_deserialization_for_replay_equivalence(
+    ) {
+        let run = RunId::example();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        // A root log where delivery passed on commit `abc1234` populates both
+        // `delivered_judged_commits` and `delivered_pr_judged_commits` on full replay.
+        let mut replayed = RunState::default();
+        replayed = fold(
+            replayed,
+            &ev(
+                1,
+                EventBody::DeliveryJudged {
+                    step: StepId::example(),
+                    commit: "abc1234".into(),
+                    delivery_point: "publish".into(),
+                    results: Vec::new(),
+                    includes_enclosing_invariants: false,
+                },
+            ),
+        );
+        assert!(replayed.delivered_judged_commits.contains("abc1234"));
+        assert!(replayed.delivered_pr_judged_commits.contains("abc1234"));
+
+        // Removing `delivered_pr_judged_commits` simulates a snapshot saved before the field
+        // existed. Deserialization must fail so snapshot loaders fall back to full replay rather
+        // than hydrating an empty PR-judgment set that diverges from scheduler decisions.
+        let mut json_val = serde_json::to_value(&replayed).unwrap();
+        let removed = json_val
+            .as_object_mut()
+            .unwrap()
+            .remove("delivered_pr_judged_commits");
+        assert!(removed.is_some());
+        let err = serde_json::from_value::<RunState>(json_val)
+            .expect_err("snapshot omitting delivered_pr_judged_commits must fail deserialization");
+        assert!(
+            err.to_string().contains("delivered_pr_judged_commits"),
+            "unexpected deserialization error: {err}"
+        );
+
+        // Fresh snapshots round-trip with exact state equivalence to full replay, including
+        // scheduler decisions for a workflow with a PR delivery point.
+        let round_tripped: RunState =
+            serde_json::from_str(&serde_json::to_string(&replayed).unwrap()).unwrap();
+        assert_eq!(round_tripped, replayed);
+        let wf = crate::workflow::parse_workflow(
+            "version: 1\ndescription: pr\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  publish:\n    kind: pull_request\n    title: t\n",
+        )
+        .unwrap();
+        let checked = crate::check::check_workflow(
+            wf,
+            &Config::default(),
+            &crate::check::CheckContext::default(),
+        )
+        .unwrap();
+        let mut st_replayed = replayed;
+        st_replayed.head_commit = "abc1234".into();
+        let mut st_round_tripped = round_tripped;
+        st_round_tripped.head_commit = "abc1234".into();
+        assert_eq!(
+            crate::scheduler::next(&st_replayed, &checked),
+            crate::scheduler::next(&st_round_tripped, &checked),
+            "replayed state and fresh snapshot must schedule identical steps"
+        );
     }
 }

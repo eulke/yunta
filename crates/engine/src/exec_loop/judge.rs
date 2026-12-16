@@ -2381,6 +2381,7 @@ fn build_and_store_receipt(
     let mut seen_sessions: BTreeSet<SessionId> = BTreeSet::new();
     let mut sessions: Vec<ReceiptSession> = Vec::new();
     let mut cited_set: BTreeSet<Digest> = BTreeSet::new();
+    let mut seen_unproven_plans: BTreeSet<super::DocIdentity> = BTreeSet::new();
     let mut accepted_without_evidence: Vec<AcceptedDeviation> = Vec::new();
     let mut contests = BTreeMap::new();
     let mut unkeyed = BTreeMap::new();
@@ -2429,12 +2430,15 @@ fn build_and_store_receipt(
                 node,
                 doc_kind,
                 digest,
+                origin_seq,
                 ..
             } => {
-                let first_seen = cited_set.insert(digest.clone());
-                // Deduplicate re-exported `TasksDocument` acceptances across call boundaries so
-                // unproven-task deviations keep the originating producer/actor and appear once.
-                if *doc_kind == DocumentKind::Tasks && first_seen {
+                cited_set.insert(digest.clone());
+                // Deduplicate genuine re-exports by `(digest, origin_seq)` while keeping
+                // independent byte-identical sibling plans as separate unproven-task deviations.
+                let plan_id: super::DocIdentity =
+                    (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                if *doc_kind == DocumentKind::Tasks && seen_unproven_plans.insert(plan_id) {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(plan) = serde_json::from_slice::<TasksDocument>(&bytes) {
                             for task in plan.tasks {
@@ -2971,7 +2975,18 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
                 for doc_ref in input_documents.values() {
-                    let id: super::DocIdentity = (doc_ref.digest.clone(), doc_ref.origin_seq);
+                    let resolved_origin = doc_ref.origin_seq.or_else(|| match doc_ref.doc_kind {
+                        DocumentKind::Tasks => plans_by_producer
+                            .values()
+                            .find(|(d, _)| d == &doc_ref.digest)
+                            .and_then(|(_, o)| *o),
+                        DocumentKind::Spec => specs_by_producer
+                            .values()
+                            .find(|(d, _)| d == &doc_ref.digest)
+                            .and_then(|(_, o)| *o),
+                        _ => None,
+                    });
+                    let id: super::DocIdentity = (doc_ref.digest.clone(), resolved_origin);
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
                             if plan_docs.contains_key(&doc_ref.digest) {
@@ -3057,9 +3072,15 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                     } else {
                         latest_plan_by_scope
                             .get(&scope)
-                            .filter(|(d, _)| d == pd)
+                            .filter(|(d, o)| d == pd && o.is_some())
                             .cloned()
                             .or_else(|| plans_by_producer.values().find(|(d, _)| d == pd).cloned())
+                            .or_else(|| {
+                                latest_plan_by_scope
+                                    .get(&scope)
+                                    .filter(|(d, _)| d == pd)
+                                    .cloned()
+                            })
                             .unwrap_or_else(|| (pd.clone(), None))
                     };
                     let resolved_spec_id = spec_digest.as_ref().map(|sd| {
@@ -3068,10 +3089,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         } else {
                             latest_spec_by_scope
                                 .get(&scope)
-                                .filter(|((d, _), _)| d == sd)
+                                .filter(|((d, o), _)| d == sd && o.is_some())
                                 .map(|(id, _)| id.clone())
                                 .or_else(|| {
                                     specs_by_producer.values().find(|(d, _)| d == sd).cloned()
+                                })
+                                .or_else(|| {
+                                    latest_spec_by_scope
+                                        .get(&scope)
+                                        .filter(|((d, _), _)| d == sd)
+                                        .map(|(id, _)| id.clone())
                                 })
                                 .unwrap_or_else(|| (sd.clone(), None))
                         }
@@ -3088,7 +3115,17 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 .get(d)
                                 .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
                         })
-                        .cloned();
+                        .map(|(d, o)| {
+                            if o.is_some() {
+                                (d.clone(), *o)
+                            } else {
+                                plans_by_producer
+                                    .values()
+                                    .find(|(pd, _)| pd == d)
+                                    .cloned()
+                                    .unwrap_or_else(|| (d.clone(), None))
+                            }
+                        });
                     (found, ClosedTaskSpecBinding::LegacyFallback)
                 };
                 if let Some(id) = target_id {
@@ -3196,7 +3233,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         let Some(plan) = plan_docs.get(&plan_id.0).cloned() else {
             continue;
         };
-        let closed_task_bindings = closed_bindings_by_plan.remove(&plan_id).unwrap_or_default();
+        let mut closed_task_bindings = closed_bindings_by_plan.remove(&plan_id).unwrap_or_default();
+        // Merge any pre-lineage `(digest, None)` historical closures that lacked `plan_origin`.
+        if let Some(legacy_bindings) = closed_bindings_by_plan.get(&(plan_id.0.clone(), None)) {
+            for (task_id, bset) in legacy_bindings {
+                closed_task_bindings
+                    .entry(task_id.clone())
+                    .or_default()
+                    .extend(bset.iter().cloned());
+            }
+        }
         let (default_spec_digest, default_spec_origin, default_spec) =
             match latest_spec_by_scope.get(&scope) {
                 Some(((sd, orig), sp)) => (Some(sd.clone()), *orig, Some(sp.clone())),
@@ -3911,6 +3957,289 @@ mod tests {
                 EventBody::FindingPosted { id, .. } if id.as_str() == finding_2
             )),
             "Findings command output must emit FindingPosted events"
+        );
+    }
+
+    #[test]
+    fn historical_originless_call_input_and_task_closed_preserve_delivery_closures() {
+        let td = tempfile::tempdir().unwrap();
+        let project = td.path().join("repo");
+        let person = td.path().join("person");
+        let data = td.path().join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).unwrap();
+        git.run(&project, &["init", "-b", "main"]).unwrap();
+        std::fs::write(project.join("README.md"), "base\n").unwrap();
+        git.run(&project, &["add", "."]).unwrap();
+        git.run(&project, &["commit", "-m", "init"]).unwrap();
+
+        let engine = Engine::open(
+            project,
+            person,
+            data,
+            Arc::new(UnconfiguredForge::new("test")),
+            test_clock(),
+            true,
+        )
+        .unwrap();
+
+        let task_id = yunta_domain::id::TaskId::parse("edit").unwrap();
+        let plan = TasksDocument {
+            summary: "Plan".into(),
+            description: None,
+            design: None,
+            choices: Vec::new(),
+            shapes: Vec::new(),
+            risks: Vec::new(),
+            out_of_scope: Vec::new(),
+            tasks: vec![yunta_domain::document::TaskItem {
+                id: task_id.clone(),
+                title: "Edit".into(),
+                scope: vec!["src/**".into()],
+                criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
+                    cmd: "true".into(),
+                    proves: "ok".into(),
+                    proof: Vec::new(),
+                    guard: false,
+                    environment: None,
+                }],
+                changes: Vec::new(),
+                uses: Vec::new(),
+                depends_on: Vec::new(),
+                invariants: Vec::new(),
+                notes: None,
+                unproven: None,
+            }],
+        };
+        let plan_bytes = serde_json::to_vec(&plan).unwrap();
+        let plan_digest = engine.blobs().put(&plan_bytes, 1_000_000).unwrap();
+
+        let mk_ev = |seq: u64, body: EventBody| Event {
+            run: RunId::example(),
+            seq: yunta_domain::id::Seq::new(seq).unwrap(),
+            at: yunta_domain::id::Timestamp::from_millis(
+                1_700_000_000_000 + i64::try_from(seq).unwrap_or(0),
+            ),
+            actor: Actor::engine(),
+            body,
+        };
+        let call_node = NodePath::parse("exec-call").unwrap();
+        let mut input_docs = BTreeMap::new();
+        input_docs.insert(
+            "plan".to_string(),
+            yunta_domain::event::CallInputDocument {
+                doc_kind: DocumentKind::Tasks,
+                digest: plan_digest.clone(),
+                source_session: None,
+                origin_seq: None,
+            },
+        );
+        let events = vec![
+            mk_ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("planner").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+            mk_ev(
+                2,
+                EventBody::CallEntered {
+                    node: call_node.clone(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: input_docs,
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("exec-call/work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("abc1234".into()),
+                    plan_digest: Some(plan_digest.clone()),
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+        ];
+
+        let collected = collect_active_plans_and_closed_tasks(&engine, &events);
+        assert!(collected.evidence_errors.is_empty());
+        assert_eq!(collected.plans.len(), 1);
+        assert!(
+            collected.plans[0]
+                .closed_task_bindings
+                .contains_key(task_id.as_str()),
+            "historical CallEntered(origin_seq: None) + TaskClosed(plan_origin: None) must retain closed task"
+        );
+    }
+
+    #[test]
+    fn receipt_records_two_deviations_for_independent_byte_identical_plans_and_one_for_reexport() {
+        let td = tempfile::tempdir().unwrap();
+        let project = td.path().join("repo");
+        let person = td.path().join("person");
+        let data = td.path().join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).unwrap();
+        git.run(&project, &["init", "-b", "main"]).unwrap();
+        std::fs::write(project.join("README.md"), "hello\n").unwrap();
+        git.run(&project, &["add", "."]).unwrap();
+        git.run(&project, &["commit", "-m", "init"]).unwrap();
+        let base_sha = git.rev_parse(&project, "HEAD").unwrap();
+
+        let engine = Engine::open(
+            project,
+            person,
+            data,
+            Arc::new(UnconfiguredForge::new("test")),
+            test_clock(),
+            true,
+        )
+        .unwrap();
+
+        let plan = TasksDocument {
+            summary: "Shared plan".into(),
+            description: None,
+            design: None,
+            choices: Vec::new(),
+            shapes: Vec::new(),
+            risks: Vec::new(),
+            out_of_scope: Vec::new(),
+            tasks: vec![yunta_domain::document::TaskItem {
+                id: yunta_domain::id::TaskId::parse("edit").unwrap(),
+                title: "Edit".into(),
+                scope: vec!["README.md".into()],
+                criteria: vec![yunta_domain::document::TaskCriterion::Cmd {
+                    cmd: "true".into(),
+                    proves: "guard".into(),
+                    proof: Vec::new(),
+                    guard: true,
+                    environment: None,
+                }],
+                changes: Vec::new(),
+                uses: Vec::new(),
+                depends_on: Vec::new(),
+                invariants: Vec::new(),
+                notes: None,
+                unproven: Some("verified manually".into()),
+            }],
+        };
+        let plan_bytes = serde_json::to_vec(&plan).unwrap();
+        let plan_digest = engine.blobs().put(&plan_bytes, 1_000_000).unwrap();
+        let mk_ev = |seq: u64, body: EventBody| Event {
+            run: RunId::example(),
+            seq: yunta_domain::id::Seq::new(seq).unwrap(),
+            at: yunta_domain::id::Timestamp::from_millis(
+                1_700_000_000_000 + i64::try_from(seq).unwrap_or(0),
+            ),
+            actor: Actor::engine(),
+            body,
+        };
+        let state = RunState {
+            run_id: Some(RunId::example()),
+            base_sha: base_sha.clone(),
+            head_commit: base_sha,
+            workflow: Some(yunta_domain::id::WorkflowName::parse("root").unwrap()),
+            workflow_digest: Some(Digest::of_bytes(b"root")),
+            ..Default::default()
+        };
+
+        // Case 1: Two independent byte-identical sibling plans (`origin_seq: Some(1)` vs `Some(2)`)
+        // must produce two distinct unproven-task deviations.
+        let independent_events = vec![
+            mk_ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-a").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: None,
+                    origin_seq: Some(1),
+                },
+            ),
+            mk_ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: None,
+                    origin_seq: Some(2),
+                },
+            ),
+        ];
+        let (_, receipt_indep) = build_and_store_receipt(
+            &engine,
+            &RunId::example(),
+            &state,
+            &independent_events,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            receipt_indep.accepted_without_evidence.len(),
+            2,
+            "two independent byte-identical sibling plans must emit two unproven-task deviations"
+        );
+
+        // Case 2: Genuine re-export (`origin_seq: Some(1)` repeated) must deduplicate to one deviation.
+        let reexport_events = vec![
+            mk_ev(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("sub/plan").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest.clone(),
+                    session: None,
+                    origin_seq: Some(1),
+                },
+            ),
+            mk_ev(
+                2,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("sub").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: plan_digest,
+                    session: None,
+                    origin_seq: Some(1),
+                },
+            ),
+        ];
+        let (_, receipt_reexport) =
+            build_and_store_receipt(&engine, &RunId::example(), &state, &reexport_events, true)
+                .unwrap();
+        assert_eq!(
+            receipt_reexport.accepted_without_evidence.len(),
+            1,
+            "genuine re-export of the same plan origin must deduplicate to one deviation"
         );
     }
 }

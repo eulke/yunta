@@ -7138,7 +7138,7 @@ impl Engine {
                 }
             }
         }
-        let current_view = project_decision_view(
+        let (current_view, shown_slots) = crate::projection::project_decision_view_with_slots(
             &first.run_id,
             &first.decision_id,
             &events,
@@ -7152,10 +7152,16 @@ impl Engine {
             .map(|f| f.id.as_str())
             .collect();
         for params in notes {
-            crate::notes::validate_part_exists_in_decision(
+            let (part_plan, part_proofs) = crate::projection::resolve_part_docs(
                 &params.part,
                 current_view.plan.as_ref(),
                 &current_view.proof_files,
+                &shown_slots,
+            );
+            crate::notes::validate_part_exists_in_decision(
+                &params.part,
+                part_plan,
+                part_proofs,
                 &diff_files,
                 Some(&finding_ids),
                 Some(shown_count),
@@ -7163,8 +7169,8 @@ impl Engine {
             let _extracted = extract_passage(
                 &params.part,
                 params.passage,
-                current_view.plan.as_ref(),
-                &current_view.proof_files,
+                part_plan,
+                part_proofs,
                 &diff_files,
             )?;
         }
@@ -7250,7 +7256,7 @@ impl Engine {
                 }
             }
 
-            let current_view = project_decision_view(
+            let (current_view, shown_slots) = crate::projection::project_decision_view_with_slots(
                 &first.run_id,
                 &first.decision_id,
                 &events,
@@ -7266,10 +7272,16 @@ impl Engine {
 
             // Validate every note in the batch before persisting any blob or event.
             for params in notes {
-                crate::notes::validate_part_exists_in_decision(
+                let (part_plan, part_proofs) = crate::projection::resolve_part_docs(
                     &params.part,
                     current_view.plan.as_ref(),
                     &current_view.proof_files,
+                    &shown_slots,
+                );
+                crate::notes::validate_part_exists_in_decision(
+                    &params.part,
+                    part_plan,
+                    part_proofs,
                     &diff_files,
                     Some(&finding_ids),
                     Some(shown_count),
@@ -7277,8 +7289,8 @@ impl Engine {
                 let _extracted = extract_passage(
                     &params.part,
                     params.passage,
-                    current_view.plan.as_ref(),
-                    &current_view.proof_files,
+                    part_plan,
+                    part_proofs,
                     &diff_files,
                 )?;
             }
@@ -8488,12 +8500,21 @@ impl Engine {
                     format!("recorded root workflow `{root_name}` is not valid UTF-8: {e}"),
                 )
             })?;
-            parse_workflow(&src).map_err(|e| {
+            let mut parsed = parse_workflow(&src).map_err(|e| {
                 ProtocolError::invalid(
                     "workflow_parse",
                     format!("recorded root workflow `{root_name}` failed to parse: {e}"),
                 )
-            })?
+            })?;
+            let mut dummy_gates = BTreeMap::new();
+            apply_run_request_overrides_raw(
+                &mut parsed,
+                &mut dummy_gates,
+                state.ask_always,
+                &state.runner_overrides,
+                &state.config,
+            )?;
+            parsed
         } else {
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
