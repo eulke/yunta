@@ -190,6 +190,7 @@ export function DecisionDeskPage({
     Map<string, { retriesFailed: number; nextRetryAt: number | null }>
   >(new Map());
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerDeadlineRef = useRef<number | null>(null);
   const [openedSyncNonce, setOpenedSyncNonce] = useState(0);
   const prevConnRef = useRef(connectionState);
   useEffect(() => {
@@ -197,6 +198,11 @@ export function DecisionDeskPage({
     prevConnRef.current = connectionState;
     if (prev !== "connected" && connectionState === "connected") {
       placeRetriesRef.current.clear();
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+        retryTimerDeadlineRef.current = null;
+      }
       setOpenedSyncNonce((n) => n + 1);
     }
   }, [connectionState]);
@@ -204,6 +210,8 @@ export function DecisionDeskPage({
     return () => {
       if (retryTimerRef.current !== null) {
         clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+        retryTimerDeadlineRef.current = null;
       }
     };
   }, []);
@@ -236,12 +244,22 @@ export function DecisionDeskPage({
       }
     }
     const scheduleTimerAt = (targetMs: number) => {
-      const delayMs = Math.max(50, targetMs - Date.now());
+      // Never push back an existing earlier deadline when another place schedules a longer backoff.
+      if (
+        retryTimerRef.current !== null &&
+        retryTimerDeadlineRef.current !== null &&
+        retryTimerDeadlineRef.current <= targetMs
+      ) {
+        return;
+      }
       if (retryTimerRef.current !== null) {
         clearTimeout(retryTimerRef.current);
       }
+      retryTimerDeadlineRef.current = targetMs;
+      const delayMs = Math.max(50, targetMs - Date.now());
       retryTimerRef.current = setTimeout(() => {
         retryTimerRef.current = null;
+        retryTimerDeadlineRef.current = null;
         setOpenedSyncNonce((n) => n + 1);
       }, delayMs);
     };
@@ -309,7 +327,7 @@ export function DecisionDeskPage({
           }
         });
     }
-    if (earliestPendingRetryAt !== null && retryTimerRef.current === null) {
+    if (earliestPendingRetryAt !== null) {
       scheduleTimerAt(earliestPendingRetryAt);
     }
   }, [

@@ -268,7 +268,7 @@ export function StartRunDialog({
           </Button>
           <Button
             variant="primary"
-            disabled={!effectiveWorkflow || preflightBlocksStart || startRun.isPending}
+            disabled={!effectiveWorkflow || preflightBlocksStart || mutationBusy}
             onClick={(e) => handleSubmit(e)}
           >
             {startRun.isPending ? "Starting…" : "Start run"}

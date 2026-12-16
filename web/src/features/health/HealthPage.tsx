@@ -708,7 +708,19 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 )}
               </h2>
 
-              {tableView ? (
+              {!data.outcomesAvailable ? (
+                tableView ? (
+                  <DataTable
+                    caption="Run flow breakdown"
+                    headers={["Period / Status", "Runs", "Delivered"]}
+                    rows={[["Unavailable", "—", "—"]]}
+                  />
+                ) : (
+                  <p className="py-10 text-body text-ink-muted">
+                    Flow metrics are unavailable or suppressed by policy.
+                  </p>
+                )
+              ) : tableView ? (
                 <DataTable
                   caption="Run flow breakdown"
                   headers={["Period / Status", "Runs", "Delivered"]}
@@ -730,9 +742,15 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                 />
               )}
               <p className="text-caption text-ink-muted">
-                Finished runs:{" "}
-                <span className="font-mono tabular-nums">{data.outcomes.finished}</span> · n ={" "}
-                <span className="font-mono tabular-nums">{data.outcomes.total}</span> runs
+                {data.outcomesAvailable ? (
+                  <>
+                    Finished runs:{" "}
+                    <span className="font-mono tabular-nums">{data.outcomes.finished}</span> · n ={" "}
+                    <span className="font-mono tabular-nums">{data.outcomes.total}</span> runs
+                  </>
+                ) : (
+                  <span>Run counts unavailable for this window</span>
+                )}
               </p>
             </section>
 
@@ -746,8 +764,10 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                   <>
                     <span className="tabular-nums">{cleanPct}%</span> clean delivery
                   </>
-                ) : (
+                ) : data.outcomesAvailable ? (
                   <span>No finished runs yet</span>
+                ) : (
+                  <span>Quality telemetry unavailable</span>
                 )}{" "}
                 ·{" "}
                 <span className="tabular-nums">
@@ -897,8 +917,8 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
                       : [
                           [
                             "Workspace total",
-                            String(data.outcomes.total),
-                            String(data.outcomes.delivered),
+                            data.outcomesAvailable ? String(data.outcomes.total) : "—",
+                            data.outcomesAvailable ? String(data.outcomes.delivered) : "—",
                             data.economics
                               ? formatTokens(data.economics.total_weighted_tokens)
                               : "—",

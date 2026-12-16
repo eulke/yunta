@@ -970,8 +970,8 @@ export function WorkflowStudioPage({
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-tone-warning-border bg-tone-warning-bg/55 px-4 py-2 text-caption text-tone-warning-fg"
         >
           <span>
-            Workflow changed on disk (rev {conflictSha?.slice(0, 10) ?? "unknown"}). Your YAML edits
-            are preserved.
+            Workflow changed on disk (rev {conflictSha ? conflictSha.slice(0, 10) : "absent"}). Your
+            YAML edits are preserved.
           </span>
           <div className="flex items-center gap-2">
             <Button
@@ -1155,7 +1155,13 @@ export function WorkflowStudioPage({
         confirmLabel="Overwrite file"
         confirmTone="danger"
         busy={mutations.saveWorkflow.isPending}
-        {...(conflictSha ? { revisionKey: conflictSha } : {})}
+        revisionKey={`${encodeSavePlace(savePlace)}:${
+          conflictPlace && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace)
+            ? (conflictSha ?? "absent")
+            : originPlace && encodeSavePlace(originPlace) === encodeSavePlace(savePlace)
+              ? (revision ?? "absent")
+              : "absent"
+        }`}
         onConfirm={() => {
           const conflictMatchesDestination =
             conflictPlace !== null && encodeSavePlace(conflictPlace) === encodeSavePlace(savePlace);
