@@ -5727,6 +5727,7 @@ nodes:
     let note_a = "REVISE_PLANNER_A_RISKS_NOTE";
     let note_b = "REVISE_PLANNER_B_OOS_NOTE";
     let note_ext = "EXTERNAL_PLAN_NOTE_MUST_NOT_BROADCAST_INTO_OUTER";
+    let note_ext_whole = "EXTERNAL_WHOLE_SHOWN_NOTE_MUST_NOT_BROADCAST_INTO_OUTER";
     let _: serde_json::Value = rpc_ok(
         &disp,
         &admin,
@@ -5778,6 +5779,64 @@ nodes:
         }),
     )
     .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": {
+                "kind": "shown",
+                "index": 3
+            },
+            "text": note_ext_whole,
+        }),
+    )
+    .await;
+
+    // Verify decision projection advertises `no_session` for BOTH `shown:3#risks` and whole-doc
+    // `shown:3` targeting the externally forwarded export `nodes.outer.ext-plan`, while keeping
+    // `target_kind: "node"` for the locally authored exports `shown:1#risks` and `shown:2#out_of_scope`.
+    let pre_resolve_view: yunta_protocol::views::DecisionView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.get",
+        json!({ "run_id": paused.id, "decision_id": dec_id }),
+    )
+    .await;
+    let revise_entry = pre_resolve_view
+        .menu
+        .iter()
+        .find(|m| m.option.as_str() == "revise")
+        .expect("revise menu entry");
+    for (part_str, expected_kind) in [
+        ("shown:1#risks", "node"),
+        ("shown:2#out_of_scope", "node"),
+        ("shown:3#risks", "no_session"),
+        ("shown:3", "no_session"),
+    ] {
+        let route = revise_entry
+            .note_routing
+            .iter()
+            .find(|r| r.part.to_string() == part_str)
+            .unwrap_or_else(|| panic!("missing note_routing entry for {part_str}"));
+        assert_eq!(
+            route.target_kind, expected_kind,
+            "projection routing for {part_str} must match runtime delivery"
+        );
+    }
+
+    // Mutate `outer-wf.yaml` on disk BEFORE revision so `ext-plan` points to `nodes.planner-b.tasks`.
+    // Decision-time export tracing (`cutoff_seq = dec_opened_seq`) must STILL suppress the earlier
+    // `shown:3` and `shown:3#risks` review notes instead of redirecting them to `planner-b`!
+    let mutated_outer_wf =
+        outer_wf.replace("ext-plan: inputs.ext-in", "ext-plan: nodes.planner-b.tasks");
+    std::fs::write(
+        repo.join(".yunta/workflows/outer-wf.yaml"),
+        mutated_outer_wf,
+    )
+    .expect("mutate outer-wf on disk before revision");
 
     let paused_round_2: RunView = rpc_ok(
         &disp,
@@ -5785,7 +5844,7 @@ nodes:
         "decision.resolve",
         json!(DecisionResolveParams {
             run_id: paused.id.clone(),
-            decision_id: dec_id,
+            decision_id: dec_id.clone(),
             option: OptionId::parse("revise").unwrap(),
             text: None,
             answers: BTreeMap::new(),
@@ -5795,6 +5854,28 @@ nodes:
     )
     .await;
     assert_eq!(paused_round_2.status, RunStatus::Waiting);
+
+    // After resolving `revise` while the run is still open, `decision.get` on the resolved gate
+    // must report `ReachedNoSession` (never `Carried`) for both external-export notes!
+    let post_resolve_view: yunta_protocol::views::DecisionView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.get",
+        json!({ "run_id": paused.id, "decision_id": dec_id }),
+    )
+    .await;
+    for part_str in ["shown:3#risks", "shown:3"] {
+        let nv = post_resolve_view
+            .notes
+            .iter()
+            .find(|n| n.part.to_string() == part_str)
+            .unwrap_or_else(|| panic!("missing note {part_str}"));
+        assert_eq!(
+            nv.state,
+            yunta_protocol::views::NoteState::ReachedNoSession,
+            "external-export note {part_str} must report ReachedNoSession while run is open"
+        );
+    }
 
     // Prompts: 0=ext-planner, 1=planner-a(visit 1), 2=planner-b(visit 1), 3=planner-a(visit 2), 4=planner-b(visit 2).
     let recorded = prompts.lock().unwrap();
@@ -5808,8 +5889,9 @@ nodes:
             && recorded[3].contains(note_a)
             && recorded[3].contains("ALPHA_RISK_LINE_1")
             && !recorded[3].contains(note_b)
-            && !recorded[3].contains(note_ext),
-        "planner-a (behind forwarded nested call export) must receive ONLY slot 1 risks note and NOT slot 3 external export note:\n{}",
+            && !recorded[3].contains(note_ext)
+            && !recorded[3].contains(note_ext_whole),
+        "planner-a (behind forwarded nested call export) must receive ONLY slot 1 risks note:\n{}",
         recorded[3]
     );
     assert!(
@@ -5817,8 +5899,9 @@ nodes:
             && recorded[4].contains(note_b)
             && recorded[4].contains("BETA_OOS_LINE_1")
             && !recorded[4].contains(note_a)
-            && !recorded[4].contains(note_ext),
-        "planner-b must receive ONLY slot 2 out_of_scope note and NOT slot 3 external export note:\n{}",
+            && !recorded[4].contains(note_ext)
+            && !recorded[4].contains(note_ext_whole),
+        "planner-b must receive ONLY slot 2 out_of_scope note and NOT mutated post-decision ext-plan notes:\n{}",
         recorded[4]
     );
 }

@@ -2954,13 +2954,14 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         BTreeMap::new();
     let mut call_input_specs_by_scope: BTreeMap<NodePath, Vec<super::DocLineageId>> =
         BTreeMap::new();
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum PendingSpecBinding {
+        Exact(Option<super::DocLineageId>),
+        DeferredScope(Option<NodePath>),
+    }
     let mut closed_bindings_by_plan: BTreeMap<
         super::DocLineageId,
-        BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
-    > = BTreeMap::new();
-    let mut legacy_fallback_scopes_by_plan: BTreeMap<
-        super::DocLineageId,
-        BTreeSet<Option<NodePath>>,
+        BTreeMap<String, BTreeSet<PendingSpecBinding>>,
     > = BTreeMap::new();
     let mut evidence_errors: Vec<String> = Vec::new();
 
@@ -3097,12 +3098,11 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 }
                 call_input_specs_by_scope.retain(|_, v| !v.is_empty());
                 closed_bindings_by_plan.retain(|id, _| plan_alive(id));
-                legacy_fallback_scopes_by_plan.retain(|id, _| plan_alive(id));
                 // Prune any closed-task spec bindings whose spec lineage is no longer alive.
                 for task_map in closed_bindings_by_plan.values_mut() {
                     for bindings in task_map.values_mut() {
                         bindings.retain(|b| match b {
-                            ClosedTaskSpecBinding::Exact(Some(sd)) => spec_alive(sd),
+                            PendingSpecBinding::Exact(Some(sd)) => spec_alive(sd),
                             _ => true,
                         });
                     }
@@ -3182,7 +3182,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                     });
                     (
                         Some(resolved_plan_id),
-                        ClosedTaskSpecBinding::Exact(resolved_spec_id),
+                        PendingSpecBinding::Exact(resolved_spec_id),
                     )
                 } else {
                     let found = latest_plan_by_scope
@@ -3205,8 +3205,9 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             (d.clone(), resolved)
                         });
                     // Preserve any spec already accepted in `scope` independently of whether the
-                    // plan lineage is exact or ambiguous so isolated ambiguous closures never drop
-                    // accepted spec tests at delivery or merge-queue judgment.
+                    // plan lineage is exact or ambiguous; when no spec exists at close time,
+                    // preserve the closure's own `scope` per closure so later-accepted specs in
+                    // that scope are resolved accurately across multiple calls or exact plans.
                     let binding = if let Some(((sd, _), _)) = latest_spec_by_scope.get(&scope) {
                         let spec_lin = super::infer_scoped_historical_doc_lineage(
                             sd,
@@ -3217,19 +3218,13 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
                             scope_spec_inputs.iter(),
                         );
-                        ClosedTaskSpecBinding::Exact(Some((sd.clone(), spec_lin)))
+                        PendingSpecBinding::Exact(Some((sd.clone(), spec_lin)))
                     } else {
-                        ClosedTaskSpecBinding::LegacyFallback
+                        PendingSpecBinding::DeferredScope(scope.clone())
                     };
                     (found, binding)
                 };
                 if let Some(id) = target_id {
-                    if matches!(binding, ClosedTaskSpecBinding::LegacyFallback) {
-                        legacy_fallback_scopes_by_plan
-                            .entry(id.clone())
-                            .or_default()
-                            .insert(scope.clone());
-                    }
                     closed_bindings_by_plan
                         .entry(id)
                         .or_default()
@@ -3280,13 +3275,6 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 }
                                 call_input_plans_by_scope.retain(|_, v| !v.is_empty());
                                 closed_bindings_by_plan.retain(|id, _| {
-                                    !super::doc_lineage_evicted_by_replacement(
-                                        &prev,
-                                        id,
-                                        digest_still_alive,
-                                    )
-                                });
-                                legacy_fallback_scopes_by_plan.retain(|id, _| {
                                     !super::doc_lineage_evicted_by_replacement(
                                         &prev,
                                         id,
@@ -3358,7 +3346,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                                 for task_map in closed_bindings_by_plan.values_mut() {
                                     for bindings in task_map.values_mut() {
                                         bindings.retain(|b| match b {
-                                            ClosedTaskSpecBinding::Exact(Some(sd)) => {
+                                            PendingSpecBinding::Exact(Some(sd)) => {
                                                 !super::doc_lineage_evicted_by_replacement(
                                                     &prev,
                                                     sd,
@@ -3389,6 +3377,48 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         }
     }
 
+    // Resolve every `PendingSpecBinding` (including per-closure deferred scopes on both exact
+    // and ambiguous plans) into concrete `ClosedTaskSpecBinding::Exact(...)` entries against the
+    // closure's own owning scope so multi-call and child-scope later specs are never lost.
+    let finalize_bindings = |pending: BTreeMap<String, BTreeSet<PendingSpecBinding>>|
+     -> BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>> {
+        let mut out: BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>> = BTreeMap::new();
+        for (task_id, bset) in pending {
+            let entry = out.entry(task_id).or_default();
+            for b in bset {
+                match b {
+                    PendingSpecBinding::Exact(sd) => {
+                        entry.insert(ClosedTaskSpecBinding::Exact(sd));
+                    }
+                    PendingSpecBinding::DeferredScope(closure_scope) => {
+                        let resolved =
+                            latest_spec_by_scope
+                                .get(&closure_scope)
+                                .map(|((sd, _), _)| {
+                                    let scope_spec_inputs = closure_scope
+                                        .as_ref()
+                                        .and_then(|cp| call_input_specs_by_scope.get(cp))
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    let spec_lin = super::infer_scoped_historical_doc_lineage(
+                                        sd,
+                                        closure_scope.as_ref(),
+                                        None,
+                                        specs_by_producer
+                                            .iter()
+                                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
+                                        scope_spec_inputs.iter(),
+                                    );
+                                    (sd.clone(), spec_lin)
+                                });
+                        entry.insert(ClosedTaskSpecBinding::Exact(resolved));
+                    }
+                }
+            }
+        }
+        out
+    };
+
     let active_ids: BTreeSet<&super::DocIdentity> =
         plans_by_producer.values().map(|(id, _)| id).collect();
     let active_origin_counts =
@@ -3403,7 +3433,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
             continue;
         };
         let plan_lineage = super::DocLineage::from_opt_origin(plan_id.1);
-        let mut closed_task_bindings = closed_bindings_by_plan
+        let mut pending_bindings = closed_bindings_by_plan
             .remove(&(plan_id.0.clone(), plan_lineage))
             .unwrap_or_default();
         // Attach `UniqueHistorical` closures ONLY when this digest has a single surviving origin;
@@ -3413,13 +3443,11 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 .remove(&(plan_id.0.clone(), super::DocLineage::UniqueHistorical))
             {
                 for (task_id, bset) in unique_hist {
-                    closed_task_bindings
-                        .entry(task_id)
-                        .or_default()
-                        .extend(bset);
+                    pending_bindings.entry(task_id).or_default().extend(bset);
                 }
             }
         }
+        let closed_task_bindings = finalize_bindings(pending_bindings);
         let (default_spec_digest, default_spec_lineage, default_spec) =
             match latest_spec_by_scope.get(&scope) {
                 Some(((sd, _), sp)) => {
@@ -3453,10 +3481,10 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         });
     }
     // Preserve any remaining ambiguous or unattributed closures in their own isolated entries
-    // (`plan_lineage: Ambiguous`) so delivery still enforces their criteria without assigning
-    // them to an unrelated sibling or allowing sibling waivers to skip them.
-    for ((digest, lin), closed_task_bindings) in closed_bindings_by_plan {
-        if closed_task_bindings.is_empty() {
+    // (`plan_lineage: Ambiguous`) so delivery still enforces their criteria (including per-closure
+    // resolved specs across any number of scopes) without assigning them to an unrelated sibling.
+    for ((digest, lin), pending_bindings) in closed_bindings_by_plan {
+        if pending_bindings.is_empty() {
             continue;
         }
         let Some(plan) = plan_docs.get(&digest).cloned() else {
@@ -3468,43 +3496,16 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 super::DocLineage::Ambiguous
             }
         };
-        // If a digest-less historical closure had no spec at close time (`LegacyFallback`) and
-        // originated from a single scope where a spec was later accepted, preserve that spec so
-        // delivery and merge-queue judgment never drop its tests.
-        let fallback_scope = legacy_fallback_scopes_by_plan
-            .get(&(digest.clone(), lin))
-            .filter(|scopes| scopes.len() == 1)
-            .and_then(|scopes| scopes.iter().next());
-        let (default_spec_digest, default_spec_lineage, default_spec) =
-            match fallback_scope.and_then(|sc| latest_spec_by_scope.get(sc).map(|v| (sc, v))) {
-                Some((sc, ((sd, _), sp))) => {
-                    let scope_spec_inputs = sc
-                        .as_ref()
-                        .and_then(|cp| call_input_specs_by_scope.get(cp))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let spec_lin = super::infer_scoped_historical_doc_lineage(
-                        sd,
-                        sc.as_ref(),
-                        None,
-                        specs_by_producer
-                            .iter()
-                            .map(|((p, _), (id, sess))| (p, id, sess.as_ref())),
-                        scope_spec_inputs.iter(),
-                    );
-                    (Some(sd.clone()), Some(spec_lin), Some(sp.clone()))
-                }
-                None => (None, None, None),
-            };
+        let closed_task_bindings = finalize_bindings(pending_bindings);
         plans.push(ActivePlanEntry {
             plan_digest: digest,
             plan_lineage: preserved_lineage,
             scope: None,
             plan,
             closed_task_bindings,
-            default_spec,
-            default_spec_digest,
-            default_spec_lineage,
+            default_spec: None,
+            default_spec_digest: None,
+            default_spec_lineage: None,
         });
     }
 
@@ -5260,8 +5261,153 @@ mod tests {
             .iter()
             .find(|p| p.plan_lineage == DocLineage::Ambiguous)
             .expect("ambiguous entry for digest-less closure with later spec");
-        assert_eq!(ambig_after.default_spec_digest.as_ref(), Some(&spec_digest));
-        assert_eq!(ambig_after.default_spec_lineage, Some(DocLineage::Exact(4)));
-        assert!(ambig_after.default_spec.is_some());
+        let closures_after = ambig_after
+            .closed_task_bindings
+            .get(task_id.as_str())
+            .expect("closed task preserved");
+        assert!(
+            closures_after.contains(&ClosedTaskSpecBinding::Exact(Some((
+                spec_digest.clone(),
+                DocLineage::Exact(4),
+            )))),
+            "later-accepted spec in closure scope must bind per closure on ambiguous plan: {closures_after:?}"
+        );
+
+        // Case 4: TWO different child calls (`exec-1`, `exec-2`) both close digest-less tasks
+        // against the ambiguous plan followed by DIFFERENT later-accepted specs (`S1` in `exec-1`,
+        // `S2` in `exec-2`). BOTH specs must be preserved independently without losing scopes!
+        let mut spec2_tasks = BTreeMap::new();
+        spec2_tasks.insert(
+            task_id.clone(),
+            yunta_domain::document::TaskSpec {
+                files: vec![],
+                tests: vec![yunta_domain::document::SpecTest {
+                    cmd: "false".into(),
+                    proves: "second child call spec test".into(),
+                }],
+            },
+        );
+        let spec2_digest = engine
+            .blobs()
+            .put(
+                &serde_json::to_vec(&SpecDocument { tasks: spec2_tasks }).unwrap(),
+                65_536,
+            )
+            .unwrap();
+        let mut ambig_input = BTreeMap::new();
+        ambig_input.insert(
+            "plan".to_string(),
+            CallInputDocument {
+                doc_kind: DocumentKind::Tasks,
+                digest: plan_digest.clone(),
+                source_session: None,
+                origin_seq: None,
+            },
+        );
+        let mut multi_call_hist = root_events[..2].to_vec();
+        multi_call_hist.extend([
+            mk_ev(
+                3,
+                EventBody::CallEntered {
+                    node: NodePath::parse("exec-1").unwrap(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child1"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: ambig_input.clone(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("exec-1/work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("c1".into()),
+                    plan_digest: None,
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("exec-1/write-spec").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec_digest.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+            mk_ev(
+                6,
+                EventBody::CallEntered {
+                    node: NodePath::parse("exec-2").unwrap(),
+                    visit: 1,
+                    workflow: yunta_domain::id::WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child2"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: ambig_input,
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                7,
+                EventBody::TaskClosed {
+                    node: NodePath::parse("exec-2/work").unwrap(),
+                    task: task_id.clone(),
+                    passed: true,
+                    commit: Some("c2".into()),
+                    plan_digest: None,
+                    plan_origin: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                },
+            ),
+            mk_ev(
+                8,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("exec-2/write-spec").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("spec").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: spec2_digest.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+        ]);
+        let multi_hist = collect_active_plans_and_closed_tasks(&engine, &multi_call_hist);
+        let ambig_multi = multi_hist
+            .plans
+            .iter()
+            .find(|p| p.plan_lineage == DocLineage::Ambiguous)
+            .expect("ambiguous entry for multi-call digest-less closures");
+        let closures_multi = ambig_multi
+            .closed_task_bindings
+            .get(task_id.as_str())
+            .expect("multi-call closed task preserved");
+        assert!(
+            closures_multi.contains(&ClosedTaskSpecBinding::Exact(Some((
+                spec_digest,
+                DocLineage::Exact(5),
+            )))) && closures_multi.contains(&ClosedTaskSpecBinding::Exact(Some((
+                spec2_digest,
+                DocLineage::Exact(8),
+            )))),
+            "both child calls' later-accepted specs must be preserved independently: {closures_multi:?}"
+        );
     }
 }

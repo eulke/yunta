@@ -429,6 +429,7 @@ pub(crate) struct ShownSlotDocs {
     pub(crate) task_proof_files: BTreeMap<(TaskId, String), String>,
     pub(crate) spec_writer_node: Option<NodePath>,
     pub(crate) unstarted_tasks: Option<BTreeSet<TaskId>>,
+    pub(crate) shown_output: Option<(NodePath, yunta_domain::id::OutputName)>,
 }
 
 /// Companion slot context returned alongside [`DecisionView`] so note validation,
@@ -1629,6 +1630,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         Some(cp) => cp.join(src_nid),
                         None => NodePath::from_node(src_nid),
                     };
+                    slot.shown_output = Some((full_src.clone(), src_out.clone()));
                     if let Some((doc_seq, _, _, _, doc_kind, digest, _)) = accepted_docs_history
                         .iter()
                         .rev()
@@ -1985,10 +1987,62 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     .nodes
                                     .get(&target_path.leaf())
                                     .is_some_and(|n| matches!(n.kind, NodeKind::Call(_)))
-                                    && !call_has_session(&target_path)
                                 {
-                                    dest.target_kind = "no_session".to_string();
-                                    dest.target_name = None;
+                                    // Mirror `prompt.rs`'s exact decision-time export producer
+                                    // tracing so notes targeting external/unresolved call exports
+                                    // report `no_session` (`ReachedNoSession`) rather than falsely
+                                    // advertising delivery to unrelated sessions inside the call.
+                                    let note_export: Option<(&NodePath, &yunta_domain::id::OutputName)> =
+                                        match &k.part {
+                                            yunta_domain::document::Part::QualifiedShown {
+                                                index,
+                                                ..
+                                            }
+                                            | yunta_domain::document::Part::Shown { index } => {
+                                                usize::try_from(*index)
+                                                    .ok()
+                                                    .and_then(|n| n.checked_sub(1))
+                                                    .and_then(|i| shown_slots.get(i))
+                                                    .and_then(|s| s.shown_output.as_ref())
+                                                    .map(|(n, o)| (n, o))
+                                            }
+                                            yunta_domain::document::Part::ProofFile { .. } => {
+                                                match latest_spec_source.as_ref() {
+                                                    Some(SelectedPlanSource::NodeOutput(n, o)) => {
+                                                        Some((n, o))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                            p if crate::notes::is_plan_part(p) => {
+                                                match latest_plan_source.as_ref() {
+                                                    Some(SelectedPlanSource::NodeOutput(n, o)) => {
+                                                        Some((n, o))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+                                    let unreachable = match note_export {
+                                        Some((src_node, src_out)) if src_node == &target_path => {
+                                            matches!(
+                                                crate::notes::trace_exported_output_producer(
+                                                    blobs,
+                                                    events,
+                                                    target_opened_seq,
+                                                    &target_path,
+                                                    src_out,
+                                                ),
+                                                crate::notes::ExportProducerTrace::ExternalOrUnresolved
+                                            )
+                                        }
+                                        _ => !call_has_session(&target_path),
+                                    };
+                                    if unreachable {
+                                        dest.target_kind = "no_session".to_string();
+                                        dest.target_name = None;
+                                    }
                                 }
                             }
                         }

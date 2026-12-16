@@ -409,6 +409,160 @@ pub(crate) fn explicit_revision_target<'a>(
     option_to
 }
 
+/// Result of tracing an exported call document output (`call_path.output_name`) through
+/// decision-time recorded `CallEntered` workflow `outputs` and enclosing `CallNode.inputs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportProducerTrace {
+    /// Resolved to a concrete session-bearing leaf producer (`Agent` or `Tasks`) inside `call_path`.
+    InsideLeaf(NodePath),
+    /// Export originates outside `call_path` (such as a forwarded ancestor `inputs.<name>`),
+    /// resolves to a non-session leaf (`Command` / `Gate` / `PullRequest`), or cannot be traced.
+    ExternalOrUnresolved,
+}
+
+/// Traces an exported call output (`call_path.output_name`) recursively through recorded
+/// `CallEntered` workflow `outputs` (`nodes.<child>.<out>` and forwarded `inputs.<name>`)
+/// and enclosing `CallNode.inputs` bindings using ONLY events up to `cutoff_seq` (the
+/// decision-time prefix) down to the exact session-bearing leaf producer inside `call_path`.
+/// Shared by `projection.rs` (note destination preview + derived note state) and `prompt.rs`
+/// (actual carried-note delivery) so advertised routing and runtime delivery never diverge.
+pub(crate) fn trace_exported_output_producer(
+    blobs: &dyn yunta_store::traits::BlobStore,
+    full_events: &[yunta_domain::event::Event],
+    cutoff_seq: u64,
+    call_path: &NodePath,
+    output_name: &yunta_domain::id::OutputName,
+) -> ExportProducerTrace {
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum TraceTarget {
+        Output(NodePath, yunta_domain::id::OutputName),
+        Input(NodePath, yunta_domain::id::InputName),
+    }
+    enum RefTarget {
+        NodeOut(yunta_domain::id::NodeId, yunta_domain::id::OutputName),
+        Input(yunta_domain::id::InputName),
+    }
+    let parse_ref = |raw: &str| -> Option<RefTarget> {
+        let mut s = raw.trim();
+        if let Some(inner) = s.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
+            s = inner.trim();
+        }
+        let s = s.trim_end_matches('?').trim();
+        if let Some(rest) = s.strip_prefix("nodes.") {
+            let (nid_s, out_s) = rest.split_once('.')?;
+            let nid = yunta_domain::id::NodeId::parse(nid_s).ok()?;
+            let out = yunta_domain::id::OutputName::parse(out_s).ok()?;
+            return Some(RefTarget::NodeOut(nid, out));
+        }
+        if let Some(in_s) = s.strip_prefix("inputs.") {
+            let in_name = yunta_domain::id::InputName::parse(in_s).ok()?;
+            return Some(RefTarget::Input(in_name));
+        }
+        None
+    };
+    let load_call_wf = |cp: &NodePath| -> Option<Workflow> {
+        let wf_digest = full_events.iter().rev().find_map(|ev| {
+            if ev.seq.get() > cutoff_seq {
+                return None;
+            }
+            match &ev.body {
+                yunta_domain::event::EventBody::CallEntered {
+                    node,
+                    workflow_digest,
+                    ..
+                } if node == cp => Some(workflow_digest),
+                _ => None,
+            }
+        })?;
+        let bytes = blobs.get(wf_digest).ok()?;
+        let src = String::from_utf8(bytes).ok()?;
+        yunta_domain::workflow::parse_workflow(&src).ok()
+    };
+
+    let mut target = TraceTarget::Output(call_path.clone(), output_name.clone());
+    let mut visited: BTreeSet<TraceTarget> = BTreeSet::new();
+
+    while visited.insert(target.clone()) {
+        match target {
+            TraceTarget::Output(cp, out) => {
+                let Some(wf) = load_call_wf(&cp) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some((_, raw_ref)) = wf.outputs.get(&out) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(parsed) = parse_ref(raw_ref) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                match parsed {
+                    RefTarget::NodeOut(nid, child_out) => {
+                        let child_path = cp.join(&nid);
+                        match wf.nodes.get(&nid).map(|n| &n.kind) {
+                            Some(NodeKind::Call(_)) => {
+                                target = TraceTarget::Output(child_path, child_out);
+                            }
+                            Some(NodeKind::Agent(_) | NodeKind::Tasks(_)) => {
+                                return if child_path.strip_prefix(call_path).is_some() {
+                                    ExportProducerTrace::InsideLeaf(child_path)
+                                } else {
+                                    ExportProducerTrace::ExternalOrUnresolved
+                                };
+                            }
+                            _ => return ExportProducerTrace::ExternalOrUnresolved,
+                        }
+                    }
+                    RefTarget::Input(in_name) => {
+                        target = TraceTarget::Input(cp, in_name);
+                    }
+                }
+            }
+            TraceTarget::Input(cp, in_name) => {
+                let Some(parent_cp) = cp.parent() else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                if &parent_cp != call_path && parent_cp.strip_prefix(call_path).is_none() {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                }
+                let Some(parent_wf) = load_call_wf(&parent_cp) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(NodeKind::Call(cnode)) = parent_wf.nodes.get(&cp.leaf()).map(|n| &n.kind)
+                else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(raw_ref) = cnode.inputs.get(&in_name) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                let Some(parsed) = parse_ref(raw_ref) else {
+                    return ExportProducerTrace::ExternalOrUnresolved;
+                };
+                match parsed {
+                    RefTarget::NodeOut(sib_nid, sib_out) => {
+                        let sib_path = parent_cp.join(&sib_nid);
+                        match parent_wf.nodes.get(&sib_nid).map(|n| &n.kind) {
+                            Some(NodeKind::Call(_)) => {
+                                target = TraceTarget::Output(sib_path, sib_out);
+                            }
+                            Some(NodeKind::Agent(_) | NodeKind::Tasks(_)) => {
+                                return if sib_path.strip_prefix(call_path).is_some() {
+                                    ExportProducerTrace::InsideLeaf(sib_path)
+                                } else {
+                                    ExportProducerTrace::ExternalOrUnresolved
+                                };
+                            }
+                            _ => return ExportProducerTrace::ExternalOrUnresolved,
+                        }
+                    }
+                    RefTarget::Input(parent_in) => {
+                        target = TraceTarget::Input(parent_cp, parent_in);
+                    }
+                }
+            }
+        }
+    }
+    ExportProducerTrace::ExternalOrUnresolved
+}
+
 /// Computes where one note goes under a decision option (`option_to` = `Some(X)` for `to: X`,
 /// `None` for a continuing option without `to`), matching the four-row routing table.
 pub fn route_note_for_option(
