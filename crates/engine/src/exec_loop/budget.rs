@@ -35,13 +35,35 @@ impl Ledger {
         )
     }
 
-    fn admission_failure(&self, engine: &Engine, state: &RunState, task: bool) -> Option<Failure> {
-        let allowed = ceiling(engine, state, task)?;
+    fn claim(
+        &self,
+        state: &RunState,
+        limit: Option<u64>,
+        desired: u64,
+        independent_review: bool,
+    ) -> Result<u64, Failure> {
+        let Some(allowed) = limit else {
+            return Ok(desired);
+        };
         let used = self.occupied(state);
-        (used >= allowed).then_some(Failure::Cap {
-            cap: CapKind::Tokens,
-            used,
-            allowed,
+        let room = allowed.saturating_sub(used);
+        // A closed attempt already counts against room. Only live peers
+        // compete for the last partial slot.
+        let competing = state
+            .allocations
+            .keys()
+            .any(|s| state.active_sessions.contains_key(s));
+        if room == 0 || (room < desired && (independent_review || competing)) {
+            return Err(Failure::Cap {
+                cap: CapKind::Tokens,
+                used,
+                allowed,
+            });
+        }
+        Ok(if desired == 0 {
+            room
+        } else {
+            desired.min(room)
         })
     }
 
@@ -124,10 +146,20 @@ impl Budgets {
         engine: &Engine,
         run: &RunId,
         task: bool,
+        node_limit: Option<u64>,
+        independent_review: bool,
     ) -> Result<Option<Failure>, ProtocolError> {
         let ledger = self.ledger(run);
         let live = ledger.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(live.admission_failure(engine, &engine.fold_run_state(run)?, task))
+        let state = engine.fold_run_state(run)?;
+        Ok(live
+            .claim(
+                &state,
+                ceiling(engine, &state, task),
+                session_ceiling(&state, node_limit).unwrap_or_default(),
+                independent_review,
+            )
+            .err())
     }
 
     pub(super) fn begin(
@@ -166,24 +198,15 @@ impl Budgets {
                     retries: 0,
                 }));
             }
-            if let Some(allowed) = ceiling(engine, &state, task) {
-                let used = live.occupied(&state);
-                let room = allowed.saturating_sub(used);
-                if room == 0
-                    || (room < desired && (request.role.is_some() || !state.allocations.is_empty()))
-                {
-                    return Ok(Err(Failure::Cap {
-                        cap: CapKind::Tokens,
-                        used,
-                        allowed,
-                    }));
-                }
-                request.tokens = if desired == 0 {
-                    room
-                } else {
-                    desired.min(room)
-                };
-            }
+            request.tokens = match live.claim(
+                &state,
+                ceiling(engine, &state, task),
+                desired,
+                request.role.is_some(),
+            ) {
+                Ok(tokens) => tokens,
+                Err(failure) => return Ok(Err(failure)),
+            };
             let body = EventBody::TurnStarted {
                 session: id.clone(),
                 step: step.clone(),
@@ -324,6 +347,34 @@ mod tests {
         assert_eq!(task_width(Some(1_000), 2, Some(0)), 1);
         assert_eq!(task_width(None, 2, None), 2);
         assert_eq!(task_width(Some(100), 0, None), 0);
+    }
+
+    #[test]
+    fn a_closed_claim_reserves_its_balance_but_does_not_compete_for_another_slot() {
+        let ledger = Ledger::default();
+        let mut state = RunState::default();
+        let id = SessionId::example();
+        let node = yunta_domain::id::NodePath::example();
+        state.allocations.insert(
+            id.clone(),
+            (
+                1,
+                TurnAllocation {
+                    node: node.clone(),
+                    visit: 1,
+                    role: None,
+                    task: None,
+                    implementation: true,
+                    tokens: 600,
+                },
+            ),
+        );
+        assert_eq!(ledger.claim(&state, Some(1_000), 600, false), Ok(400));
+        assert!(ledger.claim(&state, Some(1_000), 600, true).is_err());
+        assert!(ledger.claim(&state, Some(600), 600, false).is_err());
+        state.active_sessions.insert(id, node);
+        assert!(ledger.claim(&state, Some(1_000), 600, false).is_err());
+        assert_eq!(ledger.claim(&state, Some(1_200), 600, false), Ok(600));
     }
 
     #[test]

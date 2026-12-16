@@ -382,7 +382,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                         title={
                           key === "bytes"
                             ? Object.entries(a.prompt_parts ?? {})
-                                .map(([part, n]) => part + " " + n + " bytes")
+                                .map(([part, n]) => `${part} ${n} bytes`)
                                 .join(", ")
                             : undefined
                         }

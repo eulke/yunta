@@ -93,6 +93,9 @@ pub struct RunState {
     /// Unsettled allocations survive stops and worker loss until actual usage arrives.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocations: BTreeMap<SessionId, (u64, crate::event::TurnAllocation)>,
+    /// The latest nonempty report for a turn awaiting final settlement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub partial_usage: BTreeMap<SessionId, TokenTotals>,
     pub active_leases: BTreeSet<LeaseId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
@@ -157,6 +160,7 @@ impl Default for RunState {
             parked_sessions: BTreeMap::new(),
             active_sessions: BTreeMap::new(),
             allocations: BTreeMap::new(),
+            partial_usage: BTreeMap::new(),
             active_leases: BTreeSet::new(),
             deadlines: BTreeMap::new(),
             tokens: TokenTotals::default(),
@@ -223,27 +227,10 @@ impl RunState {
     }
 
     /// Captures unresolved starts without counting partial reports as final spend.
-    pub fn pending_usage(
-        &self,
-        events: &[Event],
-    ) -> BTreeMap<String, crate::document::PendingUsage> {
+    pub fn pending_usage(&self) -> BTreeMap<String, crate::document::PendingUsage> {
         let mut outstanding = BTreeMap::new();
         for (session, (start, allocation)) in &self.allocations {
-            let reported = events.iter().rev().find_map(|event| match &event.body {
-                EventBody::TurnFinished {
-                    session: owner,
-                    usage,
-                    metrics: Some(m),
-                    ..
-                } if owner == session
-                    && m.start == Some(*start)
-                    && m.unsettled
-                    && usage.weighted_tokens > 0 =>
-                {
-                    Some(*usage)
-                }
-                _ => None,
-            });
+            let reported = self.partial_usage.get(session).copied();
             outstanding.insert(
                 start.to_string(),
                 crate::document::PendingUsage {
@@ -478,9 +465,13 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 if metrics.as_ref().is_some_and(|m| m.unsettled) {
                     if let Some((_, allocation)) = state.allocations.get_mut(session) {
                         allocation.tokens = allocation.tokens.max(usage.weighted_tokens);
+                        if usage.weighted_tokens > 0 {
+                            state.partial_usage.insert(session.clone(), *usage);
+                        }
                     }
                 } else {
                     state.allocations.remove(session);
+                    state.partial_usage.remove(session);
                     state.tokens.add_assign(*usage);
                 }
             }

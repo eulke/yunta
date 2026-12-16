@@ -2388,7 +2388,7 @@ fn build_and_store_receipt(
         accepted_without_evidence,
         sessions,
         tokens: state.tokens,
-        pending_usage: state.pending_usage(events),
+        pending_usage: state.pending_usage(),
         cited_objects: cited_set.into_iter().collect(),
         knowledge_pins,
         workflow_outputs,

@@ -7514,7 +7514,7 @@ nodes:
         ],
     };
 
-    struct TwoTaskSpendDouble(TasksDocument);
+    struct TwoTaskSpendDouble(TasksDocument, Option<Arc<tokio::sync::Notify>>);
     impl yunta_providers::port::ProviderRuntime for TwoTaskSpendDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
             yunta_providers::declaration::ProviderKind::Claude
@@ -7527,6 +7527,7 @@ nodes:
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             let plan = self.0.clone();
+            let steering = self.1.clone();
             Box::pin(async move {
                 struct Ctrl(tokio::sync::mpsc::Sender<yunta_providers::port::Turn>);
                 impl yunta_providers::port::SessionControl for Ctrl {
@@ -7604,6 +7605,20 @@ nodes:
                                 std::fs::write(tree.join("a.txt"), "done\n").unwrap();
                             } else {
                                 std::fs::write(tree.join("b.txt"), "done\n").unwrap();
+                                if let Some(release) = &steering {
+                                    if turn.prompt.contains("Preserve the second instruction") {
+                                        std::fs::write(tree.join("b.txt"), "done after steering\n")
+                                            .unwrap();
+                                    } else {
+                                        events_tx
+                                            .send(yunta_providers::port::SessionEvent::Voice {
+                                                delta: "Waiting for second instruction".into(),
+                                            })
+                                            .await
+                                            .unwrap();
+                                        release.notified().await;
+                                    }
+                                }
                             }
                             let _ = events_tx
                                 .send(yunta_providers::port::SessionEvent::TurnEnded {
@@ -7632,9 +7647,9 @@ nodes:
             })
         }
     }
-    let plan_arc = Arc::new(two_tasks);
+    let plan_arc = Arc::new(two_tasks.clone());
     engine2.set_provider_factory(Arc::new(move |_| {
-        Box::new(TwoTaskSpendDouble((*plan_arc).clone()))
+        Box::new(TwoTaskSpendDouble((*plan_arc).clone(), None))
     }));
     let run2 = engine2
         .start_run(
@@ -7711,6 +7726,80 @@ nodes:
             .count(),
         2
     );
+
+    // A passing edit is insufficient if the cap cuts off a newly accepted instruction.
+    let (ready, mut editing) = tokio::sync::mpsc::channel(1);
+    engine2.set_voice_sink(Arc::new(move |msg| {
+        if msg.text.contains("Waiting for second instruction") {
+            ready.try_send((msg.run_id, msg.session_id)).unwrap();
+        }
+    }));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let resume = release.clone();
+    engine2.set_provider_factory(Arc::new(move |_| {
+        Box::new(TwoTaskSpendDouble(two_tasks.clone(), Some(resume.clone())))
+    }));
+    let request = RunRequest {
+        workflow: "two-task-cap".into(),
+        ..Default::default()
+    };
+    let actor = Actor::person("alice", Surface::Cli);
+    let start = engine2.start_run(&request, actor.clone());
+    let steer = async {
+        let (run_id, session_id) = editing.recv().await.unwrap();
+        engine2
+            .steer_session(
+                &SessionMessageParams {
+                    run_id,
+                    session_id: Some(session_id),
+                    message: Some("Preserve the second instruction".into()),
+                    delegated_actor: None,
+                },
+                false,
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        release.notify_one();
+    };
+    let (pending, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(start, steer)
+    })
+    .await
+    .unwrap();
+    let pending = pending.unwrap();
+    let resumed = engine2
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: pending.id.clone(),
+                decision_id: pending
+                    .decisions
+                    .iter()
+                    .find(|d| d.open)
+                    .unwrap()
+                    .id
+                    .clone(),
+                option: OptionId::parse("grant").unwrap(),
+                text: Some("2000".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: Some(pending.revision),
+            },
+            actor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, RunStatus::Finished);
+    assert_eq!(resumed.sessions.len(), 4);
+    assert_eq!(resumed.usage.weighted_tokens, 2500);
+    assert!(engine2
+        .events_for_run(&resumed.id)
+        .unwrap()
+        .iter()
+        .any(|e| matches!(
+            &e.body, EventBody::TurnStarted { carried_messages, .. }
+                if carried_messages == &[Digest::of_bytes(b"Preserve the second instruction")]
+        )));
 
     // The planner can spend from the full allowance. Task workers must leave
     // the configured balance intact, including when a turn lands exactly on it.
@@ -8186,7 +8275,10 @@ nodes:
                     .send(SessionEvent::TurnEnded {
                         turn_id: turn.id,
                         stop_reason,
-                        usage: Some(Usage::from_counters(charge, 0, 0, 0, None)),
+                        usage: Some(Usage {
+                            uncertain: self.model.as_deref() == Some("uncertain-total"),
+                            ..Usage::from_counters(charge, 0, 0, 0, None)
+                        }),
                         response_text: summary.into(),
                     })
                     .await
@@ -8218,6 +8310,33 @@ nodes:
             })
         }));
         trace
+    }
+
+    #[tokio::test]
+    async fn complete_turn_with_uncertain_breakdown_releases_the_unused_balance() {
+        let tmp = project(false);
+        let config = tmp.path().join("repo/.yunta/config.yaml");
+        let source = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("model: sonnet", "model: uncertain-total");
+        std::fs::write(config, source).unwrap();
+        let person = tmp.path().join("person");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("config.yaml"),
+            "version: 1\nlimits:\n  weighted_tokens_per_run: 400\n  weighted_tokens_per_session: 0\n"
+        ).unwrap();
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Finished);
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
+        assert_eq!(run.usage.weighted_tokens, 200);
+        assert_eq!(run.available_tokens(), Some(200));
+        assert_eq!(run.pending_tokens(), (0, 0));
+        assert!(run
+            .sessions
+            .iter()
+            .any(|s| s.accounting.as_ref().is_some_and(|a| a.uncertain)));
     }
 
     #[tokio::test]

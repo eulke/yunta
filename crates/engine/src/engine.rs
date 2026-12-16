@@ -726,6 +726,28 @@ fn apply_run_request_overrides(
             ));
         }
     }
+    // Stored overrides replay the choices accepted when the run started.
+    for key in req
+        .runners
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "*" | "default"))
+    {
+        let Ok(nid) = NodeId::parse(key.trim()) else {
+            continue;
+        };
+        if wf
+            .nodes
+            .get(&nid)
+            .is_some_and(|node| matches!(&node.kind, NodeKind::Agent(a) if a.runners.len() > 1))
+        {
+            return Err(ProtocolError::invalid(
+                "review_roles_required",
+                format!(
+                    "Node {nid} requires multiple reviewers. A single runner cannot replace them."
+                ),
+            ));
+        }
+    }
     apply_run_request_overrides_raw(wf, effective_gates, req.ask_always, &req.runners, cfg)
 }
 
@@ -787,12 +809,6 @@ fn apply_run_request_overrides_raw(
         };
         match &mut node.kind {
             NodeKind::Agent(a) => {
-                if a.runners.len() > 1 {
-                    return Err(ProtocolError::invalid(
-                        "review_roles_required",
-                        format!("Node {nid} requires multiple reviewers. A single runner cannot replace them."),
-                    ));
-                }
                 a.runner = Some(runner_name.clone());
                 a.runners.clear();
             }
@@ -6110,9 +6126,14 @@ impl Engine {
                 self.validate_run_continuation_policy_with_org(run_id, &initial_state, org)?;
             }
         }
-        let Some(mut checked) = self.checked_workflow_for_run(run_id) else {
-            return Ok(());
-        };
+        let load_workflow =
+            || {
+                self.checked_workflow_for_run(run_id).ok_or_else(|| {
+                    ProtocolError::refused("frozen_workflow_unavailable",
+                "Restore the recorded workflow and check its configuration before resuming.")
+                })
+            };
+        let mut checked = load_workflow()?;
         // Rehydrate any prior `KnowledgeConsulted` RAG hits so resumed runs replay cleanly
         // best-effort: rehydrate RAG replay cache so resumed runs stay deterministic offline.
         let _ = self.rehydrate_rag_replay(run_id);
@@ -6130,10 +6151,7 @@ impl Engine {
                         self.validate_run_continuation_policy_with_org(run_id, &live_state, org)?;
                     }
                 }
-                let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
-                    return Ok(());
-                };
-                checked = refreshed;
+                checked = load_workflow()?;
                 checked_gen = current_gen;
             }
             let mut state = self.fold_run_state(run_id)?;
@@ -15429,6 +15447,100 @@ nodes:
         )
         .unwrap();
         (tmp, engine, forge)
+    }
+
+    #[test]
+    fn frozen_runner_choices_replay_but_cannot_replace_new_review_groups() {
+        let config = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners:\n  one: {provider: claude}\n  two: {provider: codex}\n",
+        )
+        .unwrap();
+        let mut workflow = parse_workflow(
+            "version: 1\nnodes:\n  review: {kind: agent, runners: [one, two], permissions: read, prompt: Review}\n"
+        ).unwrap();
+        let request = RunRequest {
+            workflow: "review".into(),
+            runners: BTreeMap::from([(
+                "review".into(),
+                yunta_domain::id::RunnerName::parse("one").unwrap(),
+            )]),
+            ..Default::default()
+        };
+        let err =
+            apply_run_request_overrides(&mut workflow, &mut BTreeMap::new(), &request, &config)
+                .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("review_roles_required"));
+        apply_run_request_overrides_raw(
+            &mut workflow,
+            &mut BTreeMap::new(),
+            false,
+            &request.runners,
+            &config,
+        )
+        .unwrap();
+        assert!(
+            matches!(&workflow.nodes.values().next().unwrap().kind, NodeKind::Agent(a) if a.runners.is_empty() && a.runner.as_ref().is_some_and(|r| r.as_str() == "one"))
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_answer_with_missing_workflow_stops_before_continuation() {
+        let (_tmp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root().join(".yunta/config.yaml"),
+            "version: 1\n",
+        )
+        .unwrap();
+        engine.workflows().save(
+            "gate", &WorkflowPlace::Project,
+            "version: 1\nnodes:\n  review:\n    kind: gate\n    ask: always\n    options: [{id: accept, label: Accept}]\n",
+            &ExpectedRevision::Absent,
+        ).unwrap();
+        let actor = Actor::person("alice", Surface::Web);
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gate".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        let params = DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+            option: OptionId::parse("accept").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: Some(run.revision),
+        };
+        assert!(engine
+            .commit_decision(&params, params.expected_revision, actor.clone(), &[], None)
+            .unwrap());
+        let source = engine
+            .events_for_run(&run.id)
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event.body {
+                EventBody::RunCreated {
+                    workflow_digest, ..
+                } => Some(workflow_digest),
+                _ => None,
+            })
+            .unwrap();
+        engine.run_workflows.lock().unwrap().clear();
+        assert!(engine.blobs.delete(&source).unwrap());
+        let err = engine.drive_run(&run.id, actor).await.unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("frozen_workflow_unavailable"));
+        let stopped = engine.fold_run_state(&run.id).unwrap();
+        assert_eq!(stopped.status, RunStatus::Stopped);
+        assert!(stopped.open_decisions.is_empty());
+        assert!(matches!(
+            stopped.stop_reason,
+            Some(StopReason::EngineFault { .. })
+        ));
     }
 
     async fn start_parent_without_checks(engine: &Engine) -> RunId {

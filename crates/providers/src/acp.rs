@@ -1286,13 +1286,14 @@ impl AcpUsageState {
             self.prev
         };
         let mut turn = total.delta_from(&mut self.settled);
-        turn.uncertain |= total.corrects(&self.settled) || self.unknown_scope;
+        // A cancelled response can carry only a partial stream or a cost.
+        turn.uncertain |= !has_final || total.corrects(&self.settled) || self.unknown_scope;
         if self.last_cost_usd > self.settled_cost {
             turn.cost_usd = Some(self.last_cost_usd - self.settled_cost);
             self.settled_cost = self.last_cost_usd;
         }
         self.prev = self.settled;
-        (has_final || !turn.is_zero() || turn.uncertain || turn.cost_usd.is_some()).then_some(turn)
+        (has_final || !turn.is_zero() || turn.cost_usd.is_some()).then_some(turn)
     }
 }
 
@@ -1526,7 +1527,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!((u.output, u.reasoning), (2, Some(2)));
-        assert_eq!(state.finish_turn(false), Some(u));
+        assert_eq!(
+            state.finish_turn(false),
+            Some(Usage {
+                uncertain: true,
+                ..u
+            })
+        );
+    }
+
+    #[test]
+    fn missing_final_token_counters_do_not_release_an_allocation() {
+        let mut interrupted = AcpUsageState::default();
+        parse_acp_usage_delta(
+            &serde_json::json!({"inputTokens": 35}),
+            None,
+            &mut interrupted,
+        )
+        .unwrap();
+        let partial = interrupted.finish_turn(false).unwrap();
+        assert_eq!(partial.uncached_input, 35);
+        assert!(partial.uncertain);
+        let mut cost_only = AcpUsageState::default();
+        parse_acp_usage_delta(
+            &serde_json::json!({"used": 50, "size": 200}),
+            Some(0.5),
+            &mut cost_only,
+        )
+        .unwrap();
+        let cost = cost_only.finish_turn(false).unwrap();
+        assert!(cost.is_zero() && cost.uncertain);
+        assert_eq!(cost.cost_usd, Some(0.5));
     }
 
     #[test]

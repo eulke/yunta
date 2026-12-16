@@ -1616,7 +1616,6 @@ fn task_contract(
     let NodeKind::Tasks(tasks) = &wf_node.kind else {
         return Err(format!("Missing task contract for {path}"));
     };
-    let excluded = yunta_domain::scheduler::excluded_reasons(state, checked);
     let published = |owner: &NodePath, output: &OutputName, digest: &yunta_domain::id::Digest| {
         state
             .nodes
@@ -1633,12 +1632,57 @@ fn task_contract(
             .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
             .ok_or_else(|| format!("Missing or corrupt task document {digest}"))
     };
-    let mut plan = None;
+    let selected_documents = super::published_documents(events);
+    let (plan_seq, plan_digest) = events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            let EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } = &event.body
+            else {
+                return None;
+            };
+            let selected = match &tasks.plan {
+                TaskPlanSource::Ref(source) => {
+                    source.trim().trim_end_matches('?') == format!("nodes.{node}.{output}")
+                        && published(node, output, digest)
+                        && selected_documents.contains(&event.seq.get())
+                }
+                TaskPlanSource::SelfPlan => node == path,
+            };
+            selected.then_some((event.seq.get(), digest))
+        })
+        .ok_or_else(|| format!("Missing published plan for {path}"))?;
+    let plan = serde_json::from_slice(&verified(plan_digest)?)
+        .map_err(|_| format!("Invalid tasks document {plan_digest}"))?;
+
+    // Optional proofs bind at entry to the assignment. Its own edits can
+    // change run.changed before a retry, delivery, or queue judgment.
+    let starts_here =
+        |event: &Event| matches!(&event.body, EventBody::NodeStarted { node, .. } if node == path);
+    let entry = match tasks.plan {
+        TaskPlanSource::Ref(_) => events
+            .iter()
+            .position(|e| e.seq.get() > plan_seq && starts_here(e)),
+        TaskPlanSource::SelfPlan => events
+            .iter()
+            .rposition(|e| e.seq.get() < plan_seq && starts_here(e)),
+    };
+    let at_entry = entry.and_then(|index| events.get(..index)).map(|prefix| {
+        prefix
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold)
+    });
+    let excluded =
+        yunta_domain::scheduler::excluded_reasons(at_entry.as_ref().unwrap_or(state), checked);
     let mut spec = None;
-    let mut plan_seq = 0;
     let mut spec_seq = 0;
     let mut spec_selected = false;
-    let selected_documents = super::published_documents(events);
     let required_spec = match &tasks.spec {
         Some((_, ReadKind::NodeOutput { node, optional, .. })) => {
             !*optional || !excluded.contains_key(&NodePath::from_node(node))
@@ -1657,70 +1701,44 @@ fn task_contract(
         else {
             continue;
         };
-        match doc_kind {
-            DocumentKind::Tasks if plan.is_none() => {
-                match &tasks.plan {
-                    TaskPlanSource::Ref(source) => {
-                        if source.trim().trim_end_matches('?') != format!("nodes.{node}.{output}") {
-                            continue;
-                        }
-                        if !published(node, output, digest)
-                            || !selected_documents.contains(&event.seq.get())
-                        {
-                            continue;
-                        }
-                    }
-                    TaskPlanSource::SelfPlan if node != path => continue,
-                    TaskPlanSource::SelfPlan => {}
+        if *doc_kind == DocumentKind::Spec {
+            let selected = match &tasks.spec {
+                Some((
+                    _,
+                    ReadKind::NodeOutput {
+                        node: producer,
+                        output: name,
+                        ..
+                    },
+                )) => required_spec && producer.as_str() == node.as_str() && name == output,
+                None => {
+                    !excluded.contains_key(node)
+                        && wf_node
+                            .common
+                            .after
+                            .iter()
+                            .any(|(_, id)| id.as_str() == node.as_str())
                 }
-                plan = Some(
-                    serde_json::from_slice(&verified(digest)?)
-                        .map_err(|_| format!("Invalid tasks document {digest}"))?,
-                );
-                plan_seq = event.seq.get();
+                _ => false,
+            };
+            if !selected {
+                continue;
             }
-            DocumentKind::Spec if spec.is_none() => {
-                let selected = match &tasks.spec {
-                    Some((
-                        _,
-                        ReadKind::NodeOutput {
-                            node: producer,
-                            output: name,
-                            ..
-                        },
-                    )) => required_spec && producer.as_str() == node.as_str() && name == output,
-                    None => {
-                        !excluded.contains_key(node)
-                            && wf_node
-                                .common
-                                .after
-                                .iter()
-                                .any(|(_, id)| id.as_str() == node.as_str())
-                    }
-                    _ => false,
-                };
-                if !selected {
-                    continue;
-                }
-                spec_selected = true;
-                if !published(node, output, digest)
-                    || !selected_documents.contains(&event.seq.get())
-                {
-                    continue;
-                }
-                spec = Some(
-                    serde_json::from_slice(&verified(digest)?)
-                        .map_err(|_| format!("Invalid spec document {digest}"))?,
-                );
-                spec_seq = event.seq.get();
+            spec_selected = true;
+            if !published(node, output, digest) || !selected_documents.contains(&event.seq.get()) {
+                continue;
             }
-            _ => {}
+            spec = Some(
+                serde_json::from_slice(&verified(digest)?)
+                    .map_err(|_| format!("Invalid spec document {digest}"))?,
+            );
+            spec_seq = event.seq.get();
+            break;
         }
     }
     if (required_spec || spec_selected) && spec.is_none() {
         return Err(format!("Missing proof document for {path}"));
     }
-    let plan = plan.ok_or_else(|| format!("Missing published plan for {path}"))?;
     Ok(TaskContract {
         plan,
         spec,
@@ -2020,6 +2038,138 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_keeps_the_applied_proof_after_the_work_changes_its_condition() {
+        use std::sync::Arc;
+        use yunta_domain::check::{check_workflow, CheckContext};
+        use yunta_domain::id::{Seq, Timestamp};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let engine = Engine::open(
+            root.to_owned(),
+            root.join("person"),
+            root.join("data"),
+            Arc::new(yunta_forge::port::InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        let cfg = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners:\n  worker: {provider: claude}\n",
+        )
+        .unwrap();
+        let workflow = yunta_domain::workflow::parse_workflow(
+            r#"
+version: 1
+defaults:
+  runner: worker
+  on_failure: { "*": ask }
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  proofs:
+    kind: agent
+    prompt: Prove
+    after: [plan]
+    when: 'count(run.changed) == 0'
+    outputs: {checks: spec}
+  build:
+    kind: tasks
+    plan: nodes.plan.tasks
+    spec: nodes.proofs.checks?
+    after: [plan, proofs]
+    prompt: Build
+"#,
+        )
+        .unwrap();
+        let checked = check_workflow(workflow, &cfg, &CheckContext::default()).unwrap();
+        let plan = TasksDocument::example();
+        let spec = SpecDocument::example();
+        let worker = NodePath::parse("build").unwrap();
+        let mut events = Vec::new();
+        let mut append = |body| {
+            events.push(Event {
+                run: RunId::example(),
+                actor: Actor::engine(),
+                body,
+                seq: Seq::new(u64::try_from(events.len()).unwrap() + 1).unwrap(),
+                at: Timestamp::from_millis(1),
+            });
+        };
+        for (name, out, doc_kind, bytes) in [
+            (
+                "plan",
+                "tasks",
+                DocumentKind::Tasks,
+                serde_json::to_vec(&plan).unwrap(),
+            ),
+            (
+                "proofs",
+                "checks",
+                DocumentKind::Spec,
+                serde_json::to_vec(&spec).unwrap(),
+            ),
+        ] {
+            let digest = engine.blobs().put(&bytes, 1_000_000).unwrap();
+            let node = NodePath::parse(name).unwrap();
+            let output = OutputName::parse(out).unwrap();
+            append(EventBody::DocumentAccepted {
+                node: node.clone(),
+                visit: 1,
+                output: output.clone(),
+                doc_kind,
+                digest: digest.clone(),
+                session: None,
+            });
+            append(EventBody::NodeFinished {
+                node,
+                visit: 1,
+                outputs: BTreeMap::from([(output, serde_json::json!({"digest": digest}))]),
+            });
+        }
+        append(EventBody::NodeStarted {
+            node: worker.clone(),
+            visit: 1,
+            base_commit: "base".into(),
+            reads: vec![],
+            owed_by_route: None,
+            run_changed_digest: None,
+        });
+        append(EventBody::TreeAudited {
+            node: worker.clone(),
+            changed_paths: vec!["changed".into()],
+            out_of_scope: vec![],
+            silencers: vec![],
+        });
+        for task in &plan.tasks {
+            append(EventBody::TaskClosed {
+                node: worker.clone(),
+                task: task.id.clone(),
+                passed: true,
+                commit: Some("head".into()),
+            });
+        }
+        let state = events
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        let contracts = delivery_contracts(&engine, &state, &events, &checked).unwrap();
+        assert_eq!(contracts, vec![(plan.clone(), Some(spec))]);
+        let next = state.last_seq + 1;
+        let inherited = |bound| {
+            unchanged_assignments(
+                &engine,
+                &events,
+                &worker,
+                "nodes.plan.tasks",
+                next,
+                &plan,
+                bound,
+                "head",
+            )
+        };
+        assert_eq!(inherited(3), plan.tasks);
+        assert!(inherited(state.last_seq).is_empty());
+    }
 
     #[tokio::test]
     async fn stop_or_shutdown_blocks_integration_even_with_a_pending_decision() {

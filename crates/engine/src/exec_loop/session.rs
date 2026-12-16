@@ -1294,8 +1294,8 @@ impl OpenTaskSession {
                         response_text,
                         ..
                     } => {
-                        if let Some(u) = usage {
-                            received_total = true;
+                        if let Some(u) = usage.filter(|u| !u.uncertain || !u.is_zero()) {
+                            received_total = !u.uncertain;
                             reported = true;
                             if !turn_usage.is_zero()
                                 && turn_usage.to_token_totals() != u.to_token_totals()
@@ -1339,11 +1339,10 @@ impl OpenTaskSession {
                         | SessionFailureCause::RefusedAuthentication { .. }
                 )
             );
-            // A clean stream can supply only deltas. An incomplete or interrupted
-            // result cannot convert an estimate into confirmed spend.
-            let confirmed = !turn_usage.uncertain
-                && (received_total
-                    || (reported && matches!(turn_stop, Some(ProviderStopReason::EndTurn))));
+            // A clean end settles the observed counters even when their breakdown
+            // is uncertain. An interruption needs an authoritative total.
+            let confirmed = received_total
+                || (reported && matches!(turn_stop, Some(ProviderStopReason::EndTurn)));
             metrics.unsettled = !confirmed && (reported || !refused);
             let unsettled = metrics.unsettled;
             metrics.uncertain = turn_usage.uncertain || !reported || metrics.unsettled;
@@ -1796,6 +1795,7 @@ pub(super) async fn check_recovered_task(
     if inv.parked_resume.is_some()
         || !inv.carried_notes.is_empty()
         || !inv.decision_resolutions.is_empty()
+        || !undelivered_messages(events, &inv.node, Some(&task.id), None).is_empty()
         || task.criteria.is_empty()
         || inv.repairing_integration
     {
@@ -1925,6 +1925,8 @@ async fn run_assigned_session(
         engine,
         &inv.run_id,
         inv.node_kind == SessionNodeKind::Tasks,
+        inv.max_weighted_tokens,
+        review.is_some(),
     )? {
         return Ok(VisitOutcome::Failed(failure));
     }
