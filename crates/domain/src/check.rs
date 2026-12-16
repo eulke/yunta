@@ -243,6 +243,29 @@ pub fn check_workflow(
     config: &Config,
     ctx: &CheckContext,
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
+    check_workflow_with_callees::<true>(workflow, config, ctx)
+}
+
+/// Validates a standalone `workflow` against `config` at `profile` with no called
+/// sub-workflow context. Produces the same result as [`check_workflow`] with an empty
+/// [`CheckContext`] while letting single-file callers omit callee recursion.
+pub fn check_local_workflow(
+    workflow: Workflow,
+    config: &Config,
+    profile: CheckProfile,
+) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
+    let ctx = CheckContext {
+        profile,
+        ..CheckContext::default()
+    };
+    check_workflow_with_callees::<false>(workflow, config, &ctx)
+}
+
+fn check_workflow_with_callees<const WITH_CALLEES: bool>(
+    workflow: Workflow,
+    config: &Config,
+    ctx: &CheckContext,
+) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
     let checked_memo = std::cell::RefCell::new(MemoTable::default());
     let frame = CallFrame {
@@ -253,8 +276,14 @@ pub fn check_workflow(
         known_prompt_files: ctx.known_prompt_files.as_ref(),
         prompt_file_contents: &ctx.prompt_file_contents,
     };
-    let (res, _reachable, _cycle_targets) =
-        check_workflow_inner(&workflow, config, ctx, &frame, &output_memo, &checked_memo);
+    let (res, _reachable, _cycle_targets) = check_workflow_inner::<WITH_CALLEES>(
+        &workflow,
+        config,
+        ctx,
+        &frame,
+        &output_memo,
+        &checked_memo,
+    );
     res.map(|analysis| CheckedWorkflow {
         workflow,
         forward_deps: analysis.forward_deps,
@@ -388,7 +417,7 @@ fn has_path_specific_call_context(child_path: &NodePath, ctx: &CheckContext) -> 
     })
 }
 
-fn check_workflow_inner(
+fn check_workflow_inner<const WITH_CALLEES: bool>(
     workflow: &Workflow,
     config: &Config,
     ctx: &CheckContext,
@@ -528,28 +557,30 @@ fn check_workflow_inner(
     }
     let remaining_depth = config.limits.call_depth.saturating_sub(frame.call_depth);
     let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
-    for (id, node) in &workflow.nodes {
-        if matches!(node.kind, NodeKind::Call(_)) {
-            let child_path = match frame.call_path_prefix {
-                Some(prefix) => prefix.join(id),
-                None => NodePath::from_node(id),
-            };
-            let mut local_reachable = BTreeSet::new();
-            let mut local_cycle_targets = BTreeSet::new();
-            call_outputs.insert(
-                id.clone(),
-                resolve_node_outputs_for_path(
-                    node,
-                    Some(&child_path),
-                    &ctx.called_workflows,
-                    &ctx.called_workflows_by_path,
-                    &mut base_visited.clone(),
-                    remaining_depth,
-                    output_memo,
-                    &mut local_reachable,
-                    &mut local_cycle_targets,
-                ),
-            );
+    if WITH_CALLEES {
+        for (id, node) in &workflow.nodes {
+            if matches!(node.kind, NodeKind::Call(_)) {
+                let child_path = match frame.call_path_prefix {
+                    Some(prefix) => prefix.join(id),
+                    None => NodePath::from_node(id),
+                };
+                let mut local_reachable = BTreeSet::new();
+                let mut local_cycle_targets = BTreeSet::new();
+                call_outputs.insert(
+                    id.clone(),
+                    resolve_node_outputs_for_path(
+                        node,
+                        Some(&child_path),
+                        &ctx.called_workflows,
+                        &ctx.called_workflows_by_path,
+                        &mut base_visited.clone(),
+                        remaining_depth,
+                        output_memo,
+                        &mut local_reachable,
+                        &mut local_cycle_targets,
+                    ),
+                );
+            }
         }
     }
 
@@ -562,7 +593,7 @@ fn check_workflow_inner(
     };
 
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
-    let type_env = WorkflowTypeEnv::new(
+    let type_env = WorkflowTypeEnv::<WITH_CALLEES>::new(
         workflow,
         &ctx.called_workflows,
         &ctx.called_workflows_by_path,
@@ -574,7 +605,7 @@ fn check_workflow_inner(
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, frame, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
-        check_known_names(
+        check_known_names::<WITH_CALLEES>(
             id,
             node,
             workflow,
@@ -589,7 +620,7 @@ fn check_workflow_inner(
             &mut diags,
         );
         check_gate_rules(id, node, workflow, &checked_stub, ctx, &mut diags);
-        check_failure_routed(id, node, workflow, ctx, frame, &mut diags);
+        check_failure_routed::<WITH_CALLEES>(id, node, workflow, ctx, frame, &mut diags);
     }
     check_workflow_outputs(workflow, &checked_stub, &type_env, &mut diags);
 
@@ -658,7 +689,7 @@ fn check_workflow_inner(
     let gate_combos = enumerate_gate_combinations(workflow, &mut diags);
 
     // 5. Route checks: route-target-valid, route-target-builds, standby-ready, bounded-routes.
-    let standby_routes = check_routes(
+    let standby_routes = check_routes::<WITH_CALLEES>(
         workflow,
         &checked_stub,
         ctx,
@@ -701,10 +732,10 @@ fn check_workflow_inner(
     (res, subtree_reachable, cycle_targets)
 }
 
-fn check_workflow_outputs(
+fn check_workflow_outputs<const WITH_CALLEES: bool>(
     workflow: &Workflow,
     checked: &WorkflowAnalysis,
-    type_env: &WorkflowTypeEnv<'_>,
+    type_env: &WorkflowTypeEnv<'_, WITH_CALLEES>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     for (out_name, (span, target_ref)) in &workflow.outputs {
@@ -1123,7 +1154,7 @@ fn infer_workflow_output_type(
         }
     }
     if let Ok(expr) = crate::expr::parse_expr(trimmed) {
-        let type_env = WorkflowTypeEnv::new(
+        let type_env = WorkflowTypeEnv::<true>::new(
             wf,
             called_workflows,
             called_workflows_by_path,
@@ -1150,7 +1181,7 @@ fn infer_workflow_output_type(
     OutputType::Text
 }
 
-struct WorkflowTypeEnv<'a> {
+struct WorkflowTypeEnv<'a, const WITH_CALLEES: bool> {
     workflow: &'a Workflow,
     called_workflows: &'a BTreeMap<String, Workflow>,
     called_workflows_by_path: &'a BTreeMap<NodePath, Workflow>,
@@ -1163,7 +1194,7 @@ struct WorkflowTypeEnv<'a> {
     in_tasks_node: bool,
 }
 
-impl<'a> WorkflowTypeEnv<'a> {
+impl<'a, const WITH_CALLEES: bool> WorkflowTypeEnv<'a, WITH_CALLEES> {
     fn new(
         workflow: &'a Workflow,
         called_workflows: &'a BTreeMap<String, Workflow>,
@@ -1203,7 +1234,7 @@ impl<'a> WorkflowTypeEnv<'a> {
     }
 }
 
-impl TypeEnv for WorkflowTypeEnv<'_> {
+impl<const WITH_CALLEES: bool> TypeEnv for WorkflowTypeEnv<'_, WITH_CALLEES> {
     fn resolve_ref(&self, path: &RefPath) -> Option<ExprType> {
         match (path.root.as_str(), path.segments.as_slice()) {
             ("inputs", [name]) => {
@@ -1230,26 +1261,31 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
                 let id = NodeId::parse(nid).ok()?;
                 let out_name = OutputName::parse(out).ok()?;
                 let node = self.workflow.nodes.get(&id)?;
-                let child_path = match self.call_path_prefix {
-                    Some(prefix) => prefix.join(&id),
-                    None => NodePath::from_node(&id),
+                let outputs = if WITH_CALLEES {
+                    let child_path = match self.call_path_prefix {
+                        Some(prefix) => prefix.join(&id),
+                        None => NodePath::from_node(&id),
+                    };
+                    let mut local_visited = self.visited.borrow().clone();
+                    let mut local_reachable = BTreeSet::new();
+                    let mut local_cycle_targets = BTreeSet::new();
+                    let out_map = resolve_node_outputs_for_path(
+                        node,
+                        Some(&child_path),
+                        self.called_workflows,
+                        self.called_workflows_by_path,
+                        &mut local_visited,
+                        self.remaining_depth,
+                        self.memo,
+                        &mut local_reachable,
+                        &mut local_cycle_targets,
+                    );
+                    self.reachable.borrow_mut().extend(local_reachable);
+                    self.cycle_targets.borrow_mut().extend(local_cycle_targets);
+                    out_map
+                } else {
+                    node.declared_outputs()
                 };
-                let mut local_visited = self.visited.borrow().clone();
-                let mut local_reachable = BTreeSet::new();
-                let mut local_cycle_targets = BTreeSet::new();
-                let outputs = resolve_node_outputs_for_path(
-                    node,
-                    Some(&child_path),
-                    self.called_workflows,
-                    self.called_workflows_by_path,
-                    &mut local_visited,
-                    self.remaining_depth,
-                    self.memo,
-                    &mut local_reachable,
-                    &mut local_cycle_targets,
-                );
-                self.reachable.borrow_mut().extend(local_reachable);
-                self.cycle_targets.borrow_mut().extend(local_cycle_targets);
                 let ty = outputs.get(&out_name)?;
                 Some(match ty {
                     OutputType::Text => ExprType::Text,
@@ -1285,10 +1321,10 @@ impl TypeEnv for WorkflowTypeEnv<'_> {
     }
 }
 
-fn check_node_expressions(
+fn check_node_expressions<const WITH_CALLEES: bool>(
     id: &NodeId,
     node: &Node,
-    base_env: &WorkflowTypeEnv<'_>,
+    base_env: &WorkflowTypeEnv<'_, WITH_CALLEES>,
     _checked: &WorkflowAnalysis,
     frame: &CallFrame<'_>,
     diags: &mut Vec<CheckDiagnostic>,
@@ -1300,7 +1336,7 @@ fn check_node_expressions(
     let env = if matches!(node.kind, NodeKind::Tasks(_)) {
         base_env.with_tasks()
     } else {
-        WorkflowTypeEnv::new(
+        WorkflowTypeEnv::<WITH_CALLEES>::new(
             base_env.workflow,
             base_env.called_workflows,
             base_env.called_workflows_by_path,
@@ -1510,7 +1546,7 @@ fn check_writers_have_scope(id: &NodeId, node: &Node, diags: &mut Vec<CheckDiagn
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_known_names(
+fn check_known_names<const WITH_CALLEES: bool>(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
@@ -2071,6 +2107,9 @@ fn check_known_names(
                 });
                 return;
             }
+            if !WITH_CALLEES {
+                return;
+            }
             if let Some(parse_err) = ctx.called_workflow_errors.get(target) {
                 diags.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
@@ -2106,7 +2145,7 @@ fn check_known_names(
                         continue;
                     };
                     if !raw_val.contains("${") {
-                        if let Err(expected) = validate_static_call_input_literal(in_def, raw_val) {
+                        if let Err(expected) = crate::scheduler::input_value(in_def, raw_val) {
                             diags.push(CheckDiagnostic {
                                 rule: CheckRule::ExprType,
                                 span: node.common.span,
@@ -2222,14 +2261,15 @@ fn check_known_names(
                     known_prompt_files: child_known_prompts,
                     prompt_file_contents: child_prompt_contents,
                 };
-                let (child_res, mut child_reachable, child_cycle_targets) = check_workflow_inner(
-                    callee,
-                    config,
-                    ctx,
-                    &child_frame,
-                    output_memo,
-                    checked_memo,
-                );
+                let (child_res, mut child_reachable, child_cycle_targets) =
+                    check_workflow_inner::<WITH_CALLEES>(
+                        callee,
+                        config,
+                        ctx,
+                        &child_frame,
+                        output_memo,
+                        checked_memo,
+                    );
                 child_reachable.insert(target.to_string());
                 subtree_reachable.extend(child_reachable.iter().cloned());
                 let child_diags = match child_res {
@@ -2270,61 +2310,6 @@ fn check_known_names(
             }
         }
         NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn validate_static_call_input_literal(
-    input: &crate::workflow::WorkflowInput,
-    raw: &str,
-) -> Result<(), &'static str> {
-    crate::scheduler::input_value(input, raw).map(|_| ())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn validate_static_call_input_literal(
-    input: &crate::workflow::WorkflowInput,
-    raw: &str,
-) -> Result<(), &'static str> {
-    match input.kind {
-        InputType::Bool => raw
-            .trim()
-            .parse::<bool>()
-            .map(|_| ())
-            .map_err(|_| "true or false"),
-        InputType::Int => raw
-            .trim()
-            .parse::<i64>()
-            .map(|_| ())
-            .map_err(|_| "an integer"),
-        InputType::Document(DocumentKind::Tasks) => serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .filter(|v| {
-                v.as_object().is_some_and(|o| {
-                    o.get("summary").is_some_and(serde_json::Value::is_string)
-                        && o.get("tasks")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
-                })
-            })
-            .map(|_| ())
-            .ok_or("a tasks document in JSON"),
-        InputType::Document(DocumentKind::Findings) => {
-            serde_json::from_str::<serde_json::Value>(raw)
-                .ok()
-                .filter(|v| {
-                    v.as_object()
-                        .and_then(|o| o.get("findings"))
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
-                })
-                .map(|_| ())
-                .ok_or("a findings document in JSON")
-        }
-        InputType::Enum if !input.values.iter().any(|value| value == raw) => {
-            Err("one of the declared enum values")
-        }
-        InputType::Text | InputType::Enum | InputType::Document(_) => Ok(()),
     }
 }
 
@@ -2479,7 +2464,7 @@ fn check_gate_rules(
     }
 }
 
-fn check_failure_routed(
+fn check_failure_routed<const WITH_CALLEES: bool>(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
@@ -2487,7 +2472,7 @@ fn check_failure_routed(
     frame: &CallFrame<'_>,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
-    let possible = possible_workflow_failures(id, node, ctx, frame);
+    let possible = possible_workflow_failures::<WITH_CALLEES>(id, node, ctx, frame);
     for kind in possible {
         if !kind.requires_workflow_route() {
             continue;
@@ -2511,7 +2496,7 @@ fn check_failure_routed(
     }
 }
 
-fn possible_workflow_failures(
+fn possible_workflow_failures<const WITH_CALLEES: bool>(
     id: &NodeId,
     node: &Node,
     ctx: &CheckContext,
@@ -2576,6 +2561,9 @@ fn possible_workflow_failures(
         }
         NodeKind::PullRequest(_) => vec![FailureKind::Forge],
         NodeKind::Call(c) => {
+            if !WITH_CALLEES {
+                return Vec::new();
+            }
             let full_path = match frame.call_path_prefix {
                 Some(prefix) => prefix.join(id),
                 None => NodePath::from_node(id),
@@ -2711,7 +2699,7 @@ enum RouteSource<'a> {
 /// Effective outgoing routes, including gate options and inherited failures.
 type StandbyRoutes = BTreeMap<NodeId, BTreeSet<NodeId>>;
 
-fn check_routes(
+fn check_routes<const WITH_CALLEES: bool>(
     workflow: &Workflow,
     checked: &WorkflowAnalysis,
     ctx: &CheckContext,
@@ -2726,7 +2714,7 @@ fn check_routes(
 
         // Node-specific rules, including a wildcard, take priority over defaults.
         let local = &node.common.on_failure;
-        let mut possible = possible_workflow_failures(id, node, ctx, frame);
+        let mut possible = possible_workflow_failures::<WITH_CALLEES>(id, node, ctx, frame);
         if !possible.is_empty() {
             possible.extend([
                 FailureKind::Cap,
@@ -4606,6 +4594,89 @@ nodes:
                     && d.message.contains("cycle")
             }),
             "expected ForwardAcyclic cycle diagnostic on `second`, got: {depth_diags:?}"
+        );
+    }
+
+    #[test]
+    fn check_local_workflow_matches_empty_context_and_typed_doc_literals_are_rejected() {
+        let yaml = r#"version: 1
+description: Local call check parity
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: child
+"#;
+        let wf_a = crate::workflow::parse_workflow(yaml).unwrap();
+        let wf_b = crate::workflow::parse_workflow(yaml).unwrap();
+        let mut cfg = Config::default();
+        let empty_ctx = CheckContext {
+            profile: CheckProfile::Standard,
+            ..CheckContext::default()
+        };
+        assert_eq!(
+            check_local_workflow(wf_a, &cfg, CheckProfile::Standard).is_ok(),
+            check_workflow(wf_b, &cfg, &empty_ctx).is_ok()
+        );
+
+        cfg.limits.call_depth = 0;
+        let wf_a = crate::workflow::parse_workflow(yaml).unwrap();
+        let wf_b = crate::workflow::parse_workflow(yaml).unwrap();
+        assert_eq!(
+            check_local_workflow(wf_a, &cfg, CheckProfile::Standard).unwrap_err(),
+            check_workflow(wf_b, &cfg, &empty_ctx).unwrap_err()
+        );
+
+        let mut cfg = Config::default();
+        cfg.limits.call_depth = 2;
+        let child = crate::workflow::parse_workflow(
+            r#"version: 1
+description: Child requiring typed documents
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  plan: { type: tasks, required: true }
+  findings: { type: findings, required: true }
+nodes:
+  g:
+    kind: gate
+    ask: always
+    options:
+      - { id: ok, label: Ok }
+"#,
+        )
+        .unwrap();
+        let parent = crate::workflow::parse_workflow(
+            r#"version: 1
+description: Parent passing malformed JSON documents
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  invoke:
+    kind: call
+    workflow: child
+    inputs:
+      plan: '{"summary":"x","tasks":[{}]}'
+      findings: '{"findings":[{}]}'
+"#,
+        )
+        .unwrap();
+        let mut ctx = CheckContext::default();
+        ctx.called_workflows.insert("child".into(), child);
+        let diags = check_workflow(parent, &cfg, &ctx)
+            .expect_err("malformed typed document call input literals must fail static check");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.rule == CheckRule::ExprType && d.message.contains("plan")),
+            "expected ExprType diagnostic for malformed tasks literal, got: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.rule == CheckRule::ExprType && d.message.contains("findings")),
+            "expected ExprType diagnostic for malformed findings literal, got: {diags:?}"
         );
     }
 }
