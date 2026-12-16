@@ -723,6 +723,13 @@ async fn recover_slack_mappings(
     let mut r2t = run_to_thread.lock().await;
     let mut t2r = thread_to_run.lock().await;
     let mut cstate = channel_state.lock().await;
+    if cstate.recovery_epoch != started_epoch {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("slack_recovery_invalidated"),
+            "Slack run recovery was invalidated by a concurrent lifecycle lookup error; retry",
+        ));
+    }
     // `run.list` orders by `updated_at_ms DESC, run_id DESC`, so an older recently-updated active
     // run A can appear before newer active run B. Feed every active candidate through monotonic
     // ULID selection so the newest active run B always wins.
@@ -3127,13 +3134,27 @@ mod tests {
         );
 
         // 2. Concurrent recovery vs lifecycle failure invalidation: an in-flight `recover_slack_mappings`
-        // scan must NOT set `recovery_complete = true` if a lifecycle lookup failed while it was scanning.
-        let rec_task = tokio::spawn({
-            let client = Arc::clone(&client);
-            let t2r = Arc::clone(&t2r);
-            let r2t = Arc::clone(&r2t);
-            let cstate = Arc::clone(&cstate);
-            async move { recover_slack_mappings(&client, &t2r, &r2t, &cstate).await }
+        // scan (and any resolver awaiting it) must fail closed with `Unavailable` and leave
+        // `recovery_complete = false` if a lifecycle lookup failed while it was scanning.
+        let state = Arc::new(SlackServerState {
+            config: SlackBridgeConfig::default(),
+            client: Arc::clone(&client),
+            api: None,
+            now_ms: Arc::new(|| 0),
+            wall_now_secs: Arc::new(|| 0),
+            thread_to_run: Arc::clone(&t2r),
+            run_to_thread: Arc::clone(&r2t),
+            channel_state: Arc::clone(&cstate),
+            thread_store_flush_lock: Arc::new(Mutex::new(())),
+            opened_places: Arc::new(Mutex::new(BTreeMap::new())),
+            last_action_ms: Mutex::new(BTreeMap::new()),
+            in_flight_opens: Mutex::new(BTreeSet::new()),
+            pending_confirms: Mutex::new(BTreeMap::new()),
+            confirm_seq: AtomicU64::new(1),
+        });
+        let resolve_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { resolve_slack_target_run(&state, None, "C-DEFAULT", None).await }
         });
         list_entered.notified().await;
         let fail_ev = PublicEventRecord {
@@ -3147,7 +3168,10 @@ mod tests {
             .expect_err("failing lifecycle lookup must propagate");
         assert_eq!(err.code, ErrorCode::Unavailable);
         list_release.notify_one();
-        rec_task.await.unwrap().unwrap();
+        let resolve_err = resolve_task.await.unwrap().expect_err(
+            "resolver must fail closed with Unavailable when recovery epoch changed mid-scan",
+        );
+        assert_eq!(resolve_err.code, ErrorCode::Unavailable);
         assert!(
             !cstate.lock().await.recovery_complete,
             "in-flight recovery scan must not overwrite a concurrent lifecycle invalidation"
