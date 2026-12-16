@@ -113,16 +113,25 @@ pub fn pause_item(
     item_id: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
-    let mut item = load_item(store, item_id)?;
+    let item = load_item(store, item_id)?;
+    pause_with_reason(store, item, now, "merge queue item paused")
+}
+
+pub(crate) fn pause_with_reason(
+    store: &ControlStore,
+    mut item: MergeQueueItem,
+    now: Timestamp,
+    reason: &str,
+) -> Result<MergeQueueItem, ProtocolError> {
     item.state = MergeQueueItemState::Paused;
     item.updated_at_ms = now.as_millis();
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
     store
         .append_merge_queue_event(
-            item_id,
+            &item.item_id,
             now.as_millis(),
             MergeQueueEventKind::Paused,
-            "merge queue item paused",
+            reason,
             Some(&item.pr_head_sha),
             item.rejudgment_receipt.as_ref(),
         )
@@ -338,7 +347,11 @@ pub fn reconcile_next_item<B: BlobStore>(
         config,
         item,
         &synced_sha,
-        rejudgment_passed,
+        &if rejudgment_passed {
+            QueueJudgment::Passed
+        } else {
+            QueueJudgment::Failed("manual rejudgment failed".into())
+        },
         now,
     )?;
     Ok(Some(updated))
@@ -388,7 +401,13 @@ pub(crate) fn sync_queued_item(
 ) -> Result<String, ProtocolError> {
     let synced_sha = forge
         .sync_pr_branch(item.pr_number, &item.target_branch)
-        .map_err(|e| ProtocolError::new(ErrorCode::Conflict, Some("forge_sync"), e.to_string()))?;
+        .map_err(|e| {
+            let code = match e {
+                yunta_forge::port::ForgeError::Conflict(_) => ErrorCode::Conflict,
+                _ => ErrorCode::Unavailable,
+            };
+            ProtocolError::new(code, Some("forge_sync"), e.to_string())
+        })?;
     item.pr_head_sha = synced_sha.clone();
     store
         .append_merge_queue_event(
@@ -406,9 +425,16 @@ pub(crate) fn sync_queued_item(
     Ok(synced_sha)
 }
 
+/// Only an actual regression or a synchronization failure calls for code repair.
+pub(crate) enum QueueJudgment {
+    Passed,
+    Failed(String),
+    Unavailable(String),
+}
+
 /// Persists a content-addressed [`RejudgmentReceipt`], publishes `yunta/verified`,
 /// and either merges via `pr_api_strict` (publishing `PublicEvent::MergeQueueMerged`),
-/// transitions to `ReadyToMerge`, or transitions to `Repairing` on failure.
+/// transitions to `ReadyToMerge`, or records a repairable failure or an infrastructure pause.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_rejudged_item<B: BlobStore>(
     store: &ControlStore,
@@ -417,9 +443,10 @@ pub(crate) fn finalize_rejudged_item<B: BlobStore>(
     config: &MergeQueueConfig,
     mut item: MergeQueueItem,
     synced_sha: &str,
-    rejudgment_passed: bool,
+    judgment: &QueueJudgment,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
+    let rejudgment_passed = matches!(judgment, QueueJudgment::Passed);
     // Store signed/content-addressed RejudgmentReceipt in BlobStore + MergeQueue GC root.
     let receipt = RejudgmentReceipt {
         parent_receipt: item.parent_receipt.clone(),
@@ -469,11 +496,15 @@ pub(crate) fn finalize_rejudged_item<B: BlobStore>(
         },
     );
 
-    if !rejudgment_passed {
-        item.state = MergeQueueItemState::Repairing;
-        item.updated_at_ms = now.as_millis();
-        store.upsert_merge_queue_item(&item).map_err(store_err)?;
-        return Ok(item);
+    match judgment {
+        QueueJudgment::Unavailable(reason) => return pause_with_reason(store, item, now, reason),
+        QueueJudgment::Failed(_) => {
+            item.state = MergeQueueItemState::Repairing;
+            item.updated_at_ms = now.as_millis();
+            store.upsert_merge_queue_item(&item).map_err(store_err)?;
+            return Ok(item);
+        }
+        QueueJudgment::Passed => {}
     }
 
     match config.mode {

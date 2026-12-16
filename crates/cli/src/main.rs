@@ -3298,16 +3298,17 @@ async fn run_sandbox_helper_cmd(
     env_endpoints: Vec<String>,
     command: Vec<String>,
 ) -> ExitCode {
+    let unavailable = ExitCode::from(yunta_sandbox::helper::HELPER_UNAVAILABLE);
     let Some((program, child_args)) = command.split_first() else {
         eprintln!("yunta sandbox-helper: missing child program after `--`");
-        return ExitCode::from(2);
+        return unavailable;
     };
     let proxy = match (sock, tok) {
         (Some(s), Some(t)) => Some((s, t)),
         (None, None) => None,
         _ => {
             eprintln!("yunta sandbox-helper: `--proxy-socket` and `--proxy-token` must be paired");
-            return ExitCode::from(2);
+            return unavailable;
         }
     };
     let mut parsed_envs = Vec::with_capacity(env_endpoints.len());
@@ -3316,7 +3317,7 @@ async fn run_sandbox_helper_cmd(
             Ok(ep) => parsed_envs.push(ep),
             Err(err) => {
                 eprintln!("yunta sandbox-helper: {err}");
-                return ExitCode::from(2);
+                return unavailable;
             }
         }
     }
@@ -3331,7 +3332,7 @@ async fn run_sandbox_helper_cmd(
         Ok(code) => code,
         Err(err) => {
             eprintln!("yunta sandbox-helper: {err}");
-            ExitCode::from(1)
+            unavailable
         }
     }
 }

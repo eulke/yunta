@@ -60,32 +60,20 @@ pub async fn run_confined_command(
     let t0 = Instant::now();
     let mut child = ConfinedChild::spawn(wrapped, session_mark.to_string())?;
 
-    let mut stdout_pipe = child.child.stdout.take();
-    let mut stderr_pipe = child.child.stderr.take();
+    let stdout_pipe = child.child.stdout.take();
+    let stderr_pipe = child.child.stderr.take();
 
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            // best-effort: capture stdout until EOF.
-            // best-effort: drain child output pipe before process exit.
-            let _ = r.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            // best-effort: capture stderr until EOF.
-            // best-effort: drain child output pipe before process exit.
-            let _ = r.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let wait_res = tokio::time::timeout(timeout, child.child.wait()).await;
-    let status = match wait_res {
-        Ok(Ok(st)) => st,
-        Ok(Err(e)) => return Err(ExecError::Io(e)),
+    // Close stdin as wait would, then keep the shell unreaped while a
+    // descendant can still hold a pipe. Its PID reserves the group ID until
+    // both drains finish or the deadline triggers group termination.
+    drop(child.child.stdin.take());
+    let capture = async {
+        let (stdout, stderr) = tokio::try_join!(drain(stdout_pipe), drain(stderr_pipe))?;
+        let status = child.wait_command_status().await?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    };
+    let (status, stdout, stderr) = match tokio::time::timeout(timeout, capture).await {
+        Ok(result) => result?,
         Err(_) => {
             child.terminate_and_sweep().await;
             return Err(ExecError::TimedOut {
@@ -94,8 +82,8 @@ pub async fn run_confined_command(
         }
     };
 
-    let raw_stdout = redactor.redact(&out_task.await.unwrap_or_default());
-    let raw_stderr = redactor.redact(&err_task.await.unwrap_or_default());
+    let raw_stdout = redactor.redact(&stdout);
+    let raw_stderr = redactor.redact(&stderr);
     let combined = if raw_stderr.is_empty() {
         raw_stdout.clone()
     } else if raw_stdout.is_empty() {
@@ -111,13 +99,27 @@ pub async fn run_confined_command(
     let distilled = distill_output(&combined, cap);
     let duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let exit_code = if child.backend == yunta_sandbox::confinement::SandboxBackend::Bubblewrap {
+        yunta_sandbox::bwrap::command_exit_code(confinement, status.code())
+    } else {
+        status.code()
+    };
+
     Ok(CommandOutcome {
         command: shell_cmd.to_string(),
-        exit_code: status.code(),
+        exit_code,
         passed: status.success(),
         duration_ms,
         stdout: raw_stdout,
         stderr: raw_stderr,
         distilled,
     })
+}
+
+async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    if let Some(mut reader) = pipe {
+        reader.read_to_end(&mut buf).await?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }

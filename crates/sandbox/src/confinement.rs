@@ -13,6 +13,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use yunta_domain::id::{ByteSize, DurationSpec};
 
+/// Local seed and lifetime policy for private tool directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheTemplates {
+    /// Agent sessions use unique paths inside their scratch directory.
+    Session(PathBuf),
+    /// Sequential commands in one checkout can reuse paths, never contents.
+    Command(PathBuf),
+}
+
 /// Network egress configuration inside a confined session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -89,7 +98,7 @@ pub struct Confinement {
     pub session_dir: Option<PathBuf>,
     /// Local operator seed directory. Never accepted over the wire.
     #[serde(skip)]
-    pub cache_templates: Option<PathBuf>,
+    pub cache_templates: Option<CacheTemplates>,
     /// Optional daemon-private directory (never exposed in `writable` or `readable`, typically
     /// `<data_dir>/bwrap-markers`) used on Linux `bwrap` to hold ephemeral read-only placeholders
     /// and crash-recovery marker manifests.
@@ -542,18 +551,31 @@ pub fn wrap_command(
         (&confinement.cache_templates, &confinement.session_dir)
     {
         let mut prepared = confinement.clone();
-        let cache = crate::cache::configure(&mut prepared.env, scratch, templates)?;
-        let mut wrapped = wrap_prepared(&prepared, program, args)?;
-        wrapped.cache = cache;
+        let (source, checkout) = match templates {
+            CacheTemplates::Session(source) => (source, None),
+            CacheTemplates::Command(source) => (source, Some(confinement.tree.as_path())),
+        };
+        let cache = crate::cache::configure(&mut prepared.env, scratch, source, checkout)?;
+        if let Some(copy) = cache.as_ref().filter(|_| checkout.is_some()) {
+            prepared.writable.push(copy.root.clone());
+            prepared.readable.push(copy.root.clone());
+        }
+        let alias = cache
+            .as_ref()
+            .map(|copy| copy.root.as_path())
+            .filter(|path| path.is_symlink());
+        let mut wrapped = wrap_prepared(&prepared, program, args, alias)?;
+        wrapped.cache = cache.map(|copy| copy.owner);
         return Ok(wrapped);
     }
-    wrap_prepared(confinement, program, args)
+    wrap_prepared(confinement, program, args, None)
 }
 
 fn wrap_prepared(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
+    _cache_alias: Option<&Path>,
 ) -> Result<WrappedCommand, SandboxError> {
     if confinement.external {
         return Ok(WrappedCommand {
@@ -569,7 +591,7 @@ fn wrap_prepared(
 
     #[cfg(target_os = "macos")]
     {
-        crate::seatbelt::wrap(confinement, program, args)
+        crate::seatbelt::wrap_with_alias(confinement, program, args, _cache_alias)
     }
 
     #[cfg(target_os = "linux")]

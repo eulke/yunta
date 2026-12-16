@@ -9,6 +9,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// Reserve the conventional wrapper failure status when no child exit code exists.
+pub const HELPER_UNAVAILABLE: u8 = 125;
+
 /// One ephemeral environment Unix-socket forwarder specification passed to `sandbox-helper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperEnvEndpoint {
@@ -234,8 +237,11 @@ async fn run_sandbox_helper_with_signals(
         forwarder.abort();
     }
 
-    let code = status.code().unwrap_or(1);
-    Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+    let code = status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .ok_or_else(|| "sandbox-helper child terminated without an exit code".to_string())?;
+    Ok(ExitCode::from(code))
 }
 
 #[cfg(all(test, unix))]
@@ -276,6 +282,18 @@ assert s.recv(2) == b"OK"
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_child_has_no_failure_evidence() {
+        let outcome = run_sandbox_helper(
+            None,
+            Vec::new(),
+            "/bin/sh".into(),
+            vec!["-c".into(), "kill -TERM $$".into()],
+        )
+        .await;
+        assert!(outcome.unwrap_err().contains("without an exit code"));
     }
 
     #[tokio::test]

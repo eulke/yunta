@@ -26,6 +26,29 @@ pub enum DevProcMode {
     BindHostDev,
 }
 
+fn needs_helper(confinement: &Confinement) -> bool {
+    !confinement.env_endpoints.is_empty()
+        || matches!(
+            confinement.network,
+            Network::Proxy(ProxyEndpoint::UnixSocket { .. })
+        )
+}
+
+/// Bubblewrap encodes a signal as 128 plus its Linux number. The network
+/// helper also reserves a status for failure to obtain a child exit code.
+pub fn command_exit_code(confinement: &Confinement, status: Option<i32>) -> Option<i32> {
+    match status {
+        Some(129..=192) => None,
+        Some(code)
+            if code == i32::from(crate::helper::HELPER_UNAVAILABLE)
+                && needs_helper(confinement) =>
+        {
+            None
+        }
+        code => code,
+    }
+}
+
 /// Builds a `bwrap` command wrapping `(program, args)` under `confinement`.
 pub fn wrap(
     confinement: &Confinement,
@@ -478,7 +501,7 @@ pub fn wrap_with_bin(
         });
     }
     if let Some(helper_bin) = &confinement.helper_binary {
-        if proxy_unix.is_some() || !confinement.env_endpoints.is_empty() {
+        if needs_helper(confinement) {
             bwrap_args.push(path_str(helper_bin));
             bwrap_args.push("sandbox-helper".to_string());
             if let Some((socket_path, token)) = proxy_unix {
@@ -1884,6 +1907,9 @@ mod tests {
             PathBuf::from("/usr/bin/bwrap"),
         )
         .expect_err("env_endpoints without helper_binary must fail closed");
+        assert_eq!(command_exit_code(&conf, Some(125)), None);
+        assert_eq!(command_exit_code(&conf, Some(143)), None);
+        assert_eq!(command_exit_code(&conf, Some(1)), Some(1));
         assert!(
             matches!(
                 err,

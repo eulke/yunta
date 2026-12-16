@@ -385,55 +385,61 @@ impl ConfinedChild {
         }
     }
 
+    /// Observes command completion without freeing the process group ID.
+    /// A background job can close its pipes and clear its session marker.
+    /// Finish that group before the kernel can reuse the root PID.
+    pub async fn wait_command_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        {
+            use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+            let pid = i32::try_from(self.pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .ok_or_else(|| std::io::Error::other("command has no live process ID"))?;
+            // A cancelled observer never signals or reaps. The owning future
+            // retains both responsibilities, including on a deadline.
+            tokio::task::spawn_blocking(move || {
+                rustix::io::retry_on_intr(|| {
+                    waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                    )
+                })
+                .map(|_| ())
+            })
+            .await??;
+            send_group_signal(self.pid, nix::sys::signal::Signal::SIGKILL);
+        }
+        self.wait_status().await
+    }
+
     /// Waits for the root child process to exit, atomically clearing its live PID once reaped
     /// so neither [`ProcessGroupKiller`] nor [`Drop`] can signal a recycled PID.
-    pub async fn wait_exit_code(&mut self) -> Option<i32> {
-        let code = self.child.wait().await.ok().and_then(|s| s.code());
-        self.pid = 0;
+    async fn wait_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await;
         self.live_pid.store(0, Ordering::SeqCst);
-        code
+        self.pid = 0;
+        status
+    }
+
+    /// Waits for the child when only a normal exit code is of interest.
+    pub async fn wait_exit_code(&mut self) -> Option<i32> {
+        self.wait_status()
+            .await
+            .ok()
+            .and_then(|status| status.code())
     }
 
     /// Terminates the process group (`SIGTERM` -> grace -> `SIGKILL`) and sweeps any
     /// surviving descendants still carrying `YUNTA_SESSION=<session_mark>`.
     pub async fn terminate_and_sweep(&mut self) {
-        #[cfg(unix)]
-        {
-            let live_pid = self.live_pid.load(Ordering::SeqCst);
-            if live_pid > 0 {
-                send_group_signal(live_pid, nix::sys::signal::Signal::SIGTERM);
-            }
-        }
-
-        let grace = Duration::from_millis(KILL_GRACE_MS);
-        let exited = tokio::time::timeout(grace, self.child.wait()).await;
-        if exited.is_err() {
-            #[cfg(unix)]
-            {
-                let still_pid = self.live_pid.load(Ordering::SeqCst);
-                if still_pid > 0 {
-                    send_group_signal(still_pid, nix::sys::signal::Signal::SIGKILL);
-                }
-            }
-            // best-effort: force-kill root child if still alive.
-            let _ = self.child.kill().await;
-            // best-effort: reap zombie child.
-            let _ = self.child.wait().await;
-        }
-        // Clear root PID once reaped so `Drop` and `ProcessGroupKiller` never signal a recycled PID.
-        self.pid = 0;
-        self.live_pid.store(0, Ordering::SeqCst);
-
-        for _ in 0..SWEEP_SETTLE_PASSES {
-            let mark = self.session_mark.clone();
-            let killed = tokio::task::spawn_blocking(move || sweep_marked_processes(&mark))
-                .await
-                .unwrap_or(0);
-            if killed == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
-        }
+        // Keep the root unreaped through escalation. A shell can finish on
+        // TERM while a descendant ignores it and still owns an output pipe.
+        self.killer().terminate_and_sweep().await;
+        // best-effort: terminate the root if the group signal cannot reach it.
+        let _ = self.child.start_kill();
+        // best-effort: release the root after the last group signal.
+        let _ = self.wait_status().await;
         self.swept.store(true, Ordering::SeqCst);
         self.remove_markers();
     }
@@ -581,6 +587,33 @@ fn list_marked_processes(session_mark: &str) -> Vec<(u32, u64)> {
 mod tests {
     use super::*;
     use yunta_domain::id::DurationSpec;
+
+    /// Reaping releases the group ID even if a reader has yet to drain stdout.
+    /// Reached by: `crates/exec/src/command.rs`
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaped_shell_is_not_a_signal_target_during_output_capture() {
+        use tokio::io::AsyncReadExt;
+        let wrapped = WrappedCommand {
+            cache: None,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf retained; exit 17".into()],
+            env: Default::default(),
+            cwd: "/".into(),
+            backend: SandboxBackend::External,
+            cleanup_markers: Vec::new(),
+        };
+        let mut child = ConfinedChild::spawn(wrapped, String::new()).unwrap();
+        let killer = child.killer();
+        let mut output = child.child.stdout.take().unwrap();
+        assert_ne!(killer.live_pid.load(Ordering::SeqCst), 0);
+        assert_eq!(child.wait_command_status().await.unwrap().code(), Some(17));
+        assert_eq!(killer.live_pid.load(Ordering::SeqCst), 0);
+        assert_eq!(child.pid, 0);
+        let mut captured = String::new();
+        output.read_to_string(&mut captured).await.unwrap();
+        assert_eq!(captured, "retained");
+    }
 
     #[tokio::test]
     async fn watchdog_triggers_idle_and_wall_violations() {

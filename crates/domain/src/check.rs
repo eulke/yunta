@@ -1464,6 +1464,14 @@ fn check_routes(
             if matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 possible.extend([FailureKind::Notes, FailureKind::Contested]);
             }
+            // Checks may fail to run without an environment. The failure decision
+            // is the fallback when the workflow supplies no infrastructure route.
+            if matches!(node.kind, NodeKind::Tasks(_))
+                || matches!(&node.kind, NodeKind::Agent(a) if a.permissions == PermissionsMode::Edit ||
+                    a.criteria.iter().any(|c| matches!(c, NodeCriterion::Cmd { .. } | NodeCriterion::Run { .. })))
+            {
+                possible.push(FailureKind::Infra);
+            }
         }
         let defaults = &workflow.defaults.on_failure;
         let inherited = defaults.iter().filter(|(key, _)| {
@@ -2853,6 +2861,14 @@ nodes:
             )
         };
         assert!(check(source)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::StandbyReady));
+        let unavailable_check = source.replace("command: {to:", "infra: {to:").replace(
+            "kind: command\n    script: \"false\"",
+            "kind: agent\n    prompt: Check\n    permissions: edit\n    scope: [src/**]",
+        );
+        assert!(check(&unavailable_check)
             .unwrap_err()
             .iter()
             .any(|d| d.rule == CheckRule::StandbyReady));
