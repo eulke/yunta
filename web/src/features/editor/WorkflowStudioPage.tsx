@@ -194,7 +194,16 @@ export function WorkflowStudioPage({
   const [conflictSha, setConflictSha] = useState<string | null>(null);
   const [conflictPlace, setConflictPlace] = useState<WorkflowPlace | null>(null);
   const [conflictActive, setConflictActive] = useState(false);
-  const conflictBaselineUpdatedAtRef = useRef<number>(0);
+  const conflictBaselineUpdateCountRef = useRef<number>(0);
+  const latestSourceUpdateCountRef = useRef<number>(0);
+  const sourceQueryKey = queryKeys.workflowSource(workflowName, requestedPlace);
+  // Read both isFetching and dataUpdatedAt so TanStack Query re-renders even when
+  // a refetch resolves with byte-identical data within the same millisecond.
+  const sourceUpdateCount =
+    Number(sourceQuery.isFetching) + sourceQuery.dataUpdatedAt >= 0
+      ? (qc.getQueryState(sourceQueryKey)?.dataUpdateCount ?? 0)
+      : 0;
+  latestSourceUpdateCountRef.current = sourceUpdateCount;
   const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
   // Lazy-load domain-wasm strictly on the Studio route, supporting clean retry after transient errors.
@@ -225,11 +234,16 @@ export function WorkflowStudioPage({
     if (sourceQuery.data) {
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
-      // Reconcile fresh source responses against an active conflict even when a deleted file is restored byte-for-byte.
-      if (conflictActive && sourceQuery.dataUpdatedAt > conflictBaselineUpdatedAtRef.current) {
-        setConflictSha(sourceQuery.data.revision);
-        setConflictPlace(sourceQuery.data.place);
-        conflictBaselineUpdatedAtRef.current = sourceQuery.dataUpdatedAt;
+      // While a conflict is active, only reconcile fresher source fetches targeting the same conflicted destination.
+      if (conflictActive) {
+        if (
+          sourceUpdateCount > conflictBaselineUpdateCountRef.current &&
+          (conflictPlace === null || encodeSavePlace(conflictPlace) === placeTag)
+        ) {
+          setConflictSha(sourceQuery.data.revision);
+          setConflictPlace(sourceQuery.data.place);
+          conflictBaselineUpdateCountRef.current = sourceUpdateCount;
+        }
         return;
       }
       if (loadedKey === key) return;
@@ -238,18 +252,16 @@ export function WorkflowStudioPage({
         setConflictActive(true);
         setConflictSha(sourceQuery.data.revision);
         setConflictPlace(sourceQuery.data.place);
-        conflictBaselineUpdatedAtRef.current = sourceQuery.dataUpdatedAt;
+        conflictBaselineUpdateCountRef.current = sourceUpdateCount;
         return;
       }
-      if (!conflictActive) {
-        setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
-        lastEditSourceRef.current = null;
-        setLoadedSource(sourceQuery.data.source);
-        setRevision(sourceQuery.data.revision);
-        setOriginPlace(sourceQuery.data.place);
-        setSavePlace(sourceQuery.data.place);
-        setLoadedKey(key);
-      }
+      setHistory({ yaml: sourceQuery.data.source, undo: [], redo: [] });
+      lastEditSourceRef.current = null;
+      setLoadedSource(sourceQuery.data.source);
+      setRevision(sourceQuery.data.revision);
+      setOriginPlace(sourceQuery.data.place);
+      setSavePlace(sourceQuery.data.place);
+      setLoadedKey(key);
     } else if (sourceQuery.isError && loadedKey === null && !isPackWorkflow) {
       // Allow authoring a brand-new workflow only before any version has been loaded or saved.
       const err = sourceQuery.error as { code?: string };
@@ -268,7 +280,7 @@ export function WorkflowStudioPage({
     }
   }, [
     sourceQuery.data,
-    sourceQuery.dataUpdatedAt,
+    sourceUpdateCount,
     sourceQuery.isError,
     sourceQuery.error,
     workflowName,
@@ -279,6 +291,7 @@ export function WorkflowStudioPage({
     loadedSource,
     history.yaml,
     conflictActive,
+    conflictPlace,
   ]);
 
   // Run debounced authoritative daemon `workflow.check` alongside client-side WASM checking
@@ -603,10 +616,13 @@ export function WorkflowStudioPage({
         },
         onError: (err) => {
           if (isConflictError(err)) {
+            const liveUpdateCount =
+              qc.getQueryState(queryKeys.workflowSource(workflowName, requestedPlace))
+                ?.dataUpdateCount ?? latestSourceUpdateCountRef.current;
+            conflictBaselineUpdateCountRef.current = liveUpdateCount;
             setConflictActive(true);
             setConflictSha(extractConflictFoundSha(err));
             setConflictPlace(savePlace);
-            conflictBaselineUpdatedAtRef.current = sourceQuery.dataUpdatedAt;
           }
         },
       },

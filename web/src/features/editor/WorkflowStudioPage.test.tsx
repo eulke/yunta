@@ -683,6 +683,166 @@ describe("WorkflowStudioPage", () => {
         screen.getByText(/underlying state changed while this confirmation was open/i),
       ).toBeTruthy();
     });
+    expect(screen.getByText(/disk revision: rev-original-A/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("ignores pre-conflict in-flight refetches and unrelated-place refetches when reconciling save conflicts", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let rejectSave!: (err: unknown) => void;
+    const savePromise = new Promise((_, rej) => {
+      rejectSave = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Project\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+
+    // Switch destination to personal layer and start a deferred save.
+    fireEvent.change(screen.getByLabelText("Save destination"), { target: { value: "person" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // A background refetch of the project source completes BEFORE workflow.save rejects.
+    await qc.refetchQueries({ queryKey: ["workflowSource"] });
+
+    // Now the deferred personal-layer save fails with a conflict in `person`.
+    rejectSave(
+      new YuntaRpcError({
+        code: "conflict",
+        rule: "stale_revision",
+        data: { found: "rev-person-99" },
+        fix: "Personal workflow already exists.",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-person/i)).toBeTruthy();
+    });
+
+    // Open Overwrite modal -> must show rev-person-99 and stay armed even after another project-source refetch!
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByText(/disk revision: rev-person-99/i)).toBeTruthy();
+
+    await qc.refetchQueries({ queryKey: ["workflowSource"] });
+    expect(screen.getByText(/disk revision: rev-person-99/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it("reads live query update count on deferred deletion conflict so pre-conflict refetches do not overwrite absent", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    let rejectSave!: (err: unknown) => void;
+    const savePromise = new Promise((_, rej) => {
+      rejectSave = rej;
+    });
+
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: [] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-original-A",
+          source: "version: 1\ndescription: Initial\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        return (await savePromise) as never;
+      }
+      return {} as never;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderStudio("fragua", { place: "project" }, qc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeTruthy();
+    });
+
+    // Trigger deferred save on the same destination (`project`).
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    // A background refetch returns the old revision BEFORE workflow.save rejects with found: null.
+    await qc.refetchQueries({ queryKey: ["workflowSource"] });
+
+    // Now the deferred save rejects with a deletion conflict (`found: null`).
+    rejectSave(
+      new YuntaRpcError({
+        code: "conflict",
+        rule: "stale_revision",
+        data: { found: null },
+        fix: "Workflow file was deleted on disk.",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/rev absent/i)).toBeTruthy();
+    });
+
+    // Open Overwrite modal -> must show absent (not overwritten by the earlier refetch).
+    fireEvent.click(screen.getByRole("button", { name: /overwrite with my yaml/i }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByText(/disk revision: absent/i)).toBeTruthy();
+
+    // A genuinely post-conflict refetch restoring rev-original-A MUST still invalidate the modal.
+    await qc.refetchQueries({ queryKey: ["workflowSource"] });
+    await waitFor(() => {
+      expect(
+        screen.getByText(/underlying state changed while this confirmation was open/i),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText(/disk revision: rev-original-A/i)).toBeTruthy();
     expect(
       (screen.getByRole("button", { name: /overwrite file/i }) as HTMLButtonElement).disabled,
     ).toBe(true);
