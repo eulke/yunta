@@ -276,7 +276,13 @@ pub async fn execute_run_agent(
             secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let closed_task_guards = collect_closed_task_guards(engine, events);
+    let closed_task_guards = collect_closed_task_guards(engine, events).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("evidence_error"),
+            format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+        )
+    })?;
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);
@@ -578,8 +584,11 @@ pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::A
 pub(crate) fn collect_closed_task_guards(
     engine: &Engine,
     events: &[Event],
-) -> Vec<ClosedTaskGuard> {
+) -> Result<Vec<ClosedTaskGuard>, String> {
     let active = crate::exec_loop::judge::collect_active_plans_and_closed_tasks(engine, events);
+    if !active.evidence_errors.is_empty() {
+        return Err(active.evidence_errors.join("; "));
+    }
     let mut guards = Vec::new();
     for entry in active.plans {
         for task in &entry.plan.tasks {
@@ -607,13 +616,14 @@ pub(crate) fn collect_closed_task_guards(
             }
         }
     }
-    guards
+    Ok(guards)
 }
 
 /// Live confined task session kept open across cherry-pick and integration judgment so
 /// merge conflicts or integration regressions can be repaired in-session with warm context.
 pub(crate) struct OpenTaskSession {
     pub(crate) inv: SessionInvocation,
+    live_check_ctx: Arc<Mutex<(String, Vec<ClosedTaskGuard>)>>,
     session_id: SessionId,
     runner_name: String,
     provider_id: yunta_domain::id::ProviderId,
@@ -653,6 +663,21 @@ fn live_run_weighted_tokens(engine: &Engine, run_id: &RunId, fallback: u64) -> u
 }
 
 impl OpenTaskSession {
+    /// Synchronizes the session invocation and live `check` tool context when a warm
+    /// integration repair rebases the task onto a newer run head with updated guards.
+    pub(crate) fn update_for_repair(
+        &mut self,
+        base_commit: String,
+        closed_task_guards: Vec<ClosedTaskGuard>,
+    ) {
+        self.inv.base_commit = base_commit.clone();
+        self.inv.repairing_integration = true;
+        self.inv.closed_task_guards = closed_task_guards.clone();
+        if let Ok(mut ctx) = self.live_check_ctx.lock() {
+            *ctx = (base_commit, closed_task_guards);
+        }
+    }
+
     fn check_token_caps(
         &self,
         engine: &Engine,
@@ -1711,7 +1736,11 @@ pub(crate) async fn run_confined_session(
             let checked_chk = inv.checked.clone();
             let node_chk = inv.node.clone();
             let tree_chk = inv.tree.clone();
-            let base_commit_chk = inv.base_commit.clone();
+            let live_check_ctx = Arc::new(Mutex::new((
+                inv.base_commit.clone(),
+                inv.closed_task_guards.clone(),
+            )));
+            let live_check_ctx_chk = Arc::clone(&live_check_ctx);
             let cfg_chk = inv.state.config.clone();
             let scope_chk = inv.scope_patterns.clone();
             let granted_scope_chk = inv.granted_scope.clone();
@@ -1720,7 +1749,6 @@ pub(crate) async fn run_confined_session(
             let plan_digest_chk = inv.accepted_plan_digest.clone();
             let spec_chk = inv.accepted_spec.clone();
             let spec_digest_chk = inv.accepted_spec_digest.clone();
-            let closed_guards_chk = inv.closed_task_guards.clone();
             let spec_prot_chk = inv.spec_protected_files.clone();
             let node_criteria_chk = inv.node_criteria.clone();
             let plan_self_chk = inv.plan_self;
@@ -1733,7 +1761,10 @@ pub(crate) async fn run_confined_session(
                 let checked_c = checked_chk.clone();
                 let node_c = node_chk.clone();
                 let tree_c = tree_chk.clone();
-                let base_c = base_commit_chk.clone();
+                let (base_c, closed_guards_c) = live_check_ctx_chk
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let cfg_c = cfg_chk.clone();
                 let scope_c = scope_chk.clone();
                 let granted_c = granted_scope_chk.clone();
@@ -1741,7 +1772,6 @@ pub(crate) async fn run_confined_session(
                 let plan_digest_c = plan_digest_chk.clone();
                 let spec_c = spec_chk.clone();
                 let spec_digest_c = spec_digest_chk.clone();
-                let closed_guards_c = closed_guards_chk.clone();
                 let spec_prot_c = spec_prot_chk.clone();
                 let ncrit_c = node_criteria_chk.clone();
                 let approved_j_c = approved_judges_chk.clone();
@@ -2459,6 +2489,7 @@ pub(crate) async fn run_confined_session(
             };
             let mut open = OpenTaskSession {
                 inv: inv.clone(),
+                live_check_ctx,
                 session_id,
                 runner_name: runner.name.clone(),
                 provider_id: runner.provider_id.clone(),

@@ -2526,19 +2526,19 @@ pub(crate) fn collect_carried_notes(
                 while let yunta_domain::document::Part::QualifiedShown { inner, .. } = unwrapped {
                     unwrapped = inner;
                 }
-                let is_proof_part = matches!(
-                    unwrapped,
-                    yunta_domain::document::Part::ProofFile { .. }
-                        | yunta_domain::document::Part::Proof { .. }
-                );
+                let is_spec_proof_part =
+                    matches!(unwrapped, yunta_domain::document::Part::ProofFile { .. });
                 let is_plan_part = matches!(
                     unwrapped,
                     yunta_domain::document::Part::Plan
                         | yunta_domain::document::Part::Task { .. }
                         | yunta_domain::document::Part::Change { .. }
                         | yunta_domain::document::Part::Shape { .. }
+                        | yunta_domain::document::Part::Proof { .. }
                 );
-                if is_proof_part {
+                // Only `Part::ProofFile` belongs to a `SpecDocument`; `Part::Proof` addresses
+                // criteria in the plan itself and is already bound by exact plan-digest lineage.
+                if is_spec_proof_part {
                     match route_origin {
                         NoteRouteOrigin::SameScopeContinuing => {
                             let spec_matches =
@@ -2576,7 +2576,7 @@ pub(crate) fn collect_carried_notes(
                         continue;
                     }
                 } else if via_ancestor_call {
-                    if is_proof_part && wf_has_spec_producer && !node_produces_spec {
+                    if is_spec_proof_part && wf_has_spec_producer && !node_produces_spec {
                         continue;
                     }
                     if is_plan_part && wf_has_tasks_producer && !node_produces_tasks {

@@ -354,6 +354,7 @@ pub(crate) fn scope_pattern_contained_in(scope_pat: &str, allowed_patterns: &[St
         .trim_end_matches('/');
     if clean.is_empty()
         || clean.starts_with('/')
+        || clean.contains('\\')
         || clean.split('/').any(|seg| seg == ".." || seg == ".")
     {
         return false;

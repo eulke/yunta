@@ -259,6 +259,7 @@ pub async fn execute_run_command(
     run_id: &RunId,
     state: &RunState,
     checked: &CheckedWorkflow,
+    step: &StepId,
     node: NodePath,
     visit: u32,
 ) -> Result<(), ProtocolError> {
@@ -442,7 +443,7 @@ pub async fn execute_run_command(
             data_dir: engine.data_dir(),
             session_dir: &sess_dir,
             session_mark: &session_mark,
-            step_id: Some(node.as_str()),
+            step_id: Some(step.as_str()),
             writable_tree: writable,
             config: &state.config,
             secrets: &secrets,

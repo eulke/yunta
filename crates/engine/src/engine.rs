@@ -6419,12 +6419,13 @@ impl Engine {
                     Step::ReleaseTree { .. } => {
                         crate::exec_loop::judge::execute_release_tree(self, run_id, &state)?;
                     }
-                    Step::RunCommand { node, visit, .. } => {
+                    Step::RunCommand { step, node, visit } => {
                         crate::exec_loop::judge::execute_run_command(
                             self,
                             run_id,
                             &active_state,
                             &active_checked,
+                            &step,
                             node,
                             visit,
                         )
@@ -6795,13 +6796,26 @@ impl Engine {
                     }
                     Step::Finish { outcome, .. } => {
                         if let Some((ref call_path, ref frame)) = active_call_frame {
-                            self.finish_active_call(
+                            if let Err(err) = self.finish_active_call(
                                 run_id,
                                 call_path,
                                 frame,
                                 &active_state,
                                 &active_checked,
-                            )?;
+                            ) {
+                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
+                                    let fault_id = err
+                                        .rule
+                                        .clone()
+                                        .unwrap_or_else(|| "call_completion".to_string());
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault { fault_id },
+                                    )?;
+                                }
+                                return Err(err);
+                            }
                             if let Ok(mut map) = self.run_workflows.lock() {
                                 map.remove(run_id);
                             }
@@ -15423,42 +15437,58 @@ impl Engine {
                                             .get(&NodePath::from_node(&nid))
                                             .and_then(|ns| ns.documents.get(&out))
                                         {
-                                            if let Ok(bytes) = self.blobs.get(digest) {
-                                                if let Ok(raw_doc) = String::from_utf8(bytes) {
-                                                    let full_src_node =
-                                                        match full_call_path.parent() {
-                                                            Some(cp) => cp.join(&nid),
-                                                            None => NodePath::from_node(&nid),
-                                                        };
-                                                    let source_session = run_events
-                                                        .iter()
-                                                        .rev()
-                                                        .find_map(|ev| match &ev.body {
-                                                            EventBody::DocumentAccepted {
-                                                                node,
-                                                                output,
-                                                                digest: d,
-                                                                session,
-                                                                ..
-                                                            } if node == &full_src_node
-                                                                && output == &out
-                                                                && d == digest =>
-                                                            {
-                                                                session.clone()
-                                                            }
-                                                            _ => None,
-                                                        });
-                                                    input_documents.insert(
-                                                        in_name.as_str().to_string(),
-                                                        yunta_domain::event::CallInputDocument {
-                                                            doc_kind: expected_dk,
-                                                            digest: digest.clone(),
-                                                            source_session,
-                                                        },
-                                                    );
-                                                    resolved_from_doc_blob = Some(raw_doc);
-                                                }
-                                            }
+                                            let bytes = self.blobs.get(digest).map_err(|err| {
+                                                ProtocolError::new(
+                                                    ErrorCode::Internal,
+                                                    Some("call_input_blob"),
+                                                    format!(
+                                                        "missing accepted document blob `{}` for input `{in_name}` on `{full_call_path}`: {err}",
+                                                        digest.as_str()
+                                                    ),
+                                                )
+                                            })?;
+                                            let raw_doc =
+                                                String::from_utf8(bytes).map_err(|err| {
+                                                    ProtocolError::new(
+                                                        ErrorCode::Internal,
+                                                        Some("call_input_blob"),
+                                                        format!(
+                                                            "corrupt UTF-8 in accepted document blob `{}` for input `{in_name}` on `{full_call_path}`: {err}",
+                                                            digest.as_str()
+                                                        ),
+                                                    )
+                                                })?;
+                                            let full_src_node = match full_call_path.parent() {
+                                                Some(cp) => cp.join(&nid),
+                                                None => NodePath::from_node(&nid),
+                                            };
+                                            let source_session =
+                                                run_events.iter().rev().find_map(|ev| {
+                                                    match &ev.body {
+                                                        EventBody::DocumentAccepted {
+                                                            node,
+                                                            output,
+                                                            digest: d,
+                                                            session,
+                                                            ..
+                                                        } if node == &full_src_node
+                                                            && output == &out
+                                                            && d == digest =>
+                                                        {
+                                                            session.clone()
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                });
+                                            input_documents.insert(
+                                                in_name.as_str().to_string(),
+                                                yunta_domain::event::CallInputDocument {
+                                                    doc_kind: expected_dk,
+                                                    digest: digest.clone(),
+                                                    source_session,
+                                                },
+                                            );
+                                            resolved_from_doc_blob = Some(raw_doc);
                                         }
                                     }
                                 }
@@ -15469,13 +15499,29 @@ impl Engine {
                             .and_then(|pf| pf.input_documents.get(parent_in))
                             .filter(|d| d.doc_kind == expected_dk)
                         {
-                            if let Ok(bytes) = self.blobs.get(&parent_doc.digest) {
-                                if let Ok(raw_doc) = String::from_utf8(bytes) {
-                                    input_documents
-                                        .insert(in_name.as_str().to_string(), parent_doc.clone());
-                                    resolved_from_doc_blob = Some(raw_doc);
-                                }
-                            }
+                            let bytes = self.blobs.get(&parent_doc.digest).map_err(|err| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("call_input_blob"),
+                                    format!(
+                                        "missing forwarded document blob `{}` for input `{in_name}` on `{full_call_path}`: {err}",
+                                        parent_doc.digest.as_str()
+                                    ),
+                                )
+                            })?;
+                            let raw_doc = String::from_utf8(bytes).map_err(|err| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("call_input_blob"),
+                                    format!(
+                                        "corrupt UTF-8 in forwarded document blob `{}` for input `{in_name}` on `{full_call_path}`: {err}",
+                                        parent_doc.digest.as_str()
+                                    ),
+                                )
+                            })?;
+                            input_documents
+                                .insert(in_name.as_str().to_string(), parent_doc.clone());
+                            resolved_from_doc_blob = Some(raw_doc);
                         }
                     }
                 }

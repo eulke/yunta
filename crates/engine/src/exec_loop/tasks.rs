@@ -175,6 +175,14 @@ pub async fn execute_run_tasks(
             } else {
                 vec!["**".to_string()]
             };
+            let closed_task_guards = super::session::collect_closed_task_guards(engine, events)
+                .map_err(|err| {
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("evidence_error"),
+                        format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+                    )
+                })?;
             let outcome = run_confined_session(
                 engine,
                 SessionInvocation {
@@ -213,7 +221,7 @@ pub async fn execute_run_tasks(
                     load_person_config,
                     max_weighted_tokens: tasks_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
-                    closed_task_guards: super::session::collect_closed_task_guards(engine, events),
+                    closed_task_guards,
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
@@ -847,24 +855,57 @@ pub async fn execute_run_tasks(
                                         let mut regressed = Vec::new();
                                         let mut infrastructure = None;
                                         if conflict_detail.is_none() {
-                                            let fresh_events =
-                                                engine.events_for_run(run_id).unwrap_or_default();
-                                            let accepted_contested =
-                                                collect_accepted_contested_criteria(&fresh_events);
-                                            let mut guards_to_verify =
-                                                super::session::collect_closed_task_guards(
-                                                    engine,
-                                                    &fresh_events,
-                                                );
-                                            guards_to_verify.push(
-                                                super::session::ClosedTaskGuard {
-                                                    task: task.clone(),
-                                                    plan_digest: Some(plan_digest.clone()),
-                                                    spec_digest: spec_digest.clone(),
-                                                    spec: accepted_spec.clone(),
-                                                    scope: node.parent(),
-                                                },
-                                            );
+                                            let integration_prep = engine
+                                                .events_for_run(run_id)
+                                                .and_then(|fresh_events| {
+                                                    let accepted_contested =
+                                                        collect_accepted_contested_criteria(
+                                                            &fresh_events,
+                                                        );
+                                                    let mut guards_to_verify =
+                                                        super::session::collect_closed_task_guards(
+                                                            engine,
+                                                            &fresh_events,
+                                                        )
+                                                        .map_err(|err| {
+                                                            ProtocolError::new(
+                                                                ErrorCode::Internal,
+                                                                Some("evidence_error"),
+                                                                format!(
+                                                                    "cannot reconstruct closed-task guards for integration: {err}"
+                                                                ),
+                                                            )
+                                                        })?;
+                                                    guards_to_verify.push(
+                                                        super::session::ClosedTaskGuard {
+                                                            task: task.clone(),
+                                                            plan_digest: Some(plan_digest.clone()),
+                                                            spec_digest: spec_digest.clone(),
+                                                            spec: accepted_spec.clone(),
+                                                            scope: node.parent(),
+                                                        },
+                                                    );
+                                                    Ok((guards_to_verify, accepted_contested))
+                                                });
+                                            let (guards_to_verify, accepted_contested) =
+                                                match integration_prep {
+                                                    Ok(v) => v,
+                                                    Err(err) => {
+                                                        if integrated != prev_head {
+                                                            // best-effort: roll back run tree on evidence error.
+                                                            let _ =
+                                                                engine.workspace().reset_tree_hard(
+                                                                    &run_tree, &prev_head,
+                                                                );
+                                                        }
+                                                        if let Some(open) = live_session.take() {
+                                                            // best-effort: close task session on error.
+                                                            let _ = open.close(engine).await;
+                                                        }
+                                                        early_return = Some(Err(err));
+                                                        break;
+                                                    }
+                                                };
                                             match verify_integrated_tasks_hold(
                                                 engine,
                                                 run_id,
@@ -1002,16 +1043,38 @@ pub async fn execute_run_tasks(
                                                     early_return = Some(Err(err));
                                                     break;
                                                 }
-                                                sess.inv.base_commit = prev_head.clone();
-                                                sess.inv.repairing_integration = true;
-                                                let repair_events = engine
+                                                let repair_guards = engine
                                                     .events_for_run(run_id)
-                                                    .unwrap_or_default();
-                                                sess.inv.closed_task_guards =
-                                                    super::session::collect_closed_task_guards(
-                                                        engine,
-                                                        &repair_events,
-                                                    );
+                                                    .and_then(|repair_events| {
+                                                        super::session::collect_closed_task_guards(
+                                                            engine,
+                                                            &repair_events,
+                                                        )
+                                                        .map_err(|err| {
+                                                            ProtocolError::new(
+                                                                ErrorCode::Internal,
+                                                                Some("evidence_error"),
+                                                                format!(
+                                                                    "cannot reconstruct closed-task guards for repair: {err}"
+                                                                ),
+                                                            )
+                                                        })
+                                                    });
+                                                let repair_guards = match repair_guards {
+                                                    Ok(g) => g,
+                                                    Err(err) => {
+                                                        if let Some(open) = live_session.take() {
+                                                            // best-effort: close session on evidence error.
+                                                            let _ = open.close(engine).await;
+                                                        }
+                                                        early_return = Some(Err(err));
+                                                        break;
+                                                    }
+                                                };
+                                                sess.update_for_repair(
+                                                    prev_head.clone(),
+                                                    repair_guards,
+                                                );
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
                                                     repair_prompt.push_str(&format!(
@@ -1461,22 +1524,34 @@ async fn run_single_plan_task(
     // visibility: a sibling that integrated after this worktree branched is checked at
     // integration, not against a detached base that predates the sibling's changes.
     let local_guards = if isolated_tree && base_commit != integration_head {
-        fresh_events
-            .iter()
-            .rposition(|e| {
-                matches!(
-                    &e.body,
-                    EventBody::TaskClosed { commit: Some(sha), .. }
-                        | EventBody::CommitRecorded { sha, .. }
-                        if sha == base_commit
-                )
-            })
-            .map(|cutoff| {
+        match fresh_events.iter().rposition(|e| {
+            matches!(
+                &e.body,
+                EventBody::TaskClosed { commit: Some(sha), .. }
+                    | EventBody::CommitRecorded { sha, .. }
+                    if sha == base_commit
+            )
+        }) {
+            Some(cutoff) => {
                 super::session::collect_closed_task_guards(engine, &fresh_events[..=cutoff])
-            })
-            .unwrap_or_default()
+                    .map_err(|err| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("evidence_error"),
+                            format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+                        )
+                    })?
+            }
+            None => Vec::new(),
+        }
     } else {
-        super::session::collect_closed_task_guards(engine, &fresh_events)
+        super::session::collect_closed_task_guards(engine, &fresh_events).map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("evidence_error"),
+                format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+            )
+        })?
     };
     if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
