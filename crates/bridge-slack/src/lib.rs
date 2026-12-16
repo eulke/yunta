@@ -300,6 +300,14 @@ impl SlackCorrelationTable {
         }
     }
 
+    /// Updates liveness from a recovery snapshot without advancing `write_seq` or `stopped_seq`,
+    /// so an older overlapping recovery never masquerades as a newer lifecycle transition.
+    fn set_live_from_recovery(&mut self, run_id: &RunId, live: bool) {
+        if let Some(rec) = self.runs.get_mut(run_id) {
+            rec.live = live;
+        }
+    }
+
     fn clear_stale_pre_snapshot_live(
         &mut self,
         started_seq: u64,
@@ -393,9 +401,60 @@ impl SlackCorrelationTable {
         protected: &BTreeSet<RunId>,
         terminal_runs: &BTreeSet<RunId>,
     ) -> SlackRunRecord {
+        self.upsert_run_inner(
+            run_id,
+            channel,
+            incoming_ts,
+            slack_origin,
+            live,
+            protected,
+            terminal_runs,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_run_from_snapshot(
+        &mut self,
+        run_id: RunId,
+        channel: String,
+        incoming_ts: Option<String>,
+        slack_origin: bool,
+        live: Option<bool>,
+        protected: &BTreeSet<RunId>,
+        terminal_runs: &BTreeSet<RunId>,
+    ) -> SlackRunRecord {
+        self.upsert_run_inner(
+            run_id,
+            channel,
+            incoming_ts,
+            slack_origin,
+            live,
+            protected,
+            terminal_runs,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_run_inner(
+        &mut self,
+        run_id: RunId,
+        channel: String,
+        incoming_ts: Option<String>,
+        slack_origin: bool,
+        live: Option<bool>,
+        protected: &BTreeSet<RunId>,
+        terminal_runs: &BTreeSet<RunId>,
+        bump_lifecycle_seq: bool,
+    ) -> SlackRunRecord {
         let incoming_ts = incoming_ts.filter(|ts| !ts.trim().is_empty());
-        let seq = self.next_seq();
-        if live == Some(true) {
+        let seq = if bump_lifecycle_seq {
+            Some(self.next_seq())
+        } else {
+            None
+        };
+        if bump_lifecycle_seq && live == Some(true) {
             self.stopped_seq.remove(&run_id);
         }
         if let Some(existing) = self.runs.get(&run_id).cloned() {
@@ -404,7 +463,9 @@ impl SlackCorrelationTable {
             if let Some(l) = live {
                 updated.live = l;
             }
-            updated.updated_seq = seq;
+            if let Some(s) = seq {
+                updated.updated_seq = s;
+            }
             if updated.channel == channel {
                 if let Some(ts) = incoming_ts {
                     if updated.primary_thread_ts.is_none() {
@@ -433,7 +494,7 @@ impl SlackCorrelationTable {
             extra_thread_ts: BTreeSet::new(),
             slack_origin,
             live: live.unwrap_or(false),
-            updated_seq: seq,
+            updated_seq: seq.unwrap_or(0),
         };
         self.runs.insert(run_id, rec.clone());
         rec
@@ -704,7 +765,7 @@ async fn prepare_slack_public_event(
                         let mut table = correlations.lock().await;
                         if let Some(cstate) = channel_state {
                             let st = cstate.lock().await;
-                            table.upsert_run(
+                            table.upsert_run_from_snapshot(
                                 ev.run_id.clone(),
                                 ch,
                                 ts,
@@ -714,7 +775,7 @@ async fn prepare_slack_public_event(
                                 &st.terminal_runs,
                             )
                         } else {
-                            table.upsert_run(
+                            table.upsert_run_from_snapshot(
                                 ev.run_id.clone(),
                                 ch,
                                 ts,
@@ -1130,7 +1191,7 @@ async fn recover_slack_mappings(
         ));
     }
     for term_id in &confirmed_terminal_threads {
-        table.set_live(term_id, false);
+        table.set_live_from_recovery(term_id, false);
         cstate.mark_terminal(term_id.clone());
     }
     let mut still_inactive_threads = BTreeSet::new();
@@ -1144,7 +1205,7 @@ async fn recover_slack_mappings(
         {
             continue;
         }
-        table.set_live(&inactive_id, false);
+        table.set_live_from_recovery(&inactive_id, false);
         still_inactive_threads.insert(inactive_id);
     }
     // Clear stale pre-snapshot provisional `live` flags for runs absent from the complete
@@ -1183,7 +1244,7 @@ async fn recover_slack_mappings(
     inactive_runs.extend(still_inactive_threads);
     for (ch, ts, run_id, is_active) in discovered {
         let is_now_terminal = cstate.terminal_runs.contains(&run_id);
-        let merged = table.upsert_run(
+        let merged = table.upsert_run_from_snapshot(
             run_id.clone(),
             ch.clone(),
             ts,
@@ -1422,10 +1483,20 @@ async fn record_poller_posted_root(
     channel: String,
     posted_ts: String,
     slack_origin: bool,
+    is_live: bool,
 ) {
     let mut table = correlations.lock().await;
     let st = channel_state.lock().await;
-    let live = (!st.terminal_runs.contains(&run_id)).then_some(true);
+    // Preserve stopped/terminal liveness when recording a notification root (e.g. `run_stopped`
+    // or a delayed post for a run already recorded in `stopped_seq` or `terminal_runs`) so
+    // outbound delivery never clears `stopped_seq` or resurrects an inactive run.
+    let live = if !is_live || st.terminal_runs.contains(&run_id) {
+        Some(false)
+    } else if table.stopped_seq.contains_key(&run_id) {
+        None
+    } else {
+        Some(true)
+    };
     table.record_posted_root(
         run_id,
         channel,
@@ -1613,6 +1684,7 @@ impl SlackBridgeServer {
                                     post.channel,
                                     ts,
                                     post.has_slack_correlation,
+                                    !is_final && !is_stopped,
                                 )
                                 .await;
                                 persist_slack_thread_store(
@@ -3655,6 +3727,7 @@ mod tests {
             "C-CHAN".into(),
             "1700000000.999902".into(),
             true,
+            true,
         )
         .await;
         {
@@ -3693,6 +3766,7 @@ mod tests {
             run_later_first.clone(),
             "C-CHAN".into(),
             "1700000000.999910".into(),
+            true,
             true,
         )
         .await;
@@ -3776,6 +3850,7 @@ mod tests {
             "C-AAA".into(),
             "1700000000.000002".into(),
             true,
+            true,
         )
         .await;
         record_poller_posted_root(
@@ -3784,6 +3859,7 @@ mod tests {
             active_other.clone(),
             "C-ZZZ".into(),
             "1700000000.999999".into(),
+            true,
             true,
         )
         .await;
@@ -4478,16 +4554,30 @@ mod tests {
         reval_entered.notified().await;
         // 1. While `run.get(C)` is in flight, C resumes concurrently (`live = true`, `updated_seq > reval_started_seq`).
         correlations.lock().await.set_live(&reval_resumed_c, true);
-        // 2. Simultaneously, snapshot-active B stops via `run_stopped` mid-recovery.
+        // 2. Simultaneously, snapshot-active B stops via `run_stopped` mid-recovery AND posts a
+        // stop notification root (`is_live = false`). Neither lifecycle stop nor stop-notification
+        // root recording may clear `stopped_seq` or resurrect B as live.
         let stop_b_ev = PublicEventRecord {
             position: 50,
             kind: "run_stopped".into(),
             run_id: stopped_mid_scan_b.clone(),
             payload: json!({}),
         };
-        apply_slack_poller_lifecycle_event(&client, &stop_b_ev, &correlations, &cstate)
-            .await
-            .unwrap();
+        let (is_final, is_stopped) =
+            apply_slack_poller_lifecycle_event(&client, &stop_b_ev, &correlations, &cstate)
+                .await
+                .unwrap();
+        assert!(!is_final && is_stopped);
+        record_poller_posted_root(
+            &correlations,
+            &cstate,
+            stopped_mid_scan_b.clone(),
+            "C-STOP".into(),
+            "1700000000.000150".into(),
+            true,
+            !is_final && !is_stopped,
+        )
+        .await;
         reval_release.notify_one();
         rec_task.await.unwrap().unwrap();
 
@@ -4551,6 +4641,154 @@ mod tests {
             switch_table.thread_index.is_empty(),
             "evicting the switched run must leave zero orphaned thread_index entries"
         );
+
+        // 4. Overlapping recoveries R1 (observes B stopped) and R2 (observes B resumed): when R1
+        // commits first, its snapshot write must NOT advance `write_seq` or cause R2 to discard
+        // its fresh active observation of B.
+        let overlap_list_calls = Arc::new(AtomicU64::new(0));
+        let r1_fetched = Arc::new(tokio::sync::Notify::new());
+        let r2_fetched = Arc::new(tokio::sync::Notify::new());
+        let r2_release = Arc::new(tokio::sync::Notify::new());
+        let run_a_ov = make_run_json(
+            &active_a,
+            RunStatus::Running,
+            "slack:C-OV:1700000000.000300",
+        );
+        let run_b_stopped_ov = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Stopped,
+            "slack:C-OV:1700000000.000300",
+        );
+        let run_b_running_ov = make_run_json(
+            &stopped_mid_scan_b,
+            RunStatus::Running,
+            "slack:C-OV:1700000000.000300",
+        );
+        let ov_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ov_addr = ov_listener.local_addr().unwrap();
+        let ov_app = Router::new().route(
+            "/rpc",
+            post({
+                let overlap_list_calls = Arc::clone(&overlap_list_calls);
+                let r1_fetched = Arc::clone(&r1_fetched);
+                let r2_fetched = Arc::clone(&r2_fetched);
+                let r2_release = Arc::clone(&r2_release);
+                move |Json(body): Json<Value>| {
+                    let overlap_list_calls = Arc::clone(&overlap_list_calls);
+                    let r1_fetched = Arc::clone(&r1_fetched);
+                    let r2_fetched = Arc::clone(&r2_fetched);
+                    let r2_release = Arc::clone(&r2_release);
+                    let run_a_ov = run_a_ov.clone();
+                    let run_b_stopped_ov = run_b_stopped_ov.clone();
+                    let run_b_running_ov = run_b_running_ov.clone();
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or(json!(1));
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocol_version": 1,
+                                        "server_version": "0.1.0",
+                                        "capabilities": [],
+                                        "actor_id": "slack-test",
+                                        "role": "admin"
+                                    }
+                                })),
+                            )
+                                .into_response(),
+                            "run.list" => {
+                                let call_no = overlap_list_calls.fetch_add(1, Ordering::SeqCst);
+                                if call_no == 0 {
+                                    // R1 observes B stopped, signals, then commits first.
+                                    r1_fetched.notify_one();
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "items": [run_a_ov, run_b_stopped_ov],
+                                                "next_cursor": null
+                                            }
+                                        })),
+                                    )
+                                        .into_response()
+                                } else {
+                                    // R2 observes B resumed, waits until R1 commits, then commits.
+                                    r2_fetched.notify_one();
+                                    r2_release.notified().await;
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "items": [run_a_ov, run_b_running_ov],
+                                                "next_cursor": null
+                                            }
+                                        })),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                            other => (StatusCode::BAD_REQUEST, format!("unexpected {other}"))
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let ov_server = tokio::spawn(async move {
+            let _ = axum::serve(ov_listener, ov_app).await;
+        });
+        let ov_client = Arc::new(
+            HttpClient::connect(
+                &format!("http://{ov_addr}"),
+                "test-token",
+                "slack-test",
+                "0.1.0",
+                yunta_domain::event::Surface::Bridge,
+            )
+            .await
+            .unwrap(),
+        );
+        let ov_corr = Arc::new(Mutex::new(SlackCorrelationTable::default()));
+        let ov_cstate = Arc::new(Mutex::new(ChannelRunState::default()));
+        let r1_task = tokio::spawn({
+            let ov_client = Arc::clone(&ov_client);
+            let ov_corr = Arc::clone(&ov_corr);
+            let ov_cstate = Arc::clone(&ov_cstate);
+            async move { recover_slack_mappings(&ov_client, &ov_corr, &ov_cstate).await }
+        });
+        r1_fetched.notified().await;
+        let r2_task = tokio::spawn({
+            let ov_client = Arc::clone(&ov_client);
+            let ov_corr = Arc::clone(&ov_corr);
+            let ov_cstate = Arc::clone(&ov_cstate);
+            async move { recover_slack_mappings(&ov_client, &ov_corr, &ov_cstate).await }
+        });
+        r2_fetched.notified().await;
+        // Let R1 commit its stale Stopped snapshot first, then release R2's fresh Running snapshot.
+        r1_task.await.unwrap().unwrap();
+        r2_release.notify_one();
+        r2_task.await.unwrap().unwrap();
+        {
+            let guard = ov_corr.lock().await;
+            assert_eq!(
+                guard.get_thread("C-OV", "1700000000.000300"),
+                Some(&stopped_mid_scan_b),
+                "overlapping R2 observing resumed B must not be overridden by R1's earlier stale Stopped commit"
+            );
+            assert!(
+                guard.get_run(&stopped_mid_scan_b).is_some_and(|r| r.live),
+                "resumed B from R2 must be marked live"
+            );
+        }
+        ov_server.abort();
         server.abort();
     }
 
