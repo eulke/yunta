@@ -695,13 +695,24 @@ impl SlackServerState {
                 None,
             );
             let mut recorded_thread = false;
-            if let Some(ref ts) = merged.thread_ts {
-                if !ts.trim().is_empty() {
-                    let key = (merged.channel.clone(), ts.clone());
-                    let mut t2r = self.thread_to_run.lock().await;
-                    if incoming_ts.is_some() || !t2r.contains_key(&key) {
-                        insert_bounded(&mut t2r, key, run_id, MAX_SLACK_CACHE_ENTRIES);
-                        recorded_thread = true;
+            {
+                let mut t2r = self.thread_to_run.lock().await;
+                if let Some(ref ts) = incoming_ts {
+                    insert_bounded(
+                        &mut t2r,
+                        (channel.clone(), ts.clone()),
+                        run_id.clone(),
+                        MAX_SLACK_CACHE_ENTRIES,
+                    );
+                    recorded_thread = true;
+                }
+                if let Some(ref mts) = merged.thread_ts {
+                    if !mts.trim().is_empty() {
+                        let key = (merged.channel.clone(), mts.clone());
+                        if !t2r.contains_key(&key) {
+                            insert_bounded(&mut t2r, key, run_id, MAX_SLACK_CACHE_ENTRIES);
+                            recorded_thread = true;
+                        }
                     }
                 }
             }
@@ -1101,6 +1112,39 @@ async fn apply_slack_poller_lifecycle_event(
     Ok((is_final, is_stopped))
 }
 
+async fn record_poller_posted_root(
+    run_to_thread: &Mutex<BTreeMap<RunId, RunThreadEntry>>,
+    thread_to_run: &Mutex<BTreeMap<(String, String), RunId>>,
+    run_id: RunId,
+    channel: String,
+    posted_ts: String,
+    slack_origin: bool,
+) {
+    let merged = upsert_run_to_thread(
+        &mut *run_to_thread.lock().await,
+        run_id.clone(),
+        channel.clone(),
+        Some(posted_ts.clone()),
+        slack_origin,
+        None,
+    );
+    let mut t2r = thread_to_run.lock().await;
+    // Always register each successfully posted visible root for inbound routing so replies on
+    // either root resolve to `run_id` when a slash intro and poller post race concurrently.
+    insert_bounded(
+        &mut t2r,
+        (channel, posted_ts),
+        run_id.clone(),
+        MAX_SLACK_CACHE_ENTRIES,
+    );
+    if let Some(effective_ts) = merged.thread_ts {
+        let key = (merged.channel, effective_ts);
+        if !t2r.contains_key(&key) {
+            insert_bounded(&mut t2r, key, run_id, MAX_SLACK_CACHE_ENTRIES);
+        }
+    }
+}
+
 /// Running Slack bridge daemon (`axum` HTTP endpoints + background `events.since` poller).
 pub struct SlackBridgeServer {
     addr: SocketAddr,
@@ -1290,22 +1334,15 @@ impl SlackBridgeServer {
                                     .record_active(post.channel.clone(), ev.run_id.clone());
                             }
                             if post.thread_ts.is_none() && !ts.is_empty() {
-                                let merged = upsert_run_to_thread(
-                                    &mut *r2t.lock().await,
+                                record_poller_posted_root(
+                                    &r2t,
+                                    &t2r,
                                     ev.run_id.clone(),
-                                    post.channel.clone(),
-                                    Some(ts.clone()),
+                                    post.channel,
+                                    ts,
                                     post.has_slack_correlation,
-                                    None,
-                                );
-                                if let Some(effective_ts) = merged.thread_ts {
-                                    insert_bounded(
-                                        &mut *t2r.lock().await,
-                                        (merged.channel, effective_ts),
-                                        ev.run_id.clone(),
-                                        MAX_SLACK_CACHE_ENTRIES,
-                                    );
-                                }
+                                )
+                                .await;
                                 persist_slack_thread_store(
                                     cfg.thread_store_path.as_deref(),
                                     &flush_lock,
@@ -3265,6 +3302,81 @@ mod tests {
             Some(&channel_run),
             "record_thread_mapping must ensure thread_to_run points to the preserved root"
         );
+
+        // 4. Concurrent slash-command intro and poller decision-card roots: in BOTH completion
+        // orders, the winning outbound root stays stable in `run_to_thread` while BOTH visible
+        // roots are registered in `thread_to_run` for inbound replies.
+        // Order A: poller posts root first, then slash intro finishes with a second root.
+        state
+            .record_thread_mapping(
+                "C-CHAN".into(),
+                Some("1700000000.888889".into()),
+                channel_run.clone(),
+            )
+            .await;
+        assert_eq!(
+            state
+                .run_to_thread
+                .lock()
+                .await
+                .get(&channel_run)
+                .and_then(|e| e.thread_ts.as_deref()),
+            Some("1700000000.888888"),
+            "order A must keep the first established outbound root stable"
+        );
+        {
+            let t2r_guard = state.thread_to_run.lock().await;
+            assert_eq!(
+                t2r_guard.get(&("C-CHAN".to_string(), "1700000000.888888".to_string())),
+                Some(&channel_run)
+            );
+            assert_eq!(
+                t2r_guard.get(&("C-CHAN".to_string(), "1700000000.888889".to_string())),
+                Some(&channel_run),
+                "order A must also register the concurrent slash root for inbound routing"
+            );
+        }
+
+        // Order B: slash intro posts root first, then poller finishes with a second root.
+        let run_order_b = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FG6").unwrap();
+        state
+            .record_thread_mapping(
+                "C-CHAN".into(),
+                Some("1700000000.999901".into()),
+                run_order_b.clone(),
+            )
+            .await;
+        record_poller_posted_root(
+            &state.run_to_thread,
+            &state.thread_to_run,
+            run_order_b.clone(),
+            "C-CHAN".into(),
+            "1700000000.999902".into(),
+            true,
+        )
+        .await;
+        assert_eq!(
+            state
+                .run_to_thread
+                .lock()
+                .await
+                .get(&run_order_b)
+                .and_then(|e| e.thread_ts.as_deref()),
+            Some("1700000000.999901"),
+            "order B must keep the first established outbound root stable"
+        );
+        {
+            let t2r_guard = state.thread_to_run.lock().await;
+            assert_eq!(
+                t2r_guard.get(&("C-CHAN".to_string(), "1700000000.999901".to_string())),
+                Some(&run_order_b)
+            );
+            assert_eq!(
+                t2r_guard.get(&("C-CHAN".to_string(), "1700000000.999902".to_string())),
+                Some(&run_order_b),
+                "order B must also register the concurrent poller root for inbound routing"
+            );
+        }
         server.abort();
     }
 
