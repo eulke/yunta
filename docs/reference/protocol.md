@@ -24,7 +24,7 @@ Use the [generated method catalog](../../crates/protocol/schemas/methods.json) f
 
 A task session identifies its task in `session_opened`. During integration repair, `task_started.repair` identifies the previous checkout base and task commit so a restart can finish switching to `base_commit` with the task edits intact. A human scope request or criterion contest carries its decision ID so simultaneous requests can resolve in any order. For a contest, supply one exact ID from `task`’s `contestable_criteria` and put the explanation in `reason`. After a reply, inspect the remaining open decisions on the returned run. A parked session can have several outstanding requests even after its process exits.
 
-Task names belong to their document. When two executing nodes use the same task name, `run.get` qualifies those task rows with the node, for example `build/edit` and `verify/edit`. Delivery uses the same prefix for colliding criterion names. The task ID inside each document stays unchanged. A waiver or proof applies only to its owner and source documents.
+Task names belong to their document. When two executing nodes use the same task name, `run.get` qualifies those task rows with the node, for example `build/edit` and `verify/edit`. Delivery uses the same prefix for colliding criterion names. The task ID inside each document stays unchanged. A waiver or proof applies only to its owner and source documents. Later editing agents check completed tasks with those same decisions. A base waiver keeps the check mandatory on the edited tree.
 
 ### Readiness, initialization, and provider model catalogs
 

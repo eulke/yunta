@@ -199,7 +199,7 @@ pub async fn execute_run_tasks(
                     load_person_config,
                     max_weighted_tokens: tasks_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
-                    closed_task_guards: Vec::new(),
+                    closed_task_guards: ClosedTasks::Siblings(Vec::new()),
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
@@ -891,7 +891,8 @@ pub async fn execute_run_tasks(
                                                 }
                                                 sess.inv.base_commit = prev_head.clone();
                                                 sess.inv.repairing_integration = true;
-                                                sess.inv.closed_task_guards = closed_tasks.clone();
+                                                sess.inv.closed_task_guards =
+                                                    ClosedTasks::Siblings(closed_tasks.clone());
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
                                                     repair_prompt.push_str(&format!(
@@ -1582,7 +1583,7 @@ async fn run_single_plan_task(
         load_person_config,
         max_weighted_tokens: tasks_node.max_weighted_tokens,
         spec_protected_files,
-        closed_task_guards: local_guards,
+        closed_task_guards: ClosedTasks::Siblings(local_guards),
         approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
         run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
         keep_open_for_integration: isolated_tree,
@@ -1833,30 +1834,39 @@ fn task_contract(
     })
 }
 
-/// Delivery and queue rejudgment enforce each applied source, including when
-/// later agents publish other plans with the same output or assignment names.
-fn delivery_contracts(
+/// An editor guards completed work. Delivery also requires every assignment
+/// of each applied plan to close against its current proof document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkpoint {
+    Edit,
+    Delivery,
+}
+
+fn applied_contracts(
     engine: &Engine,
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
+    point: Checkpoint,
 ) -> Result<Vec<(NodePath, TaskContract)>, String> {
-    // A gate can approve a plan even when a command performs the work. Its
-    // supporting documents remain required independently of task execution.
-    let published = super::published_documents(events);
-    for event in events.iter().filter(|e| published.contains(&e.seq.get())) {
-        if let EventBody::DocumentAccepted {
-            digest,
-            doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
-            ..
-        } = &event.body
-        {
-            let bytes = engine
-                .blobs()
-                .get(digest)
-                .map_err(|_| format!("Missing task document {digest}"))?;
-            if yunta_domain::id::Digest::of_bytes(&bytes) != *digest {
-                return Err(format!("Corrupt task document {digest}"));
+    if point == Checkpoint::Delivery {
+        // A gate can approve a plan even when a command performs the work. Its
+        // supporting documents remain required independently of task execution.
+        let published = super::published_documents(events);
+        for event in events.iter().filter(|e| published.contains(&e.seq.get())) {
+            if let EventBody::DocumentAccepted {
+                digest,
+                doc_kind: DocumentKind::Tasks | DocumentKind::Spec,
+                ..
+            } = &event.body
+            {
+                let bytes = engine
+                    .blobs()
+                    .get(digest)
+                    .map_err(|_| format!("Missing task document {digest}"))?;
+                if yunta_domain::id::Digest::of_bytes(&bytes) != *digest {
+                    return Err(format!("Corrupt task document {digest}"));
+                }
             }
         }
     }
@@ -1871,7 +1881,7 @@ fn delivery_contracts(
         .collect();
     let mut contracts = Vec::new();
     for path in nodes {
-        let contract = task_contract(engine, state, events, checked, path)?;
+        let mut contract = task_contract(engine, state, events, checked, path)?;
         let closed: BTreeSet<_> = events
             .iter()
             .filter(|e| e.seq.get() > contract.sequence)
@@ -1885,25 +1895,30 @@ fn delivery_contracts(
                 _ => None,
             })
             .collect();
-        for task in &contract.plan.tasks {
-            if !closed.contains(&task.id) {
-                return Err(format!(
-                    "Task {} needs judgment against the current plan and proofs",
-                    task.id
-                ));
-            }
+        if point == Checkpoint::Edit {
+            contract.plan.tasks.retain(|task| closed.contains(&task.id));
+        } else if let Some(task) = contract
+            .plan
+            .tasks
+            .iter()
+            .find(|task| !closed.contains(&task.id))
+        {
+            return Err(format!(
+                "Task {} needs judgment against the current plan and proofs",
+                task.id
+            ));
         }
         contracts.push((path.clone(), contract));
     }
     Ok(contracts)
 }
 
-/// Delivery and queue checks have a flat name space. Qualify collisions only
-/// after matching each local check to its own proof and authorization.
-#[derive(Default)]
-pub(crate) struct DeliveryTasks {
+/// Checks have a flat name space. Qualify collisions only after matching
+/// each local check to its own proof and authorization.
+#[derive(Clone, Default)]
+pub(crate) struct TaskChecks {
     pub(crate) specs: Vec<CheckSpec>,
-    pub(crate) gone: Vec<(String, String, String)>,
+    pub(crate) gone: Vec<(String, String, String, String)>,
     pub(crate) waived: BTreeSet<String>,
     pub(crate) red_on_base: BTreeSet<String>,
 }
@@ -1914,8 +1929,19 @@ pub(crate) fn delivery_tasks(
     events: &[Event],
     checked: &CheckedWorkflow,
     config: &yunta_domain::config::Config,
-) -> Result<DeliveryTasks, String> {
-    let contracts = delivery_contracts(engine, state, events, checked)?;
+) -> Result<TaskChecks, String> {
+    applied_checks(engine, state, events, checked, config, Checkpoint::Delivery)
+}
+
+fn applied_checks(
+    engine: &Engine,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+    config: &yunta_domain::config::Config,
+    point: Checkpoint,
+) -> Result<TaskChecks, String> {
+    let contracts = applied_contracts(engine, state, events, checked, point)?;
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
     for (_, contract) in &contracts {
@@ -1925,7 +1951,7 @@ pub(crate) fn delivery_tasks(
             }
         }
     }
-    let mut checks = DeliveryTasks::default();
+    let mut checks = TaskChecks::default();
     for (owner, contract) in &contracts {
         let evidence = criterion_evidence(events, checked, owner);
         for task in &contract.plan.tasks {
@@ -1959,12 +1985,70 @@ pub(crate) fn delivery_tasks(
                 spec.id = bind(spec.id, spec.is_guard);
                 checks.specs.push(spec);
             }
-            for (id, needle, glob, _) in task_gone_specs(task) {
-                checks.gone.push((bind(id, false), needle, glob));
+            for (id, needle, glob, proves) in task_gone_specs(task) {
+                checks.gone.push((bind(id, false), needle, glob, proves));
             }
         }
     }
     Ok(checks)
+}
+
+/// Siblings share the executing node's proof and decisions. A subsequent
+/// editor inherits checks already bound to each originating node.
+#[derive(Clone)]
+pub(crate) enum ClosedTasks {
+    Siblings(Vec<TaskItem>),
+    Upstream(std::sync::Arc<TaskChecks>),
+}
+
+impl ClosedTasks {
+    pub(super) fn for_editor(
+        engine: &Engine,
+        state: &RunState,
+        events: &[Event],
+        checked: &CheckedWorkflow,
+    ) -> Result<Self, String> {
+        applied_checks(
+            engine,
+            state,
+            events,
+            checked,
+            &state.config,
+            Checkpoint::Edit,
+        )
+        .map(|checks| Self::Upstream(std::sync::Arc::new(checks)))
+    }
+
+    pub(super) fn append_guards(
+        &self,
+        config: &yunta_domain::config::Config,
+        spec: Option<&SpecDocument>,
+        waived: &BTreeSet<String>,
+        commands: &mut Vec<CheckSpec>,
+        gone: &mut Vec<(String, String, String, String)>,
+    ) {
+        let (specs, removals, waived) = match self {
+            Self::Siblings(tasks) => (
+                tasks
+                    .iter()
+                    .flat_map(|t| task_check_specs(t, config, spec))
+                    .collect(),
+                tasks.iter().flat_map(task_gone_specs).collect(),
+                waived,
+            ),
+            Self::Upstream(checks) => (checks.specs.clone(), checks.gone.clone(), &checks.waived),
+        };
+        for mut check in specs {
+            if !is_non_contestable_criterion(&check.id, check.is_guard)
+                && waived.contains(&check.id)
+            {
+                continue;
+            }
+            check.is_guard = true;
+            commands.push(check);
+        }
+        gone.extend(removals.into_iter().filter(|(id, ..)| !waived.contains(id)));
+    }
 }
 
 /// A patch can inherit material only from the immediately preceding
@@ -2337,6 +2421,30 @@ nodes:
             checks.red_on_base,
             BTreeSet::from(["second/task:edit:c1".into()])
         );
+        let editor_checks = |history: &[Event]| {
+            let snapshot = history
+                .iter()
+                .fold(RunState::default(), yunta_domain::fold::fold);
+            let guards = ClosedTasks::for_editor(&engine, &snapshot, history, &checked).unwrap();
+            let mut commands = Vec::new();
+            guards.append_guards(&cfg, None, &BTreeSet::new(), &mut commands, &mut Vec::new());
+            assert!(commands.iter().all(|command| command.is_guard));
+            commands
+                .into_iter()
+                .map(|command| command.command)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(editor_checks(&events), ["test -s second"]);
+        let mut base_only = events.clone();
+        for event in &mut base_only {
+            if let EventBody::DecisionResolved { option, .. } = &mut event.body {
+                *option = OptionId::parse("approve_base").unwrap();
+            }
+        }
+        assert_eq!(
+            editor_checks(&base_only),
+            ["test -s first", "test -s second"]
+        );
         let run = crate::projection::project_run_view(
             &RunId::example(),
             &events,
@@ -2482,7 +2590,8 @@ nodes:
             })
             .collect();
         assert_eq!(origins, vec![1; plan.tasks.len()]);
-        let contracts = delivery_contracts(&engine, &state, &events, &checked).unwrap();
+        let contracts =
+            applied_contracts(&engine, &state, &events, &checked, Checkpoint::Delivery).unwrap();
         assert_eq!(contracts.len(), 1);
         assert_eq!(contracts[0].0, worker);
         assert_eq!(contracts[0].1.plan, plan);
@@ -2518,7 +2627,9 @@ nodes:
             .fold(RunState::default(), yunta_domain::fold::fold);
         let renewed = task_contract(&engine, &state, &events, &checked, &worker).unwrap();
         assert_eq!(renewed.spec, Some(SpecDocument::example()));
-        assert!(delivery_contracts(&engine, &state, &events, &checked).is_err());
+        assert!(
+            applied_contracts(&engine, &state, &events, &checked, Checkpoint::Delivery).is_err()
+        );
     }
 
     #[tokio::test]

@@ -853,7 +853,7 @@ pub async fn execute_delivery_judge(
     let DeliveryChecks {
         specs,
         tasks:
-            super::tasks::DeliveryTasks {
+            super::tasks::TaskChecks {
                 gone: gone_criteria,
                 waived: accepted_contested,
                 red_on_base: prior_red_on_base,
@@ -1226,7 +1226,7 @@ pub async fn execute_delivery_judge(
     }
 
     // Evaluate `gone` criteria cleanly on the delivered tree, skipping accepted contested deviations.
-    for (id, needle, glob_pat) in gone_criteria {
+    for (id, needle, glob_pat, _) in gone_criteria {
         if accepted_contested.contains(&id) {
             results.push(CriterionJudgment {
                 name: id,
@@ -2454,7 +2454,7 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
 
 struct DeliveryChecks {
     specs: Vec<CheckSpec>,
-    tasks: super::tasks::DeliveryTasks,
+    tasks: super::tasks::TaskChecks,
     missing: Option<String>,
 }
 

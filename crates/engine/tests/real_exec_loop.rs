@@ -2926,6 +2926,7 @@ nodes:
     assert_eq!(done2.status, RunStatus::Finished);
 }
 
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/tasks.rs`
 #[tokio::test]
 async fn spec_proof_files_untracked_silencers_contested_skills_and_findings_gate() {
     exercise_proof_revision(false).await;
@@ -2993,9 +2994,15 @@ nodes:
     skills:
       - my-skill
     prompt: Implement tasks
-  review:
+  followup:
     kind: agent
     after: [impl]
+    permissions: edit
+    scope: tree
+    prompt: Edit a separate file
+  review:
+    kind: agent
+    after: [followup]
     permissions: read
     prompt: Review changes
     outputs:
@@ -3193,6 +3200,29 @@ nodes:
                             )
                             .await;
                             assert_eq!(resp["result"]["isError"], false, "{resp}");
+                        } else if turn.prompt.contains("Edit a separate file") {
+                            std::fs::write(spec.tree.join("src/extra.txt"), "followup\n").unwrap();
+                            let chk = socket_rpc(
+                                &mut reader,
+                                &mut wr,
+                                7,
+                                "tools/call",
+                                json!({ "name": "check", "arguments": {} }),
+                            )
+                            .await;
+                            let result = &chk["result"]["structuredContent"]["result"];
+                            assert_eq!(result["passed"], true, "followup check: {chk}");
+                            let ids: std::collections::BTreeSet<_> = result["verdicts"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|v| v["id"].as_str())
+                                .collect();
+                            assert!(
+                                ids.contains("task:t1:c1") && ids.contains("spec:t1:t1"),
+                                "{ids:?}"
+                            );
+                            assert!(!ids.contains("task:t1:c2"));
                         } else if turn.prompt.contains("`rec`: recommendation") {
                             // Post an open finding AND submit a recommendation for `ship` gate.
                             let f_resp = socket_rpc(
@@ -3386,6 +3416,22 @@ nodes:
         .unwrap();
     let evs_ship = engine.events_for_run(&parked.id).unwrap();
     assert_eq!(at_ship.status, RunStatus::Waiting, "events: {evs_ship:#?}");
+    let followup_ids: std::collections::BTreeSet<_> = evs_ship
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::CriteriaJudged { node, results, .. } if node.as_str() == "followup" => {
+                Some(results)
+            }
+            _ => None,
+        })
+        .flatten()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(
+        followup_ids.contains("task:t1:c1") && followup_ids.contains("spec:t1:t1"),
+        "{followup_ids:?}"
+    );
+    assert!(!followup_ids.contains("task:t1:c2"));
     let ship_dec = at_ship
         .decisions
         .iter()

@@ -426,7 +426,26 @@ pub async fn execute_run_agent(
             secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let closed_task_guards = collect_closed_tasks_from_events(events, accepted_plan.as_ref());
+    let closed_task_guards = if writes_tree {
+        match super::tasks::ClosedTasks::for_editor(engine, state, events, checked) {
+            Ok(tasks) => tasks,
+            Err(detail) => {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node,
+                        visit,
+                        failure: Failure::Infra { detail, retries: 0 },
+                        retry_at: None,
+                    },
+                )?;
+                return Ok(false);
+            }
+        }
+    } else {
+        super::tasks::ClosedTasks::Siblings(Vec::new())
+    };
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);
@@ -651,7 +670,7 @@ pub async fn execute_run_agent(
                     load_person_config,
                     max_weighted_tokens: agent_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
-                    closed_task_guards: Vec::new(),
+                    closed_task_guards: super::tasks::ClosedTasks::Siblings(Vec::new()),
                     approved_judge_paths: BTreeSet::new(),
                     run_approved_judge_paths: run_approved_judge_paths.clone(),
                     keep_open_for_integration: false,
@@ -925,7 +944,7 @@ pub(crate) struct SessionInvocation {
     pub(crate) load_person_config: bool,
     pub(crate) max_weighted_tokens: Option<u64>,
     pub(crate) spec_protected_files: Vec<PathBuf>,
-    pub(crate) closed_task_guards: Vec<TaskItem>,
+    pub(crate) closed_task_guards: super::tasks::ClosedTasks,
     /// Exact judge paths permitted for writes during this session (empty for non-task agent nodes).
     pub(crate) approved_judge_paths: BTreeSet<String>,
     /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
@@ -947,37 +966,6 @@ pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::A
         .iter()
         .find(|ev| matches!(ev.body, EventBody::RunCreated { .. }))
         .map_or(yunta_domain::event::ActorKind::Engine, |ev| ev.actor.kind)
-}
-
-fn collect_closed_tasks_from_events(
-    events: &[Event],
-    plan: Option<&TasksDocument>,
-) -> Vec<TaskItem> {
-    let Some(plan) = plan else {
-        return Vec::new();
-    };
-    let mut closed_ids: BTreeSet<String> = BTreeSet::new();
-    for ev in events {
-        match &ev.body {
-            EventBody::DocumentAccepted {
-                doc_kind: DocumentKind::Tasks,
-                ..
-            } => {
-                closed_ids.clear();
-            }
-            EventBody::TaskClosed {
-                task, passed: true, ..
-            } => {
-                closed_ids.insert(task.to_string());
-            }
-            _ => {}
-        }
-    }
-    plan.tasks
-        .iter()
-        .filter(|t| closed_ids.contains(t.id.as_str()))
-        .cloned()
-        .collect()
 }
 
 /// Live confined task session kept open across cherry-pick and integration judgment so

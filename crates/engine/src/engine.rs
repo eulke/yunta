@@ -11294,7 +11294,8 @@ impl Engine {
                                         tasks
                                             .gone
                                             .into_iter()
-                                            .filter(|(id, _, _)| !tasks.waived.contains(id)),
+                                            .filter(|(id, ..)| !tasks.waived.contains(id))
+                                            .map(|(id, needle, glob, _)| (id, needle, glob)),
                                     );
                                 }
                                 Err(error) => evidence_errors.push(error),

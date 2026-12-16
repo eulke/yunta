@@ -530,24 +530,13 @@ pub(crate) async fn evaluate_closing_judgment(
         }
     }
     if writes_tree {
-        for closed_task in &inv.closed_task_guards {
-            for mut spec in
-                task_check_specs(closed_task, &inv.state.config, inv.accepted_spec.as_ref())
-            {
-                if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                    && accepted_contested.contains(&spec.id)
-                {
-                    continue;
-                }
-                spec.is_guard = true;
-                specs.push(spec);
-            }
-            for g in task_gone_specs(closed_task) {
-                if !accepted_contested.contains(&g.0) {
-                    guard_gone_checks.push(g);
-                }
-            }
-        }
+        inv.closed_task_guards.append_guards(
+            &inv.state.config,
+            inv.accepted_spec.as_ref(),
+            &accepted_contested,
+            &mut specs,
+            &mut guard_gone_checks,
+        );
         for g in &inv.state.config.guards {
             if let Some(def) = inv.state.config.commands.get(g) {
                 specs.push(CheckSpec {
@@ -1460,7 +1449,7 @@ pub(crate) async fn run_live_check(
     current_task: Option<&TaskItem>,
     plan_self_tasks: Option<&TasksDocument>,
     accepted_spec: Option<&SpecDocument>,
-    closed_task_guards: &[TaskItem],
+    closed_task_guards: &super::tasks::ClosedTasks,
     spec_protected_files: &[PathBuf],
     node_criteria: &[NodeCriterion],
     approved_judge_paths: &BTreeSet<String>,
@@ -1522,22 +1511,6 @@ pub(crate) async fn run_live_check(
         }
     }
     if writes_tree {
-        for closed_task in closed_task_guards {
-            for mut spec in task_check_specs(closed_task, config, accepted_spec) {
-                if !is_non_contestable_criterion(&spec.id, spec.is_guard)
-                    && accepted_contested.contains(&spec.id)
-                {
-                    continue;
-                }
-                spec.is_guard = true;
-                specs.push(spec);
-            }
-            for g in task_gone_specs(closed_task) {
-                if !accepted_contested.contains(&g.0) {
-                    gone_checks.push(g);
-                }
-            }
-        }
         for g in &config.guards {
             if let Some(def) = config.commands.get(g) {
                 specs.push(CheckSpec {
@@ -1562,6 +1535,15 @@ pub(crate) async fn run_live_check(
     });
     gone_checks.retain(|(id, _, _, _)| !accepted_contested.contains(id));
     expect_checks.retain(|(id, _, _, _)| !accepted_contested.contains(id));
+    if writes_tree {
+        closed_task_guards.append_guards(
+            config,
+            accepted_spec,
+            &accepted_contested,
+            &mut specs,
+            &mut gone_checks,
+        );
+    }
     if let Some(f) = filter {
         specs.retain(|s| s.id == f || s.proves.contains(f));
         gone_checks.retain(|(id, _, _, proves)| id == f || proves.contains(f));
