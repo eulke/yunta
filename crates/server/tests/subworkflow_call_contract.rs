@@ -3331,3 +3331,398 @@ nodes:
         "deleting a cited `CallEntered.prompt_files` blob must fail `run.verify`"
     );
 }
+
+#[tokio::test]
+async fn qualified_shown_notes_route_per_slot_across_byte_identical_sibling_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+runners:
+  coder:
+    provider: claude
+    model: claude-sonnet-4-6
+"#;
+    let planner_wf = r#"version: 1
+description: Child workflow exporting a tasks plan
+defaults:
+  on_failure: { "*": ask }
+outputs:
+  tasks: nodes.plan.tasks
+nodes:
+  plan:
+    kind: agent
+    runner: coder
+    permissions: read
+    prompt: "Produce plan"
+    outputs:
+      tasks: tasks
+"#;
+    let root_wf = r#"version: 1
+description: Single gate showing both byte-identical sibling plans
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  call-a:
+    kind: call
+    workflow: planner-wf
+  call-b:
+    kind: call
+    after: [call-a]
+    workflow: planner-wf
+  review-both:
+    kind: gate
+    ask: always
+    after: [call-b]
+    shows: [nodes.call-a.tasks, nodes.call-b.tasks]
+    options:
+      - { id: approve, label: Approve }
+  exec-a:
+    kind: tasks
+    runner: coder
+    after: [review-both]
+    plan: nodes.call-a.tasks
+  exec-b:
+    kind: tasks
+    runner: coder
+    after: [exec-a]
+    plan: nodes.call-b.tasks
+"#;
+    init_git_repo(
+        &repo,
+        cfg,
+        &[("planner-wf", planner_wf), ("root-wf", root_wf)],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let trace = yunta_testkit::agent_double::TestProviderTrace::new();
+    disp.engine()
+        .set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
+            yunta_testkit::agent_double::ProtocolTestMode::AutoFulfill,
+            Arc::clone(&trace),
+        ));
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let dec_id = paused
+        .decisions
+        .iter()
+        .find(|d| d.open && d.node.as_str() == "review-both")
+        .expect("open review-both gate")
+        .id
+        .clone();
+
+    let note_a = "QUALIFIED_SLOT_1_ONLY_MARKER";
+    let note_b = "QUALIFIED_SLOT_2_ONLY_MARKER";
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": { "kind": "qualified_shown", "index": 1, "inner": { "kind": "task", "task": "implement-change" } },
+            "text": note_a,
+        }),
+    )
+    .await;
+    let _: serde_json::Value = rpc_ok(
+        &disp,
+        &admin,
+        "decision.note",
+        json!({
+            "run_id": paused.id,
+            "decision_id": dec_id,
+            "part": { "kind": "qualified_shown", "index": 2, "inner": { "kind": "task", "task": "implement-change" } },
+            "text": note_b,
+        }),
+    )
+    .await;
+
+    let finished: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(finished.status, RunStatus::Finished);
+
+    // Prompts 0 & 1 are the two planners; prompt 2 is `exec-a` (slot 1), prompt 3 is `exec-b` (slot 2).
+    let prompts = trace.received_prompts.lock().unwrap();
+    assert!(
+        prompts.len() >= 4,
+        "expected at least 4 session prompts, got {}",
+        prompts.len()
+    );
+    assert!(
+        prompts[2].contains(note_a) && !prompts[2].contains(note_b),
+        "`exec-a` must receive ONLY shown:1 note and NOT shown:2 note"
+    );
+    assert!(
+        prompts[3].contains(note_b) && !prompts[3].contains(note_a),
+        "`exec-b` must receive ONLY shown:2 note and NOT shown:1 note"
+    );
+}
+
+#[tokio::test]
+async fn policy_enabled_interrupted_recovery_stops_when_root_blob_and_disk_file_both_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = r#"version: 1
+commands:
+  noop: "true"
+"#;
+    let root_wf = r#"version: 1
+description: Root pausing at gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Continue }
+  finish:
+    kind: command
+    after: [hold]
+    run: noop
+"#;
+    init_git_repo(&repo, cfg, &[("root-wf", root_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+
+    let events_before: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let (root_wf_digest, open_dec_id, last_seq) = {
+        let mut wf_d = None;
+        let mut dec = None;
+        let mut seq = yunta_domain::id::Seq::FIRST;
+        for ev in &events_before.items {
+            seq = ev.seq;
+            if let EventBody::RunCreated {
+                workflow_digest, ..
+            } = &ev.body
+            {
+                wf_d = Some(workflow_digest.clone());
+            }
+            if let EventBody::DecisionOpened { decision, .. } = &ev.body {
+                dec = Some(decision.clone());
+            }
+        }
+        (
+            wf_d.expect("RunCreated digest"),
+            dec.expect("open decision"),
+            seq,
+        )
+    };
+
+    drop(disp);
+    {
+        let store = yunta_store::sqlite::SqliteStore::open(&data.join("yunta.db")).unwrap();
+        store
+            .append_checked_batch(
+                &paused.id,
+                last_seq.get(),
+                yunta_domain::id::Timestamp::from_millis(FIXED_NOW_MS + 1000),
+                vec![(
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::DecisionResolved {
+                        decision: open_dec_id,
+                        option: OptionId::parse("go").unwrap(),
+                        text: None,
+                        how: yunta_domain::event::DecisionResolutionHow::Person,
+                    },
+                )],
+            )
+            .expect("append simulated pre-crash DecisionResolved");
+    }
+
+    // Delete BOTH the recorded root workflow blob AND the on-disk workflow YAML file.
+    let hex = root_wf_digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(root_wf_digest.as_str());
+    let blob_path = data.join("objects").join(&hex[..2]).join(hex);
+    std::fs::remove_file(&blob_path).expect("remove recorded root workflow blob");
+    std::fs::remove_file(repo.join(".yunta/workflows/root-wf.yaml"))
+        .expect("remove on-disk root workflow file");
+
+    // Policy-enabled interrupted-run recovery must preserve the blob evidence error and
+    // durably transition the run out of `Running` into `Stopped`.
+    let restarted = build_dispatcher(&repo, &data, &person);
+    restarted
+        .engine()
+        .set_active_policy(Some(OrgPolicy::default()));
+    let _ = restarted
+        .engine()
+        .resume_interrupted_run(&paused.id, yunta_domain::event::Actor::engine())
+        .await;
+
+    let after: RunView = rpc_ok(
+        &restarted,
+        &admin,
+        "run.get",
+        json!({ "run_id": paused.id }),
+    )
+    .await;
+    assert_eq!(
+        after.status,
+        RunStatus::Stopped,
+        "policy-enabled crash recovery with both root blob and disk file missing must durably stop the run"
+    );
+}
+
+#[tokio::test]
+async fn queued_drive_after_shutdown_emits_no_engine_fault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let cfg = "version: 1\n";
+    let root_wf = r#"version: 1
+description: Root pausing at gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Continue }
+"#;
+    init_git_repo(&repo, cfg, &[("root-wf", root_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "root-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let events_before: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": paused.id })).await;
+    let (root_wf_digest, open_dec_id, last_seq) = {
+        let mut wf_d = None;
+        let mut dec = None;
+        let mut seq = yunta_domain::id::Seq::FIRST;
+        for ev in &events_before.items {
+            seq = ev.seq;
+            if let EventBody::RunCreated {
+                workflow_digest, ..
+            } = &ev.body
+            {
+                wf_d = Some(workflow_digest.clone());
+            }
+            if let EventBody::DecisionOpened { decision, .. } = &ev.body {
+                dec = Some(decision.clone());
+            }
+        }
+        (
+            wf_d.expect("RunCreated digest"),
+            dec.expect("open decision"),
+            seq,
+        )
+    };
+    drop(disp);
+    {
+        let store = yunta_store::sqlite::SqliteStore::open(&data.join("yunta.db")).unwrap();
+        store
+            .append_checked_batch(
+                &paused.id,
+                last_seq.get(),
+                yunta_domain::id::Timestamp::from_millis(FIXED_NOW_MS + 1000),
+                vec![(
+                    yunta_domain::event::Actor::engine(),
+                    EventBody::DecisionResolved {
+                        decision: open_dec_id,
+                        option: OptionId::parse("go").unwrap(),
+                        text: None,
+                        how: yunta_domain::event::DecisionResolutionHow::Person,
+                    },
+                )],
+            )
+            .expect("append DecisionResolved");
+    }
+    // Delete the root workflow blob so `checked_workflow_for_run` returns `None` on entry.
+    let hex = root_wf_digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(root_wf_digest.as_str());
+    std::fs::remove_file(data.join("objects").join(&hex[..2]).join(hex))
+        .expect("remove root workflow blob");
+
+    let restarted = build_dispatcher(&repo, &data, &person);
+    // Begin daemon shutdown BEFORE the queued `drive_run` enters `drive_run_inner`.
+    restarted.engine().shutdown_async().await;
+    restarted
+        .engine()
+        .drive_run(&paused.id, yunta_domain::event::Actor::engine())
+        .await
+        .expect("drive_run after shutdown must exit cleanly without error");
+
+    let events_after: Page<Event> = rpc_ok(
+        &restarted,
+        &admin,
+        "run.events",
+        json!({ "run_id": paused.id }),
+    )
+    .await;
+    assert!(
+        !events_after
+            .items
+            .iter()
+            .any(|e| matches!(e.body, EventBody::RunStopped { .. })),
+        "a queued drive entering after shutdown begins must NOT emit RunStopped(EngineFault): {:#?}",
+        events_after.items
+    );
+}

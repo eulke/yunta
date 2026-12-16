@@ -392,6 +392,7 @@ pub(crate) async fn evaluate_closing_judgment(
             &inv.base_commit,
             &inv.state.config,
             &effective_scope,
+            level0_test_paths,
             inv.current_task.as_ref(),
             inv.accepted_spec.as_ref(),
             &inv.spec_protected_files,
@@ -458,9 +459,8 @@ pub(crate) async fn evaluate_closing_judgment(
     // 4. Evaluate command criteria (task criteria, plan: self submitted tasks, node criteria,
     //    previously closed tasks as guards, and project guards), respecting accepted contested
     //    deviations (`ContestResolved { accepted_criterion: Some(..) }`).
-    let accepted_contested = collect_accepted_contested_criteria(
-        &engine.events_for_run(&inv.run_id).unwrap_or_default(),
-    );
+    let run_events = engine.events_for_run(&inv.run_id).unwrap_or_default();
+    let accepted_contested = collect_accepted_contested_criteria(&run_events);
     let contest_scope = inv.node.parent();
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
@@ -540,8 +540,35 @@ pub(crate) async fn evaluate_closing_judgment(
             )
         })
         .unwrap_or_default();
-    let bound_plan_digest = submitted_plan_digest.or_else(|| inv.accepted_plan_digest.clone());
-    let bound_spec_digest = submitted_spec_digest.or_else(|| inv.accepted_spec_digest.clone());
+    let latest_submitted_origin =
+        |dk: yunta_domain::document::DocumentKind, d: &yunta_domain::id::Digest| -> Option<u64> {
+            run_events.iter().rev().find_map(|ev| match &ev.body {
+                EventBody::DocumentAccepted {
+                    node,
+                    doc_kind,
+                    digest,
+                    origin_seq,
+                    ..
+                } if node == &inv.node && *doc_kind == dk && digest == d => {
+                    Some(origin_seq.unwrap_or(ev.seq.get()))
+                }
+                _ => None,
+            })
+        };
+    let (bound_plan_digest, bound_plan_origin) = match submitted_plan_digest {
+        Some(d) => {
+            let orig = latest_submitted_origin(yunta_domain::document::DocumentKind::Tasks, &d);
+            (Some(d), orig)
+        }
+        None => (inv.accepted_plan_digest.clone(), inv.accepted_plan_origin),
+    };
+    let (bound_spec_digest, bound_spec_origin) = match submitted_spec_digest {
+        Some(d) => {
+            let orig = latest_submitted_origin(yunta_domain::document::DocumentKind::Spec, &d);
+            (Some(d), orig)
+        }
+        None => (inv.accepted_spec_digest.clone(), inv.accepted_spec_origin),
+    };
 
     if writes_tree {
         for guard in &inv.closed_task_guards {
@@ -549,7 +576,9 @@ pub(crate) async fn evaluate_closing_judgment(
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                     && accepted_contested.is_accepted_for_plan(
                         guard.plan_digest.as_ref(),
+                        guard.plan_origin,
                         guard.spec_digest.as_ref(),
+                        guard.spec_origin,
                         guard.scope.as_ref(),
                         &spec.id,
                     )
@@ -562,6 +591,8 @@ pub(crate) async fn evaluate_closing_judgment(
             for g in task_gone_specs(&guard.task) {
                 if !accepted_contested.is_accepted_for_plan(
                     guard.plan_digest.as_ref(),
+                    guard.plan_origin,
+                    None,
                     None,
                     guard.scope.as_ref(),
                     &g.0,
@@ -626,7 +657,9 @@ pub(crate) async fn evaluate_closing_judgment(
             if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                 && accepted_contested.is_accepted_for_plan(
                     bound_plan_digest.as_ref(),
+                    bound_plan_origin,
                     bound_spec_digest.as_ref(),
+                    bound_spec_origin,
                     contest_scope.as_ref(),
                     &spec.id,
                 )
@@ -857,7 +890,9 @@ pub(crate) async fn evaluate_closing_judgment(
             if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                 && accepted_contested.is_accepted_for_plan(
                     bound_plan_digest.as_ref(),
+                    bound_plan_origin,
                     bound_spec_digest.as_ref(),
+                    bound_spec_origin,
                     contest_scope.as_ref(),
                     &spec.id,
                 )
@@ -979,6 +1014,8 @@ pub(crate) async fn evaluate_closing_judgment(
         for (id, needle, glob_pat, proves) in gone_checks {
             if accepted_contested.is_accepted_for_plan(
                 bound_plan_digest.as_ref(),
+                bound_plan_origin,
+                None,
                 None,
                 contest_scope.as_ref(),
                 &id,
@@ -1376,6 +1413,7 @@ async fn audit_tree_against_policy(
     base_commit: &str,
     config: &Config,
     scope: &[String],
+    level0_test_paths: Option<&[String]>,
     current_task: Option<&TaskItem>,
     accepted_spec: Option<&SpecDocument>,
     spec_protected_files: &[PathBuf],
@@ -1435,7 +1473,14 @@ async fn audit_tree_against_policy(
         .collect();
     let out_of_scope: Vec<String> = changed
         .iter()
-        .filter(|p| !unchanged_spec_files.contains(p.as_str()) && !path_in_scope_list(p, scope))
+        .filter(|p| {
+            if unchanged_spec_files.contains(p.as_str()) {
+                return false;
+            }
+            let in_session_scope = path_in_scope_list(p, scope);
+            let in_level0_ceiling = level0_test_paths.is_none_or(|tp| path_in_scope_list(p, tp));
+            !in_session_scope || !in_level0_ceiling
+        })
         .cloned()
         .collect();
 
@@ -1488,12 +1533,15 @@ pub(crate) async fn run_live_check(
     tree: &Path,
     base_commit: &str,
     scope: &[String],
+    level0_test_paths: Option<&[String]>,
     writes_tree: bool,
     current_task: Option<&TaskItem>,
     plan_self_tasks: Option<&TasksDocument>,
     plan_digest: Option<&yunta_domain::id::Digest>,
+    plan_origin: Option<u64>,
     accepted_spec: Option<&SpecDocument>,
     spec_digest: Option<&yunta_domain::id::Digest>,
+    spec_origin: Option<u64>,
     closed_task_guards: &[super::session::ClosedTaskGuard],
     spec_protected_files: &[PathBuf],
     node_criteria: &[NodeCriterion],
@@ -1563,7 +1611,9 @@ pub(crate) async fn run_live_check(
                 if !is_non_contestable_criterion(&spec.id, spec.is_guard)
                     && accepted_contested.is_accepted_for_plan(
                         guard.plan_digest.as_ref(),
+                        guard.plan_origin,
                         guard.spec_digest.as_ref(),
+                        guard.spec_origin,
                         guard.scope.as_ref(),
                         &spec.id,
                     )
@@ -1576,6 +1626,8 @@ pub(crate) async fn run_live_check(
             for g in task_gone_specs(&guard.task) {
                 if !accepted_contested.is_accepted_for_plan(
                     guard.plan_digest.as_ref(),
+                    guard.plan_origin,
+                    None,
                     None,
                     guard.scope.as_ref(),
                     &g.0,
@@ -1607,13 +1659,22 @@ pub(crate) async fn run_live_check(
         is_non_contestable_criterion(&s.id, s.is_guard)
             || !accepted_contested.is_accepted_for_plan(
                 plan_digest,
+                plan_origin,
                 spec_digest,
+                spec_origin,
                 contest_scope.as_ref(),
                 &s.id,
             )
     });
     gone_checks.retain(|(id, _, _, _)| {
-        !accepted_contested.is_accepted_for_plan(plan_digest, None, contest_scope.as_ref(), id)
+        !accepted_contested.is_accepted_for_plan(
+            plan_digest,
+            plan_origin,
+            None,
+            None,
+            contest_scope.as_ref(),
+            id,
+        )
     });
     // Inherited closed-task `gone` guards were already filtered against their own plan bindings;
     // append them after current-task filtering so another plan's waiver can never suppress them.
@@ -1621,7 +1682,9 @@ pub(crate) async fn run_live_check(
     expect_checks.retain(|(id, _, _, _)| {
         !accepted_contested.is_accepted_for_plan(
             plan_digest,
+            plan_origin,
             spec_digest,
+            spec_origin,
             contest_scope.as_ref(),
             id,
         )
@@ -1645,6 +1708,7 @@ pub(crate) async fn run_live_check(
             base_commit,
             config,
             scope,
+            level0_test_paths,
             current_task,
             accepted_spec,
             spec_protected_files,
@@ -2039,4 +2103,59 @@ pub(crate) fn collect_findings_json(
     map.into_values()
         .filter(|v| include_closed || v.get("status").and_then(Value::as_str) == Some("open"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn audit_tree_enforces_level0_nonrecursive_test_paths_ceiling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let trees = tmp.path().join("trees");
+        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
+        std::fs::write(repo.join("tests/repro.rs"), "// base\n").unwrap();
+        std::fs::write(repo.join("tests/sub/deep.rs"), "// base\n").unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        git.commit_all(&repo, "init").unwrap();
+        let base_commit = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let base_commit = base_commit.stdout.trim().to_string();
+
+        // Agent edits both `tests/repro.rs` (allowed by `tests/*`) and `tests/sub/deep.rs`
+        // (matched by literal directory prefix `tests/sub`, but OUTSIDE non-recursive `tests/*`).
+        std::fs::write(repo.join("tests/repro.rs"), "// updated\n").unwrap();
+        std::fs::write(repo.join("tests/sub/deep.rs"), "// escaped\n").unwrap();
+
+        let ws = yunta_workspace::manager::WorkspaceManager::new(repo.clone(), trees).unwrap();
+        let cfg = Config::default();
+        let session_scope = vec!["tests/repro.rs".to_string(), "tests/sub".to_string()];
+        let level0_test_paths = vec!["tests/*".to_string()];
+
+        let audited = audit_tree_against_policy(
+            &ws,
+            &repo,
+            &base_commit,
+            &cfg,
+            &session_scope,
+            Some(&level0_test_paths),
+            None,
+            None,
+            &[],
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("audit should succeed");
+        assert!(
+            audited.out_of_scope.iter().any(|p| p == "tests/sub/deep.rs"),
+            "non-recursive Level 0 test_paths `tests/*` must reject `tests/sub/deep.rs` even when session scope includes literal `tests/sub`: {:?}",
+            audited.out_of_scope
+        );
+        assert!(
+            !audited.out_of_scope.iter().any(|p| p == "tests/repro.rs"),
+            "`tests/repro.rs` must remain permitted under `tests/*`: {:?}",
+            audited.out_of_scope
+        );
+    }
 }

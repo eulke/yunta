@@ -4958,6 +4958,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: doc_digest.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             },
             Event {

@@ -947,9 +947,11 @@ pub async fn execute_delivery_judge(
         });
     }
 
-    // Track recorded red-on-base criteria per `(plan_digest, raw_id)` as well as globally so
-    // scoped multi-plan delivery IDs (`sub#plan-1/task:edit:c1`) preserve red-on-base evidence.
-    let mut prior_red_on_base_by_plan: BTreeSet<(Option<Digest>, String)> = BTreeSet::new();
+    // Track recorded red-on-base criteria per `(plan_identity, raw_id)` as well as globally so
+    // scoped multi-plan delivery IDs (`sub#plan-1/task:edit:c1`) preserve red-on-base evidence
+    // without bleeding across independent byte-identical sibling plans.
+    let mut prior_red_on_base_by_plan: BTreeSet<(Option<super::DocIdentity>, String)> =
+        BTreeSet::new();
     let mut prior_red_on_base_global: BTreeSet<String> = BTreeSet::new();
     let mut last_judged_red_by_owner: BTreeMap<
         (NodePath, Option<yunta_domain::id::TaskId>),
@@ -990,23 +992,25 @@ pub async fn execute_delivery_judge(
                 task,
                 passed: true,
                 plan_digest,
+                plan_origin,
                 ..
             } => {
+                let plan_id = plan_digest.as_ref().map(|d| (d.clone(), *plan_origin));
                 if let Some(names) =
                     last_judged_red_by_owner.get(&(node.clone(), Some(task.clone())))
                 {
                     for name in names {
-                        prior_red_on_base_by_plan.insert((plan_digest.clone(), name.clone()));
+                        prior_red_on_base_by_plan.insert((plan_id.clone(), name.clone()));
                     }
                 }
                 // `plan: self` closing judgment records `task: None` for all tasks in the
-                // self-planned document; attribute each task's criteria to its closed plan digest.
+                // self-planned document; attribute each task's criteria to its closed plan lineage.
                 if let Some(self_names) = last_judged_red_by_owner.get(&(node.clone(), None)) {
                     let task_prefix = format!("task:{task}:");
                     let spec_prefix = format!("spec:{task}:");
                     for name in self_names {
                         if name.starts_with(&task_prefix) || name.starts_with(&spec_prefix) {
-                            prior_red_on_base_by_plan.insert((plan_digest.clone(), name.clone()));
+                            prior_red_on_base_by_plan.insert((plan_id.clone(), name.clone()));
                         }
                     }
                 }
@@ -1016,12 +1020,15 @@ pub async fn execute_delivery_judge(
     }
 
     let mut runnable_specs = Vec::new();
-    let mut scoped_to_meta: BTreeMap<String, (Option<Digest>, String)> = BTreeMap::new();
-    for (plan_digest, spec_digest, scope, raw_id, spec) in specs {
+    let mut scoped_to_meta: BTreeMap<String, (Option<super::DocIdentity>, String)> =
+        BTreeMap::new();
+    for (plan_id, spec_id, scope, raw_id, spec) in specs {
         let contested_ok = !is_non_contestable_criterion(&raw_id, spec.is_guard)
             && accepted_contested.is_accepted_for_plan(
-                plan_digest.as_ref(),
-                spec_digest.as_ref(),
+                plan_id.as_ref().map(|(d, _)| d),
+                plan_id.as_ref().and_then(|(_, o)| *o),
+                spec_id.as_ref().map(|(d, _)| d),
+                spec_id.as_ref().and_then(|(_, o)| *o),
                 scope.as_ref(),
                 &raw_id,
             );
@@ -1038,7 +1045,7 @@ pub async fn execute_delivery_judge(
                 red_on_base: false,
             });
         } else {
-            scoped_to_meta.insert(spec.id.clone(), (plan_digest, raw_id));
+            scoped_to_meta.insert(spec.id.clone(), (plan_id, raw_id));
             runnable_specs.push(spec);
         }
     }
@@ -1331,8 +1338,10 @@ pub async fn execute_delivery_judge(
                 },
             };
             let prior_matches = match scoped_to_meta.get(&v.id) {
-                Some((Some(pd), raw_id)) => {
-                    prior_red_on_base_by_plan.contains(&(Some(pd.clone()), raw_id.clone()))
+                Some((Some((pd, orig)), raw_id)) => {
+                    prior_red_on_base_by_plan.contains(&(Some((pd.clone(), *orig)), raw_id.clone()))
+                        || prior_red_on_base_by_plan
+                            .contains(&(Some((pd.clone(), None)), raw_id.clone()))
                         || prior_red_on_base_by_plan.contains(&(None, raw_id.clone()))
                         || (prior_red_on_base_by_plan.is_empty()
                             && prior_red_on_base_global.contains(raw_id))
@@ -1362,10 +1371,12 @@ pub async fn execute_delivery_judge(
     }
 
     // Evaluate `gone` criteria cleanly on the delivered tree, skipping accepted contested deviations
-    // scoped to the originating plan digest.
-    for (plan_digest, scope, raw_id, id, needle, glob_pat) in gone_criteria {
+    // scoped to the originating plan lineage.
+    for (plan_id, scope, raw_id, id, needle, glob_pat) in gone_criteria {
         if accepted_contested.is_accepted_for_plan(
-            plan_digest.as_ref(),
+            plan_id.as_ref().map(|(d, _)| d),
+            plan_id.as_ref().and_then(|(_, o)| *o),
+            None,
             None,
             scope.as_ref(),
             &raw_id,
@@ -2105,6 +2116,7 @@ fn load_and_validate_command_outputs(
                     doc_kind: *doc_kind,
                     digest: bytes,
                     session: None,
+                    origin_seq: None,
                 });
                 pending_events.extend(extra_events);
                 validated.insert(out_name.clone(), stored_val);
@@ -2660,14 +2672,14 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
 }
 
 type ScopedDeliverySpec = (
-    Option<Digest>,
-    Option<Digest>,
+    Option<super::DocIdentity>,
+    Option<super::DocIdentity>,
     Option<NodePath>,
     String,
     CheckSpec,
 );
 type ScopedGoneSpec = (
-    Option<Digest>,
+    Option<super::DocIdentity>,
     Option<NodePath>,
     String,
     String,
@@ -2825,14 +2837,17 @@ fn collect_delivery_checks(
             };
             let multi_binding = closures.len() > 1;
             for (bind_idx, binding) in closures.iter().enumerate() {
-                let (spec, bound_spec_digest) = match binding {
+                let (spec, bound_spec_id) = match binding {
                     ClosedTaskSpecBinding::Exact(sd) => (
-                        sd.as_ref().and_then(|d| active.spec_docs.get(d)),
+                        sd.as_ref().and_then(|(d, _)| active.spec_docs.get(d)),
                         sd.clone(),
                     ),
                     ClosedTaskSpecBinding::LegacyFallback => (
                         entry.default_spec.as_ref(),
-                        entry.default_spec_digest.clone(),
+                        entry
+                            .default_spec_digest
+                            .as_ref()
+                            .map(|d| (d.clone(), entry.default_spec_origin)),
                     ),
                 };
                 for mut cs in task_check_specs(task, &state.config, spec) {
@@ -2850,8 +2865,8 @@ fn collect_delivery_checks(
                     }
                     cs.id = scoped_id;
                     specs.push((
-                        Some(entry.plan_digest.clone()),
-                        bound_spec_digest.clone(),
+                        Some((entry.plan_digest.clone(), entry.plan_origin)),
+                        bound_spec_id.clone(),
                         entry.scope.clone(),
                         raw_id,
                         cs,
@@ -2868,7 +2883,7 @@ fn collect_delivery_checks(
                     &raw_id,
                 );
                 gone.push((
-                    Some(entry.plan_digest.clone()),
+                    Some((entry.plan_digest.clone(), entry.plan_origin)),
                     entry.scope.clone(),
                     raw_id,
                     gone_id,
@@ -2882,23 +2897,26 @@ fn collect_delivery_checks(
     (specs, gone, active.evidence_errors)
 }
 
-/// Distinguishes an exact recorded `TaskClosed.spec_digest` binding (including explicit `None`)
-/// from an older historical event written without binding metadata.
+/// Distinguishes an exact recorded `TaskClosed` `(spec_digest, spec_origin)` binding
+/// (including explicit `None`) from an older historical event written without binding metadata.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ClosedTaskSpecBinding {
-    Exact(Option<Digest>),
+    Exact(Option<super::DocIdentity>),
     LegacyFallback,
 }
 
-/// Active accepted plan entry reconstructed from the run event log, carrying its exact bound
-/// closed tasks and distinct per-closure spec bindings across root and sibling sub-workflow calls.
+/// Active accepted plan entry reconstructed from the run event log, carrying its exact lineage
+/// `(plan_digest, plan_origin)`, bound closed tasks, and distinct per-closure spec bindings
+/// across root and sibling sub-workflow calls.
 pub(crate) struct ActivePlanEntry {
     pub(crate) plan_digest: Digest,
+    pub(crate) plan_origin: Option<u64>,
     pub(crate) scope: Option<NodePath>,
     pub(crate) plan: TasksDocument,
     pub(crate) closed_task_bindings: BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
     pub(crate) default_spec: Option<SpecDocument>,
     pub(crate) default_spec_digest: Option<Digest>,
+    pub(crate) default_spec_origin: Option<u64>,
 }
 
 /// Canonical active-plan reconstruction shared by delivery judgment, merge-queue rejudgment,
@@ -2913,16 +2931,18 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
     engine: &Engine,
     events: &[Event],
 ) -> ActivePlansSummary {
-    let mut plans_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
-    let mut specs_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
-    let mut plan_order: Vec<(Option<NodePath>, Digest)> = Vec::new();
+    let mut plans_by_producer: BTreeMap<(NodePath, OutputName), super::DocIdentity> =
+        BTreeMap::new();
+    let mut specs_by_producer: BTreeMap<(NodePath, OutputName), super::DocIdentity> =
+        BTreeMap::new();
+    let mut plan_order: Vec<(Option<NodePath>, super::DocIdentity)> = Vec::new();
     let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
     let mut spec_docs: BTreeMap<Digest, SpecDocument> = BTreeMap::new();
-    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, Digest> = BTreeMap::new();
-    let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, (Digest, SpecDocument)> =
+    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, super::DocIdentity> = BTreeMap::new();
+    let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, (super::DocIdentity, SpecDocument)> =
         BTreeMap::new();
     let mut closed_bindings_by_plan: BTreeMap<
-        Digest,
+        super::DocIdentity,
         BTreeMap<String, BTreeSet<ClosedTaskSpecBinding>>,
     > = BTreeMap::new();
     let mut evidence_errors: Vec<String> = Vec::new();
@@ -2935,7 +2955,7 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 ..
             } => {
                 // Re-entering a call evicts prior plans/specs produced inside or exported on
-                // `call_node` and prunes any bindings whose digest has no surviving producer.
+                // `call_node` and prunes any bindings whose lineage has no surviving producer.
                 plans_by_producer
                     .retain(|(p, _), _| p != call_node && p.strip_prefix(call_node).is_none());
                 specs_by_producer
@@ -2951,16 +2971,15 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
                 for doc_ref in input_documents.values() {
+                    let id: super::DocIdentity = (doc_ref.digest.clone(), doc_ref.origin_seq);
                     match doc_ref.doc_kind {
                         DocumentKind::Tasks => {
                             if plan_docs.contains_key(&doc_ref.digest) {
-                                latest_plan_by_scope
-                                    .insert(Some(call_node.clone()), doc_ref.digest.clone());
+                                latest_plan_by_scope.insert(Some(call_node.clone()), id);
                             } else if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
                                     plan_docs.insert(doc_ref.digest.clone(), doc);
-                                    latest_plan_by_scope
-                                        .insert(Some(call_node.clone()), doc_ref.digest.clone());
+                                    latest_plan_by_scope.insert(Some(call_node.clone()), id);
                                 }
                             }
                         }
@@ -2968,27 +2987,30 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
                                 if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
                                     spec_docs.insert(doc_ref.digest.clone(), doc.clone());
-                                    latest_spec_by_scope.insert(
-                                        Some(call_node.clone()),
-                                        (doc_ref.digest.clone(), doc),
-                                    );
+                                    latest_spec_by_scope.insert(Some(call_node.clone()), (id, doc));
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
-                // Producer maps are the single canonical source of truth for document liveness
-                // across `CallEntered`, replacement, and final `active_digests` selection.
-                let plan_alive =
-                    |d: &Digest| -> bool { plans_by_producer.values().any(|ad| ad == d) };
-                let spec_alive =
-                    |d: &Digest| -> bool { specs_by_producer.values().any(|ad| ad == d) };
+                // Producer maps are the single canonical source of truth for document lineage
+                // liveness across `CallEntered`, replacement, and final active selection.
+                let plan_alive = |id: &super::DocIdentity| -> bool {
+                    plans_by_producer
+                        .values()
+                        .any(|ad| super::doc_identity_matches(&id.0, id.1, ad))
+                };
+                let spec_alive = |id: &super::DocIdentity| -> bool {
+                    specs_by_producer
+                        .values()
+                        .any(|ad| super::doc_identity_matches(&id.0, id.1, ad))
+                };
                 // Drop dangling parent-scope latest entries whose exported producer was evicted.
-                latest_plan_by_scope.retain(|_, d| plan_alive(d));
-                latest_spec_by_scope.retain(|_, (d, _)| spec_alive(d));
-                closed_bindings_by_plan.retain(|d, _| plan_alive(d));
-                // Prune any closed-task spec bindings whose spec digest is no longer alive.
+                latest_plan_by_scope.retain(|_, id| plan_alive(id));
+                latest_spec_by_scope.retain(|_, (id, _)| spec_alive(id));
+                closed_bindings_by_plan.retain(|id, _| plan_alive(id));
+                // Prune any closed-task spec bindings whose spec lineage is no longer alive.
                 for task_map in closed_bindings_by_plan.values_mut() {
                     for bindings in task_map.values_mut() {
                         bindings.retain(|b| match b {
@@ -3004,10 +3026,13 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 task,
                 passed: true,
                 plan_digest,
+                plan_origin,
                 spec_digest,
+                spec_origin,
                 ..
             } => {
-                let (target_digest, binding) = if let Some(pd) = plan_digest {
+                let scope = node.parent();
+                let (target_id, binding) = if let Some(pd) = plan_digest {
                     if let Some(sd) = spec_digest {
                         if !spec_docs.contains_key(sd) {
                             match engine.blobs().get(sd) {
@@ -3027,25 +3052,48 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                             }
                         }
                     }
+                    let resolved_plan_id = if plan_origin.is_some() {
+                        (pd.clone(), *plan_origin)
+                    } else {
+                        latest_plan_by_scope
+                            .get(&scope)
+                            .filter(|(d, _)| d == pd)
+                            .cloned()
+                            .or_else(|| plans_by_producer.values().find(|(d, _)| d == pd).cloned())
+                            .unwrap_or_else(|| (pd.clone(), None))
+                    };
+                    let resolved_spec_id = spec_digest.as_ref().map(|sd| {
+                        if spec_origin.is_some() {
+                            (sd.clone(), *spec_origin)
+                        } else {
+                            latest_spec_by_scope
+                                .get(&scope)
+                                .filter(|((d, _), _)| d == sd)
+                                .map(|(id, _)| id.clone())
+                                .or_else(|| {
+                                    specs_by_producer.values().find(|(d, _)| d == sd).cloned()
+                                })
+                                .unwrap_or_else(|| (sd.clone(), None))
+                        }
+                    });
                     (
-                        Some(pd.clone()),
-                        ClosedTaskSpecBinding::Exact(spec_digest.clone()),
+                        Some(resolved_plan_id),
+                        ClosedTaskSpecBinding::Exact(resolved_spec_id),
                     )
                 } else {
-                    let scope = node.parent();
                     let found = latest_plan_by_scope
                         .get(&scope)
-                        .filter(|d| {
+                        .filter(|(d, _)| {
                             plan_docs
-                                .get(*d)
+                                .get(d)
                                 .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
                         })
                         .cloned();
                     (found, ClosedTaskSpecBinding::LegacyFallback)
                 };
-                if let Some(d) = target_digest {
+                if let Some(id) = target_id {
                     closed_bindings_by_plan
-                        .entry(d)
+                        .entry(id)
                         .or_default()
                         .entry(task.to_string())
                         .or_default()
@@ -3057,23 +3105,26 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 output,
                 doc_kind: DocumentKind::Tasks,
                 digest,
+                origin_seq,
                 ..
             } => match engine.blobs().get(digest) {
                 Ok(bytes) => match serde_json::from_slice::<TasksDocument>(&bytes) {
                     Ok(doc) => {
                         let key = (node.clone(), output.clone());
-                        let old_digest = plans_by_producer.insert(key, digest.clone());
-                        if let Some(prev) = old_digest {
-                            if prev != *digest && !plans_by_producer.values().any(|d| d == &prev) {
-                                latest_plan_by_scope.retain(|_, d| d != &prev);
+                        let new_id: super::DocIdentity =
+                            (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                        let old_id = plans_by_producer.insert(key, new_id.clone());
+                        if let Some(prev) = old_id {
+                            if prev != new_id && !plans_by_producer.values().any(|id| id == &prev) {
+                                latest_plan_by_scope.retain(|_, id| id != &prev);
                                 closed_bindings_by_plan.remove(&prev);
                             }
                         }
                         let scope = node.parent();
-                        latest_plan_by_scope.insert(scope.clone(), digest.clone());
+                        latest_plan_by_scope.insert(scope.clone(), new_id.clone());
                         plan_docs.insert(digest.clone(), doc);
-                        if !plan_order.iter().any(|(_, d)| d == digest) {
-                            plan_order.push((scope, digest.clone()));
+                        if !plan_order.iter().any(|(_, id)| id == &new_id) {
+                            plan_order.push((scope, new_id));
                         }
                     }
                     Err(_) => evidence_errors.push(format!(
@@ -3091,29 +3142,35 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
                 output,
                 doc_kind: DocumentKind::Spec,
                 digest,
+                origin_seq,
                 ..
             } => match engine.blobs().get(digest) {
                 Ok(bytes) => match serde_json::from_slice::<SpecDocument>(&bytes) {
                     Ok(doc) => {
                         let key = (node.clone(), output.clone());
-                        let old_spec = specs_by_producer.insert(key, digest.clone());
+                        let new_id: super::DocIdentity =
+                            (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                        let old_spec = specs_by_producer.insert(key, new_id.clone());
                         if let Some(prev) = old_spec {
-                            if prev != *digest && !specs_by_producer.values().any(|d| d == &prev) {
-                                latest_spec_by_scope.retain(|_, (d, _)| d != &prev);
-                                // Evict obsolete closures bound to the replaced spec digest so
+                            if prev != new_id && !specs_by_producer.values().any(|id| id == &prev) {
+                                latest_spec_by_scope.retain(|_, (id, _)| id != &prev);
+                                // Evict obsolete closures bound to the replaced spec lineage so
                                 // revised spec criteria are re-executed and enforced cleanly.
                                 for task_map in closed_bindings_by_plan.values_mut() {
                                     for bindings in task_map.values_mut() {
-                                        bindings.remove(&ClosedTaskSpecBinding::Exact(Some(
-                                            prev.clone(),
-                                        )));
+                                        bindings.retain(|b| match b {
+                                            ClosedTaskSpecBinding::Exact(Some(sd)) => {
+                                                !super::doc_identity_matches(&prev.0, prev.1, sd)
+                                            }
+                                            _ => true,
+                                        });
                                     }
                                     task_map.retain(|_, b| !b.is_empty());
                                 }
                             }
                         }
                         spec_docs.insert(digest.clone(), doc.clone());
-                        latest_spec_by_scope.insert(node.parent(), (digest.clone(), doc));
+                        latest_spec_by_scope.insert(node.parent(), (new_id, doc));
                     }
                     Err(_) => evidence_errors.push(format!(
                         "corrupt parent spec document blob `{}`",
@@ -3129,28 +3186,31 @@ pub(crate) fn collect_active_plans_and_closed_tasks(
         }
     }
 
-    let active_digests: BTreeSet<&Digest> = plans_by_producer.values().collect();
-    let mut emitted_digests: BTreeSet<Digest> = BTreeSet::new();
+    let active_ids: BTreeSet<&super::DocIdentity> = plans_by_producer.values().collect();
+    let mut emitted_ids: BTreeSet<super::DocIdentity> = BTreeSet::new();
     let mut plans = Vec::new();
-    for (scope, digest) in plan_order {
-        if !active_digests.contains(&digest) || !emitted_digests.insert(digest.clone()) {
+    for (scope, plan_id) in plan_order {
+        if !active_ids.contains(&plan_id) || !emitted_ids.insert(plan_id.clone()) {
             continue;
         }
-        let Some(plan) = plan_docs.remove(&digest) else {
+        let Some(plan) = plan_docs.get(&plan_id.0).cloned() else {
             continue;
         };
-        let closed_task_bindings = closed_bindings_by_plan.remove(&digest).unwrap_or_default();
-        let (default_spec_digest, default_spec) = match latest_spec_by_scope.get(&scope) {
-            Some((sd, sp)) => (Some(sd.clone()), Some(sp.clone())),
-            None => (None, None),
-        };
+        let closed_task_bindings = closed_bindings_by_plan.remove(&plan_id).unwrap_or_default();
+        let (default_spec_digest, default_spec_origin, default_spec) =
+            match latest_spec_by_scope.get(&scope) {
+                Some(((sd, orig), sp)) => (Some(sd.clone()), *orig, Some(sp.clone())),
+                None => (None, None, None),
+            };
         plans.push(ActivePlanEntry {
-            plan_digest: digest,
+            plan_digest: plan_id.0,
+            plan_origin: plan_id.1,
             scope,
             plan,
             closed_task_bindings,
             default_spec,
             default_spec_digest,
+            default_spec_origin,
         });
     }
 
@@ -3168,6 +3228,13 @@ pub fn emit_run_stopped(
     run_id: &RunId,
     reason: StopReason,
 ) -> Result<(), ProtocolError> {
+    if engine.is_shutting_down() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_shutting_down"),
+            "daemon is shutting down",
+        ));
+    }
     engine.release_all_leases_for_run(run_id);
     engine.stop_and_fence_workers(run_id, Actor::engine(), reason)
 }

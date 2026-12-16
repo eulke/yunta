@@ -596,6 +596,7 @@ pub fn project_decision_view<B: BlobStore>(
                 doc_kind,
                 digest,
                 session,
+                ..
             } => {
                 accepted_docs_history.push((
                     ev.seq.get(),
@@ -669,6 +670,7 @@ pub fn project_decision_view<B: BlobStore>(
                 plan_session,
                 spec_digest,
                 spec_session,
+                ..
             } => {
                 contests.insert((node, decision.as_ref()), (task, criterion, reason));
                 if decision.as_ref() == Some(decision_id) {
@@ -2247,6 +2249,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2270,6 +2273,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2414,6 +2418,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2437,6 +2442,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2476,6 +2482,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2558,6 +2565,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2569,6 +2577,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2668,6 +2677,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2691,6 +2701,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2762,6 +2773,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2785,6 +2797,7 @@ nodes:
                     doc_kind: DocumentKind::Tasks,
                     digest: digest_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             ev(
@@ -2796,8 +2809,10 @@ nodes:
                     criterion: "task:edit:c1".into(),
                     reason: "contest".into(),
                     plan_digest: Some(digest_a),
+                    plan_origin: None,
                     plan_session: None,
                     spec_digest: None,
+                    spec_origin: None,
                     spec_session: None,
                 },
             ),

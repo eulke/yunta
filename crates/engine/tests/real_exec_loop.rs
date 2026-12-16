@@ -1783,6 +1783,7 @@ nodes:
                 doc_kind: DocumentKind::Spec,
                 digest: spec_digest,
                 session: None,
+                origin_seq: None,
             },
         },
         yunta_domain::event::Event {

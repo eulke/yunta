@@ -6265,6 +6265,9 @@ impl Engine {
     }
 
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
         let (initial_pol, mut checked_gen) = self.active_policy_snapshot();
         if let Some(ref org) = initial_pol {
             let initial_state = self.fold_run_state(run_id)?;
@@ -6273,6 +6276,9 @@ impl Engine {
             }
         }
         let Some(mut checked) = self.checked_workflow_for_run(run_id) else {
+            if self.is_shutting_down() {
+                return Ok(());
+            }
             let cur_state = self.fold_run_state(run_id)?;
             if cur_state.status == RunStatus::Running {
                 crate::exec_loop::judge::emit_run_stopped(
@@ -6317,6 +6323,9 @@ impl Engine {
                     }
                 }
                 let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
+                    if self.is_shutting_down() {
+                        return Ok(());
+                    }
                     let cur_state = self.fold_run_state(run_id)?;
                     if cur_state.status == RunStatus::Running {
                         crate::exec_loop::judge::emit_run_stopped(
@@ -8463,16 +8472,34 @@ impl Engine {
                     .map(|(_, _, p)| p)
             })
         });
-        let wf = if let Some(cached) = self.workflow_for_run(run_id) {
-            cached
+        let wf = if let Some((root_name, root_digest)) =
+            events.iter().find_map(|ev| match &ev.body {
+                EventBody::RunCreated {
+                    workflow,
+                    workflow_digest,
+                    ..
+                } => Some((workflow, workflow_digest)),
+                _ => None,
+            }) {
+            let bytes = self.blobs.get(root_digest).map_err(store_err)?;
+            let src = String::from_utf8(bytes).map_err(|e| {
+                ProtocolError::invalid(
+                    "utf8",
+                    format!("recorded root workflow `{root_name}` is not valid UTF-8: {e}"),
+                )
+            })?;
+            parse_workflow(&src).map_err(|e| {
+                ProtocolError::invalid(
+                    "workflow_parse",
+                    format!("recorded root workflow `{root_name}` failed to parse: {e}"),
+                )
+            })?
         } else {
-            let wf_name = state
-                .workflow
-                .as_ref()
-                .ok_or_else(|| ProtocolError::not_found("workflow", run_id.as_str()))?;
-            self.workflows
-                .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
-                .1
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("evidence_error"),
+                format!("run `{run_id}` is missing its recorded `run_created` event"),
+            ));
         };
         if recorded_pack_origin.is_none()
             && wf_path.is_none()
@@ -12043,6 +12070,8 @@ impl Engine {
                                                 &crit_id, *guard,
                                             ) && accepted_contested.is_accepted_for_plan(
                                                 Some(&entry.plan_digest),
+                                                entry.plan_origin,
+                                                None,
                                                 None,
                                                 entry.scope.as_ref(),
                                                 &crit_id,
@@ -12056,16 +12085,19 @@ impl Engine {
                                 }
                                 let multi_binding = bindings.len() > 1;
                                 for (bind_idx, binding) in bindings.iter().enumerate() {
-                                    let (spec, bound_spec_digest) = match binding {
+                                    let (spec, bound_spec_digest, bound_spec_origin) = match binding {
                                         crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(
                                             sd,
                                         ) => (
-                                            sd.as_ref().and_then(|d| active_plans.spec_docs.get(d)),
-                                            sd.clone(),
+                                            sd.as_ref()
+                                                .and_then(|(d, _)| active_plans.spec_docs.get(d)),
+                                            sd.as_ref().map(|(d, _)| d.clone()),
+                                            sd.as_ref().and_then(|(_, orig)| *orig),
                                         ),
                                         crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
                                             entry.default_spec.as_ref(),
                                             entry.default_spec_digest.clone(),
+                                            entry.default_spec_origin,
                                         ),
                                     };
                                     for mut spec_item in crate::exec_loop::closing::task_check_specs(
@@ -12077,7 +12109,9 @@ impl Engine {
                                             spec_item.is_guard,
                                         ) && accepted_contested.is_accepted_for_plan(
                                             Some(&entry.plan_digest),
+                                            entry.plan_origin,
                                             bound_spec_digest.as_ref(),
+                                            bound_spec_origin,
                                             entry.scope.as_ref(),
                                             &raw_id,
                                         ) {
@@ -12104,6 +12138,8 @@ impl Engine {
                                 {
                                     if accepted_contested.is_accepted_for_plan(
                                         Some(&entry.plan_digest),
+                                        entry.plan_origin,
+                                        None,
                                         None,
                                         entry.scope.as_ref(),
                                         &id,
@@ -15625,30 +15661,38 @@ impl Engine {
                                                 Some(cp) => cp.join(&nid),
                                                 None => NodePath::from_node(&nid),
                                             };
-                                            let source_session =
-                                                run_events.iter().rev().find_map(|ev| {
-                                                    match &ev.body {
-                                                        EventBody::DocumentAccepted {
-                                                            node,
-                                                            output,
-                                                            digest: d,
-                                                            session,
-                                                            ..
-                                                        } if node == &full_src_node
-                                                            && output == &out
-                                                            && d == digest =>
-                                                        {
-                                                            session.clone()
-                                                        }
-                                                        _ => None,
+                                            let (source_session, origin_seq) = run_events
+                                                .iter()
+                                                .rev()
+                                                .find_map(|ev| match &ev.body {
+                                                    EventBody::DocumentAccepted {
+                                                        node,
+                                                        output,
+                                                        digest: d,
+                                                        session,
+                                                        origin_seq,
+                                                        ..
+                                                    } if node == &full_src_node
+                                                        && output == &out
+                                                        && d == digest =>
+                                                    {
+                                                        Some((
+                                                            session.clone(),
+                                                            Some(
+                                                                origin_seq.unwrap_or(ev.seq.get()),
+                                                            ),
+                                                        ))
                                                     }
-                                                });
+                                                    _ => None,
+                                                })
+                                                .unwrap_or((None, None));
                                             input_documents.insert(
                                                 in_name.as_str().to_string(),
                                                 yunta_domain::event::CallInputDocument {
                                                     doc_kind: expected_dk,
                                                     digest: digest.clone(),
                                                     source_session,
+                                                    origin_seq,
                                                 },
                                             );
                                             resolved_from_doc_blob = Some(raw_doc);
@@ -15995,8 +16039,10 @@ impl Engine {
                                         // forwarded `inputs.*` export path.
                                         let bytes = self.blobs.get(digest).map_err(store_err)?;
                                         let full_child_node = call_path.join(&nid);
-                                        let source_session =
-                                            run_events.iter().rev().find_map(|ev| {
+                                        let (source_session, origin_seq) = run_events
+                                            .iter()
+                                            .rev()
+                                            .find_map(|ev| {
                                                 if ev.seq.get() <= frame.entered_seq {
                                                     return None;
                                                 }
@@ -16006,16 +16052,23 @@ impl Engine {
                                                         output,
                                                         digest: d,
                                                         session,
+                                                        origin_seq,
                                                         ..
                                                     } if node == &full_child_node
                                                         && output == &child_out
                                                         && d == digest =>
                                                     {
-                                                        session.clone()
+                                                        Some((
+                                                            session.clone(),
+                                                            Some(
+                                                                origin_seq.unwrap_or(ev.seq.get()),
+                                                            ),
+                                                        ))
                                                     }
                                                     _ => None,
                                                 }
-                                            });
+                                            })
+                                            .unwrap_or((None, None));
                                         batch.push((
                                             Actor::engine(),
                                             EventBody::DocumentAccepted {
@@ -16025,6 +16078,7 @@ impl Engine {
                                                 doc_kind,
                                                 digest: digest.clone(),
                                                 session: source_session,
+                                                origin_seq,
                                             },
                                         ));
                                         let val =
@@ -16075,6 +16129,7 @@ impl Engine {
                                         doc_kind,
                                         digest: doc_ref.digest.clone(),
                                         session: doc_ref.source_session.clone(),
+                                        origin_seq: doc_ref.origin_seq,
                                     },
                                 ));
                                 outputs.insert(
@@ -16100,6 +16155,7 @@ impl Engine {
                                         doc_kind,
                                         digest,
                                         session: None,
+                                        origin_seq: None,
                                     },
                                 ));
                                 outputs.insert(out_name.clone(), serde_json::json!(raw_val));

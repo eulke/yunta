@@ -133,9 +133,11 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub current_task: Option<TaskItem>,
     pub accepted_plan: Option<TasksDocument>,
     pub accepted_plan_digest: Option<Digest>,
+    pub accepted_plan_origin: Option<u64>,
     pub accepted_plan_session: Option<SessionId>,
     pub accepted_spec: Option<SpecDocument>,
     pub accepted_spec_digest: Option<Digest>,
+    pub accepted_spec_origin: Option<u64>,
     pub accepted_spec_session: Option<SessionId>,
     pub recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
     pub carried_notes: Vec<CarriedNoteInfo>,
@@ -437,6 +439,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Tasks,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
 
                 let task_ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
@@ -483,6 +486,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Spec,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_spec = Some(doc);
@@ -511,6 +515,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Recommendation,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     let gates_map: BTreeMap<String, String> = doc
@@ -549,6 +554,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Findings,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 for item in &doc.findings {
                     self.emit(EventBody::FindingPosted {
@@ -589,6 +595,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Questions,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_outputs.insert(out_name, json!(digest.as_str()));
@@ -614,6 +621,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     doc_kind: DocumentKind::Text,
                     digest: digest.clone(),
                     session: Some(self.rt.session_id.clone()),
+                    origin_seq: None,
                 })?;
                 if let Ok(mut st) = self.rt.state.lock() {
                     st.accepted_outputs.insert(out_name, json!(text));
@@ -833,6 +841,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             doc_kind: DocumentKind::Questions,
             digest,
             session: Some(self.rt.session_id.clone()),
+            origin_seq: None,
         })?;
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
@@ -1091,35 +1100,46 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             st.contest_rounds = st.contest_rounds.saturating_add(1);
         }
         let dec_id = (self.rt.next_decision_id)();
-        let (bound_plan_digest, bound_plan_session, bound_spec_digest, bound_spec_session) = self
+        let (
+            bound_plan_digest,
+            bound_plan_origin,
+            bound_plan_session,
+            bound_spec_digest,
+            bound_spec_origin,
+            bound_spec_session,
+        ) = self
             .rt
             .state
             .lock()
             .ok()
             .map(|st| {
-                let (pd, ps) = if let Some(d) = st.accepted_tasks_digest.clone() {
-                    (Some(d), Some(self.rt.session_id.clone()))
+                let (pd, po, ps) = if let Some(d) = st.accepted_tasks_digest.clone() {
+                    (Some(d), None, Some(self.rt.session_id.clone()))
                 } else {
                     (
                         self.rt.accepted_plan_digest.clone(),
+                        self.rt.accepted_plan_origin,
                         self.rt.accepted_plan_session.clone(),
                     )
                 };
-                let (sd, ss) = if let Some(d) = st.accepted_spec_digest.clone() {
-                    (Some(d), Some(self.rt.session_id.clone()))
+                let (sd, so, ss) = if let Some(d) = st.accepted_spec_digest.clone() {
+                    (Some(d), None, Some(self.rt.session_id.clone()))
                 } else {
                     (
                         self.rt.accepted_spec_digest.clone(),
+                        self.rt.accepted_spec_origin,
                         self.rt.accepted_spec_session.clone(),
                     )
                 };
-                (pd, ps, sd, ss)
+                (pd, po, ps, sd, so, ss)
             })
             .unwrap_or_else(|| {
                 (
                     self.rt.accepted_plan_digest.clone(),
+                    self.rt.accepted_plan_origin,
                     self.rt.accepted_plan_session.clone(),
                     self.rt.accepted_spec_digest.clone(),
+                    self.rt.accepted_spec_origin,
                     self.rt.accepted_spec_session.clone(),
                 )
             });
@@ -1130,8 +1150,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             criterion,
             reason,
             plan_digest: bound_plan_digest,
+            plan_origin: bound_plan_origin,
             plan_session: bound_plan_session,
             spec_digest: bound_spec_digest,
+            spec_origin: bound_spec_origin,
             spec_session: bound_spec_session,
         })?;
         self.emit(EventBody::DecisionOpened {
@@ -1611,9 +1633,11 @@ mod tests {
             current_task: None,
             accepted_plan: None,
             accepted_plan_digest: None,
+            accepted_plan_origin: None,
             accepted_plan_session: None,
             accepted_spec: None,
             accepted_spec_digest: None,
+            accepted_spec_origin: None,
             accepted_spec_session: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),
@@ -1719,9 +1743,11 @@ mod tests {
             current_task: None,
             accepted_plan: None,
             accepted_plan_digest: None,
+            accepted_plan_origin: None,
             accepted_plan_session: None,
             accepted_spec: None,
             accepted_spec_digest: None,
+            accepted_spec_origin: None,
             accepted_spec_session: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),
@@ -1807,9 +1833,11 @@ mod tests {
             current_task: None,
             accepted_plan: None,
             accepted_plan_digest: None,
+            accepted_plan_origin: None,
             accepted_plan_session: None,
             accepted_spec: None,
             accepted_spec_digest: None,
+            accepted_spec_origin: None,
             accepted_spec_session: None,
             recommended_gate_menus: BTreeMap::new(),
             carried_notes: Vec::new(),

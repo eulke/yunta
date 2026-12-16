@@ -188,6 +188,7 @@ export type ByteSize = number;
 export type CallInputDocument = {
   digest: Digest;
   doc_kind: DocumentKind;
+  origin_seq?: number | null | undefined;
   source_session?: SessionId | null | undefined;
 };
 
@@ -670,6 +671,7 @@ export type EventBody = {
   doc_kind: DocumentKind;
   kind: "document_accepted";
   node: NodePath;
+  origin_seq?: number | null | undefined;
   output: OutputName;
   session?: SessionId | null | undefined;
   visit: number;
@@ -707,7 +709,9 @@ export type EventBody = {
   node: NodePath;
   passed: boolean;
   plan_digest?: Digest | null | undefined;
+  plan_origin?: number | null | undefined;
   spec_digest?: Digest | null | undefined;
+  spec_origin?: number | null | undefined;
   task: TaskId;
 } | {
   criterion: string;
@@ -715,9 +719,11 @@ export type EventBody = {
   kind: "criterion_contested";
   node: NodePath;
   plan_digest?: Digest | null | undefined;
+  plan_origin?: number | null | undefined;
   plan_session?: SessionId | null | undefined;
   reason: string;
   spec_digest?: Digest | null | undefined;
+  spec_origin?: number | null | undefined;
   spec_session?: SessionId | null | undefined;
   task?: TaskId | null | undefined;
 } | {

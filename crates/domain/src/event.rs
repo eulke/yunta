@@ -577,6 +577,9 @@ pub struct CallInputDocument {
     /// Originating session that submitted this accepted document, preserved across forwarding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session: Option<SessionId>,
+    /// Sequence number of the original `DocumentAccepted` event, preserved across forwarding and re-exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_seq: Option<u64>,
 }
 
 /// Closed set of run event bodies stored in the append-only log.
@@ -759,6 +762,10 @@ pub enum EventBody {
         digest: Digest,
         #[serde(default)]
         session: Option<SessionId>,
+        /// Sequence number of the original `DocumentAccepted` event when this event re-exports
+        /// a child or forwarded document; `None` means this event itself is the origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_seq: Option<u64>,
     },
     TaskStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -807,9 +814,15 @@ pub enum EventBody {
         /// Content digest of the accepted `TasksDocument` bound to this task closure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `plan_digest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_origin: Option<u64>,
         /// Content digest of the accepted `SpecDocument` bound to this task closure, when any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spec_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `spec_digest`, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_origin: Option<u64>,
     },
     CriterionContested {
         /// Binds the request to its reply even when concurrent tasks interleave events.
@@ -822,12 +835,18 @@ pub enum EventBody {
         /// Content digest of the bound `TasksDocument` when contesting a task/spec criterion.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `plan_digest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_origin: Option<u64>,
         /// Originating session that produced `plan_digest` (for unambiguous deliverer attribution).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_session: Option<SessionId>,
         /// Content digest of the bound `SpecDocument` when contesting a spec criterion.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spec_digest: Option<Digest>,
+        /// Originating `DocumentAccepted` sequence of `spec_digest`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec_origin: Option<u64>,
         /// Originating session that produced `spec_digest` (for unambiguous deliverer attribution).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spec_session: Option<SessionId>,

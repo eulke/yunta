@@ -65,27 +65,51 @@ pub(crate) fn short_run_id(run_id: &RunId) -> &str {
     s.get(s.len().saturating_sub(10)..).unwrap_or(s)
 }
 
+/// Canonical document lineage identity: content digest plus originating `DocumentAccepted`
+/// sequence number (`None` only for historical events predating `origin_seq`). Genuine
+/// re-exports and forwarded call inputs share the same `(digest, origin_seq)`, whereas
+/// independent sibling producers emitting byte-identical documents have distinct `origin_seq`.
+pub(crate) type DocIdentity = (yunta_domain::id::Digest, Option<u64>);
+
+/// Returns `true` when `recorded` matches `(expected_digest, expected_origin)`, requiring exact
+/// `origin_seq` equality whenever both sides carry lineage metadata.
+pub(crate) fn doc_identity_matches(
+    expected_digest: &yunta_domain::id::Digest,
+    expected_origin: Option<u64>,
+    recorded: &DocIdentity,
+) -> bool {
+    &recorded.0 == expected_digest
+        && match (expected_origin, recorded.1) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
 /// Accepted contested criterion deviations scoped by originating workflow frame, bound plan
-/// digest, and (for `spec:` criteria) bound spec digest so a waiver approved in one plan or spec
-/// never waives an identically named criterion in an unrelated plan/spec, while preserving
-/// waivers across same-digest re-exports.
+/// lineage `(digest, origin_seq)`, and (for `spec:` criteria) bound spec lineage so a waiver
+/// approved in one plan or spec never waives an identically named criterion in an unrelated
+/// (even byte-identical) sibling plan/spec, while preserving waivers across genuine re-exports
+/// and forwarded inputs.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct AcceptedContests {
     entries: BTreeSet<(
         Option<yunta_domain::id::NodePath>,
-        Option<yunta_domain::id::Digest>,
-        Option<yunta_domain::id::Digest>,
+        Option<DocIdentity>,
+        Option<DocIdentity>,
         String,
     )>,
 }
 
 impl AcceptedContests {
-    /// Returns `true` when `crit_id` was explicitly waived for `(plan_digest, spec_digest)`
-    /// (falling back to same-scope digest-less entries only when no digest was recorded).
+    /// Returns `true` when `crit_id` was explicitly waived for `(plan_digest, plan_origin)` and
+    /// `(spec_digest, spec_origin)` (falling back to same-scope digest-less entries only when no
+    /// digest was recorded).
     pub(crate) fn is_accepted_for_plan(
         &self,
         plan_digest: Option<&yunta_domain::id::Digest>,
+        plan_origin: Option<u64>,
         spec_digest: Option<&yunta_domain::id::Digest>,
+        spec_origin: Option<u64>,
         scope: Option<&yunta_domain::id::NodePath>,
         crit_id: &str,
     ) -> bool {
@@ -98,14 +122,16 @@ impl AcceptedContests {
                 c == crit_id && d.is_none() && sd.is_none() && s.as_ref() == scope
             });
         }
-        let spec_matches = |recorded_spec: Option<&yunta_domain::id::Digest>,
+        let spec_matches = |recorded_spec: Option<&DocIdentity>,
                             recorded_scope: Option<&yunta_domain::id::NodePath>|
          -> bool {
             if !is_spec {
                 return true;
             }
             match (spec_digest, recorded_spec) {
-                (Some(expected), Some(actual)) => expected == actual,
+                (Some(expected), Some(actual)) => {
+                    doc_identity_matches(expected, spec_origin, actual)
+                }
                 (Some(_), None) => recorded_scope == scope,
                 (None, Some(_)) => false,
                 (None, None) => recorded_scope == scope,
@@ -113,9 +139,11 @@ impl AcceptedContests {
         };
         match plan_digest {
             Some(pd) => self.entries.iter().any(|(s, d, sd, c)| {
-                c == crit_id
-                    && (d.as_ref() == Some(pd) || (d.is_none() && s.as_ref() == scope))
-                    && spec_matches(sd.as_ref(), s.as_ref())
+                let plan_ok = match d {
+                    Some(actual) => doc_identity_matches(pd, plan_origin, actual),
+                    None => s.as_ref() == scope,
+                };
+                c == crit_id && plan_ok && spec_matches(sd.as_ref(), s.as_ref())
             }),
             None => self.entries.iter().any(|(s, d, sd, c)| {
                 c == crit_id
@@ -139,47 +167,40 @@ impl AcceptedContests {
 }
 
 /// Collects all criterion identifiers accepted as deviations via `ContestResolved`,
-/// scoped by exact recorded `(plan_digest, spec_digest)` and workflow frame.
+/// scoped by exact recorded `(plan_digest, plan_origin)` / `(spec_digest, spec_origin)`
+/// lineage and workflow frame.
 pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedContests {
     let mut entries: BTreeSet<(
         Option<yunta_domain::id::NodePath>,
-        Option<yunta_domain::id::Digest>,
-        Option<yunta_domain::id::Digest>,
+        Option<DocIdentity>,
+        Option<DocIdentity>,
         String,
     )> = BTreeSet::new();
     let mut contest_bindings: BTreeMap<
         yunta_domain::id::DecisionId,
-        (
-            Option<yunta_domain::id::Digest>,
-            Option<yunta_domain::id::Digest>,
-            String,
-        ),
+        (Option<DocIdentity>, Option<DocIdentity>, String),
     > = BTreeMap::new();
     let mut open: BTreeMap<
         yunta_domain::id::DecisionId,
         (
             Option<yunta_domain::id::NodePath>,
-            Option<yunta_domain::id::Digest>,
-            Option<yunta_domain::id::Digest>,
+            Option<DocIdentity>,
+            Option<DocIdentity>,
             Option<String>,
         ),
     > = BTreeMap::new();
     let mut tasks_by_producer: BTreeMap<
         (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
-        yunta_domain::id::Digest,
+        DocIdentity,
     > = BTreeMap::new();
     let mut specs_by_producer: BTreeMap<
         (yunta_domain::id::NodePath, yunta_domain::id::OutputName),
-        yunta_domain::id::Digest,
+        DocIdentity,
     > = BTreeMap::new();
-    let mut latest_plan_by_scope: BTreeMap<
-        Option<yunta_domain::id::NodePath>,
-        yunta_domain::id::Digest,
-    > = BTreeMap::new();
-    let mut latest_spec_by_scope: BTreeMap<
-        Option<yunta_domain::id::NodePath>,
-        yunta_domain::id::Digest,
-    > = BTreeMap::new();
+    let mut latest_plan_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocIdentity> =
+        BTreeMap::new();
+    let mut latest_spec_by_scope: BTreeMap<Option<yunta_domain::id::NodePath>, DocIdentity> =
+        BTreeMap::new();
 
     for ev in events {
         match &ev.body {
@@ -203,29 +224,32 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
                 });
                 for doc_ref in input_documents.values() {
+                    let id = (doc_ref.digest.clone(), doc_ref.origin_seq);
                     match doc_ref.doc_kind {
                         yunta_domain::document::DocumentKind::Tasks => {
-                            latest_plan_by_scope
-                                .insert(Some(call_node.clone()), doc_ref.digest.clone());
+                            latest_plan_by_scope.insert(Some(call_node.clone()), id);
                         }
                         yunta_domain::document::DocumentKind::Spec => {
-                            latest_spec_by_scope
-                                .insert(Some(call_node.clone()), doc_ref.digest.clone());
+                            latest_spec_by_scope.insert(Some(call_node.clone()), id);
                         }
                         _ => {}
                     }
                 }
                 // Every verified `CallInputDocument` originates from an ancestor `DocumentAccepted`,
                 // so producer maps are the single canonical source of truth for document liveness.
-                let plan_alive = |d: &yunta_domain::id::Digest| -> bool {
-                    tasks_by_producer.values().any(|ad| ad == d)
+                let plan_alive = |id: &DocIdentity| -> bool {
+                    tasks_by_producer
+                        .values()
+                        .any(|ad| doc_identity_matches(&id.0, id.1, ad))
                 };
-                let spec_alive = |d: &yunta_domain::id::Digest| -> bool {
-                    specs_by_producer.values().any(|ad| ad == d)
+                let spec_alive = |id: &DocIdentity| -> bool {
+                    specs_by_producer
+                        .values()
+                        .any(|ad| doc_identity_matches(&id.0, id.1, ad))
                 };
                 // Drop dangling parent-scope latest entries whose exported producer was evicted.
-                latest_plan_by_scope.retain(|_, d| plan_alive(d));
-                latest_spec_by_scope.retain(|_, d| spec_alive(d));
+                latest_plan_by_scope.retain(|_, id| plan_alive(id));
+                latest_spec_by_scope.retain(|_, id| spec_alive(id));
                 open.retain(|_, (scope, pd, sd, crit)| {
                     let in_reentered = scope
                         .as_ref()
@@ -266,7 +290,7 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                         return true;
                     }
                     // Outside the re-entered call, still evict task/spec waivers bound to an
-                    // exported document digest that was just evicted and has no surviving source.
+                    // exported document lineage that was just evicted and has no surviving source.
                     if (is_task || is_spec) && pd.as_ref().is_some_and(|d| !plan_alive(d)) {
                         return false;
                     }
@@ -280,12 +304,18 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 decision: Some(dec_id),
                 criterion,
                 plan_digest,
+                plan_origin,
                 spec_digest,
+                spec_origin,
                 ..
             } => {
                 contest_bindings.insert(
                     dec_id.clone(),
-                    (plan_digest.clone(), spec_digest.clone(), criterion.clone()),
+                    (
+                        plan_digest.as_ref().map(|d| (d.clone(), *plan_origin)),
+                        spec_digest.as_ref().map(|d| (d.clone(), *spec_origin)),
+                        criterion.clone(),
+                    ),
                 );
             }
             EventBody::DocumentAccepted {
@@ -293,26 +323,33 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 output,
                 doc_kind: yunta_domain::document::DocumentKind::Tasks,
                 digest,
+                origin_seq,
                 ..
             } => {
                 let scope = node.parent();
-                let is_reexport = tasks_by_producer.values().any(|d| d == digest);
-                let prev = tasks_by_producer.insert((node.clone(), output.clone()), digest.clone());
-                latest_plan_by_scope.insert(scope.clone(), digest.clone());
-                // Always evict waivers bound to an outgoing digest when its last producer changes,
+                let new_id: DocIdentity =
+                    (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                let is_reexport = tasks_by_producer.values().any(|id| id == &new_id);
+                let prev = tasks_by_producer.insert((node.clone(), output.clone()), new_id.clone());
+                latest_plan_by_scope.insert(scope.clone(), new_id.clone());
+                // Always evict waivers bound to an outgoing lineage when its last producer changes,
                 // even when the replacement digest is already live on another producer.
                 if let Some(old) = prev {
-                    if old != *digest && !tasks_by_producer.values().any(|d| d == &old) {
-                        latest_plan_by_scope.retain(|_, d| d != &old);
+                    if old != new_id && !tasks_by_producer.values().any(|id| id == &old) {
+                        latest_plan_by_scope.retain(|_, id| id != &old);
                         entries.retain(|(_, pd, _, crit)| {
                             !((crit.starts_with("task:") || crit.starts_with("spec:"))
-                                && pd.as_ref() == Some(&old))
+                                && pd
+                                    .as_ref()
+                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
                         });
                         open.retain(|_, (_, pd, _, crit)| {
                             !(crit
                                 .as_deref()
                                 .is_none_or(|c| c.starts_with("task:") || c.starts_with("spec:"))
-                                && pd.as_ref() == Some(&old))
+                                && pd
+                                    .as_ref()
+                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
                         });
                     }
                 }
@@ -338,23 +375,31 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 output,
                 doc_kind: yunta_domain::document::DocumentKind::Spec,
                 digest,
+                origin_seq,
                 ..
             } => {
                 let scope = node.parent();
-                let is_reexport = specs_by_producer.values().any(|d| d == digest);
-                let prev = specs_by_producer.insert((node.clone(), output.clone()), digest.clone());
-                latest_spec_by_scope.insert(scope.clone(), digest.clone());
-                // Always evict waivers bound to an outgoing spec digest when its last producer
+                let new_id: DocIdentity =
+                    (digest.clone(), Some(origin_seq.unwrap_or(ev.seq.get())));
+                let is_reexport = specs_by_producer.values().any(|id| id == &new_id);
+                let prev = specs_by_producer.insert((node.clone(), output.clone()), new_id.clone());
+                latest_spec_by_scope.insert(scope.clone(), new_id.clone());
+                // Always evict waivers bound to an outgoing spec lineage when its last producer
                 // changes, even when the replacement digest is already live on another producer.
                 if let Some(old) = prev {
-                    if old != *digest && !specs_by_producer.values().any(|d| d == &old) {
-                        latest_spec_by_scope.retain(|_, d| d != &old);
+                    if old != new_id && !specs_by_producer.values().any(|id| id == &old) {
+                        latest_spec_by_scope.retain(|_, id| id != &old);
                         entries.retain(|(_, _, sd, crit)| {
-                            !(crit.starts_with("spec:") && sd.as_ref() == Some(&old))
+                            !(crit.starts_with("spec:")
+                                && sd
+                                    .as_ref()
+                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
                         });
                         open.retain(|_, (_, _, sd, crit)| {
                             !(crit.as_deref().is_none_or(|c| c.starts_with("spec:"))
-                                && sd.as_ref() == Some(&old))
+                                && sd
+                                    .as_ref()
+                                    .is_some_and(|id| doc_identity_matches(&old.0, old.1, id)))
                         });
                     }
                 }
@@ -381,24 +426,41 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
                 {
                     let is_task = crit.starts_with("task:");
                     let is_spec = crit.starts_with("spec:");
-                    let plan_digest = if is_task || is_spec {
-                        recorded_plan.or_else(|| latest_plan_by_scope.get(&scope).cloned())
+                    let plan_id = if is_task || is_spec {
+                        match recorded_plan {
+                            Some((d, Some(orig))) => Some((d, Some(orig))),
+                            Some((d, None)) => Some(
+                                latest_plan_by_scope
+                                    .get(&scope)
+                                    .filter(|(ld, _)| ld == &d)
+                                    .cloned()
+                                    .unwrap_or((d, None)),
+                            ),
+                            None => latest_plan_by_scope.get(&scope).cloned(),
+                        }
                     } else {
                         None
                     };
-                    let spec_digest = if is_spec {
-                        recorded_spec.or_else(|| latest_spec_by_scope.get(&scope).cloned())
+                    let spec_id = if is_spec {
+                        match recorded_spec {
+                            Some((d, Some(orig))) => Some((d, Some(orig))),
+                            Some((d, None)) => Some(
+                                latest_spec_by_scope
+                                    .get(&scope)
+                                    .filter(|(ld, _)| ld == &d)
+                                    .cloned()
+                                    .unwrap_or((d, None)),
+                            ),
+                            None => latest_spec_by_scope.get(&scope).cloned(),
+                        }
                     } else {
                         None
                     };
-                    open.insert(
-                        decision.clone(),
-                        (scope, plan_digest, spec_digest, Some(crit)),
-                    );
+                    open.insert(decision.clone(), (scope, plan_id, spec_id, Some(crit)));
                 } else {
-                    let plan_digest = latest_plan_by_scope.get(&scope).cloned();
-                    let spec_digest = latest_spec_by_scope.get(&scope).cloned();
-                    open.insert(decision.clone(), (scope, plan_digest, spec_digest, None));
+                    let plan_id = latest_plan_by_scope.get(&scope).cloned();
+                    let spec_id = latest_spec_by_scope.get(&scope).cloned();
+                    open.insert(decision.clone(), (scope, plan_id, spec_id, None));
                 }
             }
             _ => {}
@@ -750,6 +812,7 @@ mod tests {
             doc_kind: DocumentKind::Tasks,
             digest: Digest::example(),
             session: None,
+            origin_seq: None,
         };
         let reply = EventBody::ContestResolved {
             decision: DecisionId::example(),
@@ -786,6 +849,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: d1.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -809,7 +873,7 @@ mod tests {
                     accepted_criterion: Some("task:edit:c1".into()),
                 },
             ),
-            // Re-exporting plan A onto parent preserves plan A's waiver.
+            // Re-exporting plan A onto parent preserves plan A's waiver via `origin_seq`.
             event(
                 4,
                 EventBody::DocumentAccepted {
@@ -819,6 +883,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: d1.clone(),
                     session: None,
+                    origin_seq: Some(1),
                 },
             ),
             // Sibling call-b accepts plan B and later revises it; neither waives B nor drops A.
@@ -831,6 +896,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: d2.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -842,16 +908,33 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: d2_rev.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
         ];
         let accepted = collect_accepted_contested_criteria(&events);
         let scope_a = NodePath::parse("call-a").unwrap();
         let scope_b = NodePath::parse("call-b").unwrap();
-        assert!(accepted.is_accepted_for_plan(Some(&d1), None, Some(&scope_a), "task:edit:c1"));
-        assert!(!accepted.is_accepted_for_plan(Some(&d2), None, Some(&scope_b), "task:edit:c1"));
+        assert!(accepted.is_accepted_for_plan(
+            Some(&d1),
+            Some(1),
+            None,
+            None,
+            Some(&scope_a),
+            "task:edit:c1"
+        ));
+        assert!(!accepted.is_accepted_for_plan(
+            Some(&d2),
+            Some(5),
+            None,
+            None,
+            Some(&scope_b),
+            "task:edit:c1"
+        ));
         assert!(!accepted.is_accepted_for_plan(
             Some(&d2_rev),
+            Some(6),
+            None,
             None,
             Some(&scope_b),
             "task:edit:c1"
@@ -883,6 +966,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: d1.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -894,6 +978,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: d2.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -905,6 +990,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: s1.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -916,6 +1002,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: s2.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             // Explicit task execution on earlier plan `d1` (even after `d2` arrived in the same root scope).
@@ -928,8 +1015,10 @@ mod tests {
                     criterion: "task:edit:c1".into(),
                     reason: "explicit plan-a waiver".into(),
                     plan_digest: Some(d1.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: Some(s1.clone()),
+                    spec_origin: Some(3),
                     spec_session: None,
                 },
             ),
@@ -964,8 +1053,10 @@ mod tests {
                     criterion: "spec:edit:t1".into(),
                     reason: "spec-alpha waiver".into(),
                     plan_digest: Some(d1.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: Some(s1.clone()),
+                    spec_origin: Some(3),
                     spec_session: None,
                 },
             ),
@@ -993,13 +1084,48 @@ mod tests {
         ];
         let accepted = collect_accepted_contested_criteria(&events);
         // Task waiver applies ONLY to `d1`, never to `d2` or digest-less `None`.
-        assert!(accepted.is_accepted_for_plan(Some(&d1), Some(&s1), None, "task:edit:c1"));
-        assert!(!accepted.is_accepted_for_plan(Some(&d2), Some(&s2), None, "task:edit:c1"));
-        assert!(!accepted.is_accepted_for_plan(None, None, None, "task:edit:c1"));
+        assert!(accepted.is_accepted_for_plan(
+            Some(&d1),
+            Some(1),
+            Some(&s1),
+            Some(3),
+            None,
+            "task:edit:c1"
+        ));
+        assert!(!accepted.is_accepted_for_plan(
+            Some(&d2),
+            Some(2),
+            Some(&s2),
+            Some(4),
+            None,
+            "task:edit:c1"
+        ));
+        assert!(!accepted.is_accepted_for_plan(None, None, None, None, None, "task:edit:c1"));
         // Spec waiver applies ONLY to `(d1, s1)`, never to `(d1, s2)` or `(d1, None)`.
-        assert!(accepted.is_accepted_for_plan(Some(&d1), Some(&s1), None, "spec:edit:t1"));
-        assert!(!accepted.is_accepted_for_plan(Some(&d1), Some(&s2), None, "spec:edit:t1"));
-        assert!(!accepted.is_accepted_for_plan(Some(&d1), None, None, "spec:edit:t1"));
+        assert!(accepted.is_accepted_for_plan(
+            Some(&d1),
+            Some(1),
+            Some(&s1),
+            Some(3),
+            None,
+            "spec:edit:t1"
+        ));
+        assert!(!accepted.is_accepted_for_plan(
+            Some(&d1),
+            Some(1),
+            Some(&s2),
+            Some(4),
+            None,
+            "spec:edit:t1"
+        ));
+        assert!(!accepted.is_accepted_for_plan(
+            Some(&d1),
+            Some(1),
+            None,
+            None,
+            None,
+            "spec:edit:t1"
+        ));
     }
 
     #[test]
@@ -1028,6 +1154,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: plan_d.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1039,6 +1166,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_1.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             // Open a task contest while a parallel spec producer updates S1 -> S2.
@@ -1051,8 +1179,10 @@ mod tests {
                     criterion: "task:edit:c1".into(),
                     reason: "task contest".into(),
                     plan_digest: Some(plan_d.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: None,
+                    spec_origin: None,
                     spec_session: None,
                 },
             ),
@@ -1079,6 +1209,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_2.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1107,6 +1238,7 @@ mod tests {
                             doc_kind: DocumentKind::Tasks,
                             digest: plan_d.clone(),
                             source_session: None,
+                            origin_seq: Some(1),
                         },
                     )]),
                     prompt_files: BTreeMap::new(),
@@ -1121,8 +1253,10 @@ mod tests {
                     criterion: "sub/worker:c1".into(),
                     reason: "node waiver".into(),
                     plan_digest: Some(plan_d.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: None,
+                    spec_origin: None,
                     spec_session: None,
                 },
             ),
@@ -1157,6 +1291,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: Digest::of_bytes(b"child-plan"),
                     session: None,
+                    origin_seq: None,
                 },
             ),
         ];
@@ -1164,12 +1299,16 @@ mod tests {
         let before_reentry = collect_accepted_contested_criteria(&events);
         assert!(before_reentry.is_accepted_for_plan(
             Some(&plan_d),
+            Some(1),
             Some(&spec_2),
+            Some(5),
             None,
             "task:edit:c1"
         ));
         assert!(before_reentry.is_accepted_for_plan(
             Some(&plan_d),
+            Some(1),
+            None,
             None,
             Some(&call_node),
             "sub/worker:c1"
@@ -1194,6 +1333,7 @@ mod tests {
                         doc_kind: DocumentKind::Tasks,
                         digest: plan_d.clone(),
                         source_session: None,
+                        origin_seq: Some(1),
                     },
                 )]),
                 prompt_files: BTreeMap::new(),
@@ -1202,6 +1342,8 @@ mod tests {
         let after_reentry = collect_accepted_contested_criteria(&events);
         assert!(!after_reentry.is_accepted_for_plan(
             Some(&plan_d),
+            Some(1),
+            None,
             None,
             Some(&call_node),
             "sub/worker:c1"
@@ -1209,7 +1351,9 @@ mod tests {
         // Root plan task waiver remains unaffected.
         assert!(after_reentry.is_accepted_for_plan(
             Some(&plan_d),
+            Some(1),
             Some(&spec_2),
+            Some(5),
             None,
             "task:edit:c1"
         ));
@@ -1240,6 +1384,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: plan_d.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             // Child call exports S1 onto parent (root) scope.
@@ -1252,6 +1397,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_1.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             // Root-scope task approves waiver for `spec:edit:t1` and opens a second contest.
@@ -1264,8 +1410,10 @@ mod tests {
                     criterion: "spec:edit:t1".into(),
                     reason: "waive s1".into(),
                     plan_digest: Some(plan_d.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: Some(spec_1.clone()),
+                    spec_origin: Some(2),
                     spec_session: None,
                 },
             ),
@@ -1299,8 +1447,10 @@ mod tests {
                     criterion: "spec:edit:t2".into(),
                     reason: "open s1 contest".into(),
                     plan_digest: Some(plan_d.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: Some(spec_1.clone()),
+                    spec_origin: Some(2),
                     spec_session: None,
                 },
             ),
@@ -1323,7 +1473,9 @@ mod tests {
         assert!(
             collect_accepted_contested_criteria(&events).is_accepted_for_plan(
                 Some(&plan_d),
+                Some(1),
                 Some(&spec_1),
+                Some(2),
                 None,
                 "spec:edit:t1"
             )
@@ -1355,8 +1507,22 @@ mod tests {
             },
         ));
         let after = collect_accepted_contested_criteria(&events);
-        assert!(!after.is_accepted_for_plan(Some(&plan_d), Some(&spec_1), None, "spec:edit:t1"));
-        assert!(!after.is_accepted_for_plan(Some(&plan_d), Some(&spec_1), None, "spec:edit:t2"));
+        assert!(!after.is_accepted_for_plan(
+            Some(&plan_d),
+            Some(1),
+            Some(&spec_1),
+            Some(2),
+            None,
+            "spec:edit:t1"
+        ));
+        assert!(!after.is_accepted_for_plan(
+            Some(&plan_d),
+            Some(1),
+            Some(&spec_1),
+            Some(2),
+            None,
+            "spec:edit:t2"
+        ));
     }
 
     #[test]
@@ -1386,6 +1552,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: plan_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1397,6 +1564,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: plan_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1408,6 +1576,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1419,6 +1588,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             // Approve task waiver on plan_a and spec waiver on spec_a.
@@ -1431,8 +1601,10 @@ mod tests {
                     criterion: "task:edit:c1".into(),
                     reason: "waive plan_a".into(),
                     plan_digest: Some(plan_a.clone()),
+                    plan_origin: Some(1),
                     plan_session: None,
                     spec_digest: None,
+                    spec_origin: None,
                     spec_session: None,
                 },
             ),
@@ -1466,8 +1638,10 @@ mod tests {
                     criterion: "spec:edit:t1".into(),
                     reason: "waive spec_a".into(),
                     plan_digest: Some(plan_b.clone()),
+                    plan_origin: Some(2),
                     plan_session: None,
                     spec_digest: Some(spec_a.clone()),
+                    spec_origin: Some(3),
                     spec_session: None,
                 },
             ),
@@ -1503,6 +1677,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: plan_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1514,6 +1689,7 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_b.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1525,6 +1701,7 @@ mod tests {
                     doc_kind: DocumentKind::Tasks,
                     digest: plan_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
             event(
@@ -1536,18 +1713,184 @@ mod tests {
                     doc_kind: DocumentKind::Spec,
                     digest: spec_a.clone(),
                     session: None,
+                    origin_seq: None,
                 },
             ),
         ];
 
         let after = collect_accepted_contested_criteria(&events);
         assert!(
-            !after.is_accepted_for_plan(Some(&plan_a), None, None, "task:edit:c1"),
+            !after.is_accepted_for_plan(Some(&plan_a), Some(13), None, None, None, "task:edit:c1"),
             "outgoing plan_a waiver must be evicted even when replaced by already-live plan_b"
         );
         assert!(
-            !after.is_accepted_for_plan(Some(&plan_b), Some(&spec_a), None, "spec:edit:t1"),
+            !after.is_accepted_for_plan(
+                Some(&plan_b),
+                Some(2),
+                Some(&spec_a),
+                Some(14),
+                None,
+                "spec:edit:t1"
+            ),
             "outgoing spec_a waiver must be evicted even when replaced by already-live spec_b"
+        );
+    }
+
+    #[test]
+    fn independent_byte_identical_sibling_plans_isolate_contest_waivers() {
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1),
+            actor: Actor::engine(),
+            body,
+        };
+        let identical = Digest::of_bytes(b"identical-plan-bytes");
+        let dec_a = DecisionId::from_parts(1_750_000_000_000, 30);
+        let call_a = NodePath::parse("call-a").unwrap();
+        let mut events = vec![
+            // Sibling call-a produces `identical` at seq 1 and re-exports it at seq 2.
+            event(
+                1,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-a/plan").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: identical.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+            event(
+                2,
+                EventBody::DocumentAccepted {
+                    node: call_a.clone(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: identical.clone(),
+                    session: None,
+                    origin_seq: Some(1),
+                },
+            ),
+            // Sibling call-b independently produces byte-identical `identical` at seq 3 and re-exports it at seq 4.
+            event(
+                3,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-b/plan").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: identical.clone(),
+                    session: None,
+                    origin_seq: None,
+                },
+            ),
+            event(
+                4,
+                EventBody::DocumentAccepted {
+                    node: NodePath::parse("call-b").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: identical.clone(),
+                    session: None,
+                    origin_seq: Some(3),
+                },
+            ),
+            // Approve contest waiver strictly on call-a's plan lineage (`origin_seq: 1`).
+            event(
+                5,
+                EventBody::CriterionContested {
+                    decision: Some(dec_a.clone()),
+                    node: NodePath::parse("exec-a").unwrap(),
+                    task: None,
+                    criterion: "task:edit:c1".into(),
+                    reason: "waive call-a only".into(),
+                    plan_digest: Some(identical.clone()),
+                    plan_origin: Some(1),
+                    plan_session: None,
+                    spec_digest: None,
+                    spec_origin: None,
+                    spec_session: None,
+                },
+            ),
+            event(
+                6,
+                EventBody::DecisionOpened {
+                    decision: dec_a.clone(),
+                    decision_kind: DecisionKind::Contest,
+                    node: NodePath::parse("exec-a").unwrap(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            event(
+                7,
+                EventBody::ContestResolved {
+                    decision: dec_a,
+                    accepted_criterion: Some("task:edit:c1".into()),
+                },
+            ),
+        ];
+
+        let accepted = collect_accepted_contested_criteria(&events);
+        assert!(
+            accepted.is_accepted_for_plan(
+                Some(&identical),
+                Some(1),
+                None,
+                None,
+                None,
+                "task:edit:c1"
+            ),
+            "waiver must apply to call-a's genuine re-export lineage (origin 1)"
+        );
+        assert!(
+            !accepted.is_accepted_for_plan(
+                Some(&identical),
+                Some(3),
+                None,
+                None,
+                None,
+                "task:edit:c1"
+            ),
+            "waiver on call-a must NOT leak into independent byte-identical sibling call-b (origin 3)"
+        );
+
+        // Re-entering call-a must evict origin 1's waiver even though call-b still holds identical bytes.
+        events.push(event(
+            8,
+            EventBody::CallEntered {
+                node: call_a,
+                visit: 2,
+                workflow: yunta_domain::id::WorkflowName::parse("planner").unwrap(),
+                workflow_digest: Digest::of_bytes(b"planner-next"),
+                call_depth: 1,
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                input_documents: BTreeMap::new(),
+                prompt_files: BTreeMap::new(),
+            },
+        ));
+        let after_evict = collect_accepted_contested_criteria(&events);
+        assert!(
+            !after_evict.is_accepted_for_plan(
+                Some(&identical),
+                Some(1),
+                None,
+                None,
+                None,
+                "task:edit:c1"
+            ),
+            "re-entering call-a must evict origin 1's waiver despite surviving byte-identical sibling"
         );
     }
 }

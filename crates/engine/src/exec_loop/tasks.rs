@@ -212,9 +212,11 @@ pub async fn execute_run_tasks(
                     current_task: None,
                     accepted_plan: None,
                     accepted_plan_digest: None,
+                    accepted_plan_origin: None,
                     accepted_plan_session: None,
                     accepted_spec: None,
                     accepted_spec_digest: None,
+                    accepted_spec_origin: None,
                     accepted_spec_session: None,
                     recommended_gate_menus: BTreeMap::new(),
                     node_criteria: Vec::new(),
@@ -277,14 +279,17 @@ pub async fn execute_run_tasks(
                     // judgment always enforce every self-planned task (failing closed on missing
                     // or corrupt evidence rather than falling back to an older plan).
                     let fresh_events = engine.events_for_run(run_id)?;
-                    let Some(self_plan_digest) =
+                    let Some((self_plan_digest, self_plan_origin)) =
                         fresh_events.iter().rev().find_map(|ev| match &ev.body {
                             EventBody::DocumentAccepted {
                                 node: ev_node,
                                 doc_kind: DocumentKind::Tasks,
                                 digest,
+                                origin_seq,
                                 ..
-                            } if ev_node == &node => Some(digest.clone()),
+                            } if ev_node == &node => {
+                                Some((digest.clone(), origin_seq.unwrap_or(ev.seq.get())))
+                            }
                             _ => None,
                         })
                     else {
@@ -327,7 +332,9 @@ pub async fn execute_run_tasks(
                                 passed: true,
                                 commit: commit_for_close.clone(),
                                 plan_digest: Some(self_plan_digest.clone()),
+                                plan_origin: Some(self_plan_origin),
                                 spec_digest: None,
+                                spec_origin: None,
                             },
                         )?;
                     }
@@ -538,6 +545,8 @@ pub async fn execute_run_tasks(
             // Seed already-closed tasks from the exact `(plan, spec)` binding boundary so retries
             // continue from the first unclosed task while re-running tasks whenever a plan or spec
             // (explicit or implicit) is replaced or invalidated.
+            let plan_origin = resolved_docs.plan_origin;
+            let spec_origin = resolved_docs.spec_origin;
             let binding_seq = resolved_docs.binding_seq;
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
@@ -547,13 +556,27 @@ pub async fn execute_run_tasks(
                         task,
                         passed: true,
                         plan_digest: closed_plan,
+                        plan_origin: closed_plan_origin,
                         spec_digest: closed_spec,
+                        spec_origin: closed_spec_origin,
                         ..
                     } = &ev.body
                     {
-                        let plan_ok = closed_plan.as_ref().is_none_or(|d| d == &plan_digest);
+                        let plan_ok = closed_plan.as_ref().is_none_or(|d| {
+                            d == &plan_digest
+                                && match (plan_origin, *closed_plan_origin) {
+                                    (Some(a), Some(b)) => a == b,
+                                    _ => true,
+                                }
+                        });
                         let spec_ok = match (&spec_digest, closed_spec) {
-                            (Some(expected), Some(actual)) => expected == actual,
+                            (Some(expected), Some(actual)) => {
+                                expected == actual
+                                    && match (spec_origin, *closed_spec_origin) {
+                                        (Some(a), Some(b)) => a == b,
+                                        _ => true,
+                                    }
+                            }
                             (None, None) => true,
                             (Some(_), None) if closed_plan.is_none() => true,
                             _ => false,
@@ -673,9 +696,11 @@ pub async fn execute_run_tasks(
                                 task,
                                 &plan,
                                 &plan_digest,
+                                plan_origin,
                                 plan_session.as_ref(),
                                 accepted_spec.as_ref(),
                                 spec_digest.as_ref(),
+                                spec_origin,
                                 spec_session.as_ref(),
                                 &run_tree,
                                 &current_head,
@@ -782,9 +807,11 @@ pub async fn execute_run_tasks(
                                     task,
                                     &plan,
                                     &plan_digest,
+                                    plan_origin,
                                     plan_session.as_ref(),
                                     accepted_spec.as_ref(),
                                     spec_digest.as_ref(),
+                                    spec_origin,
                                     spec_session.as_ref(),
                                     task_tree,
                                     saved_base(task).unwrap_or(&current_head),
@@ -908,7 +935,9 @@ pub async fn execute_run_tasks(
                                                         super::session::ClosedTaskGuard {
                                                             task: task.clone(),
                                                             plan_digest: Some(plan_digest.clone()),
+                                                            plan_origin,
                                                             spec_digest: spec_digest.clone(),
+                                                            spec_origin,
                                                             spec: accepted_spec.clone(),
                                                             scope: node.parent(),
                                                         },
@@ -1239,7 +1268,9 @@ pub async fn execute_run_tasks(
                                             passed: true,
                                             commit: Some(integrated.clone()),
                                             plan_digest: Some(plan_digest.clone()),
+                                            plan_origin,
                                             spec_digest: spec_digest.clone(),
+                                            spec_origin,
                                         },
                                     ) {
                                         early_return = Some(rollback_integration(
@@ -1510,9 +1541,11 @@ async fn run_single_plan_task(
     task: &TaskItem,
     plan: &TasksDocument,
     plan_digest: &yunta_domain::id::Digest,
+    plan_origin: Option<u64>,
     plan_session: Option<&yunta_domain::id::SessionId>,
     accepted_spec: Option<&SpecDocument>,
     spec_digest: Option<&yunta_domain::id::Digest>,
+    spec_origin: Option<u64>,
     spec_session: Option<&yunta_domain::id::SessionId>,
     tree: &Path,
     base_commit: &str,
@@ -1587,7 +1620,9 @@ async fn run_single_plan_task(
             let crit_id = format!("task:{}:c{}", task.id, idx + 1);
             if accepted_contested.is_accepted_for_plan(
                 Some(plan_digest),
+                plan_origin,
                 spec_digest,
+                spec_origin,
                 node.parent().as_ref(),
                 &crit_id,
             ) {
@@ -1641,8 +1676,10 @@ async fn run_single_plan_task(
                                 criterion: crit_id.clone(),
                                 reason: reason.clone(),
                                 plan_digest: Some(plan_digest.clone()),
+                                plan_origin,
                                 plan_session: plan_session.cloned(),
                                 spec_digest: spec_digest.cloned(),
+                                spec_origin,
                                 spec_session: spec_session.cloned(),
                             },
                         )?;
@@ -1760,9 +1797,11 @@ async fn run_single_plan_task(
             current_task: Some(task.clone()),
             accepted_plan: Some(plan.clone()),
             accepted_plan_digest: Some(plan_digest.clone()),
+            accepted_plan_origin: plan_origin,
             accepted_plan_session: plan_session.cloned(),
             accepted_spec: accepted_spec.cloned(),
             accepted_spec_digest: spec_digest.cloned(),
+            accepted_spec_origin: spec_origin,
             accepted_spec_session: spec_session.cloned(),
             recommended_gate_menus: BTreeMap::new(),
             node_criteria: Vec::new(),
@@ -1823,7 +1862,9 @@ async fn run_single_plan_task(
                         passed: true,
                         commit: Some(final_sha.clone()),
                         plan_digest: Some(plan_digest.clone()),
+                        plan_origin,
                         spec_digest: spec_digest.cloned(),
+                        spec_origin,
                     },
                 )?;
                 return Ok(TaskRunResult::Closed {
@@ -1865,7 +1906,9 @@ async fn verify_integrated_tasks_hold(
             if is_non_contestable_criterion(&spec.id, spec.is_guard)
                 || !accepted_contested.is_accepted_for_plan(
                     guard.plan_digest.as_ref(),
+                    guard.plan_origin,
                     guard.spec_digest.as_ref(),
+                    guard.spec_origin,
                     guard.scope.as_ref(),
                     &spec.id,
                 )
@@ -1876,6 +1919,8 @@ async fn verify_integrated_tasks_hold(
         for g in task_gone_specs(&guard.task) {
             if !accepted_contested.is_accepted_for_plan(
                 guard.plan_digest.as_ref(),
+                guard.plan_origin,
+                None,
                 None,
                 guard.scope.as_ref(),
                 &g.0,

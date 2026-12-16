@@ -62,6 +62,15 @@
         "doc_kind": {
           "$ref": "#/$defs/DocumentKind"
         },
+        "origin_seq": {
+          "description": "Sequence number of the original `DocumentAccepted` event, preserved across forwarding and re-exports.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "source_session": {
           "anyOf": [
             {
@@ -1407,6 +1416,15 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
+            "origin_seq": {
+              "description": "Sequence number of the original `DocumentAccepted` event when this event re-exports\na child or forwarded document; `None` means this event itself is the origin.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "output": {
               "$ref": "#/$defs/OutputName"
             },
@@ -1628,6 +1646,15 @@
               ],
               "description": "Content digest of the accepted `TasksDocument` bound to this task closure."
             },
+            "plan_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `plan_digest`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "spec_digest": {
               "anyOf": [
                 {
@@ -1638,6 +1665,15 @@
                 }
               ],
               "description": "Content digest of the accepted `SpecDocument` bound to this task closure, when any."
+            },
+            "spec_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `spec_digest`, when any.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "task": {
               "$ref": "#/$defs/TaskId"
@@ -1685,6 +1721,15 @@
               ],
               "description": "Content digest of the bound `TasksDocument` when contesting a task/spec criterion."
             },
+            "plan_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `plan_digest`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "plan_session": {
               "anyOf": [
                 {
@@ -1709,6 +1754,15 @@
                 }
               ],
               "description": "Content digest of the bound `SpecDocument` when contesting a spec criterion."
+            },
+            "spec_origin": {
+              "description": "Originating `DocumentAccepted` sequence of `spec_digest`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "spec_session": {
               "anyOf": [
