@@ -939,6 +939,13 @@ impl TuiApp {
                             "organization" | "org" => SettingsScope::Organization,
                             _ => SettingsScope::Project,
                         };
+                        if self.config_state(target_scope).saving {
+                            self.notice = Some(format!(
+                                "Save in progress for {} config; wait for it to finish before discarding.",
+                                target_scope.as_str()
+                            ));
+                            return UpdateOutcome::handled(Vec::new());
+                        }
                         let cfg = self.config_state_mut(target_scope);
                         cfg.dirty = false;
                         cfg.save_reload_req_id = None;
@@ -2935,6 +2942,13 @@ impl TuiApp {
                     ]);
                 }
                 let scope = self.settings_scope;
+                if scope != SettingsScope::Organization && self.config_state(scope).saving {
+                    self.notice = Some(format!(
+                        "Save in progress for {} config; wait for it to finish.",
+                        scope.as_str()
+                    ));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 if scope != SettingsScope::Organization && self.config_state(scope).dirty {
                     self.lifecycle_confirm = Some(LifecycleConfirm {
                         title: format!("Discard {} edits", scope.as_str()),
@@ -2942,7 +2956,12 @@ impl TuiApp {
                             "Discards unsaved inline edits for {} configuration and reloads from the daemon. Enter confirms, Esc cancels.",
                             scope.as_str()
                         ),
-                        effect: self.fetch_effect_for_settings_scope(scope),
+                        // Allocate the reload request id only on confirmation so cancelling never
+                        // marks an outstanding post-save reload obsolete.
+                        effect: Effect::GetConfig {
+                            scope: Some(scope.as_str().to_string()),
+                            req_id: 0,
+                        },
                     });
                     return UpdateOutcome::handled(Vec::new());
                 }
@@ -4280,16 +4299,37 @@ impl TuiApp {
                 scope,
                 error,
             } => {
-                self.pending_workflow_edit = None;
-                self.pending_config_edit = None;
                 if let Some(target_scope) = scope {
+                    if self.pending_config_edit == Some(target_scope) {
+                        self.pending_config_edit = None;
+                    }
                     self.config_state_mut(target_scope).saving = false;
+                } else if self
+                    .pending_workflow_edit
+                    .as_deref()
+                    .is_some_and(|name| format!("{name}.yaml") == label)
+                {
+                    self.pending_workflow_edit = None;
                 }
                 self.last_error = Some(error.clone());
                 if let Some(recovery) = &mut self.editor_recovery {
-                    recovery.editor_error = Some(format!("Save failed for {label}: {}", error.fix));
-                    recovery.ready_to_save = true;
-                    self.screen = ScreenId::EditorDiagnostics;
+                    let matches_target = match (&recovery.target, scope) {
+                        (EditorTarget::Config { scope: rec_scope }, Some(err_scope)) => {
+                            *rec_scope == err_scope
+                        }
+                        (EditorTarget::Workflow { name, .. }, None) => {
+                            recovery.label == label || format!("{name}.yaml") == label
+                        }
+                        _ => false,
+                    };
+                    if matches_target {
+                        recovery.editor_error =
+                            Some(format!("Save failed for {label}: {}", error.fix));
+                        if recovery.conflict_notice.is_none() {
+                            recovery.ready_to_save = true;
+                        }
+                        self.screen = ScreenId::EditorDiagnostics;
+                    }
                 }
             }
             News::Error(err) => {
@@ -6717,10 +6757,15 @@ mod voice_tests {
         assert!(rec.ready_to_save);
         assert_eq!(rec.expected_revision.as_deref(), Some("rev-2"));
 
-        // Saving from EditorDiagnostics sets `saving = true` and blocks `e`/`q`/re-`w` while in flight.
+        // Saving from EditorDiagnostics sets `saving = true` and blocks `e`/`q`/`Esc`/duplicate `w`/discard `Enter` while in flight.
         let save_from_rec = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
         assert_eq!(save_from_rec.effects.len(), 1);
         assert!(app.project_config.saving);
+        let dup_rec_save = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(
+            dup_rec_save.effects.is_empty(),
+            "EditorDiagnostics must block duplicate `w` while a config save is in flight"
+        );
         app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
         assert!(
             app.pending_editor.is_none(),
@@ -6729,9 +6774,24 @@ mod voice_tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
         assert!(
             !app.editor_recovery.as_ref().unwrap().confirm_discard,
-            "EditorDiagnostics must block discard while a config save is in flight"
+            "EditorDiagnostics must block `q` discard while a config save is in flight"
         );
-        // Save completes cleanly, then another writer replacing disk does NOT advance a new dirty draft's revision.
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(
+            !app.editor_recovery.as_ref().unwrap().confirm_discard,
+            "EditorDiagnostics must block `Esc` discard while a config save is in flight"
+        );
+        // Even if discard confirmation was already open, `Enter` must refuse while saving.
+        app.editor_recovery.as_mut().unwrap().confirm_discard = true;
+        let discard_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(discard_enter.effects.is_empty());
+        assert!(
+            app.editor_recovery.is_some(),
+            "EditorDiagnostics discard Enter must not drop recovery while a config save is in flight"
+        );
+        app.editor_recovery.as_mut().unwrap().confirm_discard = false;
+
+        // Save completes cleanly, then cancelling Settings `r` discard must NOT invalidate the pending post-save reload.
         let post_rec_effects = app.apply_news(News::ConfigSaved {
             scope: SettingsScope::Project,
             saved_source: "version: 1\n# first\n# second\n".into(),
@@ -6750,12 +6810,33 @@ mod voice_tests {
             req_id: conflict_req,
         });
         assert!(app.project_config.source.contains("# second"));
-        // Operator starts `# third`, while another writer saved `# external-writer` (`rev-4`).
+        // Operator starts `# third`, presses `r` (opens discard modal), then cancels with `Esc`.
         app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
         for ch in "# third".chars() {
             app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
         }
         app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let open_discard = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        assert!(open_discard.effects.is_empty());
+        assert!(app.lifecycle_confirm.is_some());
+        let cancel_discard = app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(cancel_discard.effects.is_empty());
+        assert!(app.lifecycle_confirm.is_none());
+        // The pending post-save reload for `# first\n# second\n` must still be accepted and advance CAS to `rev-3`.
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n# first\n# second\n".into(),
+            revision: Some("rev-3".into()),
+            req_id: post_rec_req,
+        });
+        assert_eq!(
+            app.project_config.revision.as_deref(),
+            Some("rev-3"),
+            "cancelling Settings discard confirmation must not invalidate an outstanding post-save reload"
+        );
+        // Different remote source from another writer must not advance a dirty draft's CAS revision.
+        app.project_config.save_reload_req_id = Some(post_rec_req);
+        app.project_config.last_saved_source = Some("version: 1\n# first\n# second\n".into());
         app.apply_news(News::ConfigLoaded {
             scope: Some(SettingsScope::Project),
             source: "version: 1\n# external-writer\n".into(),
@@ -6767,5 +6848,34 @@ mod voice_tests {
             Some("rev-4"),
             "different remote source from another writer must not advance dirty draft CAS revision"
         );
+
+        // An unrelated Project save failure must not mutate Person's conflict recovery buffer or enable `w`.
+        app.project_config.saving = true;
+        app.apply_news(News::ConfigSaveConflict {
+            scope: SettingsScope::Person,
+            message: "person stale".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        assert!(!app.editor_recovery.as_ref().unwrap().ready_to_save);
+        app.apply_news(News::EditorSaveFailed {
+            label: "project.config.yaml".into(),
+            scope: Some(SettingsScope::Project),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("timeout"),
+                "project write timed out",
+            ),
+        });
+        assert!(!app.project_config.saving);
+        let person_rec = app.editor_recovery.as_ref().unwrap();
+        assert!(
+            person_rec.editor_error.is_none(),
+            "Project EditorSaveFailed must not overwrite Person recovery editor_error"
+        );
+        assert!(
+            !person_rec.ready_to_save,
+            "Project EditorSaveFailed must not enable `w` on Person conflict recovery"
+        );
+        assert!(person_rec.conflict_notice.is_some());
     }
 }
