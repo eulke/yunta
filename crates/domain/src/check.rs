@@ -557,30 +557,30 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
     }
     let remaining_depth = config.limits.call_depth.saturating_sub(frame.call_depth);
     let mut call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>> = IndexMap::new();
-    if WITH_CALLEES {
-        for (id, node) in &workflow.nodes {
-            if matches!(node.kind, NodeKind::Call(_)) {
+    for (id, node) in &workflow.nodes {
+        if matches!(node.kind, NodeKind::Call(_)) {
+            let outputs = if WITH_CALLEES {
                 let child_path = match frame.call_path_prefix {
                     Some(prefix) => prefix.join(id),
                     None => NodePath::from_node(id),
                 };
                 let mut local_reachable = BTreeSet::new();
                 let mut local_cycle_targets = BTreeSet::new();
-                call_outputs.insert(
-                    id.clone(),
-                    resolve_node_outputs_for_path(
-                        node,
-                        Some(&child_path),
-                        &ctx.called_workflows,
-                        &ctx.called_workflows_by_path,
-                        &mut base_visited.clone(),
-                        remaining_depth,
-                        output_memo,
-                        &mut local_reachable,
-                        &mut local_cycle_targets,
-                    ),
-                );
-            }
+                resolve_node_outputs_for_path(
+                    node,
+                    Some(&child_path),
+                    &ctx.called_workflows,
+                    &ctx.called_workflows_by_path,
+                    &mut base_visited.clone(),
+                    remaining_depth,
+                    output_memo,
+                    &mut local_reachable,
+                    &mut local_cycle_targets,
+                )
+            } else {
+                IndexMap::new()
+            };
+            call_outputs.insert(id.clone(), outputs);
         }
     }
 
@@ -4615,10 +4615,20 @@ nodes:
             profile: CheckProfile::Standard,
             ..CheckContext::default()
         };
+        let local_checked = check_local_workflow(wf_a, &cfg, CheckProfile::Standard).unwrap();
+        let full_checked = check_workflow(wf_b, &cfg, &empty_ctx).unwrap();
+        assert_eq!(local_checked.forward_deps, full_checked.forward_deps);
+        assert_eq!(local_checked.topo_order, full_checked.topo_order);
+        assert_eq!(local_checked.invariants, full_checked.invariants);
+        assert_eq!(local_checked.required_reads, full_checked.required_reads);
         assert_eq!(
-            check_local_workflow(wf_a, &cfg, CheckProfile::Standard).is_ok(),
-            check_workflow(wf_b, &cfg, &empty_ctx).is_ok()
+            local_checked.ignore_given_gates,
+            full_checked.ignore_given_gates
         );
+        assert_eq!(local_checked.call_outputs, full_checked.call_outputs);
+        assert!(local_checked
+            .call_outputs
+            .contains_key(&NodeId::parse("sub").unwrap()));
 
         cfg.limits.call_depth = 0;
         let wf_a = crate::workflow::parse_workflow(yaml).unwrap();
