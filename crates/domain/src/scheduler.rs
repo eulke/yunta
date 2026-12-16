@@ -220,6 +220,7 @@ pub fn project_call_state(
         grants: root_state.grants.clone(),
         open_findings: root_state.open_findings.clone(),
         delivered_judged_commits: frame.delivered_judged_commits.clone(),
+        delivered_pr_judged_commits: frame.delivered_pr_judged_commits.clone(),
         expired_decisions,
         total_node_visits: root_state.total_node_visits,
         writer_lease_held_by,
@@ -607,6 +608,30 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
         if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
+            let is_pr = matches!(&node.kind, NodeKind::PullRequest(_));
+            let is_changes_gate = matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
+            let needs_judgment = if is_pr {
+                !state
+                    .delivered_pr_judged_commits
+                    .contains(&state.head_commit)
+            } else if is_changes_gate {
+                !state.delivered_judged_commits.contains(&state.head_commit)
+            } else {
+                false
+            };
+            if needs_judgment && state.has_changes() {
+                return vec![Step::DeliveryJudge {
+                    step: StepId::derive(
+                        &path,
+                        ns.map_or(1, |s| s.visits + 1),
+                        None,
+                        StepKind::DeliveryJudge,
+                        1,
+                    ),
+                    commit: state.head_commit.clone(),
+                    delivery_point: nid.as_str().to_string(),
+                }];
+            }
             if !matches!(node.kind, NodeKind::Gate(_)) {
                 let visits_cap = state.effective_visits_cap();
                 if state.total_node_visits >= visits_cap {
@@ -671,13 +696,19 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         }
 
         // Delivery judgment before a delivery point (`pull_request` or gate showing `changes`)
-        // when the commit changed and has not yet been judged.
-        let is_delivery_point = matches!(&node.kind, NodeKind::PullRequest(_))
-            || matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-        if is_delivery_point
-            && state.has_changes()
-            && !state.delivered_judged_commits.contains(&state.head_commit)
-        {
+        // when the commit changed and has not yet been judged at the required coverage level.
+        let is_pr = matches!(&node.kind, NodeKind::PullRequest(_));
+        let is_changes_gate = matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
+        let needs_judgment = if is_pr {
+            !state
+                .delivered_pr_judged_commits
+                .contains(&state.head_commit)
+        } else if is_changes_gate {
+            !state.delivered_judged_commits.contains(&state.head_commit)
+        } else {
+            false
+        };
+        if needs_judgment && state.has_changes() {
             return vec![Step::DeliveryJudge {
                 step: StepId::derive(
                     &path,
@@ -854,6 +885,12 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
 /// roots, resolved gate choices, accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
     resolve_walk(state, plan).env
+}
+
+/// Returns the set of node IDs active on the current walk of `plan` under `state`.
+/// Excluded branch nodes are omitted so stale outputs from prior branches cannot be exported.
+pub fn active_walk_nodes(state: &RunState, plan: &CheckedWorkflow) -> BTreeSet<NodeId> {
+    resolve_walk(state, plan).active
 }
 
 struct Walk {
@@ -1880,6 +1917,7 @@ pub fn run_pure_driver(
                         commit,
                         delivery_point,
                         results: Vec::new(),
+                        includes_enclosing_invariants: true,
                     },
                     &mut state,
                     &mut events,

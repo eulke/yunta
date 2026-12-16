@@ -53,6 +53,22 @@
       "minimum": 0,
       "type": "integer"
     },
+    "CallInputDocument": {
+      "description": "Reference to a previously accepted document passed into a `kind: call` sub-workflow input.",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "doc_kind": {
+          "$ref": "#/$defs/DocumentKind"
+        }
+      },
+      "required": [
+        "doc_kind",
+        "digest"
+      ],
+      "type": "object"
+    },
     "CapKind": {
       "description": "Resource cap discriminant.",
       "enum": [
@@ -1031,6 +1047,13 @@
               "default": {},
               "type": "object"
             },
+            "input_documents": {
+              "additionalProperties": {
+                "$ref": "#/$defs/CallInputDocument"
+              },
+              "description": "Verified accepted documents forwarded into the sub-workflow's document-typed inputs.",
+              "type": "object"
+            },
             "inputs": {
               "additionalProperties": {
                 "type": "string"
@@ -1520,6 +1543,10 @@
             },
             "delivery_point": {
               "type": "string"
+            },
+            "includes_enclosing_invariants": {
+              "description": "True when all enclosing workflows' invariants were also verified (required before\nexternal publication such as `pull_request` inside a sub-workflow).",
+              "type": "boolean"
             },
             "kind": {
               "const": "delivery_judged",

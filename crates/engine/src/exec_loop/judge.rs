@@ -858,9 +858,14 @@ pub struct DeliveryJudgeRequest<'a> {
     pub state: &'a RunState,
     pub events: &'a [Event],
     pub checked: &'a CheckedWorkflow,
-    /// Additional enclosing workflows (root + outer calls) whose invariants must also hold
-    /// when a sub-workflow judges before an external delivery action (such as `pull_request`).
-    pub extra_invariant_plans: &'a [CheckedWorkflow],
+    /// Enclosing call path when judging inside an active `kind: call` invocation (`None` at root).
+    pub call_path: Option<&'a NodePath>,
+    /// Additional enclosing workflows (`(scope_label, checked)`) whose invariants must also hold
+    /// when a sub-workflow judges before external publication (root uses `""`, outer calls use their path).
+    pub extra_invariant_plans: &'a [(String, CheckedWorkflow)],
+    /// True when this judgment covers all enclosing workflows' invariants (always true at root
+    /// and on child `pull_request` delivery points).
+    pub includes_enclosing_invariants: bool,
     pub step: StepId,
     pub commit: String,
     pub delivery_point: String,
@@ -878,13 +883,22 @@ pub async fn execute_delivery_judge(
         state,
         events,
         checked,
+        call_path,
         extra_invariant_plans,
+        includes_enclosing_invariants,
         step,
         commit,
         delivery_point,
     } = req;
-    let (specs, gone_criteria) =
-        collect_delivery_checks(engine, state, events, checked, extra_invariant_plans);
+    let active_scope = call_path.map(NodePath::as_str);
+    let (specs, gone_criteria) = collect_delivery_checks(
+        engine,
+        state,
+        events,
+        checked,
+        active_scope,
+        extra_invariant_plans,
+    );
     let dp_token = sanitize_dir_token(&delivery_point);
     let accepted_contested = collect_accepted_contested_criteria(events);
 
@@ -1302,6 +1316,7 @@ pub async fn execute_delivery_judge(
             commit,
             delivery_point: delivery_point.clone(),
             results,
+            includes_enclosing_invariants,
         },
     )?;
 
@@ -1309,7 +1324,9 @@ pub async fn execute_delivery_judge(
         // Stop the run cleanly with an explicit decision so red delivery never ships.
         let dec_id = engine.next_decision_id();
         let dp_node = NodePath::parse(&delivery_point).unwrap_or_else(|_| {
-            NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example())
+            call_path.cloned().unwrap_or_else(|| {
+                NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example())
+            })
         });
         engine.append_next_event(
             run_id,
@@ -1354,6 +1371,7 @@ pub async fn execute_delivery_judge(
 pub async fn execute_open_pull_request(
     engine: &Engine,
     run_id: &RunId,
+    root_state: &RunState,
     state: &RunState,
     checked: &CheckedWorkflow,
     node: NodePath,
@@ -1604,7 +1622,7 @@ pub async fn execute_open_pull_request(
         }
     }
 
-    let wf_name = state
+    let wf_name = root_state
         .workflow
         .as_ref()
         .map(ToString::to_string)
@@ -1614,7 +1632,7 @@ pub async fn execute_open_pull_request(
     // and the PR body renders the canonical receipt directly.
     let fresh_events = engine.events_for_run(run_id)?;
     let (pr_receipt, receipt_obj) =
-        build_and_store_receipt(engine, run_id, state, &fresh_events, true)?;
+        build_and_store_receipt(engine, run_id, root_state, &fresh_events, true)?;
     let body = engine
         .render_receipt_pr_body(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
         .unwrap_or_else(|| {
@@ -2356,20 +2374,68 @@ fn build_and_store_receipt(
 
     let knowledge_pins = engine.knowledge().current_pins().unwrap_or_default();
     let mut workflow_outputs = BTreeMap::new();
-    if let Some(wf) = engine.workflow_for_run(run_id) {
+    let root_checked = engine.checked_workflow_for_run(run_id);
+    if let Some(wf) = root_checked
+        .as_ref()
+        .map(|c| &c.workflow)
+        .cloned()
+        .or_else(|| engine.workflow_for_run(run_id))
+    {
+        let root_env = root_checked
+            .as_ref()
+            .map(|c| yunta_domain::scheduler::value_env_from_state(state, c));
+        let active_nodes = root_checked
+            .as_ref()
+            .map(|c| yunta_domain::scheduler::active_walk_nodes(state, c));
         for (out_name, (_, target_ref)) in &wf.outputs {
             let trimmed = target_ref.trim().trim_end_matches('?');
-            if let Some(rest) = trimmed.strip_prefix("nodes.") {
-                if let Some((nid, node_out)) = rest.split_once('.') {
-                    if let (Ok(np), Ok(on)) = (NodePath::parse(nid), OutputName::parse(node_out)) {
-                        if let Some(ns) = state.nodes.get(&np) {
-                            if let Some(val) = ns.outputs.get(&on) {
-                                workflow_outputs.insert(out_name.clone(), val.clone());
-                            } else if let Some(d) = ns.documents.get(&on) {
-                                workflow_outputs
-                                    .insert(out_name.clone(), serde_json::json!(d.as_str()));
+            let is_plain_ref = trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if is_plain_ref && trimmed.starts_with("nodes.") {
+                if let Some(rest) = trimmed.strip_prefix("nodes.") {
+                    if let Some((nid, node_out)) = rest.split_once('.') {
+                        if let (Ok(np), Ok(on)) =
+                            (NodePath::parse(nid), OutputName::parse(node_out))
+                        {
+                            let in_walk = active_nodes
+                                .as_ref()
+                                .is_none_or(|act| act.contains(&np.leaf()));
+                            if in_walk {
+                                if let Some(ns) = state.nodes.get(&np) {
+                                    if let Some(val) = ns.outputs.get(&on) {
+                                        workflow_outputs.insert(out_name.clone(), val.clone());
+                                    } else if let Some(d) = ns.documents.get(&on) {
+                                        workflow_outputs.insert(
+                                            out_name.clone(),
+                                            serde_json::json!(d.as_str()),
+                                        );
+                                    }
+                                }
                             }
                         }
+                    }
+                }
+            } else if let Some(env) = root_env.as_ref() {
+                let evaluated = env.values.get(trimmed).cloned().or_else(|| {
+                    yunta_domain::expr::parse_expr(trimmed)
+                        .ok()
+                        .and_then(|expr| yunta_domain::expr::eval_expr(&expr, env).ok().flatten())
+                });
+                if let Some(ev) = evaluated {
+                    let jv = match ev {
+                        yunta_domain::expr::ExprValue::Bool(b) => Some(serde_json::json!(b)),
+                        yunta_domain::expr::ExprValue::Int(i)
+                        | yunta_domain::expr::ExprValue::DocumentCount(i) => {
+                            Some(serde_json::json!(i))
+                        }
+                        yunta_domain::expr::ExprValue::Text(s) => Some(serde_json::json!(s)),
+                        yunta_domain::expr::ExprValue::Paths(v)
+                        | yunta_domain::expr::ExprValue::ListText(v) => Some(serde_json::json!(v)),
+                        yunta_domain::expr::ExprValue::Absent => None,
+                    };
+                    if let Some(val) = jv {
+                        workflow_outputs.insert(out_name.clone(), val);
                     }
                 }
             }
@@ -2473,17 +2539,29 @@ fn collect_delivery_checks(
     state: &RunState,
     events: &[Event],
     checked: &CheckedWorkflow,
-    extra_invariant_plans: &[CheckedWorkflow],
+    active_scope: Option<&str>,
+    extra_invariant_plans: &[(String, CheckedWorkflow)],
 ) -> (Vec<CheckSpec>, Vec<(String, String, String)>) {
     let mut specs = Vec::new();
     let mut gone = Vec::new();
     let mut seen_invariants: BTreeSet<String> = BTreeSet::new();
 
     // 1. Workflow invariants (`command` nodes with `invariant: true`) across the active workflow
-    //    and any enclosing workflows required for external delivery points.
-    for plan in std::iter::once(checked).chain(extra_invariant_plans.iter()) {
+    //    and any enclosing workflows. Each plan's invariants are qualified by their owning
+    //    call path so a child invariant can never shadow an identically named enclosing invariant.
+    let active_label = active_scope.unwrap_or("");
+    let plan_entries = std::iter::once((active_label, checked)).chain(
+        extra_invariant_plans
+            .iter()
+            .map(|(scope, plan)| (scope.as_str(), plan)),
+    );
+    for (scope, plan) in plan_entries {
         for inv_id in &plan.invariants {
-            let check_id = format!("invariant:{inv_id}");
+            let check_id = if scope.is_empty() {
+                format!("invariant:{inv_id}")
+            } else {
+                format!("invariant:{scope}/{inv_id}")
+            };
             if !seen_invariants.insert(check_id.clone()) {
                 continue;
             }
@@ -2552,42 +2630,130 @@ fn collect_delivery_checks(
         }
     }
 
-    // 3. Criteria from closed tasks in the latest accepted `TasksDocument` + `SpecDocument`.
-    let mut closed_tasks: BTreeSet<String> = BTreeSet::new();
-    let mut latest_tasks_digest: Option<Digest> = None;
-    let mut latest_tasks: Option<TasksDocument> = None;
+    // 3. Criteria from closed tasks across all active accepted `TasksDocument` + `SpecDocument`
+    //    producers. Plans are tracked per producer `(node, output)` and keyed by digest so a
+    //    subsequent sibling call never clears an earlier call's closed tasks, while a genuine
+    //    plan revision by the same producer replaces its prior plan and re-exports deduplicate.
+    let mut plans_by_producer: BTreeMap<(NodePath, OutputName), Digest> = BTreeMap::new();
+    let mut plan_order: Vec<(Option<NodePath>, Digest)> = Vec::new();
+    let mut plan_docs: BTreeMap<Digest, TasksDocument> = BTreeMap::new();
+    let mut latest_plan_by_scope: BTreeMap<Option<NodePath>, Digest> = BTreeMap::new();
+    let mut latest_spec_by_scope: BTreeMap<Option<NodePath>, SpecDocument> = BTreeMap::new();
     let mut latest_spec: Option<SpecDocument> = None;
+    let mut closed_tasks_by_plan: BTreeMap<Digest, BTreeSet<String>> = BTreeMap::new();
+
     for ev in events {
         match &ev.body {
-            EventBody::TaskClosed {
-                task, passed: true, ..
+            EventBody::CallEntered {
+                node: call_node,
+                input_documents,
+                ..
             } => {
-                closed_tasks.insert(task.to_string());
+                // Re-entering a call resets prior plans/specs produced inside that call subtree.
+                plans_by_producer.retain(|(p, _), _| p.strip_prefix(call_node).is_none());
+                latest_plan_by_scope.retain(|scope, _| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
+                });
+                latest_spec_by_scope.retain(|scope, _| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|s| s != call_node && s.strip_prefix(call_node).is_none())
+                });
+                for doc_ref in input_documents.values() {
+                    match doc_ref.doc_kind {
+                        DocumentKind::Tasks => {
+                            if plan_docs.contains_key(&doc_ref.digest) {
+                                latest_plan_by_scope
+                                    .insert(Some(call_node.clone()), doc_ref.digest.clone());
+                            } else if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
+                                if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                                    plan_docs.insert(doc_ref.digest.clone(), doc);
+                                    latest_plan_by_scope
+                                        .insert(Some(call_node.clone()), doc_ref.digest.clone());
+                                }
+                            }
+                        }
+                        DocumentKind::Spec => {
+                            if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
+                                if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                                    latest_spec_by_scope.insert(Some(call_node.clone()), doc);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            EventBody::TaskClosed {
+                node,
+                task,
+                passed: true,
+                ..
+            } => {
+                let scope = node.parent();
+                let target_digest = latest_plan_by_scope
+                    .get(&scope)
+                    .filter(|d| {
+                        plan_docs
+                            .get(*d)
+                            .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        plan_order
+                            .iter()
+                            .rev()
+                            .map(|(_, d)| d)
+                            .find(|d| {
+                                plan_docs
+                                    .get(*d)
+                                    .is_some_and(|p| p.tasks.iter().any(|t| t.id == *task))
+                            })
+                            .cloned()
+                    });
+                if let Some(d) = target_digest {
+                    closed_tasks_by_plan
+                        .entry(d)
+                        .or_default()
+                        .insert(task.to_string());
+                }
             }
             EventBody::DocumentAccepted {
+                node,
+                output,
                 doc_kind: DocumentKind::Tasks,
                 digest,
                 ..
             } => {
-                // Re-exporting the exact same tasks document digest from a `call` node onto its
-                // parent preserves closed-task delivery criteria instead of clearing them.
-                if latest_tasks_digest.as_ref() != Some(digest) {
-                    closed_tasks.clear();
-                    latest_tasks_digest = Some(digest.clone());
-                }
                 if let Ok(bytes) = engine.blobs().get(digest) {
                     if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                        latest_tasks = Some(doc);
+                        let key = (node.clone(), output.clone());
+                        let old_digest = plans_by_producer.insert(key, digest.clone());
+                        if let Some(prev) = old_digest {
+                            if prev != *digest && !plans_by_producer.values().any(|d| d == &prev) {
+                                closed_tasks_by_plan.remove(&prev);
+                            }
+                        }
+                        let scope = node.parent();
+                        latest_plan_by_scope.insert(scope.clone(), digest.clone());
+                        plan_docs.insert(digest.clone(), doc);
+                        if !plan_order.iter().any(|(_, d)| d == digest) {
+                            plan_order.push((scope, digest.clone()));
+                        }
                     }
                 }
             }
             EventBody::DocumentAccepted {
+                node,
                 doc_kind: DocumentKind::Spec,
                 digest,
                 ..
             } => {
                 if let Ok(bytes) = engine.blobs().get(digest) {
                     if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                        latest_spec_by_scope.insert(node.parent(), doc.clone());
                         latest_spec = Some(doc);
                     }
                 }
@@ -2596,14 +2762,50 @@ fn collect_delivery_checks(
         }
     }
 
-    if let Some(plan) = latest_tasks {
+    let active_digests: BTreeSet<&Digest> = plans_by_producer.values().collect();
+    let active_plans: Vec<(&Option<NodePath>, &Digest)> = plan_order
+        .iter()
+        .filter(|(_, d)| active_digests.contains(d))
+        .map(|(s, d)| (s, d))
+        .collect();
+    let multi_plan = active_plans.len() > 1;
+    let mut emitted_digests: BTreeSet<&Digest> = BTreeSet::new();
+    for (plan_idx, (scope, digest)) in active_plans.into_iter().enumerate() {
+        if !emitted_digests.insert(digest) {
+            continue;
+        }
+        let Some(plan) = plan_docs.get(digest) else {
+            continue;
+        };
+        let Some(closed_for_plan) = closed_tasks_by_plan.get(digest) else {
+            continue;
+        };
+        let spec = latest_spec_by_scope.get(scope).or(latest_spec.as_ref());
         for task in &plan.tasks {
-            if !closed_tasks.contains(task.id.as_str()) {
+            if !closed_for_plan.contains(task.id.as_str()) {
                 continue;
             }
-            specs.extend(task_check_specs(task, &state.config, latest_spec.as_ref()));
+            for mut cs in task_check_specs(task, &state.config, spec) {
+                if multi_plan {
+                    let prefix = scope.as_ref().map_or_else(
+                        || format!("plan-{}", plan_idx + 1),
+                        |s| s.as_str().to_string(),
+                    );
+                    cs.id = format!("{prefix}/{}", cs.id);
+                }
+                specs.push(cs);
+            }
             for (id, needle, in_glob, _proves) in task_gone_specs(task) {
-                gone.push((id, needle, in_glob));
+                let gone_id = if multi_plan {
+                    let prefix = scope.as_ref().map_or_else(
+                        || format!("plan-{}", plan_idx + 1),
+                        |s| s.as_str().to_string(),
+                    );
+                    format!("{prefix}/{id}")
+                } else {
+                    id
+                };
+                gone.push((gone_id, needle, in_glob));
             }
         }
     }

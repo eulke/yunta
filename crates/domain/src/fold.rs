@@ -84,12 +84,18 @@ pub struct ActiveCallFrame {
     /// Commits judged green specifically within this sub-workflow invocation.
     #[serde(default)]
     pub delivered_judged_commits: BTreeSet<String>,
+    /// Commits judged green with all enclosing workflows' invariants (required before PR publication).
+    #[serde(default)]
+    pub delivered_pr_judged_commits: BTreeSet<String>,
     /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
     #[serde(default)]
     pub workflow_pack: Option<String>,
     /// Content digest of the originating pack directory captured at call entry.
     #[serde(default)]
     pub workflow_pack_digest: Option<Digest>,
+    /// Verified accepted documents forwarded into this invocation's document-typed inputs.
+    #[serde(default)]
+    pub input_documents: BTreeMap<String, crate::event::CallInputDocument>,
 }
 
 /// Complete deterministic run state derived purely by folding recorded events.
@@ -123,6 +129,9 @@ pub struct RunState {
     pub grants: BTreeMap<String, u64>,
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
     pub delivered_judged_commits: BTreeSet<String>,
+    /// Commits judged green including all enclosing invariants (equals `delivered_judged_commits` at root).
+    #[serde(default)]
+    pub delivered_pr_judged_commits: BTreeSet<String>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -188,6 +197,7 @@ impl Default for RunState {
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
             delivered_judged_commits: BTreeSet::new(),
+            delivered_pr_judged_commits: BTreeSet::new(),
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
@@ -418,6 +428,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             call_depth,
             workflow_pack,
             workflow_pack_digest,
+            input_documents,
         } => {
             // Reset any prior descendant node/call states and previous call outputs under `node`
             // so repeatable or re-routed call visits start cleanly without inheriting an earlier visit.
@@ -442,8 +453,10 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     given_gates: given_gates.clone(),
                     gates: BTreeMap::new(),
                     delivered_judged_commits: BTreeSet::new(),
+                    delivered_pr_judged_commits: BTreeSet::new(),
                     workflow_pack: workflow_pack.clone(),
                     workflow_pack_digest: workflow_pack_digest.clone(),
+                    input_documents: input_documents.clone(),
                 },
             );
         }
@@ -480,6 +493,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             commit,
             delivery_point,
             results,
+            includes_enclosing_invariants,
             ..
         } => {
             if results.iter().all(|r| {
@@ -492,10 +506,14 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     if let Ok(call_path) = NodePath::parse(call_prefix) {
                         if let Some(frame) = state.active_calls.get_mut(&call_path) {
                             frame.delivered_judged_commits.insert(commit.clone());
+                            if *includes_enclosing_invariants {
+                                frame.delivered_pr_judged_commits.insert(commit.clone());
+                            }
                         }
                     }
                 } else {
                     state.delivered_judged_commits.insert(commit.clone());
+                    state.delivered_pr_judged_commits.insert(commit.clone());
                 }
             }
         }

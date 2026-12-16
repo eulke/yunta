@@ -617,6 +617,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 commit: base_sha.into(),
                 delivery_point: "base-check".into(),
                 results: Vec::new(),
+                includes_enclosing_invariants: true,
             },
         })
         .unwrap();

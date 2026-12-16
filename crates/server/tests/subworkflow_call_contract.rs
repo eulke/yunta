@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_domain::event::{Event, EventBody, RunStatus, Surface};
-use yunta_domain::id::{OptionId, Timestamp};
+use yunta_domain::event::{Event, EventBody, RunStatus, StopReason, Surface};
+use yunta_domain::id::{OptionId, RunnerName, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
@@ -81,6 +81,17 @@ async fn rpc_ok<T: serde::de::DeserializeOwned>(
         .await
         .unwrap_or_else(|e| panic!("RPC `{method}` failed unexpectedly: {e:?}"));
     serde_json::from_value(val).unwrap_or_else(|e| panic!("RPC `{method}` decode failed: {e}"))
+}
+
+async fn rpc_err(
+    disp: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    params: Value,
+) -> yunta_protocol::error::ProtocolError {
+    rpc_call(disp, auth, method, params)
+        .await
+        .expect_err(&format!("expected RPC `{method}` to fail"))
 }
 
 fn build_dispatcher(repo: &Path, data: &Path, person: &Path) -> Arc<Dispatcher> {
@@ -1528,4 +1539,583 @@ nodes:
     )
     .await;
     assert_eq!(done.status, RunStatus::Finished);
+}
+
+#[tokio::test]
+async fn child_changes_gate_before_pr_enforces_colliding_root_invariant() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let child_wf = r#"version: 1
+description: Child has passing invariant with same name as root invariant, a changes gate, and a PR
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  verify:
+    kind: command
+    invariant: true
+    script: "true"
+  mutate:
+    kind: command
+    permissions: edit
+    scope: ["child-pr.txt"]
+    script: |
+      printf 'pr change\n' > child-pr.txt
+  review:
+    kind: gate
+    after: [mutate]
+    shows: [changes]
+    ask: always
+    options:
+      - { id: ship, label: "Open PR" }
+  pr:
+    kind: pull_request
+    after: [review]
+    title: "Child PR"
+"#;
+    let parent_wf = r#"version: 1
+description: Root declares colliding invariant that fails and must block child PR
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  verify:
+    kind: command
+    invariant: true
+    script: "false"
+  sub:
+    kind: call
+    workflow: child
+"#;
+
+    init_git_repo(&repo, cfg, &[("child", child_wf), ("parent", parent_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // First pause is at `sub/review` AFTER child's own `verify` invariant passed at `sub/review`.
+    let r1: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(r1.status, RunStatus::Waiting);
+    let review_dec = r1.decisions.iter().find(|d| d.open).unwrap();
+    assert_eq!(review_dec.node.as_str(), "sub/review");
+
+    // Approving `sub/review` advances to `sub/pr`, which MUST re-run delivery judgment with
+    // enclosing invariants (`invariant:verify` alongside `invariant:sub/verify`) and block PR.
+    let r2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: r1.id.clone(),
+            decision_id: review_dec.id.clone(),
+            option: OptionId::parse("ship").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(r2.status, RunStatus::Waiting);
+    let pr_fail_dec = r2.decisions.iter().find(|d| d.open).unwrap();
+    assert_eq!(pr_fail_dec.node.as_str(), "sub/pr");
+
+    let events_page: Page<Event> =
+        rpc_ok(&disp, &admin, "run.events", json!({ "run_id": r1.id })).await;
+    assert!(
+        !events_page
+            .items
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::PullRequestOpened { .. })),
+        "pull request must not open while colliding root invariant fails"
+    );
+    let pr_judgment = events_page.items.iter().find_map(|e| match &e.body {
+        EventBody::DeliveryJudged {
+            delivery_point,
+            results,
+            includes_enclosing_invariants,
+            ..
+        } if delivery_point == "sub/pr" => Some((results, *includes_enclosing_invariants)),
+        _ => None,
+    });
+    let (results, includes_enclosing) = pr_judgment.expect("expected DeliveryJudged at sub/pr");
+    assert!(includes_enclosing);
+    assert!(
+        results.iter().any(|r| r.name == "invariant:sub/verify"),
+        "expected child invariant `invariant:sub/verify` in {results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r.name == "invariant:verify"),
+        "expected root invariant `invariant:verify` alongside colliding child invariant in {results:?}"
+    );
+}
+
+#[tokio::test]
+async fn hierarchical_runner_overrides_apply_per_call_path_and_enforce_org_policy() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = r#"version: 1
+runners:
+  allowed-claude:
+    provider: claude
+    model: claude-sonnet-4-6
+  denied-codex:
+    provider: codex
+    model: gpt-5.3-codex
+"#;
+    let worker_wf = r#"version: 1
+description: Worker with undeclared runner that must be overridden per call path
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  gate:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: "Go" }
+  build:
+    kind: agent
+    after: [gate]
+    runner: missing-runner
+    permissions: edit
+    scope: ["*"]
+    prompt: "noop"
+"#;
+    let parent_wf = r#"version: 1
+description: Parent invoking worker twice with independent overrides
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub-a:
+    kind: call
+    workflow: worker
+  sub-b:
+    kind: call
+    after: [sub-a]
+    workflow: worker
+"#;
+
+    init_git_repo(&repo, cfg, &[("worker", worker_wf), ("parent", parent_wf)]);
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Without overrides, preflight rejects `missing-runner` in called workflow.
+    let raw_pre: PreflightReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.preflight",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(!raw_pre.ok);
+
+    // Overriding both call paths to `allowed-claude` resolves the undeclared runner at preflight.
+    let mut good_runners = BTreeMap::new();
+    good_runners.insert(
+        "sub-a/build".to_string(),
+        RunnerName::parse("allowed-claude").unwrap(),
+    );
+    good_runners.insert(
+        "sub-b/build".to_string(),
+        RunnerName::parse("allowed-claude").unwrap(),
+    );
+    let good_pre: PreflightReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.preflight",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            runners: good_runners,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(
+        !good_pre
+            .errors
+            .iter()
+            .any(|e| e.contains("missing-runner") || e.contains("missing_runners")),
+        "per-call-path runner overrides should replace undeclared child runner, got: {:?}",
+        good_pre.errors
+    );
+
+    // Start a run with `--runner sub-a/build=denied-codex --runner sub-b/build=allowed-claude`
+    // before tightening org policy; it pauses at `sub-a/gate`.
+    let mut mixed_runners = BTreeMap::new();
+    mixed_runners.insert(
+        "sub-a/build".to_string(),
+        RunnerName::parse("denied-codex").unwrap(),
+    );
+    mixed_runners.insert(
+        "sub-b/build".to_string(),
+        RunnerName::parse("allowed-claude").unwrap(),
+    );
+    let paused: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            runners: mixed_runners.clone(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(paused.status, RunStatus::Waiting);
+    let gate_dec = paused.decisions.iter().find(|d| d.open).unwrap();
+    assert_eq!(gate_dec.node.as_str(), "sub-a/gate");
+
+    // Tighten org policy to allow only `claude`.
+    let pol = OrgPolicy {
+        providers_allow: vec!["claude".to_string()],
+        ..OrgPolicy::default()
+    };
+    disp.engine().set_active_policy(Some(pol));
+
+    // Preflight and start must reject the hierarchical override to `denied-codex`.
+    let denied_pre: PreflightReport = rpc_ok(
+        &disp,
+        &admin,
+        "run.preflight",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            runners: mixed_runners.clone(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(!denied_pre.ok);
+    let start_err = rpc_err(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "parent".into(),
+            runners: mixed_runners,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(start_err.code, ErrorCode::Refused);
+
+    // Continuation of the paused run must also reject the hierarchical `denied-codex` override.
+    let cont_err = rpc_err(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: paused.id.clone(),
+            decision_id: gate_dec.id.clone(),
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(cont_err.code, ErrorCode::Refused);
+}
+
+#[tokio::test]
+async fn excluded_branch_outputs_and_unaccepted_document_inputs_cannot_be_exported() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let unaccepted_doc_child = r#"version: 1
+description: Attempts to export raw unaccepted tasks input as an accepted document output
+inputs:
+  plan:
+    type: tasks
+    required: true
+outputs:
+  plan: inputs.plan
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  noop:
+    kind: command
+    script: "true"
+"#;
+    let forge_parent = r#"version: 1
+description: Passes raw literal JSON tasks string into child
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: unaccepted-doc
+    inputs:
+      plan: '{"summary":"Fake plan","tasks":[]}'
+"#;
+    let computed_child = r#"version: 1
+description: Exports a computed integer output, boolean expression, and optional excluded branch output
+outputs:
+  total: "3"
+  is-skip: 'gates.pick == "skip"'
+  maybe: nodes.skipped-branch.val?
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  pick:
+    kind: gate
+    ask: when_needed
+    options:
+      - { id: skip, label: "Skip" }
+      - { id: run, label: "Run" }
+  skipped-branch:
+    kind: command
+    when: gates.pick == "run"
+    outputs:
+      val: text
+    script: |
+      printf '{"val":"never"}\n' > "$YUNTA_OUTPUTS_FILE"
+"#;
+    let computed_parent = r#"version: 1
+description: Consumes computed integer and boolean outputs in typed expressions
+outputs:
+  matched: nodes.sub.total == 3 && nodes.sub.is-skip
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: computed-child
+    gates:
+      pick: skip
+  verify-int:
+    kind: command
+    when: nodes.sub.total == 3 && nodes.sub.is-skip
+    script: "true"
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("unaccepted-doc", unaccepted_doc_child),
+            ("forge-parent", forge_parent),
+            ("computed-child", computed_child),
+            ("computed-parent", computed_parent),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Exporting an unaccepted `tasks` input must NOT emit `DocumentAccepted` and must fail the call.
+    let forged_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "forge-parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(forged_run.status, RunStatus::Waiting);
+    let events_page: Page<Event> = rpc_ok(
+        &disp,
+        &admin,
+        "run.events",
+        json!({ "run_id": forged_run.id }),
+    )
+    .await;
+    assert!(
+        !events_page
+            .items
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::DocumentAccepted { .. })),
+        "raw tasks input must never forge DocumentAccepted"
+    );
+    assert!(
+        events_page.items.iter().any(
+            |e| matches!(&e.body, EventBody::NodeFailed { node, .. } if node.as_str() == "sub")
+        ),
+        "unaccepted required document export must emit NodeFailed on call node"
+    );
+
+    // Computed integer output type is inferred as Int and evaluates in parent expressions.
+    let ok_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "computed-parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(ok_run.status, RunStatus::Finished);
+    let receipt: Value = rpc_ok(&disp, &admin, "run.receipt", json!({ "run_id": ok_run.id })).await;
+    assert_eq!(receipt["workflow_outputs"]["matched"], json!(true));
+}
+
+#[tokio::test]
+async fn child_end_delivery_failure_preserves_call_path_and_root_rehydration_fault_stops_run() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    let person = tmp.path().join("person");
+
+    let cfg = "version: 1\n";
+    let failing_child = r#"version: 1
+description: Child whose own invariant fails at sub/end
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  bad-inv:
+    kind: command
+    invariant: true
+    script: "false"
+  mutate:
+    kind: command
+    permissions: edit
+    scope: ["end-fail.txt"]
+    script: |
+      printf 'x\n' > end-fail.txt
+"#;
+    let failing_parent = r#"version: 1
+description: Parent invoking child with failing invariant
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  sub:
+    kind: call
+    workflow: failing-child
+"#;
+    let unentered_child = r#"version: 1
+description: Child deleted before it is entered
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: command
+    script: "true"
+"#;
+    let gated_parent = r#"version: 1
+description: Parent with gate before unentered call
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  gate:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: "Go" }
+  sub:
+    kind: call
+    after: [gate]
+    workflow: unentered-child
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg,
+        &[
+            ("failing-child", failing_child),
+            ("failing-parent", failing_parent),
+            ("unentered-child", unentered_child),
+            ("gated-parent", gated_parent),
+        ],
+    );
+    let disp = build_dispatcher(&repo, &data, &person);
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Failing child end-of-workflow delivery opens failure decision on `sub` (not root `delivery`).
+    let fail_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "failing-parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(fail_run.status, RunStatus::Waiting);
+    let dec = fail_run.decisions.iter().find(|d| d.open).unwrap();
+    assert_eq!(
+        dec.node.as_str(),
+        "sub",
+        "child end delivery failure must preserve call path identity"
+    );
+
+    // 2. Delete unentered child after pausing at root gate, restart daemon, resolve gate ->
+    //    run must durably stop with `workflow_rehydration` instead of stranding in `Running`.
+    let gated_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "gated-parent".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(gated_run.status, RunStatus::Waiting);
+    let root_gate = gated_run.decisions.iter().find(|d| d.open).unwrap();
+    drop(disp);
+
+    std::fs::remove_file(repo.join(".yunta/workflows/unentered-child.yaml")).unwrap();
+
+    let disp2 = build_dispatcher(&repo, &data, &person);
+    let err = rpc_err(
+        &disp2,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: gated_run.id.clone(),
+            decision_id: root_gate.id.clone(),
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::Internal);
+
+    let after: RunView = rpc_ok(&disp2, &admin, "run.get", json!({ "run_id": gated_run.id })).await;
+    assert_eq!(
+        after.status,
+        RunStatus::Stopped,
+        "root workflow rehydration failure must stop run durably instead of stranding Running"
+    );
+    let events_page: Page<Event> = rpc_ok(
+        &disp2,
+        &admin,
+        "run.events",
+        json!({ "run_id": gated_run.id }),
+    )
+    .await;
+    assert!(
+        events_page.items.iter().any(|e| matches!(
+            &e.body,
+            EventBody::RunStopped {
+                reason: StopReason::EngineFault { fault_id }
+            } if fault_id == "workflow_rehydration"
+        )),
+        "expected durable EngineFault(workflow_rehydration) stop event"
+    );
 }

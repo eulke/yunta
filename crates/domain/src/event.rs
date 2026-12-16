@@ -569,6 +569,13 @@ pub struct TaskRepair {
     pub task_commit: String,
 }
 
+/// Reference to a previously accepted document passed into a `kind: call` sub-workflow input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CallInputDocument {
+    pub doc_kind: DocumentKind,
+    pub digest: Digest,
+}
+
 /// Closed set of run event bodies stored in the append-only log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -672,6 +679,9 @@ pub enum EventBody {
         /// Content digest of the originating pack directory captured at call entry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_pack_digest: Option<Digest>,
+        /// Verified accepted documents forwarded into the sub-workflow's document-typed inputs.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        input_documents: BTreeMap<String, CallInputDocument>,
     },
     SessionOpened {
         session: SessionId,
@@ -773,6 +783,10 @@ pub enum EventBody {
         commit: String,
         delivery_point: String,
         results: Vec<CriterionJudgment>,
+        /// True when all enclosing workflows' invariants were also verified (required before
+        /// external publication such as `pull_request` inside a sub-workflow).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        includes_enclosing_invariants: bool,
     },
     TaskClosed {
         node: NodePath,

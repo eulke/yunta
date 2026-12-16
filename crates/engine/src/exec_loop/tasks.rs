@@ -346,6 +346,22 @@ pub async fn execute_run_tasks(
 
             // Seed already-closed tasks from the current plan so retries continue from the
             // first unclosed task while still enforcing earlier closed tasks as guards.
+            let scoped_events: &[Event] = if let Some(prefix) = node.parent() {
+                events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, ev)| match &ev.body {
+                        EventBody::CallEntered { node: cn, .. } if cn == &prefix => {
+                            Some(&events[idx..])
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(&events[events.len()..])
+            } else {
+                events
+            };
+            let plan_from_input = plan_ref.trim().trim_end_matches('?').starts_with("inputs.");
             let target_plan_node_out = plan_ref
                 .trim()
                 .trim_end_matches('?')
@@ -358,25 +374,29 @@ pub async fn execute_run_tasks(
                     };
                     (qualified, o.to_string())
                 });
-            let latest_plan_seq = events
-                .iter()
-                .rev()
-                .find_map(|e| match &e.body {
-                    EventBody::DocumentAccepted {
-                        node: doc_node,
-                        output: doc_out,
-                        doc_kind: DocumentKind::Tasks,
-                        ..
-                    } => {
-                        let matches_target =
-                            target_plan_node_out.as_ref().is_none_or(|(rn, ro)| {
-                                doc_node.as_str() == rn && doc_out.as_str() == ro
-                            });
-                        matches_target.then(|| e.seq.get())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(0);
+            let latest_plan_seq = if plan_from_input {
+                scoped_events.first().map_or(0, |e| e.seq.get())
+            } else {
+                scoped_events
+                    .iter()
+                    .rev()
+                    .find_map(|e| match &e.body {
+                        EventBody::DocumentAccepted {
+                            node: doc_node,
+                            output: doc_out,
+                            doc_kind: DocumentKind::Tasks,
+                            ..
+                        } => {
+                            let matches_target =
+                                target_plan_node_out.as_ref().is_none_or(|(rn, ro)| {
+                                    doc_node.as_str() == rn && doc_out.as_str() == ro
+                                });
+                            matches_target.then(|| e.seq.get())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            };
             let mut closed_ids: BTreeSet<String> = BTreeSet::new();
             for ev in events {
                 if ev.seq.get() > latest_plan_seq {

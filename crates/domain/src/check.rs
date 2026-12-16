@@ -17,7 +17,7 @@ use crate::expr::{
     collect_refs, eval_expr, eval_fits, expr_calls_open, extract_templates, gate_enum_type,
     type_check_expr, Expr, ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
 };
-use crate::id::{NodeId, OptionId, OutputName};
+use crate::id::{NodeId, NodePath, OptionId, OutputName, RunnerName};
 use crate::workflow::{
     FailureRoute, GateOption, IfMissing, InputType, NetworkSpec, Node, NodeCriterion, NodeKind,
     OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
@@ -217,6 +217,10 @@ pub struct CheckContext {
         BTreeMap<String, (Option<BTreeSet<String>>, BTreeMap<String, String>)>,
     /// Parse errors for reachable called workflows that exist on disk but failed YAML parsing.
     pub called_workflow_errors: BTreeMap<String, String>,
+    /// Current hierarchical call path prefix when statically checking a called sub-workflow.
+    pub call_path_prefix: Option<NodePath>,
+    /// Run-level runner overrides (including hierarchical `call/node` keys) applied per invocation path.
+    pub runner_overrides: BTreeMap<String, RunnerName>,
 }
 
 /// Validates `workflow` against `config` and `ctx`, returning a [`CheckedWorkflow`]
@@ -505,64 +509,72 @@ fn check_workflow_outputs(
             });
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("nodes.") {
-            let valid = rest.split_once('.').is_some_and(|(nid_s, out_s)| {
-                NodeId::parse(nid_s)
-                    .ok()
-                    .zip(OutputName::parse(out_s).ok())
-                    .is_some_and(|(nid, on)| {
-                        workflow.nodes.get(&nid).is_some_and(|n| {
-                            resolve_node_outputs(n, &ctx.called_workflows).contains_key(&on)
+        let is_plain_ref = trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if is_plain_ref {
+            if let Some(rest) = trimmed.strip_prefix("nodes.") {
+                let valid = rest.split_once('.').is_some_and(|(nid_s, out_s)| {
+                    NodeId::parse(nid_s)
+                        .ok()
+                        .zip(OutputName::parse(out_s).ok())
+                        .is_some_and(|(nid, on)| {
+                            workflow.nodes.get(&nid).is_some_and(|n| {
+                                resolve_node_outputs(n, &ctx.called_workflows).contains_key(&on)
+                            })
                         })
-                    })
-            });
-            if !valid {
-                diags.push(CheckDiagnostic {
-                    rule: CheckRule::ReadsResolve,
-                    span: *span,
-                    node: None,
-                    message: format!(
-                        "workflow output `{out_name}` references unknown node output `{trimmed}`"
-                    ),
-                    fix: "reference an existing node and declared output in `outputs:`".to_string(),
                 });
+                if !valid {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::ReadsResolve,
+                        span: *span,
+                        node: None,
+                        message: format!(
+                            "workflow output `{out_name}` references unknown node output `{trimmed}`"
+                        ),
+                        fix: "reference an existing node and declared output in `outputs:`"
+                            .to_string(),
+                    });
+                }
+                continue;
             }
-            continue;
-        }
-        if let Some(in_s) = trimmed.strip_prefix("inputs.") {
-            let valid = crate::id::InputName::parse(in_s)
-                .ok()
-                .is_some_and(|in_id| workflow.inputs.contains_key(&in_id));
-            if !valid {
-                diags.push(CheckDiagnostic {
-                    rule: CheckRule::KnownNames,
-                    span: *span,
-                    node: None,
-                    message: format!(
-                        "workflow output `{out_name}` references unknown input `{in_s}`"
-                    ),
-                    fix: format!("declare `{in_s}` under `inputs:` or update `outputs.{out_name}`"),
-                });
+            if let Some(in_s) = trimmed.strip_prefix("inputs.") {
+                let valid = crate::id::InputName::parse(in_s)
+                    .ok()
+                    .is_some_and(|in_id| workflow.inputs.contains_key(&in_id));
+                if !valid {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: *span,
+                        node: None,
+                        message: format!(
+                            "workflow output `{out_name}` references unknown input `{in_s}`"
+                        ),
+                        fix: format!(
+                            "declare `{in_s}` under `inputs:` or update `outputs.{out_name}`"
+                        ),
+                    });
+                }
+                continue;
             }
-            continue;
-        }
-        if let Some(gate_s) = trimmed.strip_prefix("gates.") {
-            let valid = NodeId::parse(gate_s)
-                .ok()
-                .and_then(|nid| workflow.nodes.get(&nid))
-                .is_some_and(|n| matches!(n.kind, NodeKind::Gate(_)));
-            if !valid {
-                diags.push(CheckDiagnostic {
-                    rule: CheckRule::KnownNames,
-                    span: *span,
-                    node: None,
-                    message: format!(
-                        "workflow output `{out_name}` references unknown gate `{gate_s}`"
-                    ),
-                    fix: format!("declare gate `{gate_s}` or update `outputs.{out_name}`"),
-                });
+            if let Some(gate_s) = trimmed.strip_prefix("gates.") {
+                let valid = NodeId::parse(gate_s)
+                    .ok()
+                    .and_then(|nid| workflow.nodes.get(&nid))
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Gate(_)));
+                if !valid {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: *span,
+                        node: None,
+                        message: format!(
+                            "workflow output `{out_name}` references unknown gate `{gate_s}`"
+                        ),
+                        fix: format!("declare gate `{gate_s}` or update `outputs.{out_name}`"),
+                    });
+                }
+                continue;
             }
-            continue;
         }
         match crate::expr::parse_expr(trimmed) {
             Ok(expr) => {
@@ -720,28 +732,49 @@ fn infer_workflow_output_type(
     visited: &mut BTreeSet<String>,
 ) -> OutputType {
     let trimmed = target_ref.trim().trim_end_matches('?');
-    if let Some(rest) = trimmed.strip_prefix("nodes.") {
-        if let Some((nid_s, out_s)) = rest.split_once('.') {
-            if let (Ok(nid), Ok(on)) = (NodeId::parse(nid_s), OutputName::parse(out_s)) {
-                if let Some(child_node) = wf.nodes.get(&nid) {
-                    let child_outs =
-                        resolve_node_outputs_inner(child_node, called_workflows, visited);
-                    if let Some(ty) = child_outs.get(&on).copied() {
-                        return ty;
+    let is_plain_ref = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if is_plain_ref {
+        if let Some(rest) = trimmed.strip_prefix("nodes.") {
+            if let Some((nid_s, out_s)) = rest.split_once('.') {
+                if let (Ok(nid), Ok(on)) = (NodeId::parse(nid_s), OutputName::parse(out_s)) {
+                    if let Some(child_node) = wf.nodes.get(&nid) {
+                        let child_outs =
+                            resolve_node_outputs_inner(child_node, called_workflows, visited);
+                        if let Some(ty) = child_outs.get(&on).copied() {
+                            return ty;
+                        }
                     }
                 }
             }
-        }
-    } else if let Some(in_s) = trimmed.strip_prefix("inputs.") {
-        if let Ok(in_id) = crate::id::InputName::parse(in_s) {
-            if let Some(inp) = wf.inputs.get(&in_id) {
-                return match inp.kind {
-                    InputType::Text | InputType::Enum => OutputType::Text,
-                    InputType::Bool => OutputType::Bool,
-                    InputType::Int => OutputType::Int,
-                    InputType::Document(dk) => OutputType::Document(dk),
-                };
+        } else if let Some(in_s) = trimmed.strip_prefix("inputs.") {
+            if let Ok(in_id) = crate::id::InputName::parse(in_s) {
+                if let Some(inp) = wf.inputs.get(&in_id) {
+                    return match inp.kind {
+                        InputType::Text | InputType::Enum => OutputType::Text,
+                        InputType::Bool => OutputType::Bool,
+                        InputType::Int => OutputType::Int,
+                        InputType::Document(dk) => OutputType::Document(dk),
+                    };
+                }
             }
+        } else if trimmed.starts_with("gates.") {
+            return OutputType::Text;
+        }
+    }
+    if let Ok(expr) = crate::expr::parse_expr(trimmed) {
+        let type_env = WorkflowTypeEnv::new(wf, called_workflows);
+        if let Ok(expr_ty) = type_check_expr(&expr, &type_env) {
+            return match expr_ty.unwrap_optional() {
+                ExprType::Bool => OutputType::Bool,
+                ExprType::Int => OutputType::Int,
+                ExprType::Paths => OutputType::Paths,
+                ExprType::Document(dk) => OutputType::Document(*dk),
+                ExprType::Text | ExprType::Enum(_) | ExprType::ListText | ExprType::Optional(_) => {
+                    OutputType::Text
+                }
+            };
         }
     }
     OutputType::Text
@@ -1677,6 +1710,41 @@ fn check_known_names(
                     .unwrap_or_default();
                 let mut child_stack = active_stack;
                 child_stack.push(target.to_string());
+                let child_path = match &ctx.call_path_prefix {
+                    Some(prefix) => prefix.join(id),
+                    None => NodePath::from_node(id),
+                };
+                let mut effective_callee = callee.clone();
+                if !ctx.runner_overrides.is_empty() {
+                    let path_prefix = format!("{}/", child_path.as_str());
+                    for (node_key, runner_name) in &ctx.runner_overrides {
+                        let trimmed = node_key.trim();
+                        if trimmed == "*" || trimmed == "default" {
+                            effective_callee.defaults.runner = Some(runner_name.clone());
+                            continue;
+                        }
+                        if let Some(rel) = trimmed.strip_prefix(&path_prefix) {
+                            if !rel.contains('/') {
+                                if let Ok(leaf_id) = NodeId::parse(rel) {
+                                    if let Some(child_node) =
+                                        effective_callee.nodes.get_mut(&leaf_id)
+                                    {
+                                        match &mut child_node.kind {
+                                            NodeKind::Agent(a) => {
+                                                a.runner = Some(runner_name.clone());
+                                                a.runners.clear();
+                                            }
+                                            NodeKind::Tasks(t) => {
+                                                t.runner = Some(runner_name.clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let child_ctx = CheckContext {
                     profile: ctx.profile,
                     known_workflows: ctx.known_workflows.clone(),
@@ -1689,8 +1757,10 @@ fn check_known_names(
                     called_workflows: ctx.called_workflows.clone(),
                     called_workflow_prompts: ctx.called_workflow_prompts.clone(),
                     called_workflow_errors: ctx.called_workflow_errors.clone(),
+                    call_path_prefix: Some(child_path),
+                    runner_overrides: ctx.runner_overrides.clone(),
                 };
-                if let Err(child_diags) = check_workflow(callee.clone(), config, &child_ctx) {
+                if let Err(child_diags) = check_workflow(effective_callee, config, &child_ctx) {
                     for cd in child_diags {
                         diags.push(CheckDiagnostic {
                             rule: cd.rule,

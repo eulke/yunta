@@ -49,9 +49,9 @@ use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
     build_compiled_visit_prompt, build_handover_digest, build_parked_resume_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, find_parked_resume_candidate, latest_plan_and_spec,
-    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
-    resolve_scope_patterns, ParkedResumeCandidate, ResolvedRunner,
+    collect_resolved_parked_context, find_parked_resume_candidate, load_and_render_prompt,
+    load_node_skills, resolve_context_reads, resolve_runner_chain, resolve_scope_patterns,
+    ParkedResumeCandidate, ResolvedRunner,
 };
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
@@ -219,7 +219,13 @@ pub async fn execute_run_agent(
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
-    let (accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
+    let (accepted_plan, accepted_spec) = crate::exec_loop::prompt::latest_plan_and_spec_for_refs(
+        engine,
+        events,
+        node.parent().as_ref(),
+        None,
+        None,
+    );
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -1545,6 +1551,7 @@ pub(crate) async fn run_confined_session(
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
             let session_plan = inv.checked.clone();
+            let expected_reopen_parent = inv.node.parent();
             let append_event = Arc::new(move |body: EventBody| {
                 if let EventBody::DecisionOpened {
                     decision_kind: yunta_domain::event::DecisionKind::Reopen,
@@ -1553,6 +1560,10 @@ pub(crate) async fn run_confined_session(
                     ..
                 } = &body
                 {
+                    if node.parent() != expected_reopen_parent {
+                        return Err("reopen target must belong to the requesting workflow frame"
+                            .to_string());
+                    }
                     let events = engine_ref
                         .events_for_run(&run_id_ev)
                         .map_err(|e| e.to_string())?;

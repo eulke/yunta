@@ -185,6 +185,11 @@ export type BranchNamingConfig = {
 
 export type ByteSize = number;
 
+export type CallInputDocument = {
+  digest: Digest;
+  doc_kind: DocumentKind;
+};
+
 export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk";
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
@@ -599,6 +604,7 @@ export type EventBody = {
 } | {
   call_depth?: number | undefined;
   given_gates?: Record<string, OptionId> | undefined;
+  input_documents?: Record<string, CallInputDocument> | undefined;
   inputs?: Record<string, string> | undefined;
   kind: "call_entered";
   node: NodePath;
@@ -688,6 +694,7 @@ export type EventBody = {
 } | {
   commit: string;
   delivery_point: string;
+  includes_enclosing_invariants?: boolean | undefined;
   kind: "delivery_judged";
   results: Array<CriterionJudgment>;
   step: StepId;

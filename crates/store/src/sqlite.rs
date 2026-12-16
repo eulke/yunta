@@ -4734,10 +4734,17 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
     match body {
         EventBody::RunCreated {
             workflow_digest, ..
-        }
-        | EventBody::CallEntered {
-            workflow_digest, ..
         } => out.push(workflow_digest),
+        EventBody::CallEntered {
+            workflow_digest,
+            input_documents,
+            ..
+        } => {
+            out.push(workflow_digest);
+            for doc in input_documents.values() {
+                out.push(&doc.digest);
+            }
+        }
         EventBody::RunFinished { receipt, .. } | EventBody::PullRequestOpened { receipt, .. } => {
             out.push(receipt);
         }

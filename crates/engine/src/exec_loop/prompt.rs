@@ -954,22 +954,101 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             None => ref_node.to_string(),
         }
     };
+    let (scoped_events, frame_input_docs, frame_inputs): (
+        &[Event],
+        Option<&BTreeMap<String, yunta_domain::event::CallInputDocument>>,
+        Option<&BTreeMap<String, String>>,
+    ) = if let Some(prefix) = call_prefix {
+        match events.iter().enumerate().rev().find_map(|(idx, ev)| {
+            if let EventBody::CallEntered {
+                node,
+                input_documents,
+                inputs,
+                ..
+            } = &ev.body
+            {
+                (node == prefix).then_some((idx, input_documents, inputs))
+            } else {
+                None
+            }
+        }) {
+            Some((idx, docs, inputs)) => (&events[idx..], Some(docs), Some(inputs)),
+            None => (&events[events.len()..], None, None),
+        }
+    } else {
+        let root_inputs = events.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { inputs, .. } => Some(inputs),
+            _ => None,
+        });
+        (events, None, root_inputs)
+    };
+
+    let plan_input_name = plan_ref
+        .and_then(|r| r.trim().trim_end_matches('?').strip_prefix("inputs."))
+        .map(str::to_string);
     let target_node_out = plan_ref.and_then(|r| {
         let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
         let (n, o) = rest.split_once('.')?;
-        Some((qualify(n), o))
+        Some((qualify(n), o.to_string()))
     });
+    let explicit_plan = plan_ref.is_some();
+
+    let spec_input_name = match spec_ref {
+        Some(ReadKind::Input { name, .. }) => Some(name.as_str().to_string()),
+        _ => None,
+    };
     let target_spec_out = match spec_ref {
         Some(ReadKind::NodeOutput { node, output, .. }) => {
-            Some((qualify(node.as_str()), output.as_str()))
+            Some((qualify(node.as_str()), output.as_str().to_string()))
         }
         _ => None,
     };
+    let explicit_spec = spec_ref.is_some();
+
     let mut matched_plan = None;
     let mut fallback_plan = None;
     let mut matched_spec = None;
     let mut fallback_spec = None;
-    for ev in events {
+
+    if let Some(ref in_name) = plan_input_name {
+        if let Some(doc_ref) = frame_input_docs
+            .and_then(|docs| docs.get(in_name))
+            .filter(|d| d.doc_kind == DocumentKind::Tasks)
+        {
+            if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
+                if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                    matched_plan = Some(p);
+                }
+            }
+        } else if call_prefix.is_none() {
+            if let Some(raw) = frame_inputs.and_then(|m| m.get(in_name)) {
+                if let Ok(p) = serde_json::from_str::<TasksDocument>(raw) {
+                    matched_plan = Some(p);
+                }
+            }
+        }
+    }
+
+    if let Some(ref in_name) = spec_input_name {
+        if let Some(doc_ref) = frame_input_docs
+            .and_then(|docs| docs.get(in_name))
+            .filter(|d| d.doc_kind == DocumentKind::Spec)
+        {
+            if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
+                if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                    matched_spec = Some(s);
+                }
+            }
+        } else if call_prefix.is_none() {
+            if let Some(raw) = frame_inputs.and_then(|m| m.get(in_name)) {
+                if let Ok(s) = serde_json::from_str::<SpecDocument>(raw) {
+                    matched_spec = Some(s);
+                }
+            }
+        }
+    }
+
+    for ev in scoped_events {
         if let EventBody::DocumentAccepted {
             node,
             output,
@@ -978,11 +1057,16 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             ..
         } = &ev.body
         {
+            if let Some(prefix) = call_prefix {
+                if node.parent().as_ref() != Some(prefix) {
+                    continue;
+                }
+            }
             match doc_kind {
                 DocumentKind::Tasks => {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
-                            if let Some((ref ref_node, ref_out)) = target_node_out {
+                            if let Some((ref ref_node, ref ref_out)) = target_node_out {
                                 if node.as_str() == ref_node && output.as_str() == ref_out {
                                     matched_plan = Some(p.clone());
                                 }
@@ -994,7 +1078,7 @@ pub(crate) fn latest_plan_and_spec_for_refs(
                 DocumentKind::Spec => {
                     if let Ok(bytes) = engine.blobs().get(digest) {
                         if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
-                            if let Some((ref ref_node, ref_out)) = target_spec_out {
+                            if let Some((ref ref_node, ref ref_out)) = target_spec_out {
                                 if node.as_str() == ref_node && output.as_str() == ref_out {
                                     matched_spec = Some(s.clone());
                                 }
@@ -1007,12 +1091,38 @@ pub(crate) fn latest_plan_and_spec_for_refs(
             }
         }
     }
-    let resolved_plan = if target_node_out.is_some() {
+
+    // For implicit lookups inside a sub-workflow (e.g., spec-writer validation), fall back to
+    // a verified document input passed into this call frame if no local document was produced.
+    if !explicit_plan && fallback_plan.is_none() {
+        if let Some(doc_ref) = frame_input_docs
+            .into_iter()
+            .flat_map(|m| m.values())
+            .find(|d| d.doc_kind == DocumentKind::Tasks)
+        {
+            if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
+                fallback_plan = serde_json::from_slice::<TasksDocument>(&bytes).ok();
+            }
+        }
+    }
+    if !explicit_spec && fallback_spec.is_none() {
+        if let Some(doc_ref) = frame_input_docs
+            .into_iter()
+            .flat_map(|m| m.values())
+            .find(|d| d.doc_kind == DocumentKind::Spec)
+        {
+            if let Ok(bytes) = engine.blobs().get(&doc_ref.digest) {
+                fallback_spec = serde_json::from_slice::<SpecDocument>(&bytes).ok();
+            }
+        }
+    }
+
+    let resolved_plan = if explicit_plan {
         matched_plan
     } else {
         fallback_plan
     };
-    let resolved_spec = if target_spec_out.is_some() {
+    let resolved_spec = if explicit_spec {
         matched_spec
     } else {
         fallback_spec

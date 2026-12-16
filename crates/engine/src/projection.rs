@@ -422,16 +422,19 @@ pub fn project_decision_view<B: BlobStore>(
     let mut contests = BTreeMap::new();
     let mut target_kind: Option<DecisionKind> = None;
     let mut target_node: Option<NodePath> = None;
+    let mut target_opened_seq: u64 = u64::MAX;
     let mut raw_menu = Vec::new();
     let mut open = false;
     let mut resolved_option: Option<OptionId> = None;
     let mut resolved_text: Option<String> = None;
 
-    let mut latest_plan_digest: Option<Digest> = None;
-    let mut prev_round_plan_digest: Option<Digest> = None;
-    let mut latest_spec_digest: Option<Digest> = None;
-    let mut spec_writer_node: Option<NodePath> = None;
-    let mut latest_recommendation_digest: Option<Digest> = None;
+    let mut accepted_docs_history: Vec<(u64, NodePath, DocumentKind, Digest)> = Vec::new();
+    let mut call_entries: Vec<(
+        u64,
+        NodePath,
+        Digest,
+        BTreeMap<String, yunta_domain::event::CallInputDocument>,
+    )> = Vec::new();
     let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
     let mut target_diff_digest: Option<Digest> = None;
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
@@ -446,7 +449,6 @@ pub fn project_decision_view<B: BlobStore>(
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
-    let mut call_workflow_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
     let mut run_finished = false;
 
     for ev in events {
@@ -454,9 +456,15 @@ pub fn project_decision_view<B: BlobStore>(
             EventBody::CallEntered {
                 node,
                 workflow_digest,
+                input_documents,
                 ..
             } => {
-                call_workflow_digests.insert(node.clone(), workflow_digest.clone());
+                call_entries.push((
+                    ev.seq.get(),
+                    node.clone(),
+                    workflow_digest.clone(),
+                    input_documents.clone(),
+                ));
             }
             EventBody::NodeRouted { to, round, .. } => {
                 route_rounds_by_node.insert(to.clone(), *round);
@@ -534,14 +542,7 @@ pub fn project_decision_view<B: BlobStore>(
                 digest,
                 session,
             } => {
-                if *doc_kind == DocumentKind::Tasks {
-                    prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
-                } else if *doc_kind == DocumentKind::Spec {
-                    latest_spec_digest = Some(digest.clone());
-                    spec_writer_node = Some(node.clone());
-                } else if *doc_kind == DocumentKind::Recommendation {
-                    latest_recommendation_digest = Some(digest.clone());
-                }
+                accepted_docs_history.push((ev.seq.get(), node.clone(), *doc_kind, digest.clone()));
                 let info = sessions_by_node_visit.get(&(node.clone(), *visit));
                 document_deliverers.insert(
                     output.to_string(),
@@ -662,6 +663,7 @@ pub fn project_decision_view<B: BlobStore>(
                     }
                     target_kind = Some(*decision_kind);
                     target_node = Some(node.clone());
+                    target_opened_seq = ev.seq.get();
                     raw_menu = menu.clone();
                     target_diff_digest = node_diff_digests.get(node).cloned();
                     open = true;
@@ -735,6 +737,81 @@ pub fn project_decision_view<B: BlobStore>(
     let node =
         target_node.ok_or_else(|| ProtocolError::not_found("decision", decision_id.as_str()))?;
 
+    let call_parent = node.parent();
+    let active_call_entry = call_parent.as_ref().and_then(|cp| {
+        call_entries
+            .iter()
+            .rev()
+            .find(|(seq, cn, _, _)| *seq <= target_opened_seq && cn == cp)
+    });
+    let invocation_start_seq = active_call_entry.map_or(0, |(seq, _, _, _)| *seq);
+
+    let owned_call_workflow: Option<Workflow> = active_call_entry
+        .and_then(|(_, _, d, _)| blobs.get(d).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
+    let effective_workflow = owned_call_workflow.as_ref().or(workflow);
+
+    let mut latest_plan_digest: Option<Digest> = None;
+    let mut prev_round_plan_digest: Option<Digest> = None;
+    let mut latest_spec_digest: Option<Digest> = None;
+    let mut spec_writer_node: Option<NodePath> = None;
+    let mut latest_recommendation_digest: Option<Digest> = None;
+
+    let expected_rec_node: Option<NodePath> = effective_workflow
+        .and_then(|w| w.nodes.get(&node.leaf()))
+        .and_then(|n| match &n.kind {
+            NodeKind::Gate(g) => g
+                .recommended_by
+                .as_ref()
+                .map(|(_, rec_id)| match &call_parent {
+                    Some(cp) => cp.join(rec_id),
+                    None => NodePath::from_node(rec_id),
+                }),
+            _ => None,
+        });
+
+    for (seq, doc_node, doc_kind, digest) in &accepted_docs_history {
+        if *seq < invocation_start_seq || *seq > target_opened_seq {
+            continue;
+        }
+        if doc_node.parent() != call_parent {
+            continue;
+        }
+        match doc_kind {
+            DocumentKind::Tasks => {
+                prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
+            }
+            DocumentKind::Spec => {
+                latest_spec_digest = Some(digest.clone());
+                spec_writer_node = Some(doc_node.clone());
+            }
+            DocumentKind::Recommendation => {
+                let matches_recommender = expected_rec_node
+                    .as_ref()
+                    .map_or(true, |expected| expected == doc_node);
+                if matches_recommender {
+                    latest_recommendation_digest = Some(digest.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, _, _, input_docs)) = active_call_entry {
+        if latest_plan_digest.is_none() {
+            latest_plan_digest = input_docs
+                .values()
+                .find(|d| d.doc_kind == DocumentKind::Tasks)
+                .map(|d| d.digest.clone());
+        }
+        if latest_spec_digest.is_none() {
+            latest_spec_digest = input_docs
+                .values()
+                .find(|d| d.doc_kind == DocumentKind::Spec)
+                .map(|d| d.digest.clone());
+        }
+    }
+
     let plan: Option<TasksDocument> = latest_plan_digest.as_ref().and_then(|d| {
         blobs
             .get(d)
@@ -766,14 +843,6 @@ pub fn project_decision_view<B: BlobStore>(
         .and_then(|d| blobs.get(d).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-
-    let owned_call_workflow: Option<Workflow> = node
-        .parent()
-        .and_then(|cp| call_workflow_digests.get(&cp))
-        .and_then(|d| blobs.get(d).ok())
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|src| yunta_domain::workflow::parse_workflow(&src).ok());
-    let effective_workflow = owned_call_workflow.as_ref().or(workflow);
 
     let recommendation_doc: Option<RecommendationDocument> = latest_recommendation_digest
         .as_ref()
@@ -817,7 +886,6 @@ pub fn project_decision_view<B: BlobStore>(
             NodeKind::Gate(g) => Some(g),
             _ => None,
         });
-    let call_parent = node.parent();
     let leaf_str = node.leaf();
     let downstream_next_nodes: Vec<NodePath> = effective_workflow
         .map(|w| {
@@ -1219,8 +1287,13 @@ pub fn verify_run_receipt<B: BlobStore>(
                         commit,
                         delivery_point,
                         results,
+                        includes_enclosing_invariants,
                         ..
-                    } if commit == delivered && !delivery_point.contains('/') => Some(results),
+                    } if commit == delivered
+                        && (!delivery_point.contains('/') || *includes_enclosing_invariants) =>
+                    {
+                        Some(results)
+                    }
                     _ => None,
                 });
                 if let Some(results) = latest_delivery {
