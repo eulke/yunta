@@ -362,11 +362,19 @@ impl TextInput {
                 .get(..sel.start)
                 .and_then(|s| s.rfind('\n'))
                 .map_or(0, |idx| idx + 1);
+            // If the selection ends right after a newline (for example selecting `"a\n"` in
+            // `"a\nb"`), exclude the unselected following line from block indentation.
+            let effective_end =
+                if sel.end > sel.start && self.text.as_bytes().get(sel.end - 1) == Some(&b'\n') {
+                    sel.end - 1
+                } else {
+                    sel.end
+                };
             let block_end = self
                 .text
-                .get(sel.end..)
+                .get(effective_end..)
                 .and_then(|s| s.find('\n'))
-                .map_or(self.text.len(), |rel| sel.end + rel);
+                .map_or(self.text.len(), |rel| effective_end + rel);
             let block = self.text.get(block_start..block_end).unwrap_or("");
             let transformed: String = block
                 .split('\n')
@@ -898,7 +906,7 @@ impl Render for TextInput {
                     .flex_row()
                     .items_center()
                     .overflow_hidden()
-                    .min_h(theme.scaled(16.0));
+                    .h(theme.scaled(16.0));
                 for pair in cuts.windows(2) {
                     let Some(&seg_start) = pair.first() else {
                         continue;

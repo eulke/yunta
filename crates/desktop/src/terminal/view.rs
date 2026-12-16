@@ -15,6 +15,7 @@ use gpui::{
 #[cfg(unix)]
 use gpui::{ClipboardItem, KeyDownEvent, MouseButton, ScrollEvent};
 
+#[cfg(unix)]
 use crate::geometry::FOCUS_FRAME_BREAKPOINT_PX;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::workspace::DesktopStore;
@@ -62,6 +63,8 @@ pub struct TerminalPane {
     #[cfg(unix)]
     session_cwd: Option<PathBuf>,
     #[cfg(unix)]
+    session_is_editor: bool,
+    #[cfg(unix)]
     saved_shell: Option<(UnixPtySession, PathBuf)>,
     #[cfg(unix)]
     pending_editor_confirm: Option<crate::workspace::TerminalLaunchRequest>,
@@ -93,6 +96,8 @@ impl TerminalPane {
             session: None,
             #[cfg(unix)]
             session_cwd: None,
+            #[cfg(unix)]
+            session_is_editor: false,
             #[cfg(unix)]
             saved_shell: None,
             #[cfg(unix)]
@@ -129,9 +134,9 @@ impl TerminalPane {
                 .store
                 .update(cx, |s, _| s.pending_terminal_launch.take());
             if let Some(req) = pending_launch {
-                // If an interactive terminal editor is already running alongside a stashed shell,
-                // ask before replacing it so unsaved editor buffers are never silently killed.
-                let editor_busy = self.saved_shell.is_some()
+                // If an interactive terminal editor is already running, ask before replacing it
+                // so unsaved editor buffers are never silently killed.
+                let editor_busy = self.session_is_editor
                     && self.session.as_ref().is_some_and(|s| !s.has_exited());
                 if editor_busy {
                     self.pending_editor_confirm = Some(req);
@@ -140,7 +145,8 @@ impl TerminalPane {
                 }
                 self.pending_editor_confirm = None;
                 // Stash a live interactive shell rather than killing running jobs inside it.
-                if self.saved_shell.is_none()
+                if !self.session_is_editor
+                    && self.saved_shell.is_none()
                     && self.session.as_ref().is_some_and(|s| !s.has_exited())
                 {
                     if let (Some(prev_sess), Some(prev_cwd)) =
@@ -170,7 +176,7 @@ impl TerminalPane {
                 return;
             }
             // Do not disturb an active terminal editor session on unrelated worktree/store syncs.
-            if self.saved_shell.is_some() {
+            if self.session_is_editor || self.saved_shell.is_some() {
                 return;
             }
             let target_dir = if is_preview {
@@ -194,7 +200,7 @@ impl TerminalPane {
     pub fn start_in_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.stop_session();
         let res = UnixPtySession::spawn(&dir, self.rows, self.cols);
-        self.attach_spawn_result(dir, res, cx);
+        self.attach_spawn_result(dir, res, false, cx);
     }
 
     /// Starts an explicit program (such as a terminal `$EDITOR` like `nvim` or `hx`)
@@ -212,7 +218,25 @@ impl TerminalPane {
         self.session_cwd = None;
         self.scrollback_offset = 0;
         let res = UnixPtySession::spawn_program(program, args, &dir, self.rows, self.cols);
-        self.attach_spawn_result(dir, res, cx);
+        match res {
+            Ok(session) => {
+                self.attach_spawn_result(dir, Ok(session), true, cx);
+            }
+            Err(err) => {
+                self.session_is_editor = false;
+                if self.restore_saved_shell(cx) {
+                    self.store.update(cx, |s, cx| {
+                        s.status_notice = Some(crate::workspace::StatusNotice {
+                            message: format!("Failed to launch `{program}`: {err}"),
+                            is_error: true,
+                        });
+                        cx.notify();
+                    });
+                } else {
+                    self.attach_spawn_result(dir, Err(err), false, cx);
+                }
+            }
+        }
     }
 
     /// Restores a previously stashed interactive shell session after a terminal editor exits.
@@ -222,9 +246,10 @@ impl TerminalPane {
             return false;
         };
         self.pending_editor_confirm = None;
+        self.session_is_editor = false;
         self._pump_task = None;
         self.session = None;
-        self.attach_spawn_result(saved_cwd, Ok(saved_sess), cx);
+        self.attach_spawn_result(saved_cwd, Ok(saved_sess), false, cx);
         true
     }
 
@@ -233,12 +258,14 @@ impl TerminalPane {
         &mut self,
         dir: PathBuf,
         res: Result<UnixPtySession, String>,
+        is_editor: bool,
         cx: &mut Context<Self>,
     ) {
         match res {
             Ok(session) => {
                 let mut rx = session.subscribe_updates();
                 self.session_cwd = Some(dir);
+                self.session_is_editor = is_editor;
                 self.spawn_error = None;
                 self.scrollback_offset = 0;
                 self.session = Some(session);
@@ -246,12 +273,23 @@ impl TerminalPane {
                     while rx.changed().await.is_ok() {
                         // Notify immediately on leading edge for snappy interactive echo,
                         // then coalesce trailing burst bytes within one 60fps frame window.
-                        if entity
-                            .update(cx, |_, cx| {
+                        let keep_going = entity
+                            .update(cx, |this, cx| {
+                                let exited = this
+                                    .session
+                                    .as_ref()
+                                    .is_some_and(UnixPtySession::has_exited);
+                                if exited && this.session_is_editor {
+                                    if this.restore_saved_shell(cx) {
+                                        return false;
+                                    }
+                                    this.session_is_editor = false;
+                                }
                                 cx.notify();
+                                true
                             })
-                            .is_err()
-                        {
+                            .unwrap_or(false);
+                        if !keep_going {
                             break;
                         }
                         cx.background_executor()
@@ -261,6 +299,7 @@ impl TerminalPane {
                 }));
             }
             Err(err) => {
+                self.session_is_editor = false;
                 self.spawn_error = Some(err);
             }
         }
@@ -273,6 +312,7 @@ impl TerminalPane {
         self._pump_task = None;
         self.session = None;
         self.session_cwd = None;
+        self.session_is_editor = false;
         self.saved_shell = None;
         self.pending_editor_confirm = None;
         self.scrollback_offset = 0;
@@ -450,6 +490,7 @@ impl TerminalPane {
     ) -> gpui::AnyElement {
         let store = self.store.clone();
         div()
+            .track_focus(&self.focus)
             .flex_1()
             .flex()
             .flex_col()

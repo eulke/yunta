@@ -187,7 +187,7 @@ pub struct MainWindow {
     was_compact: bool,
     active_drag: Option<DockResizeDrag>,
     tab_overflow_open: bool,
-    armed_delete_run: Option<(yunta_domain::id::RunId, Instant)>,
+    armed_delete_run: Option<(yunta_domain::id::RunId, String, Instant)>,
     _delete_unlock_task: Option<gpui::Task<()>>,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
@@ -334,14 +334,20 @@ impl MainWindow {
         });
 
         cx.observe(&store, |this, store, cx| {
-            let (theme, ctx_run) = {
+            let (theme, ctx_run, daemon_id) = {
                 let s = store.read(cx);
-                (s.theme, s.context_menu_run.clone())
+                (
+                    s.theme,
+                    s.context_menu_run.clone(),
+                    s.active_daemon.id.clone(),
+                )
             };
             if this
                 .armed_delete_run
                 .as_ref()
-                .is_some_and(|(id, _)| ctx_run.as_ref() != Some(id))
+                .is_some_and(|(id, armed_daemon, _)| {
+                    ctx_run.as_ref() != Some(id) || armed_daemon != &daemon_id
+                })
             {
                 this.disarm_delete_run();
             }
@@ -435,7 +441,8 @@ impl MainWindow {
     }
 
     fn arm_delete_run(&mut self, run_id: yunta_domain::id::RunId, cx: &mut Context<Self>) {
-        self.armed_delete_run = Some((run_id, Instant::now()));
+        let daemon_id = self.store.read(cx).active_daemon.id.clone();
+        self.armed_delete_run = Some((run_id, daemon_id, Instant::now()));
         self._delete_unlock_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10))
@@ -457,7 +464,7 @@ impl MainWindow {
         now: Instant,
         cx: &mut Context<Self>,
     ) {
-        let Some((ref armed_id, armed_at)) = self.armed_delete_run else {
+        let Some((ref armed_id, ref armed_daemon, armed_at)) = self.armed_delete_run else {
             return;
         };
         if armed_id != expected {
@@ -469,7 +476,8 @@ impl MainWindow {
         }
         let target_still_deletable = {
             let s = self.store.read(cx);
-            !s.is_read_only()
+            s.active_daemon.id == *armed_daemon
+                && !s.is_read_only()
                 && s.runs.iter().any(|r| {
                     &r.id == expected
                         && matches!(
@@ -591,16 +599,18 @@ impl MainWindow {
             match active_tab.map(|t| &t.kind) {
                 Some(TabKind::File { path, line }) => {
                     let full = worktree
+                        .as_ref()
                         .map(|w| w.join(path))
                         .unwrap_or_else(|| PathBuf::from(path));
-                    Some((full, *line))
+                    Some((full, *line, worktree))
                 }
-                _ => worktree.map(|w| (w, None)),
+                _ => worktree.map(|w| (w.clone(), None, Some(w))),
             }
         };
-        if let Some((path, line)) = target {
-            self.connection
-                .update(cx, |c, cx| c.open_local_file(path, line, cx));
+        if let Some((path, line, preferred_wt)) = target {
+            self.connection.update(cx, |c, cx| {
+                c.open_local_file_in_worktree(path, line, preferred_wt, cx)
+            });
         }
     }
 
@@ -1051,7 +1061,10 @@ impl MainWindow {
                                 .child("Stop Run")
                                 .when(!is_readonly, |el| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |st, _| st.context_menu_run = None);
+                                        this.store.update(cx, |st, cx| {
+                                            st.context_menu_run = None;
+                                            cx.notify();
+                                        });
                                         this.connection.update(cx, |c, cx| {
                                             c.run_lifecycle_action(
                                                 Method::RunStop,
@@ -1080,7 +1093,10 @@ impl MainWindow {
                                 .child("Resume Run")
                                 .when(!is_readonly, |el| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |st, _| st.context_menu_run = None);
+                                        this.store.update(cx, |st, cx| {
+                                            st.context_menu_run = None;
+                                            cx.notify();
+                                        });
                                         this.connection.update(cx, |c, cx| {
                                             c.run_lifecycle_action(
                                                 Method::RunResume,
@@ -1109,7 +1125,10 @@ impl MainWindow {
                                 .child("Close Run")
                                 .when(!is_readonly, |el| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |st, _| st.context_menu_run = None);
+                                        this.store.update(cx, |st, cx| {
+                                            st.context_menu_run = None;
+                                            cx.notify();
+                                        });
                                         this.connection.update(cx, |c, cx| {
                                             c.run_lifecycle_action(
                                                 Method::RunClose,
@@ -1121,11 +1140,12 @@ impl MainWindow {
                                 }),
                         )
                         .when(is_deletable, |menu| {
+                            let cur_daemon_id = self.store.read(cx).active_daemon.id.clone();
                             let armed_for_run = self
                                 .armed_delete_run
                                 .as_ref()
-                                .filter(|(id, _)| id == &rid_delete)
-                                .map(|(_, at)| {
+                                .filter(|(id, d, _)| id == &rid_delete && d == &cur_daemon_id)
+                                .map(|(_, _, at)| {
                                     at.elapsed() >= Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
                                 });
                             if let Some(unlocked) = armed_for_run {
@@ -1831,223 +1851,210 @@ impl MainWindow {
             workflow_canvas: &self.workflow_canvas,
             factory_view: &self.factory_view,
         };
-        let primary_pane = active_tab
-            .as_ref()
-            .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
-            .unwrap_or_else(|| {
-                let (is_unconfigured, is_remote_daemon, is_preview_daemon, needs_picker, maintenance_msg) = {
-                    let s = self.store.read(cx);
-                    (
-                        s.active_daemon.is_unconfigured(),
-                        s.active_daemon.is_remote,
-                        s.active_daemon.is_preview,
-                        s.needs_project_picker,
-                        s.maintenance_reason.clone(),
-                    )
-                };
-                if is_unconfigured {
-                    return div()
-                        .id("unconfigured-connect-prompt")
+        let (is_unconfigured, is_remote_daemon, is_preview_daemon, needs_picker, maintenance_msg) = {
+            let s = self.store.read(cx);
+            (
+                s.active_daemon.is_unconfigured(),
+                s.active_daemon.is_remote,
+                s.active_daemon.is_preview,
+                s.needs_project_picker,
+                s.maintenance_reason.clone(),
+            )
+        };
+        let show_project_picker =
+            needs_picker && !is_remote_daemon && !is_preview_daemon && maintenance_msg.is_none();
+        let primary_pane = if is_unconfigured {
+            div()
+                .id("unconfigured-connect-prompt")
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(theme.space(Space::Xl))
+                .child(
+                    div()
+                        .w(theme.scaled(460.0))
+                        .p(theme.space(Space::Lg))
+                        .rounded(theme.radius(RadiusStep::Md))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_default())
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(Space::Md))
+                        .child(
+                            div()
+                                .text_size(theme.scaled(14.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_primary())
+                                .child("Connect to a Yunta server"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.scaled(12.5))
+                                .text_color(theme.ink_muted())
+                                .child("Local daemons run on macOS and Linux. Enter a remote server URL and token, launch with --server <url>, or open Preview Mode explicitly."),
+                        )
+                        .child(self.connect_url_input.clone())
+                        .child(self.connect_token_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
+                                        .id("connect-prompt-submit-btn")
+                                        .cursor_pointer()
+                                        .px(theme.space(Space::Md))
+                                        .py(theme.space(Space::Xs))
+                                        .rounded(theme.radius(RadiusStep::Sm))
+                                        .bg(theme.control_primary_bg())
+                                        .hover(|st| st.bg(theme.control_primary_highlight()))
+                                        .text_size(theme.scaled(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.control_primary_ink())
+                                        .child("Connect")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let url =
+                                                this.connect_url_input.read(cx).text().to_string();
+                                            let token = this
+                                                .connect_token_input
+                                                .read(cx)
+                                                .text()
+                                                .to_string();
+                                            this.connection.update(cx, |c, cx| {
+                                                c.connect_remote(url, token, cx);
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("connect-prompt-preview-btn")
+                                        .cursor_pointer()
+                                        .px(theme.space(Space::Md))
+                                        .py(theme.space(Space::Xs))
+                                        .rounded(theme.radius(RadiusStep::Sm))
+                                        .border_1()
+                                        .border_color(theme.border_default())
+                                        .bg(theme.surface_base())
+                                        .hover(|st| st.bg(theme.control_highlight()))
+                                        .text_size(theme.scaled(12.5))
+                                        .text_color(theme.ink_primary())
+                                        .child("Open Preview Mode")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.connection.update(cx, |c, cx| {
+                                                c.switch_to_preview(cx);
+                                            });
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else if show_project_picker {
+            div()
+                .id("empty-workspace-project-picker")
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(theme.space(Space::Xl))
+                .child(
+                    div()
+                        .w(theme.scaled(460.0))
+                        .p(theme.space(Space::Lg))
+                        .rounded(theme.radius(RadiusStep::Md))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_default())
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(Space::Md))
+                        .child(
+                            div()
+                                .text_size(theme.scaled(14.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_primary())
+                                .child("Open a project workspace"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.scaled(12.5))
+                                .text_color(theme.ink_muted())
+                                .child("Enter a local git repository path or drop a project folder onto the left dock."),
+                        )
+                        .child(self.project_path_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
+                                        .id("project-picker-open-btn")
+                                        .cursor_pointer()
+                                        .px(theme.space(Space::Md))
+                                        .py(theme.space(Space::Xs))
+                                        .rounded(theme.radius(RadiusStep::Sm))
+                                        .bg(theme.control_primary_bg())
+                                        .hover(|st| st.bg(theme.control_primary_highlight()))
+                                        .text_size(theme.scaled(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.control_primary_ink())
+                                        .child("Open Project")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let raw = this
+                                                .project_path_input
+                                                .read(cx)
+                                                .text()
+                                                .trim()
+                                                .to_string();
+                                            if !raw.is_empty() {
+                                                this.connection.update(cx, |c, cx| {
+                                                    c.add_project_folder(PathBuf::from(raw), cx);
+                                                });
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            active_tab
+                .as_ref()
+                .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
+                .unwrap_or_else(|| {
+                    div()
                         .flex_1()
                         .flex()
                         .flex_col()
                         .items_center()
                         .justify_center()
+                        .gap(theme.space(Space::Md))
                         .p(theme.space(Space::Xl))
                         .child(
                             div()
-                                .w(theme.scaled(460.0))
-                                .p(theme.space(Space::Lg))
-                                .rounded(theme.radius(RadiusStep::Md))
-                                .bg(theme.surface_raised())
-                                .border_1()
-                                .border_color(theme.border_default())
-                                .flex()
-                                .flex_col()
-                                .gap(theme.space(Space::Md))
-                                .child(
-                                    div()
-                                        .text_size(theme.scaled(14.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.ink_primary())
-                                        .child("Connect to a Yunta server"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.scaled(12.5))
-                                        .text_color(theme.ink_muted())
-                                        .child("Local daemons run on macOS and Linux. Enter a remote server URL and token, launch with --server <url>, or open Preview Mode explicitly."),
-                                )
-                                .child(self.connect_url_input.clone())
-                                .child(self.connect_token_input.clone())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(theme.space(Space::Sm))
-                                        .child(
-                                            div()
-                                                .id("connect-prompt-submit-btn")
-                                                .cursor_pointer()
-                                                .px(theme.space(Space::Md))
-                                                .py(theme.space(Space::Xs))
-                                                .rounded(theme.radius(RadiusStep::Sm))
-                                                .bg(theme.control_primary_bg())
-                                                .hover(|st| {
-                                                    st.bg(theme.control_primary_highlight())
-                                                })
-                                                .text_size(theme.scaled(12.5))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.control_primary_ink())
-                                                .child("Connect")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let url = this
-                                                        .connect_url_input
-                                                        .read(cx)
-                                                        .text()
-                                                        .to_string();
-                                                    let token = this
-                                                        .connect_token_input
-                                                        .read(cx)
-                                                        .text()
-                                                        .to_string();
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.connect_remote(url, token, cx);
-                                                    });
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("connect-prompt-preview-btn")
-                                                .cursor_pointer()
-                                                .px(theme.space(Space::Md))
-                                                .py(theme.space(Space::Xs))
-                                                .rounded(theme.radius(RadiusStep::Sm))
-                                                .border_1()
-                                                .border_color(theme.border_default())
-                                                .bg(theme.surface_base())
-                                                .hover(|st| st.bg(theme.control_highlight()))
-                                                .text_size(theme.scaled(12.5))
-                                                .text_color(theme.ink_primary())
-                                                .child("Open Preview Mode")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.switch_to_preview(cx);
-                                                    });
-                                                })),
-                                        ),
-                                ),
+                                .text_size(theme.scaled(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.ink_primary())
+                                .child(if let Some(ref reason) = maintenance_msg {
+                                    SharedString::from(format!("Maintenance mode: {reason}"))
+                                } else {
+                                    SharedString::from(format!(
+                                        "Press {PRIMARY_MOD_LABEL}+K to switch sessions or launch a run."
+                                    ))
+                                }),
                         )
-                        .into_any_element();
-                }
-                if needs_picker
-                    && !is_remote_daemon
-                    && !is_preview_daemon
-                    && maintenance_msg.is_none()
-                {
-                    return div()
-                        .id("empty-workspace-project-picker")
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .p(theme.space(Space::Xl))
                         .child(
                             div()
-                                .w(theme.scaled(460.0))
-                                .p(theme.space(Space::Lg))
-                                .rounded(theme.radius(RadiusStep::Md))
-                                .bg(theme.surface_raised())
-                                .border_1()
-                                .border_color(theme.border_default())
                                 .flex()
-                                .flex_col()
-                                .gap(theme.space(Space::Md))
+                                .flex_row()
+                                .gap(theme.space(Space::Sm))
                                 .child(
                                     div()
-                                        .text_size(theme.scaled(14.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.ink_primary())
-                                        .child("Open a project workspace"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.scaled(12.5))
-                                        .text_color(theme.ink_muted())
-                                        .child("Enter a local git repository path or drop a project folder onto the left dock."),
-                                )
-                                .child(self.project_path_input.clone())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(theme.space(Space::Sm))
-                                        .child(
-                                            div()
-                                                .id("project-picker-open-btn")
-                                                .cursor_pointer()
-                                                .px(theme.space(Space::Md))
-                                                .py(theme.space(Space::Xs))
-                                                .rounded(theme.radius(RadiusStep::Sm))
-                                                .bg(theme.control_primary_bg())
-                                                .hover(|st| {
-                                                    st.bg(theme.control_primary_highlight())
-                                                })
-                                                .text_size(theme.scaled(12.5))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.control_primary_ink())
-                                                .child("Open Project")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let raw = this
-                                                        .project_path_input
-                                                        .read(cx)
-                                                        .text()
-                                                        .trim()
-                                                        .to_string();
-                                                    if !raw.is_empty() {
-                                                        this.connection.update(cx, |c, cx| {
-                                                            c.add_project_folder(
-                                                                PathBuf::from(raw),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .into_any_element();
-                }
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(theme.space(Space::Md))
-                    .p(theme.space(Space::Xl))
-                    .child(
-                        div()
-                            .text_size(theme.scaled(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.ink_primary())
-                            .child(if let Some(ref reason) = maintenance_msg {
-                                SharedString::from(format!("Maintenance mode: {reason}"))
-                            } else {
-                                SharedString::from(format!(
-                                    "Press {PRIMARY_MOD_LABEL}+K to switch sessions or launch a run."
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(Space::Sm))
-                            .child(
-                                div()
                                     .id("empty-center-start-run-btn")
                                     .cursor_pointer()
                                     .px(theme.space(Space::Md))
@@ -2130,7 +2137,8 @@ impl MainWindow {
                             ),
                     )
                     .into_any_element()
-            });
+                })
+        };
 
         let editor_area = if let Some(ref right_tab) = split_tab {
             let split_hosts = TabViewHosts {
@@ -2709,26 +2717,6 @@ impl MainWindow {
                         ),
                 );
             }
-            pop = pop.child(
-                div()
-                    .id("daemon-opt-connect-remote")
-                    .cursor_pointer()
-                    .mt(theme.space(surco_tokens::Space::Xxs))
-                    .pt(theme.space(surco_tokens::Space::Xs))
-                    .border_t_1()
-                    .border_color(theme.border_subtle())
-                    .px(theme.space(surco_tokens::Space::Sm))
-                    .py(theme.space(surco_tokens::Space::Sm))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(12.0))
-                    .text_color(theme.tone_accent_fg())
-                    .child("Connect Remote Server...")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.connection
-                            .update(cx, |c, cx| c.switch_to_unconfigured(cx));
-                    })),
-            );
             let store_dismiss = self.store.clone();
             return Some(
                 div()

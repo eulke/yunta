@@ -203,7 +203,7 @@ impl PlanReviewView {
                         && this.decision_id.as_ref() == Some(&did);
                     let matches_key = committed_key.is_empty()
                         || this.current_passage_key().as_deref() == Some(committed_key.as_str());
-                    let matches_text = this.note_composer_text.trim() == submitted_text.trim();
+                    let matches_text = this.note_composer_text == submitted_text;
                     if matches_target && matches_key && matches_text {
                         this.note_composer_text.clear();
                         this.note_composer_open = false;
@@ -470,7 +470,7 @@ impl PlanReviewView {
                 .enumerate()
                 .map(|(i, l)| (i + 1, l.to_string()))
                 .collect()
-        } else if let Some(cached) = store.cached_file_contents.get(file) {
+        } else if let Some(cached) = store.file_content_for_session(dec.run.as_str(), file) {
             cached
                 .lines()
                 .enumerate()
@@ -1191,7 +1191,7 @@ impl PlanReviewView {
         let editor_target = if is_remote {
             None
         } else {
-            active_file.and_then(|f| worktree.map(|wt| wt.join(f)))
+            active_file.and_then(|f| worktree.map(|wt| (wt.join(f), wt.to_path_buf())))
         };
         let can_open_editor = editor_target.is_some();
         let anchor_line = self.selected_line_anchor.map(|n| n as u32);
@@ -1263,9 +1263,14 @@ impl PlanReviewView {
                         "No local worktree"
                     })
                     .on_click(move |_, _, cx| {
-                        if let Some(ref path) = editor_target {
+                        if let Some((ref path, ref wt)) = editor_target {
                             conn_ed.update(cx, |c, cx| {
-                                c.open_local_file(path.clone(), anchor_line, cx);
+                                c.open_local_file_in_worktree(
+                                    path.clone(),
+                                    anchor_line,
+                                    Some(wt.clone()),
+                                    cx,
+                                );
                             });
                         }
                     }),
@@ -1894,7 +1899,7 @@ impl PlanReviewView {
             for (ch_idx, ch) in task.changes.iter().enumerate() {
                 let file_path = ch.at.clone();
                 let conn_ed = self.connection.clone();
-                let local_target = worktree.map(|wt| wt.join(&ch.at));
+                let local_target = worktree.map(|wt| (wt.join(&ch.at), wt.to_path_buf()));
                 card = card.child(
                     div()
                         .flex()
@@ -1944,9 +1949,14 @@ impl PlanReviewView {
                                     .hover(|st| st.text_color(theme.ink_primary()))
                                     .child("$EDITOR")
                                     .on_click(move |_, _, cx| {
-                                        if let Some(ref p) = target {
+                                        if let Some((ref p, ref wt)) = target {
                                             conn_ed.update(cx, |c, cx| {
-                                                c.open_local_file(p.clone(), Some(1), cx);
+                                                c.open_local_file_in_worktree(
+                                                    p.clone(),
+                                                    Some(1),
+                                                    Some(wt.clone()),
+                                                    cx,
+                                                );
                                             });
                                         }
                                     }),

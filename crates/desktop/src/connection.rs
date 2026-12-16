@@ -48,12 +48,16 @@ use yunta_protocol::views::{
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DesktopStore, FactorySection, FocusedPane, OperationalState, StatusNotice, TabKind,
-    TerminalLaunchRequest, WorkflowEditorState,
+    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WorkflowEditorState,
 };
+#[cfg(unix)]
+use crate::workspace::{FocusedPane, TerminalLaunchRequest};
 
 /// Capacity of the epoch-tagged broadcast bus carrying daemon push notifications.
 const DESKTOP_NOTIFICATION_CAPACITY: usize = 256;
+
+/// Bounds paginated `run.list` sweeps so a buggy or cyclical cursor cannot loop forever.
+const MAX_RUN_LIST_PAGES: usize = 64;
 
 /// Balances rapid detection of external migration recovery against low idle daemon traffic (`5s`).
 const MAINTENANCE_POLL_INTERVAL_SECS: u64 = 5;
@@ -327,6 +331,7 @@ impl TargetDesktopTransport {
         self
     }
 
+    #[cfg(unix)]
     fn effective_project_root(&self) -> Option<PathBuf> {
         self.project_root
             .read()
@@ -1007,6 +1012,43 @@ impl DesktopTransport for TargetDesktopTransport {
     }
 }
 
+#[derive(Debug, Default)]
+struct WorktreeScanState {
+    seq: u64,
+    in_flight: bool,
+    pending_rescan: bool,
+}
+
+async fn fetch_all_runs_pages(
+    transport: &dyn DesktopTransport,
+) -> Result<(Vec<RunView>, bool), ProtocolError> {
+    let mut all_runs: Vec<RunView> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_RUN_LIST_PAGES {
+        let val = transport
+            .invoke(
+                Method::RunList,
+                json!(RunListParams {
+                    cursor: cursor.clone(),
+                    limit: None,
+                    all: true,
+                    project: None,
+                }),
+            )
+            .await?;
+        let page: Page<RunView> = serde_json::from_value(val)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
+        all_runs.extend(page.items);
+        match page.next_cursor {
+            Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
+                cursor = Some(next);
+            }
+            _ => return Ok((all_runs, true)),
+        }
+    }
+    Ok((all_runs, false))
+}
+
 /// Shared GPUI entity managing one multiplexed daemon connection and subscription pump
 /// across all open desktop windows.
 pub struct DaemonConnection {
@@ -1021,8 +1063,7 @@ pub struct DaemonConnection {
     watched_run: Arc<Mutex<Option<String>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
     loading_workflows: Arc<Mutex<BTreeSet<String>>>,
-    scanning_worktrees: Arc<Mutex<BTreeSet<String>>>,
-    worktree_scan_seq: Arc<AtomicU64>,
+    worktree_scans: Arc<Mutex<BTreeMap<String, WorktreeScanState>>>,
     _maintenance_poll_task: Option<gpui::Task<()>>,
 }
 
@@ -1048,8 +1089,7 @@ impl DaemonConnection {
             watched_run: Arc::new(Mutex::new(None)),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
             loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
-            scanning_worktrees: Arc::new(Mutex::new(BTreeSet::new())),
-            worktree_scan_seq: Arc::new(AtomicU64::new(0)),
+            worktree_scans: Arc::new(Mutex::new(BTreeMap::new())),
             _maintenance_poll_task: None,
         };
         conn.start_subscription_pump(cx);
@@ -1140,26 +1180,16 @@ impl DaemonConnection {
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let cur_epoch = epoch_ref.load(Ordering::Acquire);
-                        if let Ok(val) = transport
-                            .invoke(
-                                Method::RunList,
-                                json!(RunListParams {
-                                    cursor: None,
-                                    limit: None,
-                                    all: true,
-                                    project: None,
-                                }),
-                            )
-                            .await
+                        if let Ok((runs, exhaustive)) =
+                            fetch_all_runs_pages(transport.as_ref()).await
                         {
                             if epoch_ref.load(Ordering::Acquire) == cur_epoch {
-                                if let Ok(page) = serde_json::from_value::<Page<RunView>>(val) {
-                                    // best-effort: UI receiver drops on window shutdown.
-                                    let _ = tx_ui.send(PumpUpdate::RunsSnapshot {
-                                        epoch: cur_epoch,
-                                        runs: page.items,
-                                    });
-                                }
+                                // best-effort: UI receiver drops on window shutdown.
+                                let _ = tx_ui.send(PumpUpdate::RunsSnapshot {
+                                    epoch: cur_epoch,
+                                    runs,
+                                    exhaustive,
+                                });
                             }
                         }
                     }
@@ -1213,9 +1243,14 @@ impl DaemonConnection {
                                 refresh_worktree = true;
                                 s.apply_run_update(*run);
                             }
-                            PumpUpdate::RunsSnapshot { epoch, runs } if epoch == active_epoch => {
+                            PumpUpdate::RunsSnapshot {
+                                epoch,
+                                runs,
+                                exhaustive,
+                            } if epoch == active_epoch => {
                                 refresh_worktree = true;
-                                closed_tearoffs = s.apply_runs_snapshot(runs);
+                                closed_tearoffs =
+                                    s.apply_runs_snapshot_reconciling(runs, exhaustive);
                             }
                             _ => return,
                         }
@@ -1308,30 +1343,11 @@ impl DaemonConnection {
                         });
                     }
 
-                    let runs_items = if role.is_none_or(|r| r.can_invoke(Method::RunList)) {
-                        match transport
-                            .invoke(
-                                Method::RunList,
-                                json!(RunListParams {
-                                    cursor: None,
-                                    limit: None,
-                                    all: true,
-                                    project: None,
-                                }),
-                            )
-                            .await
-                        {
-                            Ok(val) => {
-                                let page: Page<RunView> =
-                                    serde_json::from_value(val).map_err(|e| {
-                                        ProtocolError::new(
-                                            ErrorCode::Internal,
-                                            Some("decode"),
-                                            e.to_string(),
-                                        )
-                                    })?;
-                                page.items
-                            }
+                    let (runs_items, runs_exhaustive) = if role
+                        .is_none_or(|r| r.can_invoke(Method::RunList))
+                    {
+                        match fetch_all_runs_pages(transport.as_ref()).await {
+                            Ok(pair) => pair,
                             Err(err) if err.rule.as_deref() == Some("migration_required") => {
                                 let fresh_status = transport
                                     .invoke(Method::DaemonStatus, json!({}))
@@ -1363,12 +1379,12 @@ impl DaemonConnection {
                                         transport.connected_role().or(role),
                                     ) =>
                             {
-                                Vec::new()
+                                (Vec::new(), false)
                             }
                             Err(err) => return Err(err),
                         }
                     } else {
-                        Vec::new()
+                        (Vec::new(), false)
                     };
 
                     let eff_role = transport.connected_role().or(role);
@@ -1425,6 +1441,7 @@ impl DaemonConnection {
 
                     Ok::<_, ProtocolError>(RefreshOutcome::Ready {
                         runs: runs_items,
+                        runs_exhaustive,
                         workflows,
                         projects,
                         daemon_status,
@@ -1481,6 +1498,7 @@ impl DaemonConnection {
                     }
                     Ok(Ok(RefreshOutcome::Ready {
                         runs,
+                        runs_exhaustive,
                         workflows,
                         projects,
                         daemon_status,
@@ -1509,7 +1527,7 @@ impl DaemonConnection {
                         }
                         s.apply_projects_list(projects);
                         apply_role_operational_state(s, role);
-                        let closed = s.apply_runs_snapshot(runs);
+                        let closed = s.apply_runs_snapshot_reconciling(runs, runs_exhaustive);
                         s.status_notice = handoff_notice
                             .filter(|(g, _)| *g == req_epoch)
                             .map(|(_, message)| StatusNotice {
@@ -1844,8 +1862,8 @@ impl DaemonConnection {
     }
 
     /// Scans the active local worktree files asynchronously on tokio's blocking pool with
-    /// per-session coalescing and sequence fencing so live voice bursts never saturate the
-    /// blocking pool or publish stale out-of-order scans.
+    /// per-session generation tracking and pending-rescan coalescing so live voice bursts never
+    /// saturate the blocking pool and newer requests are never silently dropped.
     pub fn refresh_worktree_files(&self, cx: &mut Context<Self>) {
         let (session_id, root) = {
             let s = self.store.read(cx);
@@ -1855,44 +1873,70 @@ impl DaemonConnection {
             {
                 return;
             }
-            let Some(root) = s.active_local_worktree() else {
+            let Some(root) = s.worktree_for_session(&s.active_session_id) else {
                 return;
             };
             (s.active_session_id.clone(), root)
         };
-        if let Ok(mut in_flight) = self.scanning_worktrees.lock() {
-            if !in_flight.insert(session_id.clone()) {
-                return;
+        let req_seq = match self.worktree_scans.lock() {
+            Ok(mut scans) => {
+                let st = scans.entry(session_id.clone()).or_default();
+                if st.in_flight {
+                    st.pending_rescan = true;
+                    return;
+                }
+                st.seq = st.seq.saturating_add(1);
+                st.in_flight = true;
+                st.pending_rescan = false;
+                st.seq
             }
-        }
+            Err(_) => return,
+        };
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let scan_seq_ref = Arc::clone(&self.worktree_scan_seq);
-        let req_seq = scan_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
-        let scanning_ref = Arc::clone(&self.scanning_worktrees);
+        let scans_ref = Arc::clone(&self.worktree_scans);
         let store = self.store.clone();
         let scan_root = root.clone();
         let sid_key = session_id.clone();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn_blocking(move || crate::workspace::scan_worktree_files(&scan_root))
                 .await;
-            if let Ok(mut in_flight) = scanning_ref.lock() {
-                in_flight.remove(&sid_key);
-            }
-            if epoch_ref.load(Ordering::Acquire) != req_epoch
-                || scan_seq_ref.load(Ordering::Acquire) != req_seq
-            {
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
             }
-            if let Ok(files) = res {
-                cx.update(|cx: &mut App| {
-                    store.update(cx, |s, cx| {
-                        s.apply_scanned_worktree_files(session_id, &root, files);
-                        cx.notify();
+            let (is_latest, should_rescan) = match scans_ref.lock() {
+                Ok(mut scans) => {
+                    if let Some(st) = scans.get_mut(&sid_key) {
+                        if st.seq == req_seq {
+                            st.in_flight = false;
+                            let rescan = std::mem::take(&mut st.pending_rescan);
+                            (true, rescan)
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (false, false)
+                    }
+                }
+                Err(_) => (false, false),
+            };
+            if is_latest {
+                if let Ok(files) = res {
+                    cx.update(|cx: &mut App| {
+                        store.update(cx, |s, cx| {
+                            s.apply_scanned_worktree_files(session_id, &root, files);
+                            cx.notify();
+                        });
                     });
-                });
+                }
+                if should_rescan {
+                    cx.update(|cx: &mut App| {
+                        // best-effort: coalesce queued worktree refresh after in-flight scan ends.
+                        let _ = entity.update(cx, |conn, cx| conn.refresh_worktree_files(cx));
+                    });
+                }
             }
         })
         .detach();
@@ -1976,11 +2020,16 @@ impl DaemonConnection {
         });
     }
 
-    /// Loads the full [`DecisionView`] for `(run_id, decision_id)` from the daemon.
+    /// Loads the full [`DecisionView`] for `(run_id, decision_id)` from the daemon,
+    /// re-fetching if a newer run snapshot invalidates the decision while the RPC is in flight.
     pub fn load_decision(&self, run_id: RunId, decision_id: DecisionId, cx: &mut Context<Self>) {
-        if self.store.read(cx).active_daemon.is_preview {
-            return;
-        }
+        let req_inval_seq = {
+            let s = self.store.read(cx);
+            if s.active_daemon.is_preview {
+                return;
+            }
+            s.decision_invalidation_seq(&decision_id)
+        };
         if let Ok(mut in_flight) = self.loading_decisions.lock() {
             if !in_flight.insert(decision_id.clone()) {
                 return;
@@ -1992,8 +2041,9 @@ impl DaemonConnection {
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
         let loading_ref = Arc::clone(&self.loading_decisions);
+        let expected_run = run_id.clone();
         let dec_key = decision_id.clone();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     let val = transport
@@ -2017,11 +2067,23 @@ impl DaemonConnection {
             } else {
                 return;
             }
+            let mut needs_reload = false;
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(dec)) => {
-                            if s.runs.iter().any(|r| r.id == dec.run) {
+                            if dec.id != dec_key || dec.run != expected_run {
+                                s.status_notice = Some(StatusNotice {
+                                    message: "decision.get returned mismatched decision payload"
+                                        .to_string(),
+                                    is_error: true,
+                                });
+                            } else if !s.runs.iter().any(|r| r.id == dec.run) {
+                                // Run was deleted while decision.get was in flight; discard.
+                            } else if s.decision_invalidation_seq(&dec_key) > req_inval_seq {
+                                // A newer snapshot invalidated this decision mid-flight; reload.
+                                needs_reload = true;
+                            } else {
                                 s.apply_decision_loaded(dec);
                             }
                         }
@@ -2035,6 +2097,12 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if needs_reload {
+                    // best-effort: hydrate the fresh decision revision after mid-flight invalidation.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.load_decision(expected_run, dec_key, cx);
+                    });
+                }
             });
         })
         .detach();
@@ -2297,10 +2365,19 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |_entity, cx| {
+            let epoch_check = Arc::clone(&epoch_ref);
             let res = runtime
-                .spawn(async move { transport.invoke(method, params).await })
+                .spawn(async move {
+                    if epoch_check.load(Ordering::Acquire) != req_epoch
+                        || transport.current_generation() != expected_gen
+                    {
+                        return Err(daemon_switched_err("before lifecycle action"));
+                    }
+                    transport.invoke(method, params).await
+                })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
@@ -2340,7 +2417,7 @@ impl DaemonConnection {
                                 }
                             } else {
                                 if let Ok(updated) = serde_json::from_value::<RunView>(val) {
-                                    s.apply_run_update(updated);
+                                    s.apply_existing_run_update(updated);
                                 }
                                 s.status_notice = Some(StatusNotice {
                                     message: format!("Completed {}", method.name()),
@@ -2457,7 +2534,7 @@ impl DaemonConnection {
                                 dec.resolved_option = Some(opt_clone);
                             }
                             if let Ok(updated) = serde_json::from_value::<RunView>(val) {
-                                s.apply_run_update(updated);
+                                s.apply_existing_run_update(updated);
                             }
                             s.status_notice = Some(StatusNotice {
                                 message: format!("Signed `{opt_label}` on r/{short}"),
@@ -2492,6 +2569,17 @@ impl DaemonConnection {
         if self.reject_if_read_only("decision.note", cx) {
             return;
         }
+        let submitted_raw_draft = draft_key
+            .as_ref()
+            .and_then(|key| {
+                self.store
+                    .read(cx)
+                    .sessions
+                    .get(params.run_id.as_str())
+                    .and_then(|se| se.note_drafts.get(key))
+                    .cloned()
+            })
+            .unwrap_or_else(|| params.text.clone());
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 if let Some(dec) = s.loaded_decisions.get_mut(&params.decision_id) {
@@ -2513,7 +2601,7 @@ impl DaemonConnection {
                         .sessions
                         .get(params.run_id.as_str())
                         .and_then(|se| se.note_drafts.get(key))
-                        .is_some_and(|cur| cur.trim() == params.text.trim());
+                        .is_some_and(|cur| cur == &submitted_raw_draft);
                     if matches_current {
                         s.remove_note_draft_for_run(&params.run_id, key);
                     }
@@ -2522,7 +2610,7 @@ impl DaemonConnection {
                         params.run_id.clone(),
                         params.decision_id.clone(),
                         key.clone(),
-                        params.text.clone(),
+                        submitted_raw_draft.clone(),
                         s.committed_note_seq,
                     ));
                 }
@@ -2538,7 +2626,6 @@ impl DaemonConnection {
         let store = self.store.clone();
         let run_id_for_draft = params.run_id.clone();
         let dec_id_for_draft = params.decision_id.clone();
-        let submitted_text = params.text.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
@@ -2574,7 +2661,7 @@ impl DaemonConnection {
                                         .sessions
                                         .get(run_id_for_draft.as_str())
                                         .and_then(|se| se.note_drafts.get(key))
-                                        .is_some_and(|cur| cur.trim() == submitted_text.trim());
+                                        .is_some_and(|cur| cur == &submitted_raw_draft);
                                     if matches_current {
                                         s.remove_note_draft_for_run(&run_id_for_draft, key);
                                     }
@@ -2583,7 +2670,7 @@ impl DaemonConnection {
                                         run_id_for_draft.clone(),
                                         dec_id_for_draft.clone(),
                                         key.clone(),
-                                        submitted_text.clone(),
+                                        submitted_raw_draft.clone(),
                                         s.committed_note_seq,
                                     ));
                                 }
@@ -3563,10 +3650,9 @@ impl DaemonConnection {
     pub fn switch_daemon(&mut self, target_id: String, cx: &mut Context<Self>) {
         // Immediately disarm any pending confirmation synchronously so a confirmation armed
         // against the previous daemon can never submit while switch_target is in flight.
-        if let Ok(mut g) = self.scanning_worktrees.lock() {
+        if let Ok(mut g) = self.worktree_scans.lock() {
             g.clear();
         }
-        self.worktree_scan_seq.fetch_add(1, Ordering::AcqRel);
         self._maintenance_poll_task = None;
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
@@ -3575,6 +3661,7 @@ impl DaemonConnection {
             s.invalidate_review_arm();
             s.disarm_migration_confirmation();
             s.daemon_popover_open = false;
+            s.context_menu_run = None;
             cx.notify();
         });
         let transport = Arc::clone(&self.transport);
@@ -3722,10 +3809,9 @@ impl DaemonConnection {
     }
 
     fn register_and_switch_daemon(&mut self, target: DaemonTarget, cx: &mut Context<Self>) {
-        if let Ok(mut g) = self.scanning_worktrees.lock() {
+        if let Ok(mut g) = self.worktree_scans.lock() {
             g.clear();
         }
-        self.worktree_scan_seq.fetch_add(1, Ordering::AcqRel);
         self._maintenance_poll_task = None;
         self.preflight_seq.fetch_add(1, Ordering::AcqRel);
         self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
@@ -3734,6 +3820,7 @@ impl DaemonConnection {
             s.invalidate_review_arm();
             s.disarm_migration_confirmation();
             s.daemon_popover_open = false;
+            s.context_menu_run = None;
             cx.notify();
         });
         let transport = Arc::clone(&self.transport);
@@ -3828,6 +3915,18 @@ impl DaemonConnection {
     /// before calling `open_in_local_editor` and routed directly into the embedded PTY dock so they
     /// receive an interactive terminal instead of exiting immediately with `Stdio::null()`.
     pub fn open_local_file(&self, path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) {
+        self.open_local_file_in_worktree(path, line, None, cx);
+    }
+
+    /// Opens a local file with an explicit originating worktree preference for nested-repo
+    /// disambiguation when launching a terminal editor from tear-off or review panes.
+    pub fn open_local_file_in_worktree(
+        &self,
+        path: PathBuf,
+        line: Option<u32>,
+        preferred_worktree: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if self.store.read(cx).active_daemon.is_remote {
             self.store.update(cx, |s, cx| {
                 s.status_notice = Some(StatusNotice {
@@ -3843,6 +3942,8 @@ impl DaemonConnection {
             #[cfg(unix)]
             Terminal(TerminalLaunchRequest, String),
         }
+        #[cfg(not(unix))]
+        let _ = preferred_worktree;
         #[cfg(unix)]
         let candidate_worktrees: Vec<PathBuf> = {
             let s = self.store.read(cx);
@@ -3862,6 +3963,8 @@ impl DaemonConnection {
                     }
                 }
             }
+            // Prefer the most specific (deepest) ancestor when worktrees are nested.
+            list.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
             list
         };
         let transport = Arc::clone(&self.transport);
@@ -3885,14 +3988,19 @@ impl DaemonConnection {
                         if let Some((program, args)) =
                             crate::terminal::detect_env_terminal_editor(&canonical, line)
                         {
-                            let matching_worktree =
+                            let explicit_cwd = preferred_worktree
+                                .filter(|wt| wt.is_dir())
+                                .map(|wt| std::fs::canonicalize(&wt).unwrap_or(wt))
+                                .filter(|can_wt| canonical.starts_with(can_wt));
+                            let matching_worktree = explicit_cwd.or_else(|| {
                                 candidate_worktrees.into_iter().find_map(|wt| {
                                     if !wt.is_dir() {
                                         return None;
                                     }
                                     let can_wt = std::fs::canonicalize(&wt).unwrap_or(wt);
                                     canonical.starts_with(&can_wt).then_some(can_wt)
-                                });
+                                })
+                            });
                             let cwd = matching_worktree.unwrap_or_else(|| {
                                 if canonical.is_dir() {
                                     canonical.clone()
@@ -5281,6 +5389,7 @@ enum RefreshOutcome {
     },
     Ready {
         runs: Vec<RunView>,
+        runs_exhaustive: bool,
         workflows: Vec<WorkflowSummaryView>,
         projects: Vec<String>,
         daemon_status: Option<DaemonStatusView>,
@@ -5302,5 +5411,6 @@ enum PumpUpdate {
     RunsSnapshot {
         epoch: u64,
         runs: Vec<RunView>,
+        exhaustive: bool,
     },
 }

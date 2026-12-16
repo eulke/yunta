@@ -583,10 +583,16 @@ pub fn execute_canonical_tear_off(
             cx.spawn(async move |cx: &mut gpui::AsyncApp| match open_task.await {
                 Ok(handle) => {
                     cx.update(|cx| {
-                        store_for_task.update(cx, |s, cx| {
-                            s.register_tear_off_handle(tear_off_id, handle.into());
+                        let any_handle: gpui::AnyWindowHandle = handle.into();
+                        let kept = store_for_task.update(cx, |s, cx| {
+                            let ok = s.register_tear_off_handle(tear_off_id, any_handle);
                             cx.notify();
+                            ok
                         });
+                        if !kept {
+                            // best-effort: close orphan window when tear-off was already removed.
+                            let _ = any_handle.update(cx, |_, window, _| window.remove_window());
+                        }
                     });
                 }
                 Err(_) => {

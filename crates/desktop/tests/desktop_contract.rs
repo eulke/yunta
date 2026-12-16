@@ -6046,6 +6046,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         steer_should_fail: AtomicBool,
         note_should_fail: AtomicBool,
         note_malformed: AtomicBool,
+        note_mismatch: AtomicBool,
         knowledge_should_fail: AtomicBool,
         resync_run_list_calls: AtomicUsize,
         notify_tx: tokio::sync::broadcast::Sender<EpochNotification>,
@@ -6106,8 +6107,13 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                             }))
                         } else {
                             let p: DecisionNoteParams = serde_json::from_value(params).unwrap();
+                            let resp_id = if self.note_mismatch.load(Ordering::SeqCst) {
+                                DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FDY").unwrap()
+                            } else {
+                                p.decision_id
+                            };
                             Ok(json!(yunta_protocol::views::DecisionView {
-                                id: p.decision_id,
+                                id: resp_id,
                                 run: p.run_id,
                                 node: yunta_domain::id::NodePath::parse("review").unwrap(),
                                 kind: yunta_domain::event::DecisionKind::Questions,
@@ -6247,6 +6253,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         steer_should_fail: AtomicBool::new(true),
         note_should_fail: AtomicBool::new(true),
         note_malformed: AtomicBool::new(false),
+        note_mismatch: AtomicBool::new(false),
         knowledge_should_fail: AtomicBool::new(true),
         resync_run_list_calls: AtomicUsize::new(0),
         notify_tx: notify_tx.clone(),
@@ -6415,17 +6422,37 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
         assert!(s.last_committed_note.is_none());
     });
 
-    // 4c. Newer edits typed while decision.note is in flight must not be clobbered on RPC success.
+    // 4b-2. Mismatched decision.note payload (different decision_id) must NOT clear draft.
     tx.note_malformed.store(false, Ordering::SeqCst);
+    tx.note_mismatch.store(true, Ordering::SeqCst);
+    conn.update(cx, |c, cx| {
+        c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
+    });
+    wait_until(cx, &|s| {
+        s.status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("mismatched"))
+    });
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.sessions
+                .get(run_live_id.as_str())
+                .and_then(|se| se.note_drafts.get(&draft_key))
+                .map(String::as_str),
+            Some("Fix race"),
+            "mismatched decision.note response must never clear the draft"
+        );
+        assert!(s.last_committed_note.is_none());
+    });
+
+    // 4c. Newer edits (including whitespace-only edits) typed while decision.note is in flight
+    // must not be clobbered on RPC success.
+    tx.note_mismatch.store(false, Ordering::SeqCst);
     conn.update(cx, |c, cx| {
         c.add_decision_note(note_params.clone(), Some(draft_key.clone()), cx);
     });
     store.update(cx, |s, _| {
-        s.set_note_draft_for_run(
-            &run_live_id,
-            draft_key.clone(),
-            "Fix race and check timeout".to_string(),
-        );
+        s.set_note_draft_for_run(&run_live_id, draft_key.clone(), "Fix race\n  ".to_string());
     });
     wait_until(cx, &|s| s.last_committed_note.is_some());
     store.read_with(cx, |s, _| {
@@ -6434,14 +6461,14 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                 .get(run_live_id.as_str())
                 .and_then(|se| se.note_drafts.get(&draft_key))
                 .map(String::as_str),
-            Some("Fix race and check timeout"),
-            "newer edits must survive completion of an earlier submitted note"
+            Some("Fix race\n  "),
+            "whitespace-only edits must survive completion of an earlier submitted note"
         );
     });
 
     // 4d. Unchanged draft clears strictly on decoded matching DecisionView success.
     let updated_note_params = DecisionNoteParams {
-        text: "Fix race and check timeout".to_string(),
+        text: "Fix race".to_string(),
         ..note_params
     };
     let prev_seq = store.read_with(cx, |s, _| s.committed_note_seq);
@@ -6576,6 +6603,15 @@ fn gpui_text_input_undo_reset_multiline_nav_and_tab_hold(cx: &mut TestAppContext
         assert_eq!(inp.text(), "  abcdef\n  xy\n  123456");
         inp.handle_tab(true, cx);
         assert_eq!(inp.text(), "abcdef\nxy\n123456");
+
+        // Selecting `"a\n"` in `"a\nb"` must only indent `"a"`, not the unselected `"b"` line.
+        inp.reset_text("a\nb".to_string(), cx);
+        inp.move_up(false, cx);
+        inp.move_line_start(false, cx);
+        inp.move_right(true, false, cx);
+        inp.move_right(true, false, cx);
+        inp.handle_tab(false, cx);
+        assert_eq!(inp.text(), "  a\nb");
     });
 }
 
@@ -6827,7 +6863,16 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         });
     assert_eq!(tab_line, Some(42));
 
-    // Authoritative resync snapshot missing run_a cleans up its session and voice stream.
+    // Non-exhaustive paginated snapshot preserves runs on unfetched pages.
+    let mut r_b_updated = r_b.clone();
+    r_b_updated.revision = 5;
+    let _ = store.apply_runs_snapshot_reconciling(vec![r_b_updated.clone()], false);
+    assert!(
+        store.sessions.contains_key(run_a.as_str()),
+        "incomplete paginated snapshot must preserve sessions on unfetched pages"
+    );
+
+    // Exhaustive authoritative resync snapshot missing run_a cleans up its session and voice stream.
     store.voice_streams.insert(
         run_a.clone(),
         vec![yunta_desktop::workspace::VoiceEntry::steer(
@@ -6835,15 +6880,39 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
             "queued steer",
         )],
     );
-    let _closed = store.apply_runs_snapshot(vec![r_b]);
+    let _closed = store.apply_runs_snapshot(vec![r_b_updated.clone()]);
     assert!(!store.sessions.contains_key(run_a.as_str()));
     assert!(!store.voice_streams.contains_key(&run_a));
 
-    // Late failed steer rollback for deleted run_a must NOT resurrect its session.
+    // Late failed steer rollback and late existing-run update for deleted run_a must NOT resurrect it.
     store.rollback_optimistic_steer(&run_a, 1, "queued steer");
+    let late_deleted = make_test_run(run_a.clone(), RunStatus::Stopped, "ship");
+    store.apply_existing_run_update(late_deleted);
     assert!(
         !store.sessions.contains_key(run_a.as_str()),
-        "late steer rollback must not recreate a deleted session"
+        "late steer rollback or lifecycle update must not recreate a deleted session"
+    );
+    assert!(
+        !store.runs.iter().any(|r| r.id == run_a),
+        "apply_existing_run_update must never re-insert a deleted run"
+    );
+
+    // Out-of-order older revision update must be rejected BEFORE mutating worktree metadata.
+    let mut stale_rev = r_b;
+    stale_rev.revision = 1;
+    stale_rev.trees = vec![yunta_protocol::views::TreeView {
+        holder: "main".to_string(),
+        mode: "worktree".to_string(),
+        path: alpha_dir.display().to_string(),
+    }];
+    store.apply_existing_run_update(stale_rev);
+    assert_eq!(
+        store
+            .sessions
+            .get(run_b.as_str())
+            .and_then(|s| s.worktree_path.as_deref()),
+        Some(beta_dir.as_path()),
+        "stale older-revision run update must not regress session worktree_path"
     );
 }
 
@@ -6851,7 +6920,7 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
 fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
     cx: &mut TestAppContext,
 ) {
-    use gpui::Focusable;
+    use gpui::{div, prelude::*, FocusHandle, Focusable};
 
     cx.update(|cx| {
         cx.bind_keys(yunta_desktop::actions::build_keybindings());
@@ -6895,10 +6964,11 @@ fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
     });
     main_cx.run_until_parked();
 
-    // Open an overlay popover and focus the Workspace root -> !Terminal Escape must dismiss it.
+    // 1. Focus Workspace root -> !Terminal Escape dismisses popover and Shift+Escape maximizes dock.
     store.update(main_cx, |s, cx| {
         s.daemon_popover_open = true;
         s.bottom_dock_open = true;
+        s.bottom_dock_maximized = false;
         cx.notify();
     });
     main_cx.update(|window, cx| {
@@ -6913,7 +6983,7 @@ fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
         "!Terminal Escape must dispatch when MainWindow carries Workspace key context"
     );
 
-    // Reopen the popover and focus TerminalPane (Terminal key context) -> !Terminal Escape must yield.
+    // 2. Focus remote TerminalPane fallback (tracked focus, no Terminal context) -> Escape STILL works!
     store.update(main_cx, |s, cx| {
         s.daemon_popover_open = true;
         cx.notify();
@@ -6927,7 +6997,93 @@ fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
     main_cx.simulate_keystrokes("escape");
     main_cx.run_until_parked();
     assert!(
-        store.read_with(main_cx, |s, _| s.daemon_popover_open),
-        "!Terminal Escape must not fire while TerminalPane has focus"
+        !store.read_with(main_cx, |s, _| s.daemon_popover_open),
+        "remote TerminalPane fallback must keep focus mounted so Workspace shortcuts still dispatch"
     );
+
+    // 3. Dedicated Workspace -> Terminal context hierarchy matching Unix PTY viewport:
+    //    !Terminal Escape yields in Terminal context, while Shift+Escape (MaximizeTerminal) and
+    //    Ctrl+` (ToggleTerminal) still bubble up to Workspace!
+    struct ContextHarness {
+        workspace_focus: FocusHandle,
+        terminal_focus: FocusHandle,
+        dismiss_count: usize,
+        maximize_count: usize,
+        toggle_terminal_count: usize,
+    }
+    impl gpui::Render for ContextHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+                .key_context("Workspace")
+                .track_focus(&self.workspace_focus)
+                .on_action(
+                    cx.listener(|this, _: &yunta_desktop::actions::DismissOverlay, _, _| {
+                        this.dismiss_count += 1;
+                    }),
+                )
+                .on_action(cx.listener(
+                    |this, _: &yunta_desktop::actions::MaximizeTerminal, _, _| {
+                        this.maximize_count += 1;
+                    },
+                ))
+                .on_action(
+                    cx.listener(|this, _: &yunta_desktop::actions::ToggleTerminal, _, _| {
+                        this.toggle_terminal_count += 1;
+                    }),
+                )
+                .child(
+                    div()
+                        .key_context("Terminal")
+                        .track_focus(&self.terminal_focus),
+                )
+        }
+    }
+
+    let (harness, harness_cx) = cx.add_window_view(|_, cx| ContextHarness {
+        workspace_focus: cx.focus_handle(),
+        terminal_focus: cx.focus_handle(),
+        dismiss_count: 0,
+        maximize_count: 0,
+        toggle_terminal_count: 0,
+    });
+    harness_cx.run_until_parked();
+
+    // Focused in Workspace -> Escape dispatches DismissOverlay.
+    harness_cx.update(|window, cx| {
+        let wf = harness.read(cx).workspace_focus.clone();
+        window.focus(&wf, cx);
+    });
+    harness_cx.run_until_parked();
+    harness_cx.simulate_keystrokes("escape");
+    harness_cx.run_until_parked();
+    assert_eq!(harness.read_with(harness_cx, |h, _| h.dismiss_count), 1);
+
+    // Focused in Terminal -> !Terminal Escape yields, while Shift+Escape and Ctrl+` still dispatch.
+    harness_cx.update(|window, cx| {
+        let tf = harness.read(cx).terminal_focus.clone();
+        window.focus(&tf, cx);
+    });
+    harness_cx.run_until_parked();
+    harness_cx.simulate_keystrokes("escape");
+    harness_cx.simulate_keystrokes("shift-escape");
+    harness_cx.simulate_keystrokes("ctrl-`");
+    harness_cx.run_until_parked();
+    harness.read_with(harness_cx, |h, _| {
+        assert_eq!(
+            h.dismiss_count, 1,
+            "!Terminal Escape must not dispatch while a mounted Terminal context has focus"
+        );
+        assert_eq!(
+            h.maximize_count, 1,
+            "Shift+Escape must still dispatch MaximizeTerminal from inside Terminal context"
+        );
+        assert_eq!(
+            h.toggle_terminal_count, 1,
+            "Ctrl+` must still dispatch ToggleTerminal from inside Terminal context"
+        );
+    });
 }
