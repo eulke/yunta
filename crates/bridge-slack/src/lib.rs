@@ -311,6 +311,7 @@ fn parse_slack_fingerprint(fp: &str) -> Option<(String, Option<String>)> {
     Some((ch.to_string(), thread_ts))
 }
 
+#[derive(Debug)]
 struct PreparedSlackPost {
     channel: String,
     thread_ts: Option<String>,
@@ -351,10 +352,9 @@ async fn prepare_slack_public_event(
                     target = Some((ch, ts));
                 }
             }
-            Err(err) if default_channel.trim().is_empty() => {
+            Err(err) => {
                 return Err(err);
             }
-            Err(_) => {}
         }
     }
     let target = target.or_else(|| {
@@ -877,10 +877,9 @@ impl SlackBridgeServer {
                                             resumed_ch = Some(ch);
                                         }
                                     }
-                                    Err(err) if cfg.default_channel.trim().is_empty() => {
+                                    Err(err) => {
                                         return Err(err);
                                     }
-                                    Err(_) => {}
                                 }
                             }
                             if resumed_ch.is_none() && !cfg.default_channel.trim().is_empty() {
@@ -2314,5 +2313,68 @@ mod tests {
         st.mark_terminal(run2.clone());
         st.record_active("C2".into(), run2);
         assert_eq!(st.get_latest("C2"), None);
+    }
+
+    #[tokio::test]
+    async fn prepare_slack_event_propagates_run_get_failure_even_with_default_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            post(|Json(body): Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "initialize" {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocol_version": 1,
+                                "server_version": "0.1.0",
+                                "capabilities": [],
+                                "actor_id": "test",
+                                "role": "admin"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "daemon temporarily unavailable",
+                )
+                    .into_response()
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpClient::connect(
+            &format!("http://{addr}"),
+            "test-token",
+            "slack-test",
+            "0.1.0",
+            yunta_domain::event::Surface::Bridge,
+        )
+        .await
+        .unwrap();
+        let run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA3").unwrap();
+        let ev = PublicEventRecord {
+            position: 1,
+            kind: "run_completed".into(),
+            run_id,
+            payload: json!({}),
+        };
+        let run_to_thread = Mutex::new(BTreeMap::new());
+        let err = prepare_slack_public_event(&client, &ev, "C-DEFAULT", &run_to_thread, None)
+            .await
+            .expect_err(
+                "transient run.get failure must propagate instead of falling back to default_channel",
+            );
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        server.abort();
     }
 }

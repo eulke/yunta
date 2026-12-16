@@ -3356,7 +3356,9 @@ impl TuiApp {
                 self.upsert_run(run.clone());
                 self.selected_run_id = Some(run.id.clone());
                 self.set_active_run(Some(run.clone()));
-                self.screen = ScreenId::RunMap;
+                if !self.is_editor_recovery_locked() {
+                    self.screen = ScreenId::RunMap;
+                }
                 self.selected_node = 0;
                 if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
                     effects.push(eff);
@@ -3369,7 +3371,9 @@ impl TuiApp {
                 if self.pending_open_run.as_ref() == Some(&run_id) {
                     self.pending_open_run = None;
                     self.set_active_run(Some(run.clone()));
-                    self.screen = ScreenId::RunMap;
+                    if !self.is_editor_recovery_locked() {
+                        self.screen = ScreenId::RunMap;
+                    }
                     self.selected_node = 0;
                     if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
                         effects.push(eff);
@@ -3382,15 +3386,17 @@ impl TuiApp {
                 let mut decision_requested = false;
                 if self.pending_open_decision_run.as_ref() == Some(&run_id) {
                     self.pending_open_decision_run = None;
-                    if let Some(dec) = run.decisions.iter().find(|d| d.open) {
-                        self.pending_open_decision = Some(dec.id.clone());
-                        effects.push(Effect::GetDecision {
-                            run_id: run_id.clone(),
-                            decision_id: dec.id.clone(),
-                        });
-                        decision_requested = true;
-                    } else {
-                        self.notice = Some("No open decision on this run.".to_string());
+                    if !self.is_editor_recovery_locked() {
+                        if let Some(dec) = run.decisions.iter().find(|d| d.open) {
+                            self.pending_open_decision = Some(dec.id.clone());
+                            effects.push(Effect::GetDecision {
+                                run_id: run_id.clone(),
+                                decision_id: dec.id.clone(),
+                            });
+                            decision_requested = true;
+                        } else {
+                            self.notice = Some("No open decision on this run.".to_string());
+                        }
                     }
                 }
                 if !decision_requested {
@@ -3607,13 +3613,16 @@ impl TuiApp {
                                 }
                             }
                         }
-                        if explicitly_requested {
+                        if explicitly_requested && !self.is_editor_recovery_locked() {
                             self.screen = ScreenId::PlanReview;
                         }
                         return effects;
                     }
                 }
                 if !explicitly_requested && self.screen != ScreenId::PlanReview {
+                    return effects;
+                }
+                if self.is_editor_recovery_locked() {
                     return effects;
                 }
                 if self.active_run.is_none() {
@@ -3747,7 +3756,9 @@ impl TuiApp {
                 self.upsert_run(run.clone());
                 self.set_active_run(Some(run));
                 self.plan_review = None;
-                self.screen = ScreenId::RunMap;
+                if !self.is_editor_recovery_locked() {
+                    self.screen = ScreenId::RunMap;
+                }
                 self.notice = Some("Decision recorded.".to_string());
             }
             News::DecisionPlaceMarked => {}
@@ -5364,6 +5375,10 @@ impl TuiApp {
             'S' => self.open_settings_scope(self.settings_scope),
             _ => UpdateOutcome::ignored(),
         }
+    }
+
+    fn is_editor_recovery_locked(&self) -> bool {
+        self.screen == ScreenId::EditorDiagnostics && self.editor_recovery.is_some()
     }
 
     fn active_editor_or_save_owner(&self) -> Option<String> {
@@ -7054,6 +7069,43 @@ mod voice_tests {
             "EditorDiagnostics must block opening the command palette so recovery drafts cannot be stranded"
         );
         assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+
+        // Delayed asynchronous navigation (RunLoaded / DecisionLoaded / RunStarted / DecisionResolved)
+        // must not leave EditorDiagnostics and strand recovery.
+        let sample = seeded_app();
+        let delayed_run = sample.runs[0].clone();
+        let mut delayed_dec = yunta_render::stories::sample_plan_review_decision();
+        delayed_dec.run = delayed_run.id.clone();
+        app.pending_open_run = Some(delayed_run.id.clone());
+        app.pending_open_decision_run = Some(delayed_run.id.clone());
+        app.pending_open_decision = Some(delayed_dec.id.clone());
+        let _ = app.apply_news(News::RunLoaded(delayed_run.clone()));
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed RunLoaded must not hijack EditorDiagnostics and strand recovery"
+        );
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: delayed_dec,
+            revision: Some(delayed_run.revision),
+        });
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed DecisionLoaded must not hijack EditorDiagnostics and strand recovery"
+        );
+        let _ = app.apply_news(News::RunStarted(delayed_run.clone()));
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed RunStarted must not hijack EditorDiagnostics and strand recovery"
+        );
+        let _ = app.apply_news(News::DecisionResolved(delayed_run));
+        assert_eq!(
+            app.screen,
+            ScreenId::EditorDiagnostics,
+            "delayed DecisionResolved must not hijack EditorDiagnostics and strand recovery"
+        );
 
         // Even if a same-scope EditorSaveFailed sets `editor_error` during conflict recovery,
         // `w` in EditorDiagnostics must remain blocked until `r` refreshes revision, and cross-scope
