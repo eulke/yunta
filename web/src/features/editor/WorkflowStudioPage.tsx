@@ -377,15 +377,16 @@ export function WorkflowStudioPage({
             ? encodeSavePlace(requestedPlace) === encodeSavePlace(conflictPlace)
             : conflictPlace.kind === "project" || conflictPlace.kind === "person");
         conflictBaselineErrorCountRef.current = sourceErrorCount;
+        // Evict confirmed-absent local layers independently of whether the active conflict targets them.
+        const absentPlaces: WorkflowPlace[] = requestedPlace
+          ? [requestedPlace]
+          : [{ kind: "project" }, { kind: "person" }];
+        for (const place of absentPlaces) {
+          evictDeletedWorkflowCaches(place, false, settled.errorSeq);
+        }
         if (matchesPlace) {
           setConflictSha(null);
-          const absentPlaces: WorkflowPlace[] = requestedPlace
-            ? [requestedPlace]
-            : [{ kind: "project" }, { kind: "person" }];
           confirmedAbsentRef.current = { places: absentPlaces, evidenceSeq: settled.errorSeq };
-          for (const place of absentPlaces) {
-            evictDeletedWorkflowCaches(place, false, settled.errorSeq);
-          }
         }
         return;
       }
@@ -486,6 +487,8 @@ export function WorkflowStudioPage({
           setConflictPlace(null);
           setOverwriteConfirmOpen(false);
           setLoadedKey(targetNewKey);
+        } else {
+          externalPlaceSwitchRef.current = false;
         }
       }
       return;
@@ -493,19 +496,43 @@ export function WorkflowStudioPage({
 
     if (sourceQuery.data) {
       const settled = getWorkflowSourceSettledSeq(sourceQueryKey);
-      if (!requestedPlace && sourceQuery.data.place.kind === "person" && settled.dataSeq > 0) {
-        const projectKey = queryKeys.workflowSource(workflowName, { kind: "project" });
-        const cachedProject = qc.getQueryData<WorkflowSourceView>(projectKey);
-        const projectDataSeq = getWorkflowSourceSettledSeq(projectKey).dataSeq;
-        if (cachedProject && projectDataSeq > settled.dataSeq) {
-          // A newer confirmed default-project revision shadows this older cached personal result.
-          qc.setQueryData<WorkflowSourceView>(sourceQueryKey, cachedProject);
-          recordWorkflowSourceCacheWrite(sourceQueryKey);
-          return;
+      if (settled.dataSeq > 0) {
+        if (!requestedPlace) {
+          // Promote any newer explicit project cache (shadows both older project and older personal).
+          const projectKey = queryKeys.workflowSource(workflowName, { kind: "project" });
+          const cachedProject = qc.getQueryData<WorkflowSourceView>(projectKey);
+          if (cachedProject && getWorkflowSourceSettledSeq(projectKey).dataSeq > settled.dataSeq) {
+            qc.setQueryData<WorkflowSourceView>(sourceQueryKey, cachedProject);
+            recordWorkflowSourceCacheWrite(sourceQueryKey);
+            return;
+          }
+          if (sourceQuery.data.place.kind === "person") {
+            // Promote any newer explicit personal cache for the same personal layer.
+            const personKey = queryKeys.workflowSource(workflowName, { kind: "person" });
+            const cachedPerson = qc.getQueryData<WorkflowSourceView>(personKey);
+            if (cachedPerson && getWorkflowSourceSettledSeq(personKey).dataSeq > settled.dataSeq) {
+              qc.setQueryData<WorkflowSourceView>(sourceQueryKey, cachedPerson);
+              recordWorkflowSourceCacheWrite(sourceQueryKey);
+              return;
+            }
+            // Unqualified resolution checks the project layer before the personal layer;
+            // only evict cached project entries older than this personal resolution.
+            evictDeletedWorkflowCaches({ kind: "project" }, false, settled.dataSeq);
+          }
+        } else {
+          // Promote any newer unqualified cache entry that resolved to this exact explicit place.
+          const unqualifiedKey = queryKeys.workflowSource(workflowName, null);
+          const cachedUnqualified = qc.getQueryData<WorkflowSourceView>(unqualifiedKey);
+          if (
+            cachedUnqualified &&
+            encodeSavePlace(cachedUnqualified.place) === encodeSavePlace(requestedPlace) &&
+            getWorkflowSourceSettledSeq(unqualifiedKey).dataSeq > settled.dataSeq
+          ) {
+            qc.setQueryData<WorkflowSourceView>(sourceQueryKey, cachedUnqualified);
+            recordWorkflowSourceCacheWrite(sourceQueryKey);
+            return;
+          }
         }
-        // Unqualified resolution checks the project layer before the personal layer;
-        // only evict cached project entries older than this personal resolution.
-        evictDeletedWorkflowCaches({ kind: "project" }, false, settled.dataSeq);
       }
       const placeTag = encodeSavePlace(sourceQuery.data.place);
       const key = `${workflowName}:${placeTag}:${sourceQuery.data.revision}`;
@@ -1361,6 +1388,7 @@ export function WorkflowStudioPage({
                 disabled={mutations.saveWorkflow.isPending || reloadingConflict}
                 onChange={(e) => {
                   manualDestinationRef.current = true;
+                  externalPlaceSwitchRef.current = false;
                   setSavePlace(decodeSavePlace(e.target.value));
                 }}
                 className="hidden sm:inline-block rounded-sm border border-border-default bg-surface-base px-2 py-1 text-caption text-ink-primary disabled:opacity-60"

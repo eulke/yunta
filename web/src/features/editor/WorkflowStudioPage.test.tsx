@@ -2742,6 +2742,205 @@ describe("WorkflowStudioPage", () => {
     );
   });
 
+  it("reconciles same-place newer project caches, preserves manual destination across template route switches, and evicts local caches during unrelated conflicts", async () => {
+    setDomainWasmEngineForTest(makeFakeEngine());
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+
+    // 1. Same-place reconciliation: unqualified project rev A -> explicit project rev B -> return unqualified -> promotes rev B.
+    const savedRevs: Array<unknown> = [];
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (place?.kind === "project") {
+          return {
+            name: "fragua",
+            place: { kind: "project" },
+            revision: "rev-proj-B",
+            source: "version: 1\ndescription: Project B\nnodes:\n  plan:\n    kind: gate\n",
+            gates: {},
+            inputs: [],
+          } as never;
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-A",
+          source: "version: 1\ndescription: Project A\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        savedRevs.push((params as { expected?: unknown } | undefined)?.expected);
+        return { name: "fragua", place: { kind: "project" }, revision: "rev-proj-C" } as never;
+      }
+      return {} as never;
+    });
+    const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v1 = renderStudio("fragua", {}, qc1);
+    await waitFor(() => {
+      expect(qc1.getQueryData(["workflowSource", "fragua", null])).toBeDefined();
+    });
+    await act(async () => {
+      await v1.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: { place: "project" },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(qc1.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+    });
+    await act(async () => {
+      await v1.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: {},
+      });
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(savedRevs).toHaveLength(1);
+    });
+    expect(savedRevs[0]).toEqual({ kind: "revision", sha256: "rev-proj-B" });
+    v1.unmount();
+
+    // 2. Missing ?place=project -> missing unqualified -> select other:beta -> project created -> keeps other:beta.
+    let created = false;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        if (!created) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        return {
+          name: "fragua",
+          place: { kind: "project" },
+          revision: "rev-proj-new",
+          source: "version: 1\ndescription: Created\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      return {} as never;
+    });
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v2 = renderStudio("fragua", { place: "project" }, qc2);
+    await waitFor(() => {
+      expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+        "project",
+      );
+    });
+    await act(async () => {
+      await v2.router.navigate({
+        to: "/editor/$workflow",
+        params: { workflow: "fragua" },
+        search: {},
+      });
+      await Promise.resolve();
+    });
+    fireEvent.change(screen.getByLabelText("Save destination"), {
+      target: { value: "other:beta" },
+    });
+    created = true;
+    await act(async () => {
+      await qc2.refetchQueries({ queryKey: ["workflowSource", "fragua"] });
+      await Promise.resolve();
+    });
+    expect((screen.getByLabelText("Save destination") as HTMLSelectElement).value).toBe(
+      "other:beta",
+    );
+    v2.unmount();
+
+    // 3. Active other:beta conflict + fresh unqualified not_found evicts local project & person caches while keeping beta conflict.
+    let localDeleted = false;
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "project.list") return { items: ["beta=/tmp/beta"] } as never;
+      if (method === "run.list") return { items: [] } as never;
+      if (method === "config.get") return SAMPLE_CONFIG as never;
+      if (method === "workflow.check") return { ok: true, diagnostics: [] } as never;
+      if (method === "workflow.get") {
+        const place = (params as { place?: { kind?: string } } | undefined)?.place;
+        if (localDeleted) {
+          throw new YuntaRpcError({
+            code: "not_found",
+            rule: "not_found",
+            data: { entity: "workflow", id: "fragua" },
+            fix: "verify `workflow` identifier `fragua` exists",
+          });
+        }
+        return {
+          name: "fragua",
+          place: place ?? { kind: "project" },
+          revision: "rev-local-1",
+          source: "version: 1\ndescription: Local\nnodes:\n  plan:\n    kind: gate\n",
+          gates: {},
+          inputs: [],
+        } as never;
+      }
+      if (method === "workflow.save") {
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          data: { found: "rev-beta-99" },
+          fix: "Beta conflict.",
+        });
+      }
+      return {} as never;
+    });
+    const qc3 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const v3a = renderStudio("fragua", { place: "person" }, qc3);
+    await waitFor(() => {
+      expect(qc3.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeDefined();
+    });
+    v3a.unmount();
+    const v3b = renderStudio("fragua", { place: "project" }, qc3);
+    await waitFor(() => {
+      expect(qc3.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeDefined();
+    });
+    v3b.unmount();
+
+    renderStudio("fragua", {}, qc3);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Save destination")).toBeTruthy();
+    });
+    fireEvent.change(screen.getByLabelText("Save destination"), {
+      target: { value: "other:beta" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/rev rev-beta-9/i)).toBeTruthy();
+    });
+
+    localDeleted = true;
+    await act(async () => {
+      await qc3.refetchQueries({ queryKey: ["workflowSource", "fragua", null] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(qc3.getQueryData(["workflowSource", "fragua", { kind: "project" }])).toBeUndefined();
+      expect(qc3.getQueryData(["workflowSource", "fragua", { kind: "person" }])).toBeUndefined();
+    });
+    expect(screen.getByText(/rev rev-beta-9/i)).toBeTruthy();
+  });
+
   it("evicts deleted cache at mutation level after unmount and surfaces transport errors on route switch", async () => {
     setDomainWasmEngineForTest(makeFakeEngine());
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
