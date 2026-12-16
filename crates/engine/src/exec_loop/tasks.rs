@@ -1680,7 +1680,9 @@ pub(super) fn uses_document(
                 source.trim().trim_end_matches('?') == format!("nodes.{producer}.{output}")
             }
         },
-        DocumentKind::Spec => match &tasks.spec {
+        // A self-planned task executes without a spec. Its ordering
+        // dependencies supply neither proofs nor replacements for them.
+        DocumentKind::Spec if matches!(tasks.plan, TaskPlanSource::Ref(_)) => match &tasks.spec {
             Some((
                 _,
                 ReadKind::NodeOutput {
@@ -2356,6 +2358,45 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
 mod tests {
     use super::*;
 
+    fn publish_plan_and_proofs(
+        engine: &Engine,
+        append: &mut impl FnMut(EventBody),
+        plan: &TasksDocument,
+        spec: &SpecDocument,
+    ) {
+        for (name, out, doc_kind, bytes) in [
+            (
+                "plan",
+                "tasks",
+                DocumentKind::Tasks,
+                serde_json::to_vec(plan).unwrap(),
+            ),
+            (
+                "proofs",
+                "checks",
+                DocumentKind::Spec,
+                serde_json::to_vec(spec).unwrap(),
+            ),
+        ] {
+            let digest = engine.blobs().put(&bytes, 1_000_000).unwrap();
+            let node = NodePath::parse(name).unwrap();
+            let output = OutputName::parse(out).unwrap();
+            append(EventBody::DocumentAccepted {
+                node: node.clone(),
+                visit: 1,
+                output: output.clone(),
+                doc_kind,
+                digest: digest.clone(),
+                session: None,
+            });
+            append(EventBody::NodeFinished {
+                node,
+                visit: 1,
+                outputs: BTreeMap::from([(output, serde_json::json!({"digest": digest}))]),
+            });
+        }
+    }
+
     /// Reached by: `crates/engine/src/exec_loop/mod.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/projection.rs`
     #[test]
     fn delivery_keeps_distinct_checks_when_two_nodes_use_the_same_task_id() {
@@ -2387,7 +2428,9 @@ mod tests {
 version: 1
 defaults: {runner: worker, on_failure: {"*": ask}}
 nodes:
-  first: {kind: tasks, plan: self, prompt: First}
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  proofs: {kind: agent, prompt: Prove, after: [plan], outputs: {checks: spec}}
+  first: {kind: tasks, plan: self, after: [proofs], prompt: First}
   second: {kind: tasks, plan: self, after: [first], prompt: Second}
 "#,
         )
@@ -2403,6 +2446,14 @@ nodes:
                 at: Timestamp::from_millis(1),
             });
         };
+        // The earlier spec belongs to a different plan. Waiting for its
+        // producer does not make it a proof for either self-planned task.
+        publish_plan_and_proofs(
+            &engine,
+            &mut append,
+            &TasksDocument::example(),
+            &SpecDocument::example(),
+        );
         let task = TaskId::parse("edit").unwrap();
         for name in ["first", "second"] {
             let node = NodePath::parse(name).unwrap();
@@ -2605,37 +2656,7 @@ nodes:
                 at: Timestamp::from_millis(1),
             });
         };
-        for (name, out, doc_kind, bytes) in [
-            (
-                "plan",
-                "tasks",
-                DocumentKind::Tasks,
-                serde_json::to_vec(&plan).unwrap(),
-            ),
-            (
-                "proofs",
-                "checks",
-                DocumentKind::Spec,
-                serde_json::to_vec(&spec).unwrap(),
-            ),
-        ] {
-            let digest = engine.blobs().put(&bytes, 1_000_000).unwrap();
-            let node = NodePath::parse(name).unwrap();
-            let output = OutputName::parse(out).unwrap();
-            append(EventBody::DocumentAccepted {
-                node: node.clone(),
-                visit: 1,
-                output: output.clone(),
-                doc_kind,
-                digest: digest.clone(),
-                session: None,
-            });
-            append(EventBody::NodeFinished {
-                node,
-                visit: 1,
-                outputs: BTreeMap::from([(output, serde_json::json!({"digest": digest}))]),
-            });
-        }
+        publish_plan_and_proofs(&engine, &mut append, &plan, &spec);
         append(EventBody::NodeStarted {
             node: worker.clone(),
             visit: 1,
