@@ -451,7 +451,6 @@ async fn prepare_slack_public_event(
 }
 
 type RunThreadMap = Arc<Mutex<BTreeMap<RunId, (String, Option<String>)>>>;
-type ChannelLatestMap = Arc<Mutex<BTreeMap<String, RunId>>>;
 type OpenedPlacesMap = Arc<Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>>;
 
 #[derive(Debug, Clone)]
@@ -480,6 +479,49 @@ struct SlackConfirmMetadata {
     opened_at_ms: i64,
 }
 
+#[derive(Default)]
+struct ChannelRunState {
+    latest_active: BTreeMap<String, RunId>,
+    terminal_runs: BTreeSet<RunId>,
+}
+
+impl ChannelRunState {
+    fn record_active(&mut self, channel: String, run_id: RunId) {
+        if !self.terminal_runs.contains(&run_id) {
+            insert_bounded(
+                &mut self.latest_active,
+                channel,
+                run_id,
+                MAX_SLACK_CACHE_ENTRIES,
+            );
+        }
+    }
+
+    fn mark_terminal(&mut self, run_id: RunId) {
+        if !self.terminal_runs.contains(&run_id)
+            && self.terminal_runs.len() >= MAX_SLACK_CACHE_ENTRIES
+        {
+            if let Some(oldest) = self.terminal_runs.iter().next().cloned() {
+                self.terminal_runs.remove(&oldest);
+            }
+        }
+        self.terminal_runs.insert(run_id.clone());
+        self.latest_active.retain(|_, rid| rid != &run_id);
+    }
+
+    fn remove_if_matches(&mut self, channel: &str, run_id: &RunId) {
+        if self.latest_active.get(channel) == Some(run_id) {
+            self.latest_active.remove(channel);
+        }
+    }
+
+    fn get_latest(&self, channel: &str) -> Option<RunId> {
+        self.latest_active.get(channel).cloned()
+    }
+}
+
+type ChannelRunStateMap = Arc<Mutex<ChannelRunState>>;
+
 struct SlackServerState {
     config: SlackBridgeConfig,
     client: Arc<HttpClient>,
@@ -492,11 +534,9 @@ struct SlackServerState {
     thread_to_run: Arc<Mutex<BTreeMap<(String, String), RunId>>>,
     /// Maps `RunId` -> `(channel_id, Option<thread_ts>)`.
     run_to_thread: RunThreadMap,
-    /// Maps `channel_id` -> latest active `RunId` for channel-level slash commands.
-    channel_latest_run: ChannelLatestMap,
-    /// Bounded set of runs already observed in a terminal state so delayed slash-command
-    /// completion never reinserts a finished run into `channel_latest_run`.
-    terminal_runs: Arc<Mutex<BTreeSet<RunId>>>,
+    /// Synchronized latest-active channel mapping and bounded terminal-run set so
+    /// terminal invalidation never races with cache writes or recovery.
+    channel_state: ChannelRunStateMap,
     /// Serializes async persistence of the Slack thread correlation store.
     thread_store_flush_lock: Arc<Mutex<()>>,
     /// Shared per-actor `openedPlaces` state synced from review links and Web sessions.
@@ -520,14 +560,10 @@ impl SlackServerState {
     ) {
         if !channel.trim().is_empty() {
             let mut recorded_thread = false;
-            if !self.terminal_runs.lock().await.contains(&run_id) {
-                insert_bounded(
-                    &mut *self.channel_latest_run.lock().await,
-                    channel.clone(),
-                    run_id.clone(),
-                    MAX_SLACK_CACHE_ENTRIES,
-                );
-            }
+            self.channel_state
+                .lock()
+                .await
+                .record_active(channel.clone(), run_id.clone());
             if let Some(ref ts) = thread_ts {
                 if !ts.trim().is_empty() {
                     insert_bounded(
@@ -561,7 +597,7 @@ impl SlackServerState {
             &self.client,
             &self.thread_to_run,
             &self.run_to_thread,
-            &self.channel_latest_run,
+            &self.channel_state,
         )
         .await;
     }
@@ -571,7 +607,7 @@ async fn recover_slack_mappings(
     client: &HttpClient,
     thread_to_run: &Mutex<BTreeMap<(String, String), RunId>>,
     run_to_thread: &Mutex<BTreeMap<RunId, (String, Option<String>)>>,
-    channel_latest_run: &Mutex<BTreeMap<String, RunId>>,
+    channel_state: &Mutex<ChannelRunState>,
 ) {
     let mut cursor: Option<String> = None;
     let mut discovered: Vec<(String, Option<String>, RunId, bool)> = Vec::new();
@@ -609,8 +645,8 @@ async fn recover_slack_mappings(
     }
     let mut r2t = run_to_thread.lock().await;
     let mut t2r = thread_to_run.lock().await;
-    let mut c2r = channel_latest_run.lock().await;
-    // `run.list` returns runs newest-first, so select the FIRST active match per channel/thread.
+    let mut cstate = channel_state.lock().await;
+    // `run.list` returns runs newest-first, so select the FIRST active non-terminal match per channel/thread.
     let mut selected_active_channels = BTreeSet::new();
     let mut selected_active_threads = BTreeSet::new();
     for (ch, ts, run_id, is_active) in discovered {
@@ -629,8 +665,11 @@ async fn recover_slack_mappings(
                 insert_bounded(&mut t2r, key, run_id.clone(), MAX_SLACK_CACHE_ENTRIES);
             }
         }
-        if is_active && selected_active_channels.insert(ch.clone()) {
-            insert_bounded(&mut c2r, ch, run_id, MAX_SLACK_CACHE_ENTRIES);
+        if is_active
+            && !cstate.terminal_runs.contains(&run_id)
+            && selected_active_channels.insert(ch.clone())
+        {
+            cstate.record_active(ch, run_id);
         }
     }
 }
@@ -704,8 +743,7 @@ impl SlackBridgeServer {
         let client_arc = Arc::new(client);
         let thread_to_run = Arc::new(Mutex::new(BTreeMap::new()));
         let run_to_thread = Arc::new(Mutex::new(BTreeMap::new()));
-        let channel_latest_run = Arc::new(Mutex::new(BTreeMap::new()));
-        let terminal_runs = Arc::new(Mutex::new(BTreeSet::new()));
+        let channel_state = Arc::new(Mutex::new(ChannelRunState::default()));
         let thread_store_flush_lock = Arc::new(Mutex::new(()));
         let opened_places = Arc::new(Mutex::new(BTreeMap::new()));
 
@@ -725,13 +763,7 @@ impl SlackBridgeServer {
         }
 
         // Recover durable Slack channel/thread correlations once at startup.
-        recover_slack_mappings(
-            &client_arc,
-            &thread_to_run,
-            &run_to_thread,
-            &channel_latest_run,
-        )
-        .await;
+        recover_slack_mappings(&client_arc, &thread_to_run, &run_to_thread, &channel_state).await;
 
         let state = Arc::new(SlackServerState {
             config: config.clone(),
@@ -741,8 +773,7 @@ impl SlackBridgeServer {
             wall_now_secs,
             thread_to_run: Arc::clone(&thread_to_run),
             run_to_thread: Arc::clone(&run_to_thread),
-            channel_latest_run: Arc::clone(&channel_latest_run),
-            terminal_runs: Arc::clone(&terminal_runs),
+            channel_state: Arc::clone(&channel_state),
             thread_store_flush_lock: Arc::clone(&thread_store_flush_lock),
             opened_places: Arc::clone(&opened_places),
             last_action_ms: Mutex::new(BTreeMap::new()),
@@ -789,8 +820,7 @@ impl SlackBridgeServer {
                     let cfg = poll_cfg.clone();
                     let r2t = Arc::clone(&run_to_thread);
                     let t2r = Arc::clone(&thread_to_run);
-                    let c2r = Arc::clone(&channel_latest_run);
-                    let term_runs = Arc::clone(&terminal_runs);
+                    let cstate = Arc::clone(&channel_state);
                     let flush_lock = Arc::clone(&thread_store_flush_lock);
                     async move {
                         let is_terminal = matches!(
@@ -800,17 +830,7 @@ impl SlackBridgeServer {
                         if is_terminal {
                             // Always invalidate terminal runs from implicit channel selection,
                             // independent of outbound Slack API token configuration or post success.
-                            {
-                                let mut term = term_runs.lock().await;
-                                if term.len() >= MAX_SLACK_CACHE_ENTRIES {
-                                    if let Some(oldest) = term.iter().next().cloned() {
-                                        term.remove(&oldest);
-                                    }
-                                }
-                                term.insert(ev.run_id.clone());
-                            }
-                            let mut latest = c2r.lock().await;
-                            latest.retain(|_, rid| rid != &ev.run_id);
+                            cstate.lock().await.mark_terminal(ev.run_id.clone());
                         }
                         let Some(api_client) = api_c.as_ref() else {
                             return Ok(());
@@ -832,13 +852,11 @@ impl SlackBridgeServer {
                                     &post.blocks,
                                 )
                                 .await?;
-                            if !is_terminal && !term_runs.lock().await.contains(&ev.run_id) {
-                                insert_bounded(
-                                    &mut *c2r.lock().await,
-                                    post.channel.clone(),
-                                    ev.run_id.clone(),
-                                    MAX_SLACK_CACHE_ENTRIES,
-                                );
+                            if !is_terminal {
+                                cstate
+                                    .lock()
+                                    .await
+                                    .record_active(post.channel.clone(), ev.run_id.clone());
                             }
                             if post.thread_ts.is_none() && !ts.is_empty() {
                                 insert_bounded(
@@ -1055,62 +1073,53 @@ async fn resolve_slack_target_run(
             .cloned());
     }
     if !channel_id.trim().is_empty() {
-        if let Some(rid) = state
-            .channel_latest_run
-            .lock()
-            .await
-            .get(channel_id)
-            .cloned()
-        {
-            match state
-                .client
-                .call::<_, RunView>(
-                    "run.get",
-                    &RunIdParams {
-                        run_id: rid.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {
-                    return Ok(Some(rid));
-                }
-                Ok(_) => {
-                    {
-                        let mut term = state.terminal_runs.lock().await;
-                        if term.len() >= MAX_SLACK_CACHE_ENTRIES {
-                            if let Some(oldest) = term.iter().next().cloned() {
-                                term.remove(&oldest);
-                            }
-                        }
-                        term.insert(rid.clone());
-                    }
-                    let mut latest = state.channel_latest_run.lock().await;
-                    if latest.get(channel_id) == Some(&rid) {
-                        latest.remove(channel_id);
-                    }
-                }
-                Err(err) if err.code == ErrorCode::NotFound => {
-                    let mut latest = state.channel_latest_run.lock().await;
-                    if latest.get(channel_id) == Some(&rid) {
-                        latest.remove(channel_id);
-                    }
-                }
-                Err(err) => return Err(err),
+        let cached = { state.channel_state.lock().await.get_latest(channel_id) };
+        if let Some(rid) = cached {
+            if let Some(active_id) = validate_active_channel_run(state, channel_id, &rid).await? {
+                return Ok(Some(active_id));
             }
         }
         state.recover_mappings().await;
-        if let Some(rid) = state
-            .channel_latest_run
-            .lock()
-            .await
-            .get(channel_id)
-            .cloned()
-        {
-            return Ok(Some(rid));
+        let recovered = { state.channel_state.lock().await.get_latest(channel_id) };
+        if let Some(rid) = recovered {
+            return validate_active_channel_run(state, channel_id, &rid).await;
         }
     }
     Ok(None)
+}
+
+async fn validate_active_channel_run(
+    state: &SlackServerState,
+    channel_id: &str,
+    rid: &RunId,
+) -> Result<Option<RunId>, ProtocolError> {
+    match state
+        .client
+        .call::<_, RunView>(
+            "run.get",
+            &RunIdParams {
+                run_id: rid.clone(),
+            },
+        )
+        .await
+    {
+        Ok(view) if matches!(view.status, RunStatus::Running | RunStatus::Waiting) => {
+            Ok(Some(rid.clone()))
+        }
+        Ok(_) => {
+            state.channel_state.lock().await.mark_terminal(rid.clone());
+            Ok(None)
+        }
+        Err(err) if err.code == ErrorCode::NotFound => {
+            state
+                .channel_state
+                .lock()
+                .await
+                .remove_if_matches(channel_id, rid);
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn handle_healthz() -> impl IntoResponse {

@@ -174,17 +174,31 @@ impl JiraApiClient {
             }) {
                 return Ok(true);
             }
-            start_at = start_at.saturating_add(comments.len());
             let total = body
                 .get("total")
                 .and_then(Value::as_u64)
                 .and_then(|t| usize::try_from(t).ok());
             let is_last = body.get("isLast").and_then(Value::as_bool);
-            if total.is_some_and(|t| start_at >= t)
-                || is_last == Some(true)
-                || comments.is_empty()
-                || (total.is_none() && comments.len() < JIRA_COMMENT_RECONCILE_LIMIT)
-            {
+            if comments.is_empty() {
+                if total.is_some_and(|t| start_at < t) || is_last == Some(false) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("jira_reconcile_inconclusive"),
+                        format!(
+                            "Jira comment pagination for `{issue_key}` returned an empty page before reaching total comments"
+                        ),
+                    ));
+                }
+                return Ok(false);
+            }
+            start_at = start_at.saturating_add(comments.len());
+            if is_last == Some(true) || total.is_some_and(|t| start_at >= t) {
+                return Ok(false);
+            }
+            if is_last == Some(false) || total.is_some_and(|t| start_at < t) {
+                continue;
+            }
+            if comments.len() < JIRA_COMMENT_RECONCILE_LIMIT {
                 return Ok(false);
             }
         }

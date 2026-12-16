@@ -259,29 +259,31 @@ impl BridgeState {
     }
 
     /// Caches a webhook lookup `(repo_k, lookup_number) -> run.id` without letting a PR number
-    /// overwrite the originating issue stored in `run_to_issue`.
+    /// or foreign-repo fingerprint overwrite the originating issue stored in `run_to_issue`.
     async fn record_lookup_correlation(&self, repo_k: String, lookup_number: u64, run: &RunView) {
+        if let Some((fp_repo, fp_issue)) = run
+            .work_item_fingerprint
+            .as_deref()
+            .and_then(parse_github_fingerprint)
+        {
+            if fp_repo.eq_ignore_ascii_case(&repo_k) {
+                let mut r2i = self.run_to_issue.lock().await;
+                if !r2i.contains_key(&run.id) {
+                    insert_bounded(
+                        &mut r2i,
+                        run.id.clone(),
+                        fp_issue,
+                        MAX_GITHUB_CORRELATION_ENTRIES,
+                    );
+                }
+            }
+        }
         insert_bounded(
             &mut *self.issue_to_run.lock().await,
             (repo_k, lookup_number),
             run.id.clone(),
             MAX_GITHUB_CORRELATION_ENTRIES,
         );
-        if let Some((_, fp_issue)) = run
-            .work_item_fingerprint
-            .as_deref()
-            .and_then(parse_github_fingerprint)
-        {
-            let mut r2i = self.run_to_issue.lock().await;
-            if !r2i.contains_key(&run.id) {
-                insert_bounded(
-                    &mut r2i,
-                    run.id.clone(),
-                    fp_issue,
-                    MAX_GITHUB_CORRELATION_ENTRIES,
-                );
-            }
-        }
     }
 }
 

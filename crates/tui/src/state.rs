@@ -3959,12 +3959,15 @@ impl TuiApp {
                     }
                 }
                 let cfg = self.config_state_mut(scope);
-                if cfg.source == saved_source {
+                if matches_recovery {
+                    cfg.source = saved_source.clone();
                     cfg.dirty = false;
-                    cfg.last_acknowledged_source = None;
-                } else if cfg.dirty {
-                    cfg.last_acknowledged_source = Some(saved_source);
+                } else if cfg.source == saved_source {
+                    cfg.dirty = false;
                 }
+                // Retain the acknowledged source until its matching post-save `ConfigLoaded`
+                // arrives, so edits started either before or right after the ack advance CAS.
+                cfg.last_acknowledged_source = Some(saved_source);
                 self.notice = Some(format!("Saved {} configuration.", scope.as_str()));
                 effects.push(Effect::GetConfig {
                     scope: Some(scope.as_str().to_string()),
