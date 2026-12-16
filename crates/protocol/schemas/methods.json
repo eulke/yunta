@@ -14121,7 +14121,14 @@
                 "description": "Atomically consumes a human-authorized worker retry decision before re-executing\nan interrupted non-repeatable step on `lease_epoch`.",
                 "properties": {
                   "checkpoint_digest": {
-                    "$ref": "#/$defs/Digest"
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "decision": {
                     "$ref": "#/$defs/DecisionId"
@@ -14141,8 +14148,7 @@
                   "kind",
                   "worker_id",
                   "lease_epoch",
-                  "decision",
-                  "checkpoint_digest"
+                  "decision"
                 ],
                 "type": "object"
               },
@@ -32945,10 +32951,17 @@
             "type": "string"
           },
           "WorkerRetryAuthorization": {
-            "description": "One-use human retry authorization permitting a worker lease to resume an interrupted\nnon-repeatable checkpoint matching `checkpoint_digest` strictly on `lease_epoch`.",
+            "description": "One-use human retry authorization permitting a worker lease to resume an interrupted\nnon-repeatable step (with optional `checkpoint_digest`) strictly on `lease_epoch`.",
             "properties": {
               "checkpoint_digest": {
-                "$ref": "#/$defs/Digest"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "decision_id": {
                 "type": "string"
@@ -32961,7 +32974,6 @@
             },
             "required": [
               "decision_id",
-              "checkpoint_digest",
               "lease_epoch"
             ],
             "type": "object"
@@ -35422,7 +35434,14 @@
                 "description": "Atomically consumes a human-authorized worker retry decision before re-executing\nan interrupted non-repeatable step on `lease_epoch`.",
                 "properties": {
                   "checkpoint_digest": {
-                    "$ref": "#/$defs/Digest"
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "decision": {
                     "$ref": "#/$defs/DecisionId"
@@ -35442,8 +35461,7 @@
                   "kind",
                   "worker_id",
                   "lease_epoch",
-                  "decision",
-                  "checkpoint_digest"
+                  "decision"
                 ],
                 "type": "object"
               },

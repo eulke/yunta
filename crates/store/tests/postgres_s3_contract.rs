@@ -948,6 +948,128 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         .is_object_referenced(&Digest::of_bytes(b"unreferenced-pg-blob"))
         .unwrap());
 
+    // Verify PostgreSQL `append_fenced_worker_events` decodes `actor_json::text` and
+    // `body_json::text` cleanly when atomically consuming `WorkerRetryConsumed`, succeeding
+    // once and rejecting duplicate consumption with `StoreError::RetryAuthorizationConsumed`.
+    {
+        let retry_run = RunId::from_parts(1_700_000_009_000, 91);
+        pg.append(&run_created_event(&retry_run)).unwrap();
+        let wid = yunta_domain::id::WorkerId::from_parts(1_700_000_009_000, 1);
+        let cp_dig = Digest::of_bytes(b"pg-interrupted-cp");
+        let dec_id = yunta_domain::id::DecisionId::from_parts(1_700_000_009_000, 7);
+        let lease1 = pg
+            .claim_worker_lease_with_meta(
+                retry_run.as_str(),
+                wid.as_str(),
+                1_700_000_009_000,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(lease1.lease_epoch, 1);
+        pg.append_fenced_worker_events(
+            &retry_run,
+            wid.as_str(),
+            1,
+            &Actor::engine(),
+            Timestamp::from_millis(1_700_000_009_010),
+            &[EventBody::CheckpointSaved {
+                digest: cp_dig.clone(),
+                refs: Vec::new(),
+            }],
+        )
+        .unwrap()
+        .expect("fenced CheckpointSaved must commit");
+        assert_eq!(
+            pg.release_worker_lease_atomic(
+                &retry_run,
+                wid.as_str(),
+                1,
+                Some(2),
+                Timestamp::from_millis(1_700_000_009_020),
+                vec![(
+                    Actor::engine(),
+                    EventBody::WorkerReleased {
+                        worker_id: wid.clone(),
+                        lease_epoch: yunta_domain::id::LeaseEpoch(1),
+                        reason: yunta_domain::event::WorkerReleaseReason::Parked,
+                    },
+                )],
+                vec![(
+                    Actor::engine(),
+                    EventBody::WorkerInterruptionRecorded {
+                        decision: dec_id.clone(),
+                        lease_epoch: yunta_domain::id::LeaseEpoch(1),
+                        checkpoint_digest: Some(cp_dig.clone()),
+                    },
+                )],
+                None,
+            )
+            .unwrap(),
+            yunta_store::traits::AtomicLeaseTransition::Applied
+        );
+        pg.append(&Event {
+            run: retry_run.clone(),
+            seq: Seq::new(5).unwrap(),
+            at: Timestamp::from_millis(1_700_000_009_030),
+            actor: Actor::person("ops", yunta_domain::event::Surface::Cli),
+            body: EventBody::DecisionResolved {
+                decision: dec_id.clone(),
+                option: yunta_domain::id::OptionId::parse("retry").unwrap(),
+                text: None,
+                how: yunta_domain::event::DecisionResolutionHow::Person,
+            },
+        })
+        .unwrap();
+        let lease2 = pg
+            .claim_worker_lease_with_meta(
+                retry_run.as_str(),
+                wid.as_str(),
+                1_700_000_009_040,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(lease2.lease_epoch, 2);
+        let consume_ev = EventBody::WorkerRetryConsumed {
+            worker_id: wid.clone(),
+            lease_epoch: yunta_domain::id::LeaseEpoch(2),
+            decision: dec_id.clone(),
+            checkpoint_digest: Some(cp_dig.clone()),
+        };
+        let first_consume = pg
+            .append_fenced_worker_events(
+                &retry_run,
+                wid.as_str(),
+                2,
+                &Actor::engine(),
+                Timestamp::from_millis(1_700_000_009_050),
+                std::slice::from_ref(&consume_ev),
+            )
+            .unwrap();
+        assert!(
+            first_consume.is_some(),
+            "first PostgreSQL WorkerRetryConsumed append must succeed cleanly"
+        );
+        let second_consume = pg.append_fenced_worker_events(
+            &retry_run,
+            wid.as_str(),
+            2,
+            &Actor::engine(),
+            Timestamp::from_millis(1_700_000_009_060),
+            &[consume_ev],
+        );
+        assert!(
+            matches!(
+                second_consume,
+                Err(yunta_store::traits::StoreError::RetryAuthorizationConsumed(_))
+            ),
+            "duplicate PostgreSQL WorkerRetryConsumed must fail with RetryAuthorizationConsumed: {second_consume:?}"
+        );
+    }
+
     // Admin apply path runs under pg_advisory_lock and recovers projections cleanly.
     let post = PostgresStore::apply_admin_migrations(cfg, true).unwrap();
     assert!(post.event_count >= 4);

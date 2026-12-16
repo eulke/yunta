@@ -585,6 +585,25 @@ impl ClusterRuntimeHandle {
                 }
             }));
 
+            // Independent single-flight periodic policy reconciliation task so blocked policy
+            // queries or lock contention never delay leader election renewal or stale-worker reaping.
+            let policy_disp = Arc::clone(&dispatcher);
+            let policy_interval = cfg.election_interval;
+            let policy_cancel = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(policy_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        () = policy_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            policy_disp.reload_policy_from_store_async().await;
+                        }
+                    }
+                }
+            }));
+
             // Leader election renewal + Active-Leader stale-worker lease reaper task.
             let loop_elector = elector.clone();
             let loop_status = Arc::clone(&status);
@@ -602,10 +621,6 @@ impl ClusterRuntimeHandle {
                         () = loop_cancel.cancelled() => break,
                         _ = ticker.tick() => {
                             let now_ms = current_epoch_ms();
-                            // Periodically reconcile persisted organization policy on every pod
-                            // (Active and Standby) so a missed NOTIFY or transient reload failure
-                            // always converges without waiting for another write or reconnect.
-                            loop_disp.reload_policy_from_store_async().await;
                             match loop_elector
                                 .try_acquire_async(
                                     &loop_cfg.leader_id,

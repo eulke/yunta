@@ -207,6 +207,17 @@ pub enum EnqueueMergeQueueOutcome {
     ParentPrMismatch(u64),
 }
 
+/// Outcome of an atomic sequence-fenced worker lease release or stale-lease reap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicLeaseTransition {
+    /// Lease matched, expected run revision matched, and events/requeue committed atomically.
+    Applied,
+    /// Lease was no longer active, owned by another worker, at a different epoch, or refreshed.
+    NotMatched,
+    /// Concurrent run events committed since `expected_last_seq` (caller must re-read and re-classify).
+    SequenceChanged,
+}
+
 /// Active worker lease record including optional source bundle and work metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveWorkerLeaseRow {

@@ -916,7 +916,8 @@ pub enum EventBody {
         worker_id: WorkerId,
         lease_epoch: LeaseEpoch,
         decision: DecisionId,
-        checkpoint_digest: Digest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_digest: Option<Digest>,
     },
     CheckpointSaved {
         digest: Digest,

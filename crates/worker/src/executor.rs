@@ -141,6 +141,7 @@ pub async fn execute_claimed_run_with_steering(
         .unwrap_or(yunta_domain::cluster::MAX_CHECKPOINT_BYTES);
 
     // 2. Restore prior portable checkpoint if this run was previously parked or rescheduled.
+    let mut checkpoint_interrupted_non_repeatable = false;
     if let Some(ref cp_digest) = claim.checkpoint_digest {
         let cp_raw = runner
             .download_blob_presigned(&run_id, lease_epoch, cp_digest, max_checkpoint_bytes)
@@ -151,37 +152,20 @@ pub async fn execute_claimed_run_with_steering(
                 format!("cannot parse prior checkpoint `{cp_digest}`: {e}"),
             )
         })?;
-        if artifact.interrupted_non_repeatable {
-            let Some(auth) = claim.retry_authorization.as_ref().filter(|auth| {
-                auth.checkpoint_digest == *cp_digest
+        checkpoint_interrupted_non_repeatable = artifact.interrupted_non_repeatable;
+        if checkpoint_interrupted_non_repeatable {
+            let valid_auth = claim.retry_authorization.as_ref().is_some_and(|auth| {
+                auth.checkpoint_digest.as_ref() == Some(cp_digest)
                     && auth.lease_epoch == lease_epoch
                     && !auth.decision_id.trim().is_empty()
-            }) else {
+            });
+            if !valid_auth {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("interrupted_non_repeatable"),
                     "prior checkpoint recorded an interrupted non-repeatable step; refusing silent re-execution without human resolution",
                 ));
-            };
-            let decision_id = yunta_domain::id::DecisionId::parse(&auth.decision_id)
-                .map_err(|e| ProtocolError::invalid("decision_id", e.to_string()))?;
-            let worker_id = yunta_domain::id::WorkerId::parse(runner.worker_id())
-                .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
-            // Atomically consume the one-use human retry authorization on the Control Plane
-            // BEFORE executing any non-repeatable command so repeated execution within the same
-            // lease epoch (for example via a cloned claim) is rejected fail-closed.
-            runner
-                .append_fenced_events(
-                    &run_id,
-                    lease_epoch,
-                    vec![EventBody::WorkerRetryConsumed {
-                        worker_id,
-                        lease_epoch: yunta_domain::id::LeaseEpoch(lease_epoch),
-                        decision: decision_id,
-                        checkpoint_digest: cp_digest.clone(),
-                    }],
-                )
-                .await?;
+            }
         }
         let bundle_bytes = runner
             .download_blob_presigned(
@@ -215,6 +199,47 @@ pub async fn execute_claimed_run_with_steering(
             patch_bytes.as_deref(),
             untracked_bytes.as_deref(),
         )?;
+    }
+
+    // 2b. Enforce strictly one-use atomic consumption for EVERY human-authorized retry —
+    //     whether backed by an interrupted checkpoint, an older checkpoint, or no checkpoint at all
+    //     — BEFORE executing any non-repeatable command.
+    let non_repeatable_retry = claim
+        .work_spec
+        .as_ref()
+        .is_some_and(|s| s.has_network_or_secrets && !s.repeatable)
+        && lease_epoch > 1;
+    let requires_retry_auth = checkpoint_interrupted_non_repeatable
+        || non_repeatable_retry
+        || claim.retry_authorization.is_some();
+    if requires_retry_auth {
+        let Some(auth) = claim.retry_authorization.as_ref().filter(|auth| {
+            auth.checkpoint_digest == claim.checkpoint_digest
+                && auth.lease_epoch == lease_epoch
+                && !auth.decision_id.trim().is_empty()
+        }) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("interrupted_non_repeatable"),
+                "reclaimed non-repeatable step requires valid human retry authorization bound to this lease epoch and checkpoint",
+            ));
+        };
+        let decision_id = yunta_domain::id::DecisionId::parse(&auth.decision_id)
+            .map_err(|e| ProtocolError::invalid("decision_id", e.to_string()))?;
+        let worker_id = yunta_domain::id::WorkerId::parse(runner.worker_id())
+            .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+        runner
+            .append_fenced_events(
+                &run_id,
+                lease_epoch,
+                vec![EventBody::WorkerRetryConsumed {
+                    worker_id,
+                    lease_epoch: yunta_domain::id::LeaseEpoch(lease_epoch),
+                    decision: decision_id,
+                    checkpoint_digest: claim.checkpoint_digest.clone(),
+                }],
+            )
+            .await?;
     }
 
     let Some(ref work_spec) = claim.work_spec else {

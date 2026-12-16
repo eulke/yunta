@@ -886,7 +886,7 @@ impl SqliteStore {
                         &existing_events,
                         expected_epoch,
                         decision,
-                        checkpoint_digest,
+                        checkpoint_digest.as_ref(),
                     )
                     .map_err(StoreError::RetryAuthorizationConsumed)?;
                 }
@@ -2754,11 +2754,14 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let raw_queue: Vec<CandidateQueueRow> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT wq.run_id, wq.project_id, wq.pool, wq.priority, wq.enqueued_at_ms,
+                "SELECT wq.run_id,
+                        COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), wq.project_id),
+                        wq.pool, wq.priority, wq.enqueued_at_ms,
                         wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
                         COALESCE(wl.lease_epoch, 0), wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
                  FROM worker_queue wq
                  JOIN runs r ON r.run_id = wq.run_id
+                 LEFT JOIN run_starters rs ON rs.run_id = wq.run_id
                  LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
                  WHERE wq.pool = ?1
                    AND r.status IN ('running', 'waiting')
@@ -2936,24 +2939,31 @@ impl SqliteStore {
             ])?;
         if changed > 0 {
             if let Some(wq_row) = restore_row {
-                let prio_s = serde_json::to_string(&wq_row.priority)?;
-                tx.prepare_cached(
-                    "INSERT OR IGNORE INTO worker_queue
-                     (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
-                      source_bundle_digest, base_sha, work_spec_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )?
-                .execute(params![
-                    wq_row.run_id.as_str(),
-                    wq_row.project_id.as_str(),
-                    wq_row.pool.as_str(),
-                    prio_s,
-                    wq_row.enqueued_at_ms,
-                    i64::from(wq_row.is_merge_repair),
-                    wq_row.source_bundle_digest.as_ref().map(Digest::as_str),
-                    wq_row.base_sha.as_deref(),
-                    wq_row.work_spec_json.as_deref(),
-                ])?;
+                let run_active: bool = tx
+                    .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
+                    .query_row([run_id], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .is_some_and(|s| s == "running" || s == "waiting");
+                if run_active {
+                    let prio_s = serde_json::to_string(&wq_row.priority)?;
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO worker_queue
+                         (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                          source_bundle_digest, base_sha, work_spec_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?
+                    .execute(params![
+                        wq_row.run_id.as_str(),
+                        wq_row.project_id.as_str(),
+                        wq_row.pool.as_str(),
+                        prio_s,
+                        wq_row.enqueued_at_ms,
+                        i64::from(wq_row.is_merge_repair),
+                        wq_row.source_bundle_digest.as_ref().map(Digest::as_str),
+                        wq_row.base_sha.as_deref(),
+                        wq_row.work_spec_json.as_deref(),
+                    ])?;
+                }
             }
         }
         tx.commit()?;
@@ -2963,17 +2973,48 @@ impl SqliteStore {
     /// Atomically releases a stale active worker lease (fenced by `lease_epoch` and
     /// `stale_cutoff_ms`), appends `events` when the run is still non-terminal, and optionally
     /// re-enqueues `requeue_row` inside one immediate SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn reap_stale_worker_lease_atomic(
         &self,
         run: &RunId,
         lease_epoch: u64,
         stale_cutoff_ms: i64,
+        expected_last_seq: Option<u64>,
         at: Timestamp,
         events: Vec<(Actor, EventBody)>,
         requeue_row: Option<crate::traits::WorkerQueueRow>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease_matches: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1
+                   AND MAX(last_heartbeat_ms, leased_at_ms) < ?3",
+            )?
+            .query_row(
+                params![
+                    run.as_str(),
+                    i64::try_from(lease_epoch).unwrap_or(i64::MAX),
+                    stale_cutoff_ms,
+                ],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !lease_matches {
+            return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+        }
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let (Some(exp_seq), Some((_, last_seq_i))) = (expected_last_seq, existing.as_ref()) {
+            let live_seq = u64::try_from(*last_seq_i).unwrap_or(0);
+            if live_seq != exp_seq {
+                return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+            }
+        }
         let released = tx
             .prepare_cached(
                 "UPDATE worker_leases SET active = 0
@@ -2986,12 +3027,8 @@ impl SqliteStore {
                 stale_cutoff_ms,
             ])?;
         if released == 0 {
-            return Ok(false);
+            return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
         }
-        let existing: Option<(String, i64)> = tx
-            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
-            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
         let mut status_changed = false;
         if let Some((status_s, last_seq_i)) = existing {
             if status_s == "running" || status_s == "waiting" {
@@ -3053,7 +3090,7 @@ impl SqliteStore {
         if let Some((running, waiting)) = counts {
             self.run_counts.store(running, waiting);
         }
-        Ok(true)
+        Ok(crate::traits::AtomicLeaseTransition::Applied)
     }
 
     /// Atomically releases an active worker lease, appends `always_events` (for non-final runs),
@@ -3065,13 +3102,42 @@ impl SqliteStore {
         run: &RunId,
         worker_id: &str,
         lease_epoch: u64,
+        expected_last_seq: Option<u64>,
         at: Timestamp,
         always_events: Vec<(Actor, EventBody)>,
         active_only_events: Vec<(Actor, EventBody)>,
         requeue_row: Option<crate::traits::WorkerQueueRow>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease_matches: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id = ?1 AND worker_id = ?2 AND lease_epoch = ?3 AND active = 1",
+            )?
+            .query_row(
+                params![
+                    run.as_str(),
+                    worker_id,
+                    i64::try_from(lease_epoch).unwrap_or(i64::MAX),
+                ],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !lease_matches {
+            return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
+        }
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let (Some(exp_seq), Some((_, last_seq_i))) = (expected_last_seq, existing.as_ref()) {
+            let live_seq = u64::try_from(*last_seq_i).unwrap_or(0);
+            if live_seq != exp_seq {
+                return Ok(crate::traits::AtomicLeaseTransition::SequenceChanged);
+            }
+        }
         let released = tx
             .prepare_cached(
                 "UPDATE worker_leases SET active = 0
@@ -3083,12 +3149,8 @@ impl SqliteStore {
                 i64::try_from(lease_epoch).unwrap_or(i64::MAX),
             ])?;
         if released == 0 {
-            return Ok(false);
+            return Ok(crate::traits::AtomicLeaseTransition::NotMatched);
         }
-        let existing: Option<(String, i64)> = tx
-            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
-            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
         let mut status_changed = false;
         if let Some((status_s, last_seq_i)) = existing {
             let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
@@ -3166,7 +3228,207 @@ impl SqliteStore {
         if let Some((running, waiting)) = counts {
             self.run_counts.store(running, waiting);
         }
+        Ok(crate::traits::AtomicLeaseTransition::Applied)
+    }
+
+    /// Appends `WorkerLeased` only while `(run, worker_id, lease_epoch)` remains the active lease
+    /// AND `runs.status` is still `running` or `waiting`, preventing publication onto stopped runs.
+    pub fn append_worker_leased_if_active_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        at: Timestamp,
+        body: EventBody,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease_valid: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id = ?1 AND worker_id = ?2 AND lease_epoch = ?3 AND active = 1",
+            )?
+            .query_row(
+                params![
+                    run.as_str(),
+                    worker_id,
+                    i64::try_from(lease_epoch).unwrap_or(i64::MAX)
+                ],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !lease_valid {
+            return Ok(false);
+        }
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((status_s, last_seq_i)) = existing else {
+            return Ok(false);
+        };
+        if status_s != "running" && status_s != "waiting" {
+            return Ok(false);
+        }
+        let next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+        let ev = Event {
+            run: run.clone(),
+            seq: Seq::new(next_seq)?,
+            at,
+            actor: Actor::engine(),
+            body,
+        };
+        append_event_unchecked_in_tx(&tx, &ev)?;
+        tx.commit()?;
         Ok(true)
+    }
+
+    /// Atomically stops a non-final run, deactivates any active worker lease, removes any
+    /// `worker_queue` entry, and appends `WorkerReleased` (when active) + `RunStopped` in a
+    /// single immediate SQLite transaction so concurrent `worker.claim` cannot slip in.
+    pub fn stop_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+        reason: yunta_domain::event::StopReason,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((status_s, last_seq_i)) = existing else {
+            return Ok(None);
+        };
+        if status_s == "finished" || status_s == "closed" {
+            return Err(StoreError::RunFinalized { run: run.clone() });
+        }
+        let active_lease: Option<(String, i64)> = tx
+            .prepare_cached(
+                "SELECT worker_id, lease_epoch FROM worker_leases
+                 WHERE run_id = ?1 AND active = 1",
+            )?
+            .query_row([run.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
+            .execute([run.as_str()])?;
+        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+            .execute([run.as_str()])?;
+        let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+        let fenced_lease = if let Some((wid_s, epoch_i)) = active_lease {
+            let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
+            let wid = yunta_domain::id::WorkerId::parse(&wid_s)
+                .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
+            let rel_ev = Event {
+                run: run.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor: Actor::engine(),
+                body: EventBody::WorkerReleased {
+                    worker_id: wid,
+                    lease_epoch: yunta_domain::id::LeaseEpoch(epoch_u),
+                    reason: yunta_domain::event::WorkerReleaseReason::Parked,
+                },
+            };
+            append_event_unchecked_in_tx(&tx, &rel_ev)?;
+            next_seq = next_seq.saturating_add(1);
+            Some((wid_s, epoch_u))
+        } else {
+            None
+        };
+        let mut status_changed = false;
+        if status_s != "stopped" {
+            status_changed = true;
+            let stop_ev = Event {
+                run: run.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor,
+                body: EventBody::RunStopped { reason },
+            };
+            append_event_unchecked_in_tx(&tx, &stop_ev)?;
+        }
+        let counts = if status_changed {
+            Some(count_live_and_waiting_on_conn(&tx)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some((running, waiting)) = counts {
+            self.run_counts.store(running, waiting);
+        }
+        Ok(fenced_lease)
+    }
+
+    /// Atomically closes a non-final run, deactivates any active worker lease, removes any
+    /// `worker_queue` entry, and appends `WorkerReleased` (when active) + `RunClosed` in a
+    /// single immediate SQLite transaction so concurrent `worker.claim` cannot slip in.
+    pub fn close_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((status_s, last_seq_i)) = existing else {
+            return Ok(None);
+        };
+        if status_s == "finished" || status_s == "closed" {
+            return Err(StoreError::RunFinalized { run: run.clone() });
+        }
+        let active_lease: Option<(String, i64)> = tx
+            .prepare_cached(
+                "SELECT worker_id, lease_epoch FROM worker_leases
+                 WHERE run_id = ?1 AND active = 1",
+            )?
+            .query_row([run.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        tx.prepare_cached("UPDATE worker_leases SET active = 0 WHERE run_id = ?1 AND active = 1")?
+            .execute([run.as_str()])?;
+        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+            .execute([run.as_str()])?;
+        let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+        let fenced_lease = if let Some((wid_s, epoch_i)) = active_lease {
+            let epoch_u = u64::try_from(epoch_i).unwrap_or(1);
+            let wid = yunta_domain::id::WorkerId::parse(&wid_s)
+                .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
+            let rel_ev = Event {
+                run: run.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor: Actor::engine(),
+                body: EventBody::WorkerReleased {
+                    worker_id: wid,
+                    lease_epoch: yunta_domain::id::LeaseEpoch(epoch_u),
+                    reason: yunta_domain::event::WorkerReleaseReason::Preempted,
+                },
+            };
+            append_event_unchecked_in_tx(&tx, &rel_ev)?;
+            next_seq = next_seq.saturating_add(1);
+            Some((wid_s, epoch_u))
+        } else {
+            None
+        };
+        let close_ev = Event {
+            run: run.clone(),
+            seq: Seq::new(next_seq)?,
+            at,
+            actor,
+            body: EventBody::RunClosed,
+        };
+        append_event_unchecked_in_tx(&tx, &close_ev)?;
+        let counts = count_live_and_waiting_on_conn(&tx)?;
+        tx.commit()?;
+        self.run_counts.store(counts.0, counts.1);
+        Ok(fenced_lease)
     }
 
     /// Returns the active [`yunta_domain::cluster::WorkerLeaseRecord`] for `run_id`, if any.
@@ -3473,29 +3735,6 @@ impl SqliteStore {
             .execute(params![
                 run_id,
                 i64::try_from(expected_epoch).unwrap_or(i64::MAX)
-            ])?;
-        Ok(affected > 0)
-    }
-
-    /// Atomically force-releases an active worker lease only if its latest heartbeat/lease time
-    /// is still at or before `stale_cutoff_ms`, preventing a race with a concurrent heartbeat.
-    pub fn force_release_stale_worker_lease(
-        &self,
-        run_id: &str,
-        expected_epoch: u64,
-        stale_cutoff_ms: i64,
-    ) -> Result<bool, StoreError> {
-        let conn = self.lock()?;
-        let affected = conn
-            .prepare_cached(
-                "UPDATE worker_leases SET active = 0
-                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1
-                   AND MAX(last_heartbeat_ms, leased_at_ms) <= ?3",
-            )?
-            .execute(params![
-                run_id,
-                i64::try_from(expected_epoch).unwrap_or(i64::MAX),
-                stale_cutoff_ms,
             ])?;
         Ok(affected > 0)
     }

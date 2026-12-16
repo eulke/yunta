@@ -196,11 +196,12 @@ pub struct WorkerWorkSpec {
 }
 
 /// One-use human retry authorization permitting a worker lease to resume an interrupted
-/// non-repeatable checkpoint matching `checkpoint_digest` strictly on `lease_epoch`.
+/// non-repeatable step (with optional `checkpoint_digest`) strictly on `lease_epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerRetryAuthorization {
     pub decision_id: String,
-    pub checkpoint_digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<Digest>,
     pub lease_epoch: u64,
 }
 
@@ -214,44 +215,60 @@ pub struct WorkerInterruptionBinding {
 
 /// Derives a strictly one-use [`WorkerRetryAuthorization`] from the immutable run event log
 /// when an explicit Control-Plane [`crate::event::EventBody::WorkerInterruptionRecorded`] binding
-/// for `checkpoint_digest` was resolved by a person with `"retry"` after `checkpoint_digest` was
-/// saved, has not been consumed by [`crate::event::EventBody::WorkerRetryConsumed`], and has not
-/// been superseded by another worker lease epoch.
+/// matching `checkpoint_digest` (including `None` for checkpoint-free interruptions or an older
+/// checkpoint digest) was resolved by a person with `"retry"`, has not been consumed by
+/// [`crate::event::EventBody::WorkerRetryConsumed`], and has not been superseded by another
+/// worker lease epoch.
 pub fn derive_worker_retry_authorization(
     events: &[crate::event::Event],
     lease_epoch: u64,
     checkpoint_digest: Option<&Digest>,
 ) -> Option<WorkerRetryAuthorization> {
-    let cp_digest = checkpoint_digest?;
-    let cp_idx = events.iter().rposition(|ev| {
-        matches!(
-            &ev.body,
-            crate::event::EventBody::CheckpointSaved { digest, .. } if digest == cp_digest
-        )
-    })?;
-    let mut bindings: BTreeMap<crate::id::DecisionId, (u64, Option<Digest>)> = BTreeMap::new();
-    for ev in events {
+    let latest_cp = events.iter().rev().find_map(|ev| match &ev.body {
+        crate::event::EventBody::CheckpointSaved { digest, .. } => Some(digest),
+        _ => None,
+    });
+    if latest_cp != checkpoint_digest {
+        return None;
+    }
+    let start_idx = match checkpoint_digest {
+        Some(cp_digest) => {
+            let cp_idx = events.iter().rposition(|ev| {
+                matches!(
+                    &ev.body,
+                    crate::event::EventBody::CheckpointSaved { digest, .. } if digest == cp_digest
+                )
+            })?;
+            cp_idx.saturating_add(1)
+        }
+        None => 0,
+    };
+    let tail = events.get(start_idx..)?;
+    let mut bindings: BTreeMap<crate::id::DecisionId, (usize, u64, Option<Digest>)> =
+        BTreeMap::new();
+    for (rel_idx, ev) in tail.iter().enumerate() {
         if let crate::event::EventBody::WorkerInterruptionRecorded {
             decision,
             lease_epoch: int_ep,
             checkpoint_digest: int_cp,
         } = &ev.body
         {
-            bindings.insert(decision.clone(), (int_ep.0, int_cp.clone()));
+            bindings.insert(decision.clone(), (rel_idx, int_ep.0, int_cp.clone()));
         }
     }
-    let after_cp = events.get(cp_idx.saturating_add(1)..)?;
     let (rel_res_idx, decision_id) =
-        after_cp
-            .iter()
+        tail.iter()
             .enumerate()
             .rev()
             .find_map(|(idx, ev)| match &ev.body {
                 crate::event::EventBody::DecisionResolved {
                     decision, option, ..
                 } if option.as_str() == "retry" => {
-                    let (int_ep, int_cp) = bindings.get(decision)?;
-                    if *int_ep < lease_epoch && int_cp.as_ref() == Some(cp_digest) {
+                    let (rec_idx, int_ep, int_cp) = bindings.get(decision)?;
+                    if idx > *rec_idx
+                        && *int_ep < lease_epoch
+                        && int_cp.as_ref() == checkpoint_digest
+                    {
                         Some((idx, decision.clone()))
                     } else {
                         None
@@ -259,13 +276,14 @@ pub fn derive_worker_retry_authorization(
                 }
                 _ => None,
             })?;
-    let after_res = after_cp.get(rel_res_idx.saturating_add(1)..).unwrap_or(&[]);
+    let after_res = tail.get(rel_res_idx.saturating_add(1)..).unwrap_or(&[]);
     let already_consumed = after_res.iter().any(|ev| match &ev.body {
         crate::event::EventBody::WorkerRetryConsumed { decision, .. }
             if decision == &decision_id =>
         {
             true
         }
+        crate::event::EventBody::WorkerInterruptionRecorded { .. } => true,
         crate::event::EventBody::WorkerLeased {
             lease_epoch: ep, ..
         } if ep.0 != lease_epoch => true,
@@ -276,27 +294,28 @@ pub fn derive_worker_retry_authorization(
     }
     Some(WorkerRetryAuthorization {
         decision_id: decision_id.as_str().to_string(),
-        checkpoint_digest: cp_digest.clone(),
+        checkpoint_digest: checkpoint_digest.cloned(),
         lease_epoch,
     })
 }
 
 /// Validates inside an atomic store transaction that a fenced
 /// [`crate::event::EventBody::WorkerRetryConsumed`] event matches an unconsumed human retry
-/// authorization for `(lease_epoch, checkpoint_digest)` on the latest persisted checkpoint.
+/// authorization for `(lease_epoch, checkpoint_digest)` on the run's latest persisted checkpoint.
 pub fn validate_worker_retry_consumption(
     events: &[crate::event::Event],
     lease_epoch: u64,
     decision_id: &crate::id::DecisionId,
-    checkpoint_digest: &Digest,
+    checkpoint_digest: Option<&Digest>,
 ) -> Result<(), String> {
     let latest_cp = events.iter().rev().find_map(|ev| match &ev.body {
         crate::event::EventBody::CheckpointSaved { digest, .. } => Some(digest),
         _ => None,
     });
-    if latest_cp != Some(checkpoint_digest) {
+    if latest_cp != checkpoint_digest {
         return Err(format!(
-            "retry authorization checkpoint `{checkpoint_digest}` does not match latest run checkpoint"
+            "retry authorization checkpoint `{}` does not match latest run checkpoint",
+            checkpoint_digest.map_or("none", Digest::as_str)
         ));
     }
     let Some(auth) = derive_worker_retry_authorization(events, lease_epoch, latest_cp) else {
@@ -305,7 +324,7 @@ pub fn validate_worker_retry_consumption(
         ));
     };
     if auth.decision_id != decision_id.as_str()
-        || auth.checkpoint_digest != *checkpoint_digest
+        || auth.checkpoint_digest.as_ref() != checkpoint_digest
         || auth.lease_epoch != lease_epoch
     {
         return Err(format!(

@@ -814,7 +814,7 @@ export type EventBody = {
   kind: "worker_interruption_recorded";
   lease_epoch: LeaseEpoch;
 } | {
-  checkpoint_digest: Digest;
+  checkpoint_digest?: Digest | null | undefined;
   decision: DecisionId;
   kind: "worker_retry_consumed";
   lease_epoch: LeaseEpoch;
@@ -2653,7 +2653,7 @@ export type WorkerReleaseParams = {
 export type WorkerReleaseReason = "completed" | "parked" | "preempted";
 
 export type WorkerRetryAuthorization = {
-  checkpoint_digest: Digest;
+  checkpoint_digest?: Digest | null | undefined;
   decision_id: string;
   lease_epoch: number;
 };

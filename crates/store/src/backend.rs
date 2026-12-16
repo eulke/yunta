@@ -288,21 +288,24 @@ impl ControlStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn reap_stale_worker_lease_atomic(
         &self,
         run: &RunId,
         lease_epoch: u64,
         stale_cutoff_ms: i64,
+        expected_last_seq: Option<u64>,
         at: Timestamp,
         events: Vec<(Actor, EventBody)>,
         requeue_row: Option<crate::traits::WorkerQueueRow>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         dispatch_store!(
             self,
             reap_stale_worker_lease_atomic(
                 run,
                 lease_epoch,
                 stale_cutoff_ms,
+                expected_last_seq,
                 at,
                 events,
                 requeue_row
@@ -316,23 +319,61 @@ impl ControlStore {
         run: &RunId,
         worker_id: &str,
         lease_epoch: u64,
+        expected_last_seq: Option<u64>,
         at: Timestamp,
         always_events: Vec<(Actor, EventBody)>,
         active_only_events: Vec<(Actor, EventBody)>,
         requeue_row: Option<crate::traits::WorkerQueueRow>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<crate::traits::AtomicLeaseTransition, StoreError> {
         dispatch_store!(
             self,
             release_worker_lease_atomic(
                 run,
                 worker_id,
                 lease_epoch,
+                expected_last_seq,
                 at,
                 always_events,
                 active_only_events,
                 requeue_row
             )
         )
+    }
+
+    pub fn append_worker_leased_if_active_atomic(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+        at: Timestamp,
+        body: EventBody,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            append_worker_leased_if_active_atomic(run, worker_id, lease_epoch, at, body)
+        )
+    }
+
+    pub fn stop_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+        reason: yunta_domain::event::StopReason,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        dispatch_store!(
+            self,
+            stop_run_and_fence_workers_atomic(run, at, actor, reason)
+        )
+    }
+
+    pub fn close_run_and_fence_workers_atomic(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        actor: Actor,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        dispatch_store!(self, close_run_and_fence_workers_atomic(run, at, actor))
     }
 
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
@@ -822,18 +863,6 @@ impl ControlStore {
         expected_epoch: u64,
     ) -> Result<bool, StoreError> {
         dispatch_store!(self, force_release_worker_lease(run_id, expected_epoch))
-    }
-
-    pub fn force_release_stale_worker_lease(
-        &self,
-        run_id: &str,
-        expected_epoch: u64,
-        stale_cutoff_ms: i64,
-    ) -> Result<bool, StoreError> {
-        dispatch_store!(
-            self,
-            force_release_stale_worker_lease(run_id, expected_epoch, stale_cutoff_ms)
-        )
     }
 
     pub fn upsert_initiative(

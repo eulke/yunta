@@ -9546,12 +9546,26 @@ nodes:
         assert!(!cap_events.is_empty());
 
         // 3c. Terminal `'started'` must never regress when stale `'queued'` or `'starting'`
-        //     updates arrive (verified through both `record_schedule_firing_run` and
-        //     `complete_schedule_firing_atomic` against falsifiable store reservations).
+        //     updates arrive (verified directly in SQLite immediately after each stale write AND
+        //     on an independent synthetic `'started'` slot whose run_id is absent from `runs`).
+        let read_firing_status = |sched_name: &str, slot_ms: i64| -> String {
+            let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+            conn.query_row(
+                "SELECT status FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+                rusqlite::params![sched_name, slot_ms],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
         engine
             .store_arc()
             .record_schedule_firing_run("sched-cap", TEST_SCHEDULE_SLOT_MS, None, "queued")
             .unwrap();
+        assert_eq!(
+            read_firing_status("sched-cap", TEST_SCHEDULE_SLOT_MS),
+            "started",
+            "stale record_schedule_firing_run('queued') must not regress terminal 'started' row"
+        );
         engine
             .store_arc()
             .complete_schedule_firing_atomic(
@@ -9562,6 +9576,49 @@ nodes:
                 None,
             )
             .unwrap();
+        assert_eq!(
+            read_firing_status("sched-cap", TEST_SCHEDULE_SLOT_MS),
+            "started",
+            "stale complete_schedule_firing_atomic('starting') must not regress terminal 'started' row"
+        );
+
+        // Synthetic terminal `'started'` firing whose `run_id` does NOT exist in `runs`:
+        // proves `AlreadyStarted` comes from the preserved `'started'` status itself rather than
+        // from `runs` existence.
+        let synthetic_slot_ms = TEST_SCHEDULE_SLOT_MS - ONE_MINUTE_MS;
+        let synthetic_run_id = "01JZZZZZZZZZZZZZZZZZZZZZZ9";
+        let reserved_synth = engine
+            .store_arc()
+            .reserve_schedule_firing_run("sched-cap", synthetic_slot_ms, synthetic_run_id)
+            .unwrap();
+        assert_eq!(reserved_synth, synthetic_run_id);
+        engine
+            .store_arc()
+            .record_schedule_firing_run(
+                "sched-cap",
+                synthetic_slot_ms,
+                Some(synthetic_run_id),
+                "started",
+            )
+            .unwrap();
+        engine
+            .store_arc()
+            .record_schedule_firing_run("sched-cap", synthetic_slot_ms, None, "queued")
+            .unwrap();
+        assert_eq!(
+            read_firing_status("sched-cap", synthetic_slot_ms),
+            "started",
+            "synthetic terminal 'started' row without a runs entry must resist 'queued' regression"
+        );
+        engine
+            .store_arc()
+            .complete_schedule_firing_atomic("sched-cap", synthetic_slot_ms, None, "starting", None)
+            .unwrap();
+        assert_eq!(
+            read_firing_status("sched-cap", synthetic_slot_ms),
+            "started",
+            "synthetic terminal 'started' row without a runs entry must resist 'starting' regression"
+        );
         let cap_gen: i64 = 1;
         assert!(engine
             .store_arc()
@@ -9569,8 +9626,8 @@ nodes:
                 "sched-cap",
                 "default",
                 cap_gen,
-                TEST_SCHEDULE_SLOT_MS,
-                TEST_SCHEDULE_SLOT_MS,
+                synthetic_slot_ms,
+                synthetic_slot_ms,
             )
             .unwrap());
         let queued_check = engine
@@ -9578,7 +9635,7 @@ nodes:
             .list_queued_schedule_slots()
             .unwrap()
             .into_iter()
-            .find(|s| s.schedule_name == "sched-cap" && s.fire_at_ms == TEST_SCHEDULE_SLOT_MS)
+            .find(|s| s.schedule_name == "sched-cap" && s.fire_at_ms == synthetic_slot_ms)
             .expect("re-enqueued synthetic slot for non-regression test");
         let deferred_res = engine
             .store_arc()
@@ -9587,19 +9644,17 @@ nodes:
                 "sched-cap",
                 "default",
                 cap_gen,
-                TEST_SCHEDULE_SLOT_MS,
+                synthetic_slot_ms,
                 "other-candidate",
             )
             .unwrap();
         assert_eq!(
             deferred_res,
             yunta_store::server_state::DeferredScheduleReservation::AlreadyStarted(
-                cap_candidate.clone()
+                synthetic_run_id.to_string()
             ),
-            "terminal started firing must never regress to queued or starting (must return AlreadyStarted)"
+            "terminal started firing without a runs row must still return AlreadyStarted"
         );
-        // Even with the synthetic queue row present, next-minute admission must NOT be blocked
-        // as an in-flight `'starting'` overlap.
         let next_cap_admit = disp
             .schedules()
             .admit_slot_fenced(
@@ -10493,7 +10548,7 @@ nodes:
             claim_2.retry_authorization,
             Some(WorkerRetryAuthorization {
                 decision_id: worker_dec.id.as_str().to_string(),
-                checkpoint_digest: built_cp.artifact_digest.clone(),
+                checkpoint_digest: Some(built_cp.artifact_digest.clone()),
                 lease_epoch: 2,
             })
         );
@@ -10519,7 +10574,7 @@ nodes:
         let mut wrong_epoch_claim = claim_2.clone();
         wrong_epoch_claim.retry_authorization = Some(WorkerRetryAuthorization {
             decision_id: worker_dec.id.as_str().to_string(),
-            checkpoint_digest: built_cp.artifact_digest.clone(),
+            checkpoint_digest: Some(built_cp.artifact_digest.clone()),
             lease_epoch: 1,
         });
         let wrong_epoch_err = execute_claimed_run(
@@ -10585,6 +10640,305 @@ nodes:
             "worker.release",
             json!(WorkerReleaseParams {
                 run_id: nonrep_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 2,
+                reason: "done".into(),
+            }),
+        )
+        .await;
+
+        // 5a-ii. Isolate the one-use `WorkerRetryConsumed` guard BEFORE any replacement checkpoint
+        //        is saved, AND verify BOTH checkpoint-free and older non-interrupted checkpoint
+        //        human-approved retries execute strictly once.
+        let no_cp_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: no_cp_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS,
+                is_merge_repair: false,
+                source_bundle_digest: Some(src_bundle_digest.clone()),
+                base_sha: Some(base_sha.clone()),
+                work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+            })
+            .unwrap();
+        let no_cp_claim_1 = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
+        assert_eq!(no_cp_claim_1.lease.lease_epoch, 1);
+        assert!(no_cp_claim_1.checkpoint_digest.is_none());
+        let no_cp_reaped = engine
+            .worker_reap_stale_leases(
+                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1_000,
+                TEST_LEASE_TIMEOUT_MS,
+            )
+            .unwrap();
+        assert!(no_cp_reaped.iter().any(|(id, _, _)| id == &no_cp_run.id));
+        let no_cp_decs: Page<DecisionSummaryView> = rpc_ok(
+            &disp,
+            &admin,
+            "decision.list",
+            json!(DecisionListParams {
+                run_id: Some(no_cp_run.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let no_cp_dec = no_cp_decs
+            .items
+            .iter()
+            .find(|d| d.node.as_str() == "worker")
+            .expect("checkpoint-free non-repeatable reap must open worker Failure decision");
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: no_cp_run.id.clone(),
+                decision_id: no_cp_dec.id.clone(),
+                option: OptionId::parse("retry").unwrap(),
+                text: Some("approve checkpoint-free retry".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+        let no_cp_claim_2 = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
+        assert_eq!(no_cp_claim_2.lease.lease_epoch, 2);
+        assert!(no_cp_claim_2.checkpoint_digest.is_none());
+        assert_eq!(
+            no_cp_claim_2.retry_authorization,
+            Some(WorkerRetryAuthorization {
+                decision_id: no_cp_dec.id.as_str().to_string(),
+                checkpoint_digest: None,
+                lease_epoch: 2,
+            })
+        );
+        let mut no_cp_stripped = no_cp_claim_2.clone();
+        no_cp_stripped.retry_authorization = None;
+        let no_cp_stripped_err = execute_claimed_run(
+            &mut runner,
+            &no_cp_stripped,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("checkpoint-free non-repeatable retry without authorization must be refused");
+        assert_eq!(no_cp_stripped_err.code, ErrorCode::Refused);
+        assert_eq!(
+            no_cp_stripped_err.rule.as_deref(),
+            Some("interrupted_non_repeatable")
+        );
+        let no_cp_outcome = execute_claimed_run(
+            &mut runner,
+            &no_cp_claim_2,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("checkpoint-free human-authorized retry must execute cleanly once");
+        assert!(no_cp_outcome.passed);
+        let no_cp_second_err = execute_claimed_run(
+            &mut runner,
+            &no_cp_claim_2,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("reusing checkpoint-free retry claim must fail closed");
+        assert_eq!(no_cp_second_err.code, ErrorCode::Refused);
+        assert_eq!(
+            no_cp_second_err.rule.as_deref(),
+            Some("retry_authorization_consumed")
+        );
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: no_cp_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 2,
+                reason: "done".into(),
+            }),
+        )
+        .await;
+
+        // Older non-interrupted checkpoint (`interrupted_non_repeatable == false`) on a
+        // non-repeatable work_spec + direct duplicate `WorkerRetryConsumed` check BEFORE any
+        // replacement checkpoint is saved!
+        let older_cp_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let older_cp = build_checkpoint_with_limit(
+            &git,
+            &project,
+            &older_cp_run.id,
+            &base_sha,
+            &[],
+            false,
+            TEST_MAX_CHECKPOINT_BYTES,
+        )
+        .unwrap();
+        assert!(!older_cp.artifact.interrupted_non_repeatable);
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: older_cp_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS,
+                is_merge_repair: false,
+                source_bundle_digest: Some(src_bundle_digest.clone()),
+                base_sha: Some(base_sha.clone()),
+                work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+            })
+            .unwrap();
+        let older_claim_1 = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
+        assert_eq!(older_claim_1.lease.lease_epoch, 1);
+        runner
+            .upload_blob_presigned(
+                &older_cp_run.id,
+                1,
+                &older_cp.artifact.bundle_digest,
+                &older_cp.bundle_bytes,
+            )
+            .await
+            .unwrap();
+        runner
+            .upload_blob_presigned(
+                &older_cp_run.id,
+                1,
+                &older_cp.artifact_digest,
+                &older_cp.artifact_json,
+            )
+            .await
+            .unwrap();
+        runner
+            .append_fenced_events(
+                &older_cp_run.id,
+                1,
+                vec![EventBody::CheckpointSaved {
+                    digest: older_cp.artifact_digest.clone(),
+                    refs: vec![older_cp.artifact.bundle_digest.clone()],
+                }],
+            )
+            .await
+            .unwrap();
+        let older_reaped = engine
+            .worker_reap_stale_leases(
+                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1_000,
+                TEST_LEASE_TIMEOUT_MS,
+            )
+            .unwrap();
+        assert!(older_reaped.iter().any(|(id, _, _)| id == &older_cp_run.id));
+        let older_decs: Page<DecisionSummaryView> = rpc_ok(
+            &disp,
+            &admin,
+            "decision.list",
+            json!(DecisionListParams {
+                run_id: Some(older_cp_run.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let older_dec = older_decs
+            .items
+            .iter()
+            .find(|d| d.node.as_str() == "worker")
+            .expect("older-checkpoint non-repeatable reap must open worker Failure decision");
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: older_cp_run.id.clone(),
+                decision_id: older_dec.id.clone(),
+                option: OptionId::parse("retry").unwrap(),
+                text: Some("approve older-checkpoint retry".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+        let older_claim_2 = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
+        assert_eq!(older_claim_2.lease.lease_epoch, 2);
+        assert_eq!(
+            older_claim_2.retry_authorization,
+            Some(WorkerRetryAuthorization {
+                decision_id: older_dec.id.as_str().to_string(),
+                checkpoint_digest: Some(older_cp.artifact_digest.clone()),
+                lease_epoch: 2,
+            })
+        );
+        // Directly test one-use consumption BEFORE any replacement CheckpointSaved is appended:
+        // latest checkpoint digest stays strictly `Some(older_cp.artifact_digest)`.
+        let direct_consume = EventBody::WorkerRetryConsumed {
+            worker_id: yunta_domain::id::WorkerId::parse(&wid).unwrap(),
+            lease_epoch: yunta_domain::id::LeaseEpoch(2),
+            decision: older_dec.id.clone(),
+            checkpoint_digest: Some(older_cp.artifact_digest.clone()),
+        };
+        runner
+            .append_fenced_events(&older_cp_run.id, 2, vec![direct_consume.clone()])
+            .await
+            .expect("first direct WorkerRetryConsumed on unchanged checkpoint must succeed");
+        let dup_direct_err = runner
+            .append_fenced_events(&older_cp_run.id, 2, vec![direct_consume])
+            .await
+            .expect_err(
+                "duplicate WorkerRetryConsumed on identical unchanged checkpoint must be refused",
+            );
+        assert_eq!(dup_direct_err.code, ErrorCode::Refused);
+        assert_eq!(
+            dup_direct_err.rule.as_deref(),
+            Some("retry_authorization_consumed")
+        );
+        // And `execute_claimed_run` with `older_claim_2` must ALSO be refused because the
+        // authorization was already spent (even though the checkpoint had `interrupted == false`)!
+        let older_exec_err = execute_claimed_run(
+            &mut runner,
+            &older_claim_2,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("already-consumed older-checkpoint retry claim must be refused by executor");
+        assert_eq!(older_exec_err.code, ErrorCode::Refused);
+        assert_eq!(
+            older_exec_err.rule.as_deref(),
+            Some("retry_authorization_consumed")
+        );
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: older_cp_run.id.clone(),
                 worker_id: wid.clone(),
                 lease_epoch: 2,
                 reason: "done".into(),
@@ -10698,7 +11052,22 @@ nodes:
             .await
             .unwrap();
         assert_eq!(spoof_run.status, RunStatus::Waiting);
-        // Seed an inactive worker lease row on `spoof_run` (simulating prior lease metadata).
+        // Seed an inactive worker lease row AND a real `CheckpointSaved` event on `spoof_run`
+        // BEFORE resolving the ordinary `"worker"` node decision so `derive_worker_retry_authorization`
+        // directly exercises the `WorkerInterruptionRecorded` binding guard (not a missing-checkpoint shortcut).
+        let spoof_cp = build_checkpoint_with_limit(
+            &git,
+            &project,
+            &spoof_run.id,
+            &git.rev_parse(&project, "HEAD").unwrap(),
+            &[],
+            true,
+            TEST_MAX_CHECKPOINT_BYTES,
+        )
+        .unwrap();
+        let spoof_cp_digest = engine
+            .save_checkpoint(&spoof_run.id, &spoof_cp.artifact, &[])
+            .unwrap();
         engine
             .store_arc()
             .claim_worker_lease_with_meta(
@@ -10758,10 +11127,15 @@ nodes:
             yunta_domain::cluster::derive_worker_retry_authorization(
                 &spoof_events,
                 2,
-                Some(&built_cp.artifact_digest),
+                Some(&spoof_cp_digest),
             )
             .is_none(),
-            "ordinary workflow node named `worker` must NEVER yield WorkerRetryAuthorization"
+            "ordinary workflow node named `worker` with matching CheckpointSaved must NEVER yield WorkerRetryAuthorization"
+        );
+        assert!(
+            yunta_domain::cluster::derive_worker_retry_authorization(&spoof_events, 2, None)
+                .is_none(),
+            "ordinary workflow node named `worker` must NEVER yield checkpoint-free WorkerRetryAuthorization"
         );
 
         // 5d. Stopped runs are refused by explicit/implicit worker claims AND stale-lease reaping
@@ -10807,7 +11181,7 @@ nodes:
             .stop_run(&stopped_run.id, Actor::engine())
             .await
             .unwrap();
-        engine
+        let seeded_stopped_lease = engine
             .store_arc()
             .claim_worker_lease_with_meta(
                 stopped_run.id.as_str(),
@@ -10818,10 +11192,55 @@ nodes:
                 Some(&serde_json::to_string(&repeatable_spec).unwrap()),
             )
             .unwrap();
+        // Verify strict `<` boundary equality directly at the store transaction level:
+        // `stale_cutoff_ms == leased_at_ms` MUST NOT reap; `stale_cutoff_ms == leased_at_ms + 1` MUST reap.
+        let boundary_eq = engine
+            .store_arc()
+            .reap_stale_worker_lease_atomic(
+                &stopped_run.id,
+                seeded_stopped_lease.lease_epoch,
+                FIXED_NOW_MS,
+                None,
+                Timestamp::from_millis(FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            boundary_eq,
+            yunta_store::traits::AtomicLeaseTransition::NotMatched,
+            "reap_stale_worker_lease_atomic must enforce strict `<` on stale_cutoff_ms equality"
+        );
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(stopped_run.id.as_str())
+                .unwrap()
+                .is_some(),
+            "lease at exact stale_cutoff_ms boundary must remain active"
+        );
+        // Also verify `append_worker_leased_if_active_atomic` refuses publishing onto a stopped run!
+        let leased_on_stopped = engine
+            .store_arc()
+            .append_worker_leased_if_active_atomic(
+                &stopped_run.id,
+                &wid,
+                seeded_stopped_lease.lease_epoch,
+                Timestamp::from_millis(FIXED_NOW_MS + 10),
+                EventBody::WorkerLeased {
+                    worker_id: yunta_domain::id::WorkerId::parse(&wid).unwrap(),
+                    lease_epoch: yunta_domain::id::LeaseEpoch(seeded_stopped_lease.lease_epoch),
+                },
+            )
+            .unwrap();
+        assert!(
+            !leased_on_stopped,
+            "append_worker_leased_if_active_atomic must refuse stopped runs even with an active lease row"
+        );
         let ev_count_before_reap = engine.events_for_run(&stopped_run.id).unwrap().len();
         let reaped_stopped = engine
             .worker_reap_stale_leases(
-                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1_000,
+                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1,
                 TEST_LEASE_TIMEOUT_MS,
             )
             .unwrap();
@@ -10942,6 +11361,54 @@ nodes:
             )
             .await
             .unwrap();
+        // Inject a failure during decision insertion inside `release_worker_lease_atomic`:
+        // proves the lease deactivation, `WorkerReleased`, and decision events roll back atomically!
+        let ev_before_fail_inject = engine.events_for_run(&parked_run.id).unwrap().len();
+        {
+            let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_decision_insert BEFORE INSERT ON decisions
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected decision failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let injected_fail = rpc_call(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: parked_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 1,
+                reason: "parked".into(),
+            }),
+        )
+        .await;
+        {
+            let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+            conn.execute_batch("DROP TRIGGER IF EXISTS fail_decision_insert;")
+                .unwrap();
+        }
+        assert!(
+            injected_fail.is_err(),
+            "injected decision insert failure must fail worker.release"
+        );
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(parked_run.id.as_str())
+                .unwrap()
+                .is_some(),
+            "rolled-back release_worker_lease_atomic must leave worker lease active"
+        );
+        assert_eq!(
+            engine.events_for_run(&parked_run.id).unwrap().len(),
+            ev_before_fail_inject,
+            "rolled-back release_worker_lease_atomic must commit zero WorkerReleased or interruption events"
+        );
+
         let _: Value = rpc_ok(
             &disp,
             &admin,
@@ -10992,10 +11459,388 @@ nodes:
             full_claim_2.retry_authorization,
             Some(WorkerRetryAuthorization {
                 decision_id: recorded_binding.0.as_str().to_string(),
-                checkpoint_digest: parked_cp.artifact_digest,
+                checkpoint_digest: Some(parked_cp.artifact_digest),
                 lease_epoch: 2,
             }),
             "claim_run_full must return the full WorkerClaimResult including retry_authorization"
         );
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: parked_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 2,
+                reason: "done".into(),
+            }),
+        )
+        .await;
+
+        // 5f. Graceful parking of `Waiting` runs with NO checkpoint:
+        //     (1) non-repeatable work_spec must open `WorkerInterruptionRecorded` + `DecisionOpened`
+        //     (2) repeatable work_spec must re-enqueue in `worker_queue`.
+        let waiting_nonrep = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting_nonrep.status, RunStatus::Waiting);
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: waiting_nonrep.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 300,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+            })
+            .unwrap();
+        let (wn_claim, _) = runner.claim_run_full(&waiting_nonrep.id).await.unwrap();
+        assert_eq!(wn_claim.lease.lease_epoch, 1);
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: waiting_nonrep.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 1,
+                reason: "parked".into(),
+            }),
+        )
+        .await;
+        let wn_events = engine.events_for_run(&waiting_nonrep.id).unwrap();
+        assert!(
+            wn_events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::WorkerInterruptionRecorded {
+                    lease_epoch,
+                    checkpoint_digest: None,
+                    ..
+                } if lease_epoch.0 == 1
+            )),
+            "parking a Waiting run with non-repeatable work_spec and no checkpoint must record WorkerInterruptionRecorded"
+        );
+        assert!(
+            !engine
+                .store_arc()
+                .list_worker_queue(None)
+                .unwrap()
+                .iter()
+                .any(|q| q.run_id == waiting_nonrep.id.as_str()),
+            "parking a Waiting non-repeatable run must not auto-requeue"
+        );
+
+        let waiting_rep = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting_rep.status, RunStatus::Waiting);
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: waiting_rep.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 310,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&repeatable_spec).unwrap()),
+            })
+            .unwrap();
+        let (wr_claim, _) = runner.claim_run_full(&waiting_rep.id).await.unwrap();
+        assert_eq!(wr_claim.lease.lease_epoch, 1);
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: waiting_rep.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 1,
+                reason: "parked".into(),
+            }),
+        )
+        .await;
+        assert!(
+            engine
+                .store_arc()
+                .list_worker_queue(None)
+                .unwrap()
+                .iter()
+                .any(|q| q.run_id == waiting_rep.id.as_str()),
+            "parking a Waiting repeatable run with no checkpoint must re-enqueue it"
+        );
+        engine
+            .store_arc()
+            .remove_worker_queue_run(waiting_rep.id.as_str())
+            .unwrap();
+
+        // 5g. Sequence-change optimistic concurrency AND transient blob I/O deferral retain
+        //     the active lease intact without silently classifying an unreadable checkpoint.
+        let io_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let io_cp = build_checkpoint_with_limit(
+            &git,
+            &project,
+            &io_run.id,
+            &git.rev_parse(&project, "HEAD").unwrap(),
+            &[],
+            true,
+            TEST_MAX_CHECKPOINT_BYTES,
+        )
+        .unwrap();
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: io_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 320,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&repeatable_spec).unwrap()),
+            })
+            .unwrap();
+        let (io_claim, _) = runner.claim_run_full(&io_run.id).await.unwrap();
+        assert_eq!(io_claim.lease.lease_epoch, 1);
+        let live_seq = engine
+            .events_for_run(&io_run.id)
+            .unwrap()
+            .last()
+            .map_or(0, |ev| ev.seq.get());
+        let seq_mismatch = engine
+            .store_arc()
+            .release_worker_lease_atomic(
+                &io_run.id,
+                &wid,
+                1,
+                Some(live_seq.saturating_sub(1)),
+                Timestamp::from_millis(FIXED_NOW_MS + 325),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            seq_mismatch,
+            yunta_store::traits::AtomicLeaseTransition::SequenceChanged,
+            "stale expected_last_seq must return SequenceChanged without releasing the lease"
+        );
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(io_run.id.as_str())
+                .unwrap()
+                .is_some(),
+            "SequenceChanged must leave the active lease intact"
+        );
+        let io_cp_digest = engine
+            .save_checkpoint(&io_run.id, &io_cp.artifact, &[])
+            .unwrap();
+        // Replace the stored checkpoint blob file with a directory so LocalBlobStore::get
+        // returns transient `StoreError::Io` rather than `ObjectNotFound`.
+        let io_hex = io_cp_digest.hex();
+        let io_blob_path = data.join("objects").join(&io_hex[..2]).join(io_hex);
+        std::fs::remove_file(&io_blob_path).unwrap();
+        std::fs::create_dir_all(&io_blob_path).unwrap();
+        let io_rel_err = rpc_call(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: io_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 1,
+                reason: "parked".into(),
+            }),
+        )
+        .await;
+        assert!(
+            io_rel_err.is_err(),
+            "transient blob I/O error during worker.release must fail without releasing lease"
+        );
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(io_run.id.as_str())
+                .unwrap()
+                .is_some(),
+            "lease must remain active after transient blob I/O failure during worker.release"
+        );
+        let io_reaped = engine
+            .worker_reap_stale_leases(
+                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 5_000,
+                TEST_LEASE_TIMEOUT_MS,
+            )
+            .unwrap();
+        assert!(
+            !io_reaped.iter().any(|(id, _, _)| id == &io_run.id),
+            "transient blob I/O error during stale reap must retain the lease for next tick"
+        );
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(io_run.id.as_str())
+                .unwrap()
+                .is_some(),
+            "lease must remain active after transient blob I/O deferral during stale reap"
+        );
+        std::fs::remove_dir(&io_blob_path).unwrap();
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: io_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 1,
+                reason: "done".into(),
+            }),
+        )
+        .await;
+
+        // 5h. Hard-loss `worker_mark_lost_and_redispatch` enforces owner+epoch fencing (a late
+        //     epoch 1 report cannot displace epoch 2) AND refuses automatic redispatch on
+        //     non-repeatable work_spec (opening the standard human interruption decision instead).
+        let hard_loss_rep = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let wid_other = "01JABCDEFGHJKMNPQRSTVWXY88";
+        let wid_third = "01JABCDEFGHJKMNPQRSTVWXY89";
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: hard_loss_rep.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 330,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&repeatable_spec).unwrap()),
+            })
+            .unwrap();
+        let (hl_claim_1, _) = runner.claim_run_full(&hard_loss_rep.id).await.unwrap();
+        assert_eq!(hl_claim_1.lease.lease_epoch, 1);
+        let (hl_lease_2, _) = engine
+            .worker_mark_lost_and_redispatch(&hard_loss_rep.id, &wid, 1, "SIGKILL", wid_other)
+            .unwrap();
+        assert_eq!(hl_lease_2.worker_id, wid_other);
+        assert_eq!(hl_lease_2.lease_epoch, 2);
+        let lost_count_before_stale = engine
+            .events_for_run(&hard_loss_rep.id)
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev.body, EventBody::WorkerLost { .. }))
+            .count();
+        let stale_loss_err = engine
+            .worker_mark_lost_and_redispatch(&hard_loss_rep.id, &wid, 1, "late-report", wid_third)
+            .expect_err("stale epoch 1 loss report must not displace active epoch 2");
+        assert_eq!(stale_loss_err.code, ErrorCode::Conflict);
+        assert_eq!(stale_loss_err.rule.as_deref(), Some("stale_lease"));
+        let active_after_stale = engine
+            .store_arc()
+            .get_worker_lease(hard_loss_rep.id.as_str())
+            .unwrap()
+            .expect("healthy epoch 2 lease must remain active");
+        assert_eq!(active_after_stale.worker_id, wid_other);
+        assert_eq!(active_after_stale.lease_epoch, 2);
+        assert_eq!(
+            engine
+                .events_for_run(&hard_loss_rep.id)
+                .unwrap()
+                .iter()
+                .filter(|ev| matches!(ev.body, EventBody::WorkerLost { .. }))
+                .count(),
+            lost_count_before_stale,
+            "stale loss report must not append a spurious WorkerLost event"
+        );
+
+        let hard_loss_nonrep = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: hard_loss_nonrep.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS + 340,
+                is_merge_repair: false,
+                source_bundle_digest: None,
+                base_sha: None,
+                work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+            })
+            .unwrap();
+        let (hln_claim, _) = runner.claim_run_full(&hard_loss_nonrep.id).await.unwrap();
+        assert_eq!(hln_claim.lease.lease_epoch, 1);
+        let nonrep_loss_err = engine
+            .worker_mark_lost_and_redispatch(&hard_loss_nonrep.id, &wid, 1, "SIGKILL", wid_other)
+            .expect_err("non-repeatable hard loss must refuse silent redispatch");
+        assert_eq!(nonrep_loss_err.code, ErrorCode::Refused);
+        assert_eq!(
+            nonrep_loss_err.rule.as_deref(),
+            Some("run_awaiting_human_authorization")
+        );
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(hard_loss_nonrep.id.as_str())
+                .unwrap()
+                .is_none(),
+            "non-repeatable hard loss must deactivate the lost lease without leasing replacement"
+        );
+        let hln_events = engine.events_for_run(&hard_loss_nonrep.id).unwrap();
+        assert!(hln_events
+            .iter()
+            .any(|ev| matches!(ev.body, EventBody::WorkerLost { .. })));
+        assert!(hln_events
+            .iter()
+            .any(|ev| matches!(ev.body, EventBody::WorkerInterruptionRecorded { .. })));
     }
 }
