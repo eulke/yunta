@@ -10,6 +10,7 @@ import type {
   PreflightIssue,
   PreflightReport,
   ProjectInitView,
+  WorkflowInputView,
 } from "../../protocol/generated";
 import {
   useConfig,
@@ -20,6 +21,12 @@ import {
   useRunPreflight,
   useWorkflows,
 } from "../../protocol/queries";
+import {
+  buildRunStartPayload,
+  effectiveInputValue,
+  evaluateStartForm,
+  partitionWorkflowInputs,
+} from "./startRunInputs";
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
   return typeof val === "object" && val !== null && "source" in val && "scope" in val;
@@ -57,8 +64,14 @@ export function StartRunDialog({
   const [request, setRequest] = useState("");
   const [askAlways, setAskAlways] = useState(false);
   const [initSuccessNotice, setInitSuccessNotice] = useState<string | null>(null);
+  const [inputOverridesByScope, setInputOverridesByScope] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [touchedByScope, setTouchedByScope] = useState<Record<string, Record<string, boolean>>>({});
+  const [optionalOpenByScope, setOptionalOpenByScope] = useState<Record<string, boolean>>({});
 
   const effectiveWorkflow = selectedWorkflow || workflows[0]?.name || "";
+  const scopeKey = `${activeProject ?? ""}::${effectiveWorkflow}`;
   const preflightQuery = useRunPreflight(
     effectiveWorkflow,
     dialogActive && Boolean(effectiveWorkflow),
@@ -187,28 +200,85 @@ export function StartRunDialog({
     !preflight ||
     !preflight.ok;
 
+  const partitionedInputs = partitionWorkflowInputs(
+    preflight?.workflow === effectiveWorkflow ? preflight.inputs : undefined,
+  );
+  const currentOverrides = inputOverridesByScope[scopeKey];
+  const currentTouched = touchedByScope[scopeKey];
+  const evaluatedForm = evaluateStartForm(partitionedInputs, request, currentOverrides);
+  const optionalExpanded =
+    Boolean(optionalOpenByScope[scopeKey]) || evaluatedForm.hasOptionalErrors;
+
+  const updateInputOverride = (name: string, value: string) => {
+    setInputOverridesByScope((prev) => ({
+      ...prev,
+      [scopeKey]: {
+        ...(prev[scopeKey] ?? {}),
+        [name]: value,
+      },
+    }));
+  };
+
+  const markFieldTouched = (name: string) => {
+    setTouchedByScope((prev) => ({
+      ...prev,
+      [scopeKey]: {
+        ...(prev[scopeKey] ?? {}),
+        [name]: true,
+      },
+    }));
+  };
+
+  const shouldShowFieldError = (fieldKey: string, value: string, error: string | null): boolean => {
+    if (!error) return false;
+    return Boolean(currentTouched?.[fieldKey]) || value.trim().length > 0;
+  };
+
+  const showRequestError = shouldShowFieldError("__request__", request, evaluatedForm.requestError);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveWorkflow || preflightBlocksStart || startRun.isPending) {
+    if (
+      !effectiveWorkflow ||
+      preflightBlocksStart ||
+      evaluatedForm.hasFormErrors ||
+      startRun.isPending
+    ) {
       return;
     }
-    startRun.mutate(
-      {
-        workflow: effectiveWorkflow,
-        request: request.trim() || null,
-        ask_always: askAlways,
-        ...(activeProject ? { project: activeProject } : {}),
+    const payload = buildRunStartPayload({
+      workflow: effectiveWorkflow,
+      request,
+      askAlways,
+      project: activeProject,
+      customInputs: partitionedInputs.customInputs,
+      inputOverrides: currentOverrides,
+    });
+    const submittedScopeKey = scopeKey;
+    startRun.mutate(payload, {
+      onSuccess: (run) => {
+        setRequest("");
+        setAskAlways(false);
+        setInitSuccessNotice(null);
+        setInputOverridesByScope((prev) => {
+          const next = { ...prev };
+          delete next[submittedScopeKey];
+          return next;
+        });
+        setTouchedByScope((prev) => {
+          const next = { ...prev };
+          delete next[submittedScopeKey];
+          return next;
+        });
+        setOptionalOpenByScope((prev) => {
+          const next = { ...prev };
+          delete next[submittedScopeKey];
+          return next;
+        });
+        onOpenChange(false);
+        void navigate({ to: "/runs/$runId", params: { runId: run.id } });
       },
-      {
-        onSuccess: (run) => {
-          setRequest("");
-          setAskAlways(false);
-          setInitSuccessNotice(null);
-          onOpenChange(false);
-          void navigate({ to: "/runs/$runId", params: { runId: run.id } });
-        },
-      },
-    );
+    });
   };
 
   const buildErrorAction = (error: unknown): ReactNode => {
@@ -268,7 +338,12 @@ export function StartRunDialog({
           </Button>
           <Button
             variant="primary"
-            disabled={!effectiveWorkflow || preflightBlocksStart || mutationBusy}
+            disabled={
+              !effectiveWorkflow ||
+              preflightBlocksStart ||
+              evaluatedForm.hasFormErrors ||
+              mutationBusy
+            }
             onClick={(e) => handleSubmit(e)}
           >
             {startRun.isPending ? "Starting…" : "Start run"}
@@ -453,16 +528,100 @@ export function StartRunDialog({
         <div>
           <label htmlFor="start-request" className="block text-label text-ink-primary">
             Request
+            {partitionedInputs.requestRequired ? (
+              <span className="ml-1 text-tone-danger-fg" aria-hidden="true">
+                *
+              </span>
+            ) : partitionedInputs.requestOptionalTag ? (
+              <span className="ml-1.5 text-ink-muted font-normal">(optional)</span>
+            ) : null}
           </label>
           <textarea
             id="start-request"
             rows={4}
             value={request}
+            aria-required={partitionedInputs.requestRequired}
+            aria-invalid={showRequestError}
             onChange={(e) => setRequest(e.target.value)}
-            placeholder="Describe the change or issue for this run…"
+            onBlur={() => markFieldTouched("__request__")}
+            placeholder={partitionedInputs.requestPlaceholder}
             className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-3 py-2 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
           />
+          {showRequestError && evaluatedForm.requestError ? (
+            <p className="mt-1 text-caption text-tone-danger-fg">{evaluatedForm.requestError}</p>
+          ) : null}
         </div>
+
+        {partitionedInputs.requiredCustomInputs.length > 0 ? (
+          <div className="space-y-3">
+            {partitionedInputs.requiredCustomInputs.map((input) => (
+              <WorkflowInputControl
+                key={input.name}
+                input={input}
+                value={effectiveInputValue(input, currentOverrides)}
+                error={
+                  shouldShowFieldError(
+                    input.name,
+                    effectiveInputValue(input, currentOverrides),
+                    evaluatedForm.customErrors[input.name] ?? null,
+                  )
+                    ? (evaluatedForm.customErrors[input.name] ?? null)
+                    : null
+                }
+                disabled={mutationBusy}
+                onChange={(val) => updateInputOverride(input.name, val)}
+                onBlur={() => markFieldTouched(input.name)}
+              />
+            ))}
+          </div>
+        ) : null}
+
+        {partitionedInputs.optionalCustomInputs.length > 0 ? (
+          <details
+            open={optionalExpanded}
+            onToggle={(e) => {
+              const isOpen = e.currentTarget.open;
+              setOptionalOpenByScope((prev) => ({ ...prev, [scopeKey]: isOpen }));
+            }}
+            className="rounded-sm border border-border-subtle bg-surface-subtle/50 p-3"
+          >
+            <summary className="inline-flex items-center gap-1.5 cursor-pointer text-label text-ink-primary select-none">
+              <ChevronRight
+                className={`h-3.5 w-3.5 transition-transform ${optionalExpanded ? "rotate-90" : ""}`}
+              />
+              <span>Workflow inputs ({partitionedInputs.optionalCustomInputs.length})</span>
+            </summary>
+            <div className="mt-3 space-y-3">
+              {partitionedInputs.optionalCustomInputs.map((input) => (
+                <WorkflowInputControl
+                  key={input.name}
+                  input={input}
+                  value={effectiveInputValue(input, currentOverrides)}
+                  error={
+                    shouldShowFieldError(
+                      input.name,
+                      effectiveInputValue(input, currentOverrides),
+                      evaluatedForm.customErrors[input.name] ?? null,
+                    )
+                      ? (evaluatedForm.customErrors[input.name] ?? null)
+                      : null
+                  }
+                  disabled={mutationBusy}
+                  onChange={(val) => updateInputOverride(input.name, val)}
+                  onBlur={() => markFieldTouched(input.name)}
+                />
+              ))}
+            </div>
+          </details>
+        ) : null}
+
+        {preflight?.ok && !preflightBlocksStart && evaluatedForm.hasFormErrors ? (
+          <p className="text-caption text-ink-muted">
+            {evaluatedForm.missingRequiredNames.length > 0
+              ? `Required to start: ${evaluatedForm.missingRequiredNames.join(", ")}`
+              : `Check input values before starting: ${evaluatedForm.invalidFieldNames.join(", ")}`}
+          </p>
+        ) : null}
 
         <label className="flex items-center gap-2 text-body text-ink-body cursor-pointer">
           <input
@@ -561,6 +720,10 @@ function PreflightNotice({
                   ) : issue.kind.code === "policy_denied" ||
                     issue.kind.code === "workflow_invalid" ? (
                     <span className="font-mono text-ink-muted">{issue.kind.rule}</span>
+                  ) : issue.kind.code === "input_invalid" ? (
+                    <span className="font-mono text-ink-muted">
+                      {issue.kind.input} ({issue.kind.rule})
+                    </span>
                   ) : issue.kind.code === "parallel_runs_cap" ? (
                     <span className="font-mono text-ink-muted tabular-nums">
                       {issue.kind.active}/{issue.kind.limit} active runs
@@ -767,7 +930,7 @@ function IssueRemediationButton({
     );
   }
 
-  if (remediation?.kind === "inspect_workflow") {
+  if (remediation?.kind === "inspect_workflow" && issue.kind.code !== "input_invalid") {
     const exists = issue.kind.code !== "workflow_not_found";
     return (
       <div>
@@ -783,4 +946,162 @@ function IssueRemediationButton({
   }
 
   return null;
+}
+
+function WorkflowInputControl({
+  input,
+  value,
+  error,
+  disabled,
+  onChange,
+  onBlur,
+}: {
+  input: WorkflowInputView;
+  value: string;
+  error: string | null;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  onBlur: () => void;
+}) {
+  const fieldId = `start-input-${input.name}`;
+  const required = input.required && input.default == null;
+
+  if (input.kind.type === "bool") {
+    const checked = value.trim() === "true";
+    return (
+      <div className="space-y-1">
+        <label
+          htmlFor={fieldId}
+          className="flex items-start gap-2 text-body text-ink-primary cursor-pointer"
+        >
+          <input
+            id={fieldId}
+            type="checkbox"
+            checked={checked}
+            disabled={disabled}
+            onChange={(e) => onChange(e.target.checked ? "true" : "false")}
+            onBlur={onBlur}
+            className="mt-0.5 h-4 w-4 rounded-xs border-border-default accent-ctrl-primary-bg"
+          />
+          <span className="min-w-0">
+            <span className="font-mono text-label text-ink-primary">{input.name}</span>
+            {input.description ? (
+              <span className="block text-caption text-ink-muted">{input.description}</span>
+            ) : null}
+          </span>
+        </label>
+        {error ? <p className="text-caption text-tone-danger-fg">{error}</p> : null}
+      </div>
+    );
+  }
+
+  if (input.kind.type === "enum") {
+    const values = input.values ?? [];
+    const hasMatch = values.includes(value);
+    return (
+      <div>
+        <label htmlFor={fieldId} className="block text-label text-ink-primary">
+          <span className="font-mono">{input.name}</span>
+          {required ? (
+            <span className="ml-1 text-tone-danger-fg" aria-hidden="true">
+              *
+            </span>
+          ) : null}
+        </label>
+        {input.description ? (
+          <p className="mt-0.5 text-caption text-ink-muted">{input.description}</p>
+        ) : null}
+        <select
+          id={fieldId}
+          value={hasMatch ? value : ""}
+          disabled={disabled}
+          aria-required={required}
+          aria-invalid={Boolean(error)}
+          onChange={(e) => onChange(e.target.value)}
+          onBlur={onBlur}
+          className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-2 text-body text-ink-primary focus:border-border-focus focus:outline-none disabled:opacity-60"
+        >
+          {!hasMatch ? (
+            <option value="" disabled>
+              Select…
+            </option>
+          ) : null}
+          {values.map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+        {error ? <p className="mt-1 text-caption text-tone-danger-fg">{error}</p> : null}
+      </div>
+    );
+  }
+
+  if (input.kind.type === "document") {
+    const jsonHint =
+      input.kind.document === "tasks" || input.kind.document === "findings"
+        ? `Paste ${input.kind.document} JSON…`
+        : "Enter document content…";
+    return (
+      <div>
+        <label htmlFor={fieldId} className="block text-label text-ink-primary">
+          <span className="font-mono">{input.name}</span>
+          {required ? (
+            <span className="ml-1 text-tone-danger-fg" aria-hidden="true">
+              *
+            </span>
+          ) : null}
+        </label>
+        {input.description ? (
+          <p className="mt-0.5 text-caption text-ink-muted">{input.description}</p>
+        ) : null}
+        <textarea
+          id={fieldId}
+          rows={3}
+          value={value}
+          disabled={disabled}
+          aria-required={required}
+          aria-invalid={Boolean(error)}
+          placeholder={input.description || jsonHint}
+          onChange={(e) => onChange(e.target.value)}
+          onBlur={onBlur}
+          className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-3 py-2 font-mono text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none disabled:opacity-60"
+        />
+        {error ? <p className="mt-1 text-caption text-tone-danger-fg">{error}</p> : null}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <label htmlFor={fieldId} className="block text-label text-ink-primary">
+        <span className="font-mono">{input.name}</span>
+        {required ? (
+          <span className="ml-1 text-tone-danger-fg" aria-hidden="true">
+            *
+          </span>
+        ) : null}
+      </label>
+      {input.description ? (
+        <p className="mt-0.5 text-caption text-ink-muted">{input.description}</p>
+      ) : null}
+      <input
+        id={fieldId}
+        type="text"
+        inputMode={input.kind.type === "int" ? "numeric" : undefined}
+        value={value}
+        disabled={disabled}
+        aria-required={required}
+        aria-invalid={Boolean(error)}
+        placeholder={
+          input.description ||
+          (input.kind.type === "int" ? "Enter an integer…" : `Enter ${input.name}…`)
+        }
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+        className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-3 py-2 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none disabled:opacity-60"
+      />
+      {error ? <p className="mt-1 text-caption text-tone-danger-fg">{error}</p> : null}
+    </div>
+  );
 }

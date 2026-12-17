@@ -811,7 +811,10 @@ export function useRunPreflight(workflow: string, enabled = true, project?: stri
   return useQuery({
     queryKey: queryKeys.preflight(workflow, project),
     queryFn: () =>
-      yuntaClient.call("run.preflight", project ? { workflow, project } : { workflow }),
+      yuntaClient.call(
+        "run.preflight",
+        project ? { workflow, project, mode: "readiness" } : { workflow, mode: "readiness" },
+      ),
     enabled: enabled && workflow.length > 0,
     staleTime: 5_000,
     retry: false,

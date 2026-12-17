@@ -8,8 +8,9 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
   DaemonStatusView,
@@ -23,6 +24,7 @@ import { StartRunDialog } from "./StartRunDialog";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
 function renderWithRouter(ui: ReactNode, queryClient: QueryClient) {
@@ -135,6 +137,25 @@ const INIT_PREVIEW: ProjectInitView = {
   read_allow: [],
   config_yaml: "runners:\n  builder:\n    provider: claude\n",
 };
+
+function ProjectScopeHarness() {
+  const { setActiveProject } = useActiveProject();
+  const [open, setOpen] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setActiveProject("proj-a")}>
+        Project A
+      </button>
+      <button type="button" onClick={() => setActiveProject("proj-b")}>
+        Project B
+      </button>
+      <button type="button" onClick={() => setOpen((v) => !v)}>
+        Toggle Dialog
+      </button>
+      <StartRunDialog open={open} onOpenChange={setOpen} />
+    </>
+  );
+}
 
 describe("StartRunDialog", () => {
   it("fires zero background RPCs while closed", async () => {
@@ -408,5 +429,477 @@ describe("StartRunDialog", () => {
     await waitFor(() => {
       expect(screen.getByText("Check file permissions on .yunta/config.yaml.")).toBeTruthy();
     });
+  });
+
+  it("validates required request locally on yunta/fix with readiness preflight and zero keystroke RPCs", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+
+    const fixWorkflow: WorkflowSummaryView[] = [
+      {
+        name: "yunta/fix",
+        place: { kind: "project" },
+        description: "Fix a bug",
+        node_count: 4,
+      },
+    ];
+    const fixPreflight: PreflightReport = {
+      workflow: "yunta/fix",
+      ok: true,
+      base_sha: "abc123",
+      project_initialized: true,
+      errors: [],
+      warnings: [],
+      issues: [],
+      inputs: [
+        {
+          name: "request",
+          kind: { type: "text" },
+          required: true,
+          description: "What needs to be fixed",
+          is_request: true,
+        },
+      ],
+    };
+
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: fixWorkflow } as never;
+      if (method === "run.preflight") return fixPreflight as never;
+      if (method === "run.start") return { id: "01JTESTRUN0000000000000002" } as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Preflight checks passed for yunta/fix.")).toBeTruthy();
+    });
+    expect(callSpy).toHaveBeenCalledWith("run.preflight", {
+      workflow: "yunta/fix",
+      mode: "readiness",
+    });
+
+    const preflightCallsBeforeTyping = callSpy.mock.calls.filter(
+      ([m]) => m === "run.preflight",
+    ).length;
+    const reqBox = screen.getByPlaceholderText("What needs to be fixed") as HTMLTextAreaElement;
+    expect(reqBox.getAttribute("aria-required")).toBe("true");
+    expect(screen.getByText("Required to start: request")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    fireEvent.change(reqBox, { target: { value: "Fix crash on empty config" } });
+
+    expect(callSpy.mock.calls.filter(([m]) => m === "run.preflight").length).toBe(
+      preflightCallsBeforeTyping,
+    );
+    expect((screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("run.start", {
+        workflow: "yunta/fix",
+        request: "Fix crash on empty config",
+        ask_always: false,
+      });
+    });
+  });
+
+  it("renders required custom inputs for merge-repair with optional request", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+
+    const mergeWorkflows: WorkflowSummaryView[] = [
+      {
+        name: "yunta/merge-repair",
+        place: { kind: "project" },
+        description: "Repair merge conflicts",
+        node_count: 3,
+      },
+    ];
+    const mergePreflight: PreflightReport = {
+      workflow: "yunta/merge-repair",
+      ok: true,
+      base_sha: "abc123",
+      project_initialized: true,
+      errors: [],
+      warnings: [],
+      issues: [],
+      inputs: [
+        {
+          name: "guard-baseline-sha",
+          kind: { type: "text" },
+          required: true,
+        },
+        {
+          name: "branch-name",
+          kind: { type: "text" },
+          required: true,
+        },
+      ],
+    };
+
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: mergeWorkflows } as never;
+      if (method === "run.preflight") return mergePreflight as never;
+      if (method === "run.start") return { id: "01JTESTRUN0000000000000003" } as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Required to start: guard-baseline-sha, branch-name")).toBeTruthy();
+    });
+    expect(screen.getByText("(optional)")).toBeTruthy();
+
+    const startBtn = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(/guard-baseline-sha/i), {
+      target: { value: "  deadbeef  " },
+    });
+    expect(startBtn.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(/branch-name/i), {
+      target: { value: "feat/repair" },
+    });
+    expect(startBtn.disabled).toBe(false);
+
+    fireEvent.click(startBtn);
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("run.start", {
+        workflow: "yunta/merge-repair",
+        request: null,
+        ask_always: false,
+        inputs: {
+          "guard-baseline-sha": "deadbeef",
+          "branch-name": "feat/repair",
+        },
+      });
+    });
+  });
+
+  it("renders optional bool defaults in collapsible section for fragua-guided and submits overrides", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+
+    const guidedWorkflows: WorkflowSummaryView[] = [
+      {
+        name: "yunta/fragua-guided",
+        place: { kind: "project" },
+        description: "Guided change",
+        node_count: 5,
+      },
+    ];
+    const guidedPreflight: PreflightReport = {
+      workflow: "yunta/fragua-guided",
+      ok: true,
+      base_sha: "abc123",
+      project_initialized: true,
+      errors: [],
+      warnings: [],
+      issues: [],
+      inputs: [
+        { name: "request", kind: { type: "text" }, required: true, is_request: true },
+        {
+          name: "consult",
+          kind: { type: "bool" },
+          required: false,
+          default: "true",
+          description: "Request a plan decision before editing",
+        },
+        {
+          name: "proof",
+          kind: { type: "bool" },
+          required: false,
+          default: "true",
+          description: "Prepare a separate proof document",
+        },
+        {
+          name: "second",
+          kind: { type: "bool" },
+          required: false,
+          default: "true",
+          description: "Request an additional review",
+        },
+      ],
+    };
+
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: guidedWorkflows } as never;
+      if (method === "run.preflight") return guidedPreflight as never;
+      if (method === "run.start") return { id: "01JTESTRUN0000000000000004" } as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Workflow inputs (3)")).toBeTruthy();
+    });
+
+    const consultBox = screen.getByLabelText(/consult/i) as HTMLInputElement;
+    const proofBox = screen.getByLabelText(/proof/i) as HTMLInputElement;
+    expect(consultBox.checked).toBe(true);
+    expect(proofBox.checked).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(/^Request/), {
+      target: { value: "Add readiness support" },
+    });
+    fireEvent.click(proofBox);
+    expect(proofBox.checked).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("run.start", {
+        workflow: "yunta/fragua-guided",
+        request: "Add readiness support",
+        ask_always: false,
+        inputs: { proof: "false" },
+      });
+    });
+  });
+
+  it("validates typed int and enum inputs inline and blocks invalid submit", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+
+    const typedWorkflows: WorkflowSummaryView[] = [
+      {
+        name: "typed",
+        place: { kind: "project" },
+        description: "Typed inputs",
+        node_count: 1,
+      },
+    ];
+    const typedPreflight: PreflightReport = {
+      workflow: "typed",
+      ok: true,
+      base_sha: "abc123",
+      project_initialized: true,
+      errors: [],
+      warnings: [],
+      issues: [],
+      inputs: [
+        { name: "retries", kind: { type: "int" }, required: true },
+        { name: "mode", kind: { type: "enum" }, required: true, values: ["hold", "publish"] },
+      ],
+    };
+
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: typedWorkflows } as never;
+      if (method === "run.preflight") return typedPreflight as never;
+      if (method === "run.start") return { id: "01JTESTRUN0000000000000005" } as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/retries/i)).toBeTruthy();
+    });
+
+    const retriesInput = screen.getByLabelText(/retries/i) as HTMLInputElement;
+    const modeSelect = screen.getByLabelText(/mode/i) as HTMLSelectElement;
+    const startBtn = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
+
+    fireEvent.change(retriesInput, { target: { value: "abc" } });
+    expect(screen.getByText("Must be a 64-bit integer")).toBeTruthy();
+    expect(startBtn.disabled).toBe(true);
+
+    fireEvent.change(retriesInput, { target: { value: "3" } });
+    expect(screen.queryByText("Must be a 64-bit integer")).toBeNull();
+    expect(startBtn.disabled).toBe(true);
+
+    fireEvent.change(modeSelect, { target: { value: "publish" } });
+    expect(startBtn.disabled).toBe(false);
+
+    fireEvent.click(startBtn);
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("run.start", {
+        workflow: "typed",
+        request: null,
+        ask_always: false,
+        inputs: { retries: "3", mode: "publish" },
+      });
+    });
+  });
+
+  it("preserves request draft across workflow switches and reopen while isolating overrides per workflow and project", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+
+    const workflows: WorkflowSummaryView[] = [
+      { name: "alpha", place: { kind: "project" }, description: "Alpha", node_count: 1 },
+      { name: "beta", place: { kind: "project" }, description: "Beta", node_count: 1 },
+    ];
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: workflows } as never;
+      if (method === "run.preflight") {
+        const p = params as { workflow: string };
+        return {
+          workflow: p.workflow,
+          ok: true,
+          base_sha: "abc123",
+          project_initialized: true,
+          errors: [],
+          warnings: [],
+          issues: [],
+          inputs: [
+            { name: "request", kind: { type: "text" }, required: true, is_request: true },
+            { name: "target", kind: { type: "text" }, required: true },
+          ],
+        } as PreflightReport as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(
+      <ActiveProjectProvider>
+        <ProjectScopeHarness />
+      </ActiveProjectProvider>,
+      queryClient,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Project A", hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByText("Preflight checks passed for alpha.")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText(/^Request/), {
+      target: { value: "Shared draft text" },
+    });
+    fireEvent.change(screen.getByLabelText(/^target/), {
+      target: { value: "alpha-proj-a" },
+    });
+
+    // Switch workflow: request preserved, custom override isolated.
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "beta" } });
+    await waitFor(() => {
+      expect(screen.getByText("Preflight checks passed for beta.")).toBeTruthy();
+    });
+    expect((screen.getByLabelText(/^Request/) as HTMLTextAreaElement).value).toBe(
+      "Shared draft text",
+    );
+    expect((screen.getByLabelText(/^target/) as HTMLInputElement).value).toBe("");
+
+    // Switch back to alpha: alpha's override is still intact.
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "alpha" } });
+    await waitFor(() => {
+      expect((screen.getByLabelText(/^target/) as HTMLInputElement).value).toBe("alpha-proj-a");
+    });
+
+    // Switch activeProject with the same workflow name: override isolated per project.
+    fireEvent.click(screen.getByRole("button", { name: "Project B", hidden: true }));
+    await waitFor(() => {
+      expect((screen.getByLabelText(/^target/) as HTMLInputElement).value).toBe("");
+    });
+
+    // Close and reopen dialog: request draft preserved.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Dialog", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Dialog", hidden: true }));
+    await waitFor(() => {
+      expect((screen.getByLabelText(/^Request/) as HTMLTextAreaElement).value).toBe(
+        "Shared draft text",
+      );
+    });
+  });
+
+  it("renders input_invalid preflight issues without an Open Workflow Studio CTA", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") {
+        return {
+          workflow: "ship",
+          ok: false,
+          base_sha: "abc123",
+          project_initialized: true,
+          errors: ["[invalid_input] input `retries` expects an integer"],
+          warnings: [],
+          issues: [
+            {
+              kind: { code: "input_invalid", input: "retries", rule: "invalid_input" },
+              message: "input `retries` expects an integer",
+              fix: "provide a valid value for input `retries`",
+            },
+          ],
+        } as PreflightReport as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("input invalid")).toBeTruthy();
+      expect(screen.getByText("retries (invalid_input)")).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Open Workflow Studio" })).toBeNull();
   });
 });
