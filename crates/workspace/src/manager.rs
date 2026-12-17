@@ -524,19 +524,16 @@ impl WorkspaceManager {
             let dst = tree_path.join(trimmed);
             // Require `src` to exist as a real non-symlink file/dir strictly confined within
             // `cache_origin`, and verify no existing symlink along `dst` escapes `tree_path`.
-            let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+            let Ok(Some(_)) = symlink_free_file_type(cache_origin, &src) else {
                 continue;
             };
-            if src_meta.file_type().is_symlink() {
-                continue;
-            }
             let (Some(ref co), Some(ref ct)) = (&canon_origin, &canon_tree) else {
                 continue;
             };
             let Ok(canon_src) = std::fs::canonicalize(&src) else {
                 continue;
             };
-            if !canon_src.starts_with(co) || !path_ancestors_symlink_free(cache_origin, &src) {
+            if !canon_src.starts_with(co) {
                 continue;
             }
             if !existing_ancestors_confined_and_symlink_free(&tree_path, ct, &dst) {
@@ -1292,12 +1289,8 @@ fn overlay_proofs(
     inline: &[(String, String)],
 ) -> Result<(), WorkspaceError> {
     let canonical = std::fs::canonicalize(tree)?;
-    let invalid = |path: &str| {
-        WorkspaceError::InvalidInput(format!(
-            "Proof file must be a regular file inside the checkout: {}",
-            path.escape_debug()
-        ))
-    };
+    let invalid =
+        |path: &str| WorkspaceError::InvalidProofDestination(path.escape_debug().to_string());
     let destination = |path: &str| -> Result<PathBuf, WorkspaceError> {
         let mut target = tree.to_path_buf();
         for part in Path::new(path).components() {
@@ -1328,10 +1321,11 @@ fn overlay_proofs(
         Ok(target)
     };
     for path in files {
-        let root = source.ok_or_else(|| invalid(path))?;
+        let invalid_source = || WorkspaceError::InvalidProofSource(path.escape_debug().to_string());
+        let root = source.ok_or_else(invalid_source)?;
         let src = root.join(path);
-        if !path_ancestors_symlink_free(root, &src) || !src.is_file() {
-            return Err(invalid(path));
+        if !symlink_free_file_type(root, &src)?.is_some_and(|kind| kind.is_file()) {
+            return Err(invalid_source());
         }
         std::fs::copy(src, destination(path)?)?;
     }
@@ -1341,24 +1335,33 @@ fn overlay_proofs(
     Ok(())
 }
 
-fn path_ancestors_symlink_free(root: &Path, target: &Path) -> bool {
+/// Missing paths and symlinks are unusable input. A filesystem error must
+/// remain distinct so a failed read never asks a writer to replace its proof.
+fn symlink_free_file_type(
+    root: &Path,
+    target: &Path,
+) -> std::io::Result<Option<std::fs::FileType>> {
+    use std::io::ErrorKind;
     let Ok(rel) = target.strip_prefix(root) else {
-        return false;
+        return Ok(None);
     };
     let mut cur = root.to_path_buf();
+    let mut kind = None;
     for comp in rel.components() {
         let std::path::Component::Normal(part) = comp else {
-            return false;
+            return Ok(None);
         };
         cur.push(part);
-        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() {
-            return false;
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(None),
+            Ok(meta) => kind = Some(meta.file_type()),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None)
+            }
+            Err(err) => return Err(err),
         }
     }
-    true
+    Ok(kind)
 }
 
 fn existing_ancestors_confined_and_symlink_free(
@@ -1700,20 +1703,26 @@ mod tests {
         manager.git().commit_all(&repo, "Prepare check").unwrap();
         let base = manager.resolve_base(None).unwrap();
         for name in ["missing", "source", "destination", "../outside", ".git"] {
-            assert!(
-                manager
-                    .prepare_proof_tree(
-                        "check",
-                        &base,
-                        None,
-                        Some(&candidate),
-                        &[name.into()],
-                        &[],
-                        &[]
-                    )
-                    .is_err(),
-                "{name}"
+            let result = manager.prepare_proof_tree(
+                "check",
+                &base,
+                None,
+                Some(&candidate),
+                &[name.into()],
+                &[],
+                &[],
             );
+            if name == "destination" {
+                assert!(matches!(
+                    result,
+                    Err(WorkspaceError::InvalidProofDestination(_))
+                ));
+            } else {
+                assert!(
+                    matches!(result, Err(WorkspaceError::InvalidProofSource(_))),
+                    "{name}"
+                );
+            }
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
             assert!(!manager.worktrees_root().join("judge-check").exists());
         }

@@ -1846,7 +1846,7 @@ nodes:
     assert_eq!(quoted, vec![(2, "    assert_eq!(2 + 2, 4);".to_string())]);
 }
 
-/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
 #[tokio::test]
 async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let tmp = TempDir::new().unwrap();
@@ -1935,6 +1935,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     #[derive(Clone, Copy, PartialEq)]
     enum Scenario {
         Clean,
+        MissingProof,
         PauseBoth,
         PauseFirst,
         PauseRepair,
@@ -2032,6 +2033,20 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     resp["result"]["isError"], false,
                                     "plan submit failed: {resp}"
                                 );
+                            }
+                        } else if scenario == Scenario::MissingProof {
+                            let proof = spec.tree.join("tests/test_a.sh");
+                            if turn.prompt.contains("Current Task (`t1`)") {
+                                std::fs::remove_file(proof).unwrap();
+                                std::fs::write(spec.tree.join("src/a.txt"), "done-a\n").unwrap();
+                            } else {
+                                assert!(turn.prompt.contains("tests/test_a.sh"), "{}", turn.prompt);
+                                assert!(turn.prompt.contains("task:t1:c1"));
+                                assert_eq!(
+                                    std::fs::read_to_string(spec.tree.join("src/a.txt")).unwrap(),
+                                    "done-a\n"
+                                );
+                                std::fs::write(proof, "grep -qx done-a src/a.txt\n").unwrap();
                             }
                         } else if scenario == Scenario::RefuseRepair
                             && turn.prompt.starts_with("Integration failed")
@@ -2272,6 +2287,47 @@ nodes:
         .count();
     assert_eq!(closed_task_count, 2);
     assert!(engine.verify_run(&run.id).unwrap().ok);
+
+    // Missing evidence gets a repair turn. Only a real failing command
+    // on the overlaid base can establish the proof.
+    let mut missing = plan_doc.clone();
+    missing.tasks.truncate(1);
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: None,
+            plan: missing.clone(),
+            scenario: Scenario::MissingProof,
+        })
+    }));
+    let repaired = engine
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let repair_events = engine.events_for_run(&repaired.id).unwrap();
+    assert_eq!(repaired.status, RunStatus::Finished, "{repaired:?}");
+    let evidence: Vec<_> = repair_events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::CriteriaJudged { results, .. } => results.iter().find(|r| {
+                r.name == "task:t1:c1" && r.phase == yunta_domain::event::CriterionPhase::Proof
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evidence.len(), 2);
+    assert!(
+        !evidence[0].red_on_base
+            && matches!(&evidence[0].verdict,
+        yunta_domain::event::CriterionVerdict::NoResult {cause} if cause.contains("tests/test_a.sh"))
+    );
+    assert!(evidence[1].red_on_base);
+    assert!(engine.verify_run(&repaired.id).unwrap().ok);
 
     // Answer A while B is still editing. There must be no second task batch
     // until B has integrated its original tree.

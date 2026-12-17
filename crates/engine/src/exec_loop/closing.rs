@@ -594,7 +594,6 @@ pub(crate) async fn evaluate_closing_judgment(
         let mut proof_failures = Vec::new();
         let mut proof_feedback = Vec::new();
         let proof_base = inv.prior_proof_base.as_deref().unwrap_or(&inv.base_commit);
-        let has_git = inv.tree.join(".git").exists() && !proof_base.is_empty();
         let base = ProofBase {
             run_id: &inv.run_id,
             config: &inv.state.config,
@@ -636,26 +635,37 @@ pub(crate) async fn evaluate_closing_judgment(
                 });
                 continue;
             }
-            if !has_git {
-                let cause = "A base proof requires a Git checkout".to_string();
-                inconclusive = Some(Failure::Infra {
-                    detail: cause.clone(),
-                    retries: 0,
-                });
-                proof_results.push(CriterionJudgment {
-                    name: spec.id,
-                    verdict: CriterionVerdict::NoResult { cause },
-                    output: None,
-                    duration_ms: 0,
-                    reused: false,
-                    phase: CriterionPhase::Proof,
-                    red_on_base: false,
-                });
-                continue;
-            }
-
             let report =
-                Box::pin(base.check(engine, &spec, &proof_files, Some(&proof_step))).await?;
+                match Box::pin(base.check(engine, &spec, &proof_files, Some(&proof_step))).await {
+                    Ok(report) => report,
+                    Err(err) => {
+                        let cause = err.to_string();
+                        if matches!(
+                            err,
+                            ProofError::Checkout(
+                                yunta_workspace::git::WorkspaceError::InvalidProofSource(_)
+                            )
+                        ) {
+                            proof_feedback.push(format!("- {}: {cause}", spec.id));
+                            proof_failures.push(spec.id.clone());
+                        } else {
+                            inconclusive = Some(Failure::Infra {
+                                detail: cause.clone(),
+                                retries: 0,
+                            });
+                        }
+                        proof_results.push(CriterionJudgment {
+                            name: spec.id,
+                            verdict: CriterionVerdict::NoResult { cause },
+                            output: None,
+                            duration_ms: 0,
+                            reused: false,
+                            phase: CriterionPhase::Proof,
+                            red_on_base: false,
+                        });
+                        continue;
+                    }
+                };
 
             for v in report.verdicts {
                 let out_digest = if v.full_output.is_empty() {
@@ -758,7 +768,7 @@ pub(crate) async fn evaluate_closing_judgment(
         if !proof_failures.is_empty() {
             return Ok(ClosingVerdict::Retryable {
                 feedback: format!(
-                    "Closing judgment refused (`proof`): proof files alone must fail on the base commit:\n{}",
+                    "Closing judgment refused (`proof`): provide each proof file and verify that the check fails on the base commit.\n{}",
                     proof_feedback.join("\n")
                 ),
                 failure: Failure::Criteria {
@@ -1711,6 +1721,16 @@ pub(crate) struct ProofBase<'a> {
     pub candidate: &'a Path,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ProofError {
+    #[error("A base proof requires a Git checkout")]
+    MissingCheckout,
+    #[error(transparent)]
+    Checkout(#[from] yunta_workspace::git::WorkspaceError),
+    #[error("{}", .0.fix)]
+    Check(#[from] ProtocolError),
+}
+
 impl ProofBase<'_> {
     async fn check(
         &self,
@@ -1718,23 +1738,21 @@ impl ProofBase<'_> {
         spec: &CheckSpec,
         files: &[String],
         task_step: Option<&StepId>,
-    ) -> Result<JudgmentReport, ProtocolError> {
+    ) -> Result<JudgmentReport, ProofError> {
+        if self.commit.is_empty() || !self.candidate.join(".git").exists() {
+            return Err(ProofError::MissingCheckout);
+        }
         let nonce = next_temp_nonce();
         let short = short_run_id(self.run_id);
-        let jt = engine
-            .workspace()
-            .prepare_proof_tree(
-                &format!("proof-{short}-{nonce}"),
-                self.commit,
-                None,
-                Some(self.candidate),
-                files,
-                &[],
-                &self.config.workspace.warm,
-            )
-            .map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
-            })?;
+        let jt = engine.workspace().prepare_proof_tree(
+            &format!("proof-{short}-{nonce}"),
+            self.commit,
+            None,
+            Some(self.candidate),
+            files,
+            &[],
+            &self.config.workspace.warm,
+        )?;
         let result = async {
             let lease = match (task_step, spec.environment.as_deref()) {
                 (None, Some(name)) => {
@@ -1785,7 +1803,7 @@ impl ProofBase<'_> {
         .await;
         // best-effort: preserve the verdict or setup error on checkout cleanup failure.
         let _ = engine.workspace().remove_tree(&jt.path);
-        result
+        result.map_err(ProofError::from)
     }
 
     /// An approved proposal implemented outside a task session has no closing
@@ -1799,7 +1817,7 @@ impl ProofBase<'_> {
             let report = self
                 .check(engine, spec, files, None)
                 .await
-                .map_err(|err| format!("Cannot check {} on the base: {}", spec.id, err.fix))?;
+                .map_err(|err| format!("Cannot check {} on the base: {err}", spec.id))?;
             match report.verdicts.as_slice() {
                 [v] if v.status == CheckStatus::Red => {}
                 [v] if v.status == CheckStatus::Green => return Err(format!(

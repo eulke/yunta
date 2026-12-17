@@ -2462,7 +2462,7 @@ fn proof_source(
         .into_iter()
         .find(|d| d.source == source && d.kind == DocumentKind::Tasks)
         .ok_or_else(|| format!("Missing published plan for the proof at {author}"))?;
-    Ok(current(frame, &plan, events).then_some(plan))
+    Ok(current(frame, &plan, history).then_some(plan))
 }
 
 /// Bind every visible plan and proof to its publication at decision open.
@@ -3743,7 +3743,8 @@ nodes:
   plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0 && open("major") == 0', outputs: {tasks: tasks}}
   approve: {kind: gate, shows: ["nodes.plan.tasks?"], options: [{id: ok, label: Approve}]}
   proofs: {kind: agent, prompt: Prove, after: [approve, plan], outputs: {checks: spec}}
-  verify: {kind: gate, shows: [nodes.proofs.checks], options: [{id: ok, label: Verify}]}
+  edit: {kind: command, after: [proofs], permissions: edit, scope: tree, script: 'echo changed > README.md'}
+  verify: {kind: gate, after: [edit], shows: [nodes.proofs.checks], options: [{id: ok, label: Verify}]}
 "#,
         )
         .unwrap();
@@ -3764,9 +3765,16 @@ nodes:
             &TasksDocument::example(),
             &SpecDocument::example(),
         );
-        for name in ["approve", "verify"] {
-            gate_answer(&engine, &mut append, name, false);
-        }
+        gate_answer(&engine, &mut append, "approve", false);
+        // The proof stays visible after editing, even though the original
+        // planner's entry condition becomes false before proof approval.
+        append(EventBody::TreeAudited {
+            node: NodePath::parse("edit").unwrap(),
+            changed_paths: vec!["changed".into()],
+            out_of_scope: vec![],
+            silencers: vec![],
+        });
+        gate_answer(&engine, &mut append, "verify", false);
         let state = events
             .iter()
             .fold(RunState::default(), yunta_domain::fold::fold);
@@ -3774,10 +3782,6 @@ nodes:
         assert!(!checks.proofs.is_empty());
         assert_eq!(checks.specs.len(), 2);
         let mut excluded = state.clone();
-        excluded.changed_paths.insert("changed".into());
-        let retained = delivery_tasks(&engine, &excluded, &events, &checked, &cfg).unwrap();
-        assert_eq!(retained.specs.len(), 2);
-        assert!(!retained.proofs.is_empty());
         excluded.open_findings.insert(
             yunta_domain::id::FindingId::example(),
             yunta_domain::document::FindingSeverity::Major,

@@ -18125,6 +18125,29 @@ nodes:
             .unwrap()
     }
 
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
+    #[tokio::test]
+    async fn a_proof_author_can_also_publish_a_plan_revision() {
+        for outputs in ["revised: tasks, checks: spec", "draft: tasks, tests: spec"] {
+            let source = format!(
+                r#"version: 1
+defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+nodes:
+  plan: {{kind: agent, prompt: Plan, outputs: {{tasks: tasks}}}}
+  revise: {{kind: agent, prompt: Revise, context: [nodes.plan.tasks], outputs: {{{outputs}}}}}
+  confirm: {{kind: gate, after: [revise], ask: always, options: [{{id: ok, label: Approve}}]}}
+"#
+            );
+            let (_tmp, engine, run) = open_approval_case(&source).await;
+            let events = engine.events_for_run(&run.id).unwrap();
+            assert!(events.iter().any(|e| matches!(&e.body,EventBody::NodeFinished { node, outputs, .. } if node.as_str()=="revise" && outputs.len()==2)), "{run:?}");
+            assert!(run
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "confirm"));
+        }
+    }
+
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
     #[tokio::test]
     async fn returned_calls_and_local_plans_retain_approval_after_their_edits() {

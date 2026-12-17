@@ -311,19 +311,20 @@ pub async fn execute_run_agent(
         ));
     }
     let active_nodes = yunta_domain::scheduler::active_walk_nodes(state, checked);
-    let binding = if let Some(name) = agent_node.outputs.iter().find_map(|(name, ty)| {
-        matches!(ty, OutputType::Document(DocumentKind::Tasks)).then_some(name)
-    }) {
-        Some(format!("nodes.{}.{name}", node.leaf()))
-    } else if agent_node
+    // The proof describes the plan selected at entry, even if this visit
+    // also proposes a revision. Submission order cannot change its source.
+    let binding = if agent_node
         .outputs
         .values()
         .any(|kind| matches!(kind, OutputType::Document(DocumentKind::Spec)))
     {
-        super::tasks::proof_plan(state, checked, &NodePath::from_node(&node.leaf()))
+        super::tasks::proof_plan(state, checked, &node)
             .map_err(|why| ProtocolError::invalid("proof_plan", why))?
     } else {
-        None
+        agent_node.outputs.iter().find_map(|(name, ty)| {
+            matches!(ty, OutputType::Document(DocumentKind::Tasks))
+                .then(|| format!("nodes.{}.{name}", node.leaf()))
+        })
     };
     let resolved_docs = crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
         engine,
