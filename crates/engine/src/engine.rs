@@ -18125,26 +18125,66 @@ nodes:
             .unwrap()
     }
 
-    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
     #[tokio::test]
     async fn a_proof_author_can_also_publish_a_plan_revision() {
-        for outputs in ["revised: tasks, checks: spec", "draft: tasks, tests: spec"] {
+        use yunta_domain::document::{DocumentKind, TasksDocument};
+        use yunta_testkit::agent_double::ProtocolTestMode;
+        let root = "version: 1\nnodes:\n  sub: {kind: call, workflow: inner}\n";
+        for outputs in ["draft: tasks, tests: spec", "revised: tasks, checks: spec"] {
             let source = format!(
                 r#"version: 1
 defaults: {{runner: builder, on_failure: {{"*": ask}}}}
 nodes:
   plan: {{kind: agent, prompt: Plan, outputs: {{tasks: tasks}}}}
   revise: {{kind: agent, prompt: Revise, context: [nodes.plan.tasks], outputs: {{{outputs}}}}}
-  confirm: {{kind: gate, after: [revise], ask: always, options: [{{id: ok, label: Approve}}]}}
+  confirm:
+    kind: gate
+    after: [revise]
+    ask: always
+    options:
+      - {{id: adjust, label: Adjust, to: revise, max: 1}}
+      - {{id: ok, label: Approve}}
 "#
             );
-            let (_tmp, engine, run) = open_approval_case(&source).await;
-            let events = engine.events_for_run(&run.id).unwrap();
-            assert!(events.iter().any(|e| matches!(&e.body,EventBody::NodeFinished { node, outputs, .. } if node.as_str()=="revise" && outputs.len()==2)), "{run:?}");
-            assert!(run
-                .decisions
-                .iter()
-                .any(|d| d.open && d.node.as_str() == "confirm"));
+            for (workflow, calls, path) in [
+                (source.as_str(), vec![], "revise"),
+                (root, vec![("inner", source.as_str())], "sub/revise"),
+            ] {
+                let (_tmp, engine, run) =
+                    open_approval_with_provider(workflow, &calls, ProtocolTestMode::RevisePlan)
+                        .await;
+                assert!(
+                    run.decisions
+                        .iter()
+                        .any(|d| d.open && d.node.leaf().as_str() == "confirm"),
+                    "{run:?}"
+                );
+                let revised = answer_open(&engine, &run, "adjust").await;
+                let events = engine.events_for_run(&revised.id).unwrap();
+                assert_eq!(events.iter().filter(|e| matches!(&e.body, EventBody::NodeFinished { node, outputs, .. } if node.as_str()==path && outputs.len()==2)).count(), 2, "{path} {outputs}: {revised:?}");
+                let digest = events
+                    .iter()
+                    .rev()
+                    .find_map(|e| match &e.body {
+                        EventBody::DocumentAccepted {
+                            node,
+                            doc_kind: DocumentKind::Tasks,
+                            digest,
+                            ..
+                        } if node.as_str() == path => Some(digest),
+                        _ => None,
+                    })
+                    .unwrap();
+                let plan: TasksDocument =
+                    serde_json::from_slice(&engine.blobs().get(digest).unwrap()).unwrap();
+                assert_eq!(plan.summary, "Independent revision", "{path} {outputs}");
+                assert_eq!(
+                    plan.description.as_deref(),
+                    Some("Feedback addressed"),
+                    "{path} {outputs}"
+                );
+            }
         }
     }
 

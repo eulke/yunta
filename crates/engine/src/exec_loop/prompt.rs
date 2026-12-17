@@ -39,7 +39,7 @@ use crate::exec_loop::{
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::projection::decision_diff_files;
-use crate::tools::session_handler::CarriedNoteInfo;
+use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
 
@@ -764,21 +764,31 @@ fn relevant_plan(plan: &TasksDocument, task: Option<&TaskItem>) -> String {
 
 /// A completed planning visit supplies an editable draft for that same output.
 /// It does not satisfy submit, approval, shape, or base validation on a new visit.
-pub(super) fn prior_plan_output(inv: &SessionInvocation) -> Option<(String, String)> {
-    let prior = inv.state.nodes.get(&inv.node)?;
+pub(super) fn prior_plan_output(
+    inv: &SessionInvocation,
+    events: &[Event],
+) -> Option<(String, BoundDocument)> {
+    // Projected state uses local names. Publications in the log use full paths.
+    let prior = inv
+        .state
+        .nodes
+        .get(&NodePath::from_node(&inv.node.leaf()))?;
     let mut outputs = inv
         .declared_outputs
         .iter()
         .filter(|(_, ty)| matches!(ty, OutputType::Document(DocumentKind::Tasks)));
     let (name, _) = outputs.next()?;
-    if outputs.next().is_some()
-        || prior.last_finished_visit? >= inv.visit
-        || inv.accepted_plan.is_none()
-    {
+    if outputs.next().is_some() || prior.last_finished_visit? >= inv.visit {
         return None;
     }
     let digest = prior.outputs.get(name)?.get("digest")?.as_str()?;
-    Some((name.to_string(), digest.to_owned()))
+    let source = PlanSource::NodeOutput(inv.node.clone(), name.clone());
+    let published = frame_documents(events, inv.node.parent().as_ref())
+        .into_iter()
+        .find(|d| {
+            d.kind == DocumentKind::Tasks && d.source == source && d.digest.as_str() == digest
+        })?;
+    Some((name.to_string(), published))
 }
 
 pub(crate) fn task_effort(
@@ -810,6 +820,7 @@ pub(crate) fn task_effort(
 
 pub(crate) fn build_compiled_visit_prompt(
     inv: &SessionInvocation,
+    draft: Option<&PlanDraft>,
     compiled_knowledge: &str,
     handover: Option<&HandoverDigest>,
 ) -> (String, BTreeMap<String, u64>) {
@@ -838,7 +849,15 @@ pub(crate) fn build_compiled_visit_prompt(
         volatile.push_str("\nRecovered checkout needs correction.\n");
         volatile.push_str(feedback);
     }
-    if let Some((output, digest)) = prior_plan_output(inv) {
+    if let Some(PlanDraft {
+        output,
+        digest,
+        value,
+    }) = draft
+    {
+        if Some(digest) != inv.accepted_plan_digest.as_ref() {
+            volatile.push_str(&format!("\n### Previous output `{output}`\n{value}\n"));
+        }
         volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or task_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
     }
     volatile.push('\n');

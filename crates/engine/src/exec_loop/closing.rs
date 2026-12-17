@@ -663,7 +663,8 @@ pub(crate) async fn evaluate_closing_judgment(
                             phase: CriterionPhase::Proof,
                             red_on_base: false,
                         });
-                        continue;
+                        // Preserve the first inconclusive proof and its recovery action.
+                        break;
                     }
                 };
 

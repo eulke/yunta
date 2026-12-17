@@ -48,6 +48,8 @@ pub enum ProtocolTestMode {
     AutoFulfillWithPlanGuard { command: String },
     /// Submit the supplied assignment through the same validation as a planner.
     AutoFulfillWithPlan { plan: Box<TasksDocument> },
+    /// Publish a distinct proposal, then patch only its description on a return visit.
+    RevisePlan,
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
     /// concrete resolved model when an auto-model session opens (`spec.model.is_none()`).
     AutoFulfillWithResolvedModel { model: String },
@@ -531,21 +533,24 @@ async fn fulfill_via_socket(
         let outputs = parse_declared_outputs(prompt);
         let gate_menus = parse_gate_menus(prompt);
         for (name, ty) in outputs {
-            let value = build_output_value(&ty, &spec.tree, &gate_menus, mode);
-            let _resp = rpc_roundtrip(
-                &mut reader,
-                &mut wr,
-                rpc_id,
-                "tools/call",
-                json!({
-                    "name": "submit",
-                    "arguments": {
-                        "output": name,
-                        "value": value
-                    }
-                }),
-            )
-            .await?;
+            let mut value = build_output_value(&ty, &spec.tree, &gate_menus, mode);
+            let revision =
+                matches!(mode, ProtocolTestMode::RevisePlan) && ty == "tasks" && name != "tasks";
+            let digest = prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Draft base digest: "));
+            let request = if let (true, Some(digest)) = (revision, digest) {
+                json!({"name": "patch_submission", "arguments": {
+                    "output": name, "base_digest": digest, "path": "/description", "value": "Feedback addressed"
+                }})
+            } else {
+                if revision {
+                    let summary = value.get_mut("summary").ok_or("Missing task summary")?;
+                    *summary = json!("Independent revision");
+                }
+                json!({"name": "submit", "arguments": {"output": name, "value": value}})
+            };
+            let _resp = rpc_roundtrip(&mut reader, &mut wr, rpc_id, "tools/call", request).await?;
             rpc_id += 1;
         }
     }

@@ -2038,6 +2038,9 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             let proof = spec.tree.join("tests/test_a.sh");
                             if turn.prompt.contains("Current Task (`t1`)") {
                                 std::fs::remove_file(proof).unwrap();
+                                // A later check must not replace the missing file feedback.
+                                std::fs::write(spec.tree.join("tests/second.sh"), "exit 127\n")
+                                    .unwrap();
                                 std::fs::write(spec.tree.join("src/a.txt"), "done-a\n").unwrap();
                             } else {
                                 assert!(turn.prompt.contains("tests/test_a.sh"), "{}", turn.prompt);
@@ -2047,6 +2050,11 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "done-a\n"
                                 );
                                 std::fs::write(proof, "grep -qx done-a src/a.txt\n").unwrap();
+                                std::fs::write(
+                                    spec.tree.join("tests/second.sh"),
+                                    "grep -qx done-a src/a.txt\n",
+                                )
+                                .unwrap();
                             }
                         } else if scenario == Scenario::RefuseRepair
                             && turn.prompt.starts_with("Integration failed")
@@ -2292,6 +2300,14 @@ nodes:
     // on the overlaid base can establish the proof.
     let mut missing = plan_doc.clone();
     missing.tasks.truncate(1);
+    missing.tasks[0].scope.push("tests/second.sh".into());
+    missing.tasks[0].criteria.push(TaskCriterion::Cmd {
+        cmd: "test -f tests/second.sh && sh tests/second.sh".into(),
+        proves: "The second check also requires the change".into(),
+        proof: vec!["tests/second.sh".into()],
+        guard: false,
+        environment: None,
+    });
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
             race: None,

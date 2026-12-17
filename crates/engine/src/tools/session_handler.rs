@@ -88,6 +88,15 @@ pub struct CarriedNoteInfo {
     pub excerpt: Option<String>,
 }
 
+/// A previous publication of this output. Its content and digest come from
+/// one verified blob, independent of the input plan used for proof checks.
+#[derive(Debug)]
+pub struct PlanDraft {
+    pub output: String,
+    pub digest: Digest,
+    pub value: Value,
+}
+
 /// Mutable per-session tool state shared between the live MCP tool server and the engine visit loop.
 #[derive(Debug, Default)]
 pub struct SessionToolState {
@@ -108,7 +117,7 @@ pub struct SessionToolState {
     /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
     pub last_submission: Option<(String, Value)>,
     /// Immutable source of a draft imported from an earlier completed visit.
-    pub draft_base: Option<String>,
+    pub published_draft: Option<Arc<PlanDraft>>,
     /// Decision id currently parking this session (`ask`, `request_scope`, `contest`, `request_reopen`).
     pub parked_decision: Option<DecisionId>,
     /// Note keys already answered via `answer_note` during this visit.
@@ -306,15 +315,21 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 .state
                 .lock()
                 .map_err(|_| refusal(RuleId::Shape, Some("session state lock poisoned")))?;
-            if args.get("base_digest").and_then(Value::as_str) != guard.draft_base.as_deref() {
-                return Err(refusal(RuleId::Shape,Some("draft base mismatch. Use the supplied base_digest only for the first edit of a completed plan")));
+            if let Some(base) = args.get("base_digest").filter(|v| !v.is_null()) {
+                let draft = guard.published_draft.as_deref()
+                    .filter(|d| base.as_str() == Some(d.digest.as_str()))
+                    .ok_or_else(|| refusal(RuleId::Shape, Some(
+                        "draft base mismatch. Use the supplied base_digest only for the first edit of a completed plan"
+                    )))?;
+                (draft.output.clone(), draft.value.clone())
+            } else {
+                guard.last_submission.clone().ok_or_else(|| {
+                    refusal(
+                        RuleId::Shape,
+                        Some("submit a document or supply the base_digest of the prior plan"),
+                    )
+                })?
             }
-            guard.last_submission.clone().ok_or_else(|| {
-                refusal(
-                    RuleId::Shape,
-                    Some("no previous submission to patch; call `submit` first"),
-                )
-            })?
         };
         let output = args
             .get("output")
@@ -346,7 +361,13 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     ) -> Result<Value, ToolRefusal> {
         // Cache for `patch_submission` even if validation rejects this attempt.
         if let Ok(mut st) = self.rt.state.lock() {
-            st.draft_base = None;
+            if st
+                .published_draft
+                .as_ref()
+                .is_some_and(|draft| draft.output == output_raw)
+            {
+                st.published_draft = None;
+            }
             st.last_submission = Some((output_raw.to_string(), value.clone()));
         }
 

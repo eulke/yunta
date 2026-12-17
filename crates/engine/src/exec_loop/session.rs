@@ -2397,15 +2397,20 @@ async fn run_assigned_session(
             } else {
                 SessionToolState::default()
             };
-            if initial_tool_state.last_submission.is_none() {
-                if let (Some((name, digest)), Some(plan)) =
-                    (super::prompt::prior_plan_output(&inv), &inv.accepted_plan)
-                {
-                    initial_tool_state.draft_base = Some(digest);
-                    initial_tool_state.last_submission =
-                        serde_json::to_value(plan).ok().map(|v| (name, v));
+            if initial_tool_state.accepted_tasks.is_none() {
+                if let Some((output, prior)) = super::prompt::prior_plan_output(&inv, &run_events) {
+                    let value = prior.load(engine).map_err(|detail| {
+                        ProtocolError::new(ErrorCode::Internal, Some("evidence_error"), detail)
+                    })?;
+                    initial_tool_state.published_draft =
+                        Some(Arc::new(crate::tools::session_handler::PlanDraft {
+                            output,
+                            digest: prior.digest,
+                            value,
+                        }));
                 }
             }
+            let draft = initial_tool_state.published_draft.clone();
             initial_tool_state.independent_review = review.is_some();
             if let Some(assignment) = &review {
                 initial_tool_state.posted_findings =
@@ -3284,7 +3289,12 @@ async fn run_assigned_session(
             } else {
                 // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
                 // `SessionSpec.system_prompt` above).
-                build_compiled_visit_prompt(&inv, &knowledge.markdown, handover.as_ref())
+                build_compiled_visit_prompt(
+                    &inv,
+                    draft.as_deref(),
+                    &knowledge.markdown,
+                    handover.as_ref(),
+                )
             };
 
             let session_token_cap =
