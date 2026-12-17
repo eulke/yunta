@@ -6,6 +6,7 @@
 //! `PolicyOff` notices and `ReadOnly` / non-Admin mutation locks) and renders
 //! Health telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -24,9 +25,9 @@ use yunta_domain::metrics::{
 };
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{
-    ExpectedRevision, MigrationSeverity, ModelDiscoverySource, PendingMigrationView,
-    PreflightIssue, PreflightIssueKind, ProjectInitView, ProviderModelCatalogView,
-    RemediationAction,
+    ExpectedRevision, InputCheckError, MigrationSeverity, ModelDiscoverySource,
+    PendingMigrationView, PreflightIssue, PreflightIssueKind, ProjectInitView,
+    ProviderModelCatalogView, RemediationAction, WorkflowInputKind, WorkflowInputView,
 };
 
 use crate::connection::DaemonConnection;
@@ -77,8 +78,10 @@ pub struct FactoryWorkspaceView {
     focus: FocusHandle,
     start_workflow_input: Entity<TextInput>,
     start_request_input: Entity<TextInput>,
+    start_input_entities: BTreeMap<(String, String), Entity<TextInput>>,
     last_start_workflow: String,
     last_start_request: String,
+    last_start_inputs: BTreeMap<String, String>,
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
     last_settings_scope: ConfigScope,
@@ -154,8 +157,9 @@ impl FactoryWorkspaceView {
         cx.subscribe(&start_request_input, move |this, _, event, cx| {
             if let TextInputEvent::Changed(req) = event {
                 this.last_start_request = req.clone();
-                store_req.update(cx, |s, _| {
+                store_req.update(cx, |s, cx| {
                     s.start_run_request = req.clone();
+                    cx.notify();
                 });
             }
         })
@@ -210,6 +214,8 @@ impl FactoryWorkspaceView {
                 this.disarm_destructive();
                 this.last_start_workflow.clear();
                 this.last_start_request.clear();
+                this.start_input_entities.clear();
+                this.last_start_inputs.clear();
                 this.last_settings_yaml.clear();
                 this.knowledge_search_input.update(cx, |i, cx| i.clear(cx));
                 this.start_workflow_input.update(cx, |i, cx| i.clear(cx));
@@ -240,8 +246,10 @@ impl FactoryWorkspaceView {
             focus: cx.focus_handle(),
             start_workflow_input,
             start_request_input,
+            start_input_entities: BTreeMap::new(),
             last_start_workflow: String::new(),
             last_start_request: String::new(),
+            last_start_inputs: BTreeMap::new(),
             knowledge_search_input,
             settings_input,
             last_settings_scope: ConfigScope::Project,
@@ -290,24 +298,51 @@ impl FactoryWorkspaceView {
         &self.start_request_input
     }
 
+    /// Returns a managed custom Start Run text input entity by `(workflow, input_name)`.
+    #[must_use]
+    pub fn start_input_entity(&self, workflow: &str, name: &str) -> Option<&Entity<TextInput>> {
+        self.start_input_entities
+            .get(&(workflow.to_string(), name.to_string()))
+    }
+
+    /// Returns the number of managed custom Start Run text input entities.
+    #[must_use]
+    pub fn start_input_entity_count(&self) -> usize {
+        self.start_input_entities.len()
+    }
+
     /// Launches the currently preflight-validated Start Run workflow using live store inputs.
     pub fn trigger_start_run(&self, cx: &mut Context<Self>) {
-        let (wf_live, req_live, allowed) = {
+        let (wf_live, req_live, inputs_live, allowed) = {
             let s = self.store.read(cx);
             let wf = s.effective_start_workflow();
-            let ready = !wf.is_empty()
-                && s.start_preflight
-                    .as_ref()
-                    .is_some_and(|p| p.ok && p.workflow == wf);
+            let matching_preflight = s.start_preflight.as_ref().filter(|p| p.workflow == wf);
+            let ready = !wf.is_empty() && matching_preflight.is_some_and(|p| p.ok);
+            let input_errors = s.start_run_input_errors();
             let ok = s.can_start_run()
                 && !s.start_run_preflight_loading
                 && !s.start_run_submitting
-                && ready;
-            (wf, s.start_run_request.clone(), ok)
+                && ready
+                && input_errors.is_empty();
+            let mut filtered_inputs = BTreeMap::new();
+            if let Some(preflight) = matching_preflight {
+                for inp in &preflight.inputs {
+                    if inp.is_request {
+                        continue;
+                    }
+                    if let Some(raw) = s.start_run_inputs.get(&inp.name) {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            filtered_inputs.insert(inp.name.clone(), trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            (wf, s.start_run_request.clone(), filtered_inputs, ok)
         };
         if allowed {
             self.connection.update(cx, |c, cx| {
-                c.start_run(wf_live, req_live, cx);
+                c.start_run(wf_live, req_live, inputs_live, cx);
             });
         }
     }
@@ -536,12 +571,40 @@ impl FactoryWorkspaceView {
     }
 
     fn sync_start_run_inputs(&mut self, cx: &mut Context<Self>) {
-        let (wf, req, can_start) = {
+        let (wf, req, can_start, theme, active_wf, declared_text_inputs) = {
             let s = self.store.read(cx);
+            let active_wf = s.effective_start_workflow();
+            let declared_text_inputs: Vec<(WorkflowInputView, String)> = s
+                .start_preflight
+                .as_ref()
+                .filter(|p| p.workflow == active_wf)
+                .map(|p| {
+                    p.inputs
+                        .iter()
+                        .filter(|inp| {
+                            !inp.is_request
+                                && matches!(
+                                    inp.kind,
+                                    WorkflowInputKind::Text
+                                        | WorkflowInputKind::Int
+                                        | WorkflowInputKind::Document { .. }
+                                )
+                        })
+                        .map(|inp| {
+                            let desired =
+                                s.effective_start_input_value(inp).unwrap_or("").to_string();
+                            (inp.clone(), desired)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 s.start_run_workflow.clone(),
                 s.start_run_request.clone(),
                 s.can_start_run(),
+                s.theme,
+                active_wf,
+                declared_text_inputs,
             )
         };
         if wf != self.last_start_workflow {
@@ -564,6 +627,82 @@ impl FactoryWorkspaceView {
             self.start_request_input
                 .update(cx, |inp, _| inp.set_disabled(!can_start, None));
         }
+
+        let active_keys: BTreeSet<(String, String)> = declared_text_inputs
+            .iter()
+            .map(|(inp, _)| (active_wf.clone(), inp.name.clone()))
+            .collect();
+        let active_names: BTreeSet<String> = declared_text_inputs
+            .iter()
+            .map(|(inp, _)| inp.name.clone())
+            .collect();
+        self.start_input_entities
+            .retain(|key, _| active_keys.contains(key));
+        self.last_start_inputs
+            .retain(|name, _| active_names.contains(name));
+
+        for (inp, desired) in declared_text_inputs {
+            let key = (active_wf.clone(), inp.name.clone());
+            if let Some(entity) = self.start_input_entities.get(&key) {
+                let last_seen = self
+                    .last_start_inputs
+                    .get(&inp.name)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if desired.as_str() != last_seen {
+                    self.last_start_inputs
+                        .insert(inp.name.clone(), desired.clone());
+                    entity.update(cx, |ti, cx| {
+                        ti.set_theme(theme);
+                        ti.set_disabled(!can_start, None);
+                        ti.set_text(desired, cx);
+                    });
+                } else {
+                    entity.update(cx, |ti, _| {
+                        ti.set_theme(theme);
+                        ti.set_disabled(!can_start, None);
+                    });
+                }
+            } else {
+                let multiline = matches!(inp.kind, WorkflowInputKind::Document { .. });
+                let placeholder = inp
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| match inp.kind {
+                        WorkflowInputKind::Int => "Enter an integer...".to_string(),
+                        WorkflowInputKind::Document { .. } => "Enter document...".to_string(),
+                        _ => format!("Enter {}...", inp.name),
+                    });
+                let entity = cx.new(|cx| {
+                    TextInput::new(placeholder, multiline, theme, cx).with_submit_on_enter(false)
+                });
+                entity.update(cx, |ti, cx| {
+                    ti.set_disabled(!can_start, None);
+                    if !desired.is_empty() {
+                        ti.set_text(desired.clone(), cx);
+                    }
+                });
+                self.last_start_inputs.insert(inp.name.clone(), desired);
+                let store_inp = self.store.clone();
+                let name_for_sub = inp.name.clone();
+                cx.subscribe(&entity, move |this, _, event, cx| {
+                    if let TextInputEvent::Changed(text) = event {
+                        this.last_start_inputs
+                            .insert(name_for_sub.clone(), text.clone());
+                        store_inp.update(cx, |s, cx| {
+                            s.start_run_inputs
+                                .insert(name_for_sub.clone(), text.clone());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                self.start_input_entities.insert(key, entity);
+            }
+        }
     }
 
     fn render_start_run(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -583,11 +722,30 @@ impl FactoryWorkspaceView {
             connected_role_known,
             is_admin,
             maintenance_reason,
+            input_errors,
+            optional_expanded,
+            effective_inputs,
         ) = {
             let s = self.store.read(cx);
+            let active_wf = s.effective_start_workflow();
+            let effective_inputs: BTreeMap<String, String> = s
+                .start_preflight
+                .as_ref()
+                .filter(|p| p.workflow == active_wf)
+                .map(|p| {
+                    p.inputs
+                        .iter()
+                        .filter(|inp| !inp.is_request)
+                        .filter_map(|inp| {
+                            s.effective_start_input_value(inp)
+                                .map(|v| (inp.name.clone(), v.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 s.workflows.clone(),
-                s.effective_start_workflow(),
+                active_wf,
                 s.start_preflight.clone(),
                 s.start_run_preflight_loading,
                 s.start_run_submitting,
@@ -601,6 +759,9 @@ impl FactoryWorkspaceView {
                 s.connected_role.is_some(),
                 s.is_admin(),
                 s.maintenance_reason.clone(),
+                s.start_run_input_errors(),
+                s.start_run_optional_inputs_expanded,
+                effective_inputs,
             )
         };
 
@@ -610,7 +771,49 @@ impl FactoryWorkspaceView {
         let preflight_ready = !active_wf.is_empty()
             && preflight_matches_wf
             && preflight_opt.as_ref().is_some_and(|p| p.ok);
-        let can_launch = can_start && !preflight_loading && !start_submitting && preflight_ready;
+        let can_launch = can_start
+            && !preflight_loading
+            && !start_submitting
+            && preflight_ready
+            && input_errors.is_empty();
+
+        let declared_inputs: &[WorkflowInputView] = if preflight_matches_wf {
+            preflight_opt
+                .as_ref()
+                .map(|p| p.inputs.as_slice())
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let request_inputs: Vec<&WorkflowInputView> =
+            declared_inputs.iter().filter(|i| i.is_request).collect();
+        let custom_inputs: Vec<&WorkflowInputView> =
+            declared_inputs.iter().filter(|i| !i.is_request).collect();
+        let required_custom_inputs: Vec<&WorkflowInputView> = custom_inputs
+            .iter()
+            .copied()
+            .filter(|i| i.required && i.default.is_none())
+            .collect();
+        let optional_custom_inputs: Vec<&WorkflowInputView> = custom_inputs
+            .iter()
+            .copied()
+            .filter(|i| !i.required || i.default.is_some())
+            .collect();
+        let request_required = request_inputs
+            .iter()
+            .any(|i| i.required && i.default.is_none());
+        let request_desc = request_inputs
+            .iter()
+            .filter_map(|i| i.description.as_deref().map(str::trim))
+            .find(|d| !d.is_empty());
+        let error_map: BTreeMap<&str, InputCheckError> = input_errors
+            .iter()
+            .map(|(name, err)| (name.as_str(), *err))
+            .collect();
+        let optional_has_error = optional_custom_inputs
+            .iter()
+            .any(|i| error_map.contains_key(i.name.as_str()));
+        let show_optional = optional_expanded || optional_has_error;
 
         let mut col = div()
             .id("factory-start-run-scroll")
@@ -710,49 +913,134 @@ impl FactoryWorkspaceView {
             );
         }
 
+        let request_heading = if request_required {
+            "REQUEST *"
+        } else {
+            "REQUEST (OPTIONAL)"
+        };
         wf_card = wf_card
             .child(self.start_workflow_input.clone())
-            .child(section_label("REQUEST", theme))
-            .child(self.start_request_input.clone())
-            .child(
+            .child(section_label(request_heading, theme));
+        if let Some(desc) = request_desc {
+            wf_card = wf_card.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .pt(theme.space(Space::Xs))
-                    .child(
-                        div()
-                            .text_size(theme.type_px(TypeRole::Caption))
-                            .text_color(theme.ink_muted())
-                            .child(if start_submitting {
-                                "Starting workflow run..."
-                            } else if preflight_loading {
-                                "Checking workflow readiness..."
-                            } else if preflight_ready {
-                                "Preflight passed; ready to launch."
-                            } else if preflight_opt.is_none() {
-                                "Press Enter or click Recheck Preflight to check readiness."
-                            } else if !preflight_matches_wf {
-                                "Press Enter or click Recheck Preflight to validate this workflow."
-                            } else {
-                                "Resolve preflight blockers below before launching."
-                            }),
-                    )
-                    .child(primary_btn(
-                        "start-run-submit-btn",
-                        if start_submitting {
-                            "Starting Run..."
-                        } else {
-                            "Start Run"
-                        },
-                        can_launch,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.trigger_start_run(cx);
-                        }),
-                    )),
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(desc.to_string())),
             );
+        }
+        wf_card = wf_card.child(self.start_request_input.clone());
+
+        for inp in &required_custom_inputs {
+            wf_card = wf_card.child(self.render_start_custom_input(
+                &active_wf,
+                inp,
+                effective_inputs.get(&inp.name).map(String::as_str),
+                error_map.get(inp.name.as_str()).copied(),
+                can_start,
+                theme,
+                cx,
+            ));
+        }
+
+        if !optional_custom_inputs.is_empty() {
+            let opt_count = optional_custom_inputs.len();
+            let toggle_label = if show_optional {
+                format!("WORKFLOW INPUTS ({opt_count}) [HIDE]")
+            } else {
+                format!("WORKFLOW INPUTS ({opt_count}) [SHOW]")
+            };
+            let mut opt_section = div()
+                .flex()
+                .flex_col()
+                .gap(theme.space(Space::Sm))
+                .pt(theme.space(Space::Xs))
+                .child(
+                    div()
+                        .id("start-run-optional-inputs-toggle")
+                        .cursor_pointer()
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_body())
+                        .child(SharedString::from(toggle_label))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.start_run_optional_inputs_expanded =
+                                    !s.start_run_optional_inputs_expanded;
+                                cx.notify();
+                            });
+                        })),
+                );
+            if show_optional {
+                for inp in &optional_custom_inputs {
+                    opt_section = opt_section.child(self.render_start_custom_input(
+                        &active_wf,
+                        inp,
+                        effective_inputs.get(&inp.name).map(String::as_str),
+                        error_map.get(inp.name.as_str()).copied(),
+                        can_start,
+                        theme,
+                        cx,
+                    ));
+                }
+            }
+            wf_card = wf_card.child(opt_section);
+        }
+
+        let launch_caption = if start_submitting {
+            "Starting workflow run...".to_string()
+        } else if preflight_loading {
+            "Checking workflow readiness...".to_string()
+        } else if preflight_ready && !input_errors.is_empty() {
+            let names: Vec<&str> = input_errors.iter().map(|(n, _)| n.as_str()).collect();
+            let has_missing = input_errors
+                .iter()
+                .any(|(_, e)| matches!(e, InputCheckError::MissingRequired));
+            if has_missing {
+                format!(
+                    "Complete required inputs before launching: {}",
+                    names.join(", ")
+                )
+            } else {
+                format!("Fix invalid inputs before launching: {}", names.join(", "))
+            }
+        } else if preflight_ready {
+            "Preflight passed; ready to launch.".to_string()
+        } else if preflight_opt.is_none() {
+            "Press Enter or click Recheck Preflight to check readiness.".to_string()
+        } else if !preflight_matches_wf {
+            "Press Enter or click Recheck Preflight to validate this workflow.".to_string()
+        } else {
+            "Resolve preflight blockers below before launching.".to_string()
+        };
+
+        wf_card = wf_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pt(theme.space(Space::Xs))
+                .child(
+                    div()
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(launch_caption)),
+                )
+                .child(primary_btn(
+                    "start-run-submit-btn",
+                    if start_submitting {
+                        "Starting Run..."
+                    } else {
+                        "Start Run"
+                    },
+                    can_launch,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.trigger_start_run(cx);
+                    }),
+                )),
+        );
         col = col.child(wf_card);
 
         // Defensive raced `run.start` error banner with typed remediation CTA
@@ -876,6 +1164,170 @@ impl FactoryWorkspaceView {
         }
 
         col.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_start_custom_input(
+        &self,
+        active_wf: &str,
+        inp: &WorkflowInputView,
+        effective_value: Option<&str>,
+        error: Option<InputCheckError>,
+        can_start: bool,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let is_req = inp.required && inp.default.is_none();
+        let label = if is_req {
+            format!("{} *", inp.name.to_uppercase())
+        } else {
+            inp.name.to_uppercase()
+        };
+        let mut field = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Xxs))
+            .child(section_label(&label, theme));
+
+        if let Some(desc) = inp
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            field = field.child(
+                div()
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(desc.to_string())),
+            );
+        }
+
+        match inp.kind {
+            WorkflowInputKind::Bool => {
+                let current = effective_value.map(str::trim);
+                field = field.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(theme.space(Space::Xs))
+                        .children(["true", "false"].into_iter().map(|opt| {
+                            let selected = current == Some(opt);
+                            let name_click = inp.name.clone();
+                            let val_click = opt.to_string();
+                            let chip = div()
+                                .id(SharedString::from(format!(
+                                    "start-input-bool-{}-{opt}",
+                                    inp.name
+                                )))
+                                .px(theme.space(Space::Sm))
+                                .py(theme.space(Space::Xxs))
+                                .rounded(theme.radius(RadiusStep::Xs))
+                                .bg(if selected {
+                                    theme.control_selected()
+                                } else {
+                                    theme.surface_base()
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.control_selected_border()
+                                } else {
+                                    theme.border_subtle()
+                                })
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(TypeRole::Caption))
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(opt));
+                            if can_start {
+                                chip.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.store.update(cx, |s, cx| {
+                                            s.start_run_inputs
+                                                .insert(name_click.clone(), val_click.clone());
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            } else {
+                                chip
+                            }
+                        })),
+                );
+            }
+            WorkflowInputKind::Enum => {
+                let current = effective_value.map(str::trim);
+                field = field.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(theme.space(Space::Xs))
+                        .children(inp.values.iter().map(|opt| {
+                            let selected = current == Some(opt.as_str());
+                            let name_click = inp.name.clone();
+                            let val_click = opt.clone();
+                            let chip = div()
+                                .id(SharedString::from(format!(
+                                    "start-input-enum-{}-{opt}",
+                                    inp.name
+                                )))
+                                .px(theme.space(Space::Sm))
+                                .py(theme.space(Space::Xxs))
+                                .rounded(theme.radius(RadiusStep::Xs))
+                                .bg(if selected {
+                                    theme.control_selected()
+                                } else {
+                                    theme.surface_base()
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.control_selected_border()
+                                } else {
+                                    theme.border_subtle()
+                                })
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(TypeRole::Caption))
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(opt.clone()));
+                            if can_start {
+                                chip.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.store.update(cx, |s, cx| {
+                                            s.start_run_inputs
+                                                .insert(name_click.clone(), val_click.clone());
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            } else {
+                                chip
+                            }
+                        })),
+                );
+            }
+            WorkflowInputKind::Text
+            | WorkflowInputKind::Int
+            | WorkflowInputKind::Document { .. } => {
+                if let Some(entity) = self
+                    .start_input_entities
+                    .get(&(active_wf.to_string(), inp.name.clone()))
+                {
+                    field = field.child(entity.clone());
+                }
+            }
+        }
+
+        if let Some(InputCheckError::InvalidValue(expected)) = error {
+            field = field.child(
+                div()
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.tone_danger_fg())
+                    .child(SharedString::from(format!("Expected {expected}."))),
+            );
+        }
+
+        field.into_any_element()
     }
 
     fn render_raced_start_error(
@@ -1170,7 +1622,8 @@ impl FactoryWorkspaceView {
                 )));
             }
             Some(RemediationAction::InspectWorkflow { workflow })
-                if !workflow.trim().is_empty() =>
+                if !workflow.trim().is_empty()
+                    && !matches!(issue.kind, PreflightIssueKind::InputInvalid { .. }) =>
             {
                 card = card.child(div().flex().flex_row().child(small_btn(
                     &format!("preflight-inspect-wf-{idx}"),

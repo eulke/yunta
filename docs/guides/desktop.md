@@ -55,7 +55,7 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 ## Start or edit work
 
-Use **Cmd+N** or **Ctrl+N** to start. Choose a workflow and inspect readiness. Use **Recheck Preflight** after resolving the reported problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
+Use **Cmd+N** or **Ctrl+N** to start. Choose a workflow and inspect readiness. Readiness preflight checks repository configuration, providers, and workflow defaults without blocking on unsupplied form inputs, renders required inputs directly below **Request**, groups optional inputs under a collapsible **Workflow Inputs** section with typed chips and text fields, and updates launch availability immediately as you edit. Use **Recheck Preflight** after resolving a reported readiness problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
 
 The workflow canvas lets you connect nodes and inspect YAML. Check the route and the save preview before applying a change. For an example, see [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
 

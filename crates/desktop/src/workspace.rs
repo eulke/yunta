@@ -26,12 +26,12 @@ use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, Method, Role};
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
-    MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination, PackSummary,
-    PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, InputCheckError,
+    MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
+    PackSummary, PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
     ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent, VoiceCursor,
-    VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
-    WorkflowSummaryView,
+    VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView, WorkflowInputView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::actions::PRIMARY_MOD_LABEL;
@@ -1172,6 +1172,9 @@ pub struct DesktopStore {
     pub start_preflight: Option<PreflightReport>,
     pub start_run_workflow: String,
     pub start_run_request: String,
+    pub start_run_inputs: BTreeMap<String, String>,
+    pub start_run_inputs_workflow: String,
+    pub start_run_optional_inputs_expanded: bool,
     pub start_run_preflight_loading: bool,
     pub start_run_submitting: bool,
     pub start_run_error: Option<ProtocolError>,
@@ -1293,6 +1296,9 @@ impl DesktopStore {
             start_preflight: None,
             start_run_workflow: String::new(),
             start_run_request: String::new(),
+            start_run_inputs: BTreeMap::new(),
+            start_run_inputs_workflow: String::new(),
+            start_run_optional_inputs_expanded: false,
             start_run_preflight_loading: false,
             start_run_submitting: false,
             start_run_error: None,
@@ -1524,6 +1530,68 @@ impl DesktopStore {
             .first()
             .map(|w| w.name.clone())
             .unwrap_or_default()
+    }
+
+    /// Centralizes every `start_preflight = Some(report)` update, resetting workflow-scoped
+    /// custom inputs only when the workflow changes and seeding declared defaults without
+    /// overwriting or pruning existing same-workflow drafts.
+    pub fn apply_start_preflight(&mut self, report: PreflightReport) {
+        if self.start_run_inputs_workflow != report.workflow {
+            self.start_run_inputs.clear();
+            self.start_run_inputs_workflow = report.workflow.clone();
+            self.start_run_optional_inputs_expanded = false;
+        }
+        if !report.inputs.is_empty() {
+            for inp in &report.inputs {
+                if !inp.is_request {
+                    if let Some(def) = &inp.default {
+                        if !self.start_run_inputs.contains_key(&inp.name) {
+                            self.start_run_inputs.insert(inp.name.clone(), def.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.start_preflight = Some(report);
+    }
+
+    /// Returns the effective string value for one custom workflow input, falling back to its
+    /// declared default when no user override is stored.
+    #[must_use]
+    pub fn effective_start_input_value<'a>(
+        &'a self,
+        inp: &'a WorkflowInputView,
+    ) -> Option<&'a str> {
+        self.start_run_inputs
+            .get(&inp.name)
+            .map(String::as_str)
+            .or(inp.default.as_deref())
+    }
+
+    /// Validates all declared inputs on the active workflow's preflight report using
+    /// [`WorkflowInputView::check_form_value`].
+    #[must_use]
+    pub fn start_run_input_errors(&self) -> Vec<(String, InputCheckError)> {
+        let active_wf = self.effective_start_workflow();
+        let Some(report) = self
+            .start_preflight
+            .as_ref()
+            .filter(|p| p.workflow == active_wf)
+        else {
+            return Vec::new();
+        };
+        let mut errs = Vec::new();
+        for inp in &report.inputs {
+            let raw = if inp.is_request {
+                Some(self.start_run_request.as_str())
+            } else {
+                self.effective_start_input_value(inp)
+            };
+            if let Err(err) = inp.check_form_value(raw) {
+                errs.push((inp.name.clone(), err));
+            }
+        }
+        errs
     }
 
     /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.
@@ -2834,6 +2902,9 @@ impl DesktopStore {
         self.start_preflight = None;
         self.start_run_workflow.clear();
         self.start_run_request.clear();
+        self.start_run_inputs.clear();
+        self.start_run_inputs_workflow.clear();
+        self.start_run_optional_inputs_expanded = false;
         self.start_run_preflight_loading = false;
         self.start_run_submitting = false;
         self.start_run_error = None;
