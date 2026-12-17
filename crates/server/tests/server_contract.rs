@@ -115,6 +115,193 @@ fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
     (tmp, forge, dispatcher)
 }
 
+fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::DecisionKind) {
+    use yunta_domain::event::{Actor, DecisionKind, Event, EventBody, TurnAllocation};
+    use yunta_domain::id::{
+        DecisionId, Digest, NodePath, ProjectId, ProviderId, RunId, Seq, SessionId, StepId,
+        StepKind, WorkflowName,
+    };
+    use yunta_store::traits::EventStore as _;
+
+    let engine = dispatcher.engine();
+    let id = RunId::example();
+    let node = NodePath::parse("check").unwrap();
+    let session = SessionId::example();
+    let decision = DecisionId::example();
+    let mut config = engine.load_config();
+    config.limits.weighted_tokens_per_run = 1_000;
+    config.limits.weighted_tokens_per_session = 600;
+    let mut bodies = vec![
+        EventBody::RunCreated {
+            project: ProjectId::example(),
+            workflow: WorkflowName::parse("quick").unwrap(),
+            workflow_digest: Digest::of_bytes(SIMPLE_WORKFLOW.as_bytes()),
+            config: Box::new(config),
+            base_sha: "a".repeat(40),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
+            spend_project: None,
+            ask_always: false,
+            runner_overrides: BTreeMap::new(),
+            merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
+        },
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit: 1,
+            base_commit: "a".repeat(40),
+            reads: vec![],
+            owed_by_route: None,
+            run_changed_digest: None,
+        },
+        EventBody::SessionOpened {
+            review_role: None,
+            session: session.clone(),
+            task: None,
+            node: node.clone(),
+            visit: 1,
+            provider: ProviderId::example(),
+            model: "test".into(),
+            resume_handle: None,
+            requested_model: None,
+            runner_name: None,
+        },
+        EventBody::TurnStarted {
+            session: session.clone(),
+            step: StepId::run_level(StepKind::Turn, 1),
+            allocation: Some(TurnAllocation {
+                node: node.clone(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: true,
+                tokens: 600,
+            }),
+            carried_messages: vec![],
+        },
+    ];
+    let mut menu = vec![];
+    if kind == DecisionKind::Contest {
+        bodies.push(EventBody::CriterionContested {
+            plan_digest: None,
+            plan_origin: None,
+            plan_session: None,
+            spec_digest: None,
+            spec_origin: None,
+            spec_session: None,
+            decision: Some(decision.clone()),
+            node: node.clone(),
+            task: None,
+            criterion: "c1".into(),
+            reason: "Base already passes".into(),
+        });
+        for name in ["approve_base", "approve", "deny"] {
+            menu.push(yunta_domain::event::DecisionOption {
+                id: yunta_domain::id::OptionId::parse(name).unwrap(),
+                label: name.into(),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            });
+        }
+    }
+    bodies.push(EventBody::DecisionOpened {
+        decision: decision.clone(),
+        decision_kind: kind,
+        node,
+        menu,
+        commit: None,
+        expires_at: None,
+        parked_session: Some(session.clone()),
+        discarded_auto: None,
+        allowed_approvers: None,
+    });
+    for (seq, body) in (1..).zip(bodies) {
+        engine
+            .store_arc()
+            .append(&Event {
+                run: id.clone(),
+                seq: Seq::new(seq).unwrap(),
+                at: Timestamp::from_millis(1),
+                actor: Actor::engine(),
+                body,
+            })
+            .unwrap();
+    }
+}
+
+/// Reached by: `crates/protocol/src/methods.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn clients_must_distinguish_base_proof_from_full_approval() {
+    use yunta_domain::event::{DecisionKind, EventBody};
+    use yunta_domain::id::{DecisionId, RunId};
+    use yunta_protocol::rpc::{RpcId, RpcRequest};
+    let (_tmp, _forge, dispatcher) = setup_server_fixture();
+    seed_waiting_turn(&dispatcher, DecisionKind::Contest);
+    let engine = dispatcher.engine();
+    let run = RunId::example();
+    let rev = engine.fold_run_state(&run).unwrap().last_seq;
+    let mut params = json!({
+        "run_id": run, "decision_id": DecisionId::example(),
+        "expected_revision": rev, "return_after_commit": true,
+    });
+    for option in ["approve", "approve_base"] {
+        params["option"] = json!(option);
+        let reply = dispatcher
+            .handle(
+                RpcRequest::new(RpcId::Number(1), "decision.resolve", params.clone()),
+                Surface::Cli,
+            )
+            .await;
+        assert_eq!(
+            reply.error.and_then(|e| e.data.rule).as_deref(),
+            Some("criterion_scopes_required")
+        );
+        assert_eq!(engine.fold_run_state(&run).unwrap().last_seq, rev);
+    }
+    params["supports_criterion_scopes"] = json!(true);
+    let response = dispatcher
+        .handle(
+            RpcRequest::new(RpcId::Number(2), "decision.resolve", params),
+            Surface::Cli,
+        )
+        .await;
+    assert!(response.error.is_none(), "{response:?}");
+    assert!(engine.events_for_run(&run).unwrap().iter().any(|event| matches!(
+        &event.body, EventBody::DecisionResolved { option, .. } if option.as_str() == "approve_base"
+    )));
+}
+
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn restart_releases_a_dead_process_without_answering_its_question_or_waiving_its_charge() {
+    use yunta_domain::event::{DecisionKind, RunStatus};
+    use yunta_domain::id::{DecisionId, RunId, SessionId};
+    let (_tmp, _forge, dispatcher) = setup_server_fixture();
+    seed_waiting_turn(&dispatcher, DecisionKind::Questions);
+    let engine = dispatcher.engine();
+    let id = RunId::example();
+    let session = SessionId::example();
+    let decision = DecisionId::example();
+    let before = engine.fold_run_state(&id).unwrap();
+    assert_eq!(before.status, RunStatus::Waiting);
+    assert!(before.active_sessions.contains_key(&session));
+    dispatcher.resume_interrupted_runs().await;
+    let state = engine.fold_run_state(&id).unwrap();
+    assert_eq!(state.status, RunStatus::Waiting);
+    assert!(state.active_sessions.is_empty());
+    assert!(state.open_decisions.contains_key(&decision));
+    assert!(state.parked_sessions.contains_key(&session));
+    assert_eq!(state.committed_and_reserved(&BTreeMap::new()), 600);
+    let view = engine.get_run(&id).unwrap();
+    assert!(view.sessions.iter().any(|s| s.parked && !s.active));
+    dispatcher.resume_interrupted_runs().await;
+    assert_eq!(engine.get_run(&id).unwrap().revision, state.last_seq);
+}
+
 #[tokio::test]
 async fn authz_matrix_walks_every_method_and_role_over_http() {
     let (_tmp, _forge, disp) = setup_server_fixture();
@@ -264,6 +451,8 @@ async fn transport_contract_matches_unix_socket_and_http() {
     .await
     .expect("http connect");
 
+    assert!(unix.server_info().supports_criterion_scopes);
+    assert!(http.server_info().supports_criterion_scopes);
     // 1. workflow.list returns identical workflow names across both transports.
     let unix_wfs: serde_json::Value = unix.call_raw("workflow.list", json!({})).await.unwrap();
     let http_wfs: serde_json::Value = http.call_raw("workflow.list", json!({})).await.unwrap();
@@ -1433,27 +1622,52 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             },
         })
         .unwrap();
-    // Persist 950 prior tokens via TurnFinished before gateway sees this run.
-    disp.engine()
-        .store_arc()
-        .append(&yunta_domain::event::Event {
-            run: live_run.clone(),
-            seq: yunta_domain::id::Seq::FIRST.next(),
-            at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_000),
-            actor: yunta_domain::event::Actor::engine(),
-            body: yunta_domain::event::EventBody::TurnFinished {
-                session: yunta_domain::id::SessionId::example(),
-                usage: yunta_domain::document::TokenTotals {
-                    uncached_input: 500,
-                    cache_write: 0,
-                    cache_read: 0,
-                    output: 450,
-                    weighted_tokens: 2_750,
-                },
-                stop_reason: "end_turn".into(),
-            },
-        })
-        .unwrap();
+    // A lost provider connection leaves observed usage without a final receipt.
+    let append = |seq, body| {
+        disp.engine()
+            .store_arc()
+            .append(&yunta_domain::event::Event {
+                run: live_run.clone(),
+                seq: yunta_domain::id::Seq::new(seq).unwrap(),
+                at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_000),
+                actor: yunta_domain::event::Actor::engine(),
+                body,
+            })
+            .unwrap();
+    };
+    let session = yunta_domain::id::SessionId::example();
+    append(
+        2,
+        yunta_domain::event::EventBody::TurnStarted {
+            session: session.clone(),
+            step: yunta_domain::id::StepId::run_level(yunta_domain::id::StepKind::Turn, 1),
+            allocation: Some(yunta_domain::event::TurnAllocation {
+                node: yunta_domain::id::NodePath::example(),
+                visit: 1,
+                task: None,
+                role: None,
+                implementation: false,
+                tokens: 3_000,
+            }),
+            carried_messages: Vec::new(),
+        },
+    );
+    let receipt = |output, unsettled| yunta_domain::event::EventBody::TurnFinished {
+        metrics: Some(yunta_domain::event::TurnMetrics {
+            start: Some(2),
+            unsettled,
+            ..Default::default()
+        }),
+        session: session.clone(),
+        usage: yunta_domain::document::TokenTotals {
+            uncached_input: 500,
+            output,
+            weighted_tokens: 500 + 5 * output,
+            ..Default::default()
+        },
+        stop_reason: "interrupted".into(),
+    };
+    append(3, receipt(450, true));
     disp.gateway()
         .configure(yunta_server::gateway::GatewayConfig {
             enabled: true,
@@ -1492,13 +1706,20 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "persisted TurnFinished usage must seed gateway budget across restarts"
     );
 
+    // The late receipt replaces the partial counters exactly once.
+    append(4, receipt(475, false));
+    assert_eq!(
+        disp.engine().live_gateway_usage(live_run.as_str()).unwrap(),
+        Some(975)
+    );
+
     // Opening a decision transitions the run to `Waiting` — gateway MUST STILL treat the run
     // as live (in-flight tool-call turns & parallel sibling tasks finish while a gate is open).
     disp.engine()
         .store_arc()
         .append(&yunta_domain::event::Event {
             run: live_run.clone(),
-            seq: yunta_domain::id::Seq::FIRST.next().next(),
+            seq: yunta_domain::id::Seq::new(5).unwrap(),
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_500),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::DecisionOpened {
@@ -1514,10 +1735,11 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             },
         })
         .unwrap();
+    // The initial balance admits 40 but the final receipt leaves only 25.
     let waiting_cap = http
         .post(format!("http://{endpoint}/gateway/v1/messages"))
         .bearer_auth(&run_jwt)
-        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 100 }))
+        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 40 }))
         .send()
         .await
         .unwrap();
@@ -1532,7 +1754,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         .store_arc()
         .append(&yunta_domain::event::Event {
             run: live_run.clone(),
-            seq: yunta_domain::id::Seq::FIRST.next().next().next(),
+            seq: yunta_domain::id::Seq::new(6).unwrap(),
             at: yunta_domain::id::Timestamp::from_millis(1_700_000_002_000),
             actor: yunta_domain::event::Actor::engine(),
             body: yunta_domain::event::EventBody::RunStopped {

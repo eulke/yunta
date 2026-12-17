@@ -394,7 +394,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             criteria: vec![TaskCriterion::Cmd {
                 cmd: "PASS_ON_BASE".into(),
                 proves: "returns 42".into(),
-                proof: vec!["src/lib.rs".into()],
+                proof: vec![],
                 guard: false,
                 environment: None,
             }],
@@ -410,6 +410,22 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
             unproven: None,
         }],
     };
+    let mut copied = green_plan.clone();
+    if let TaskCriterion::Cmd { proof, .. } = &mut copied.tasks[0].criteria[0] {
+        proof.push("src/lib.rs".into());
+    }
+    let copied_reply = socket_rpc(
+        &mut reader,
+        &mut wr,
+        30,
+        "tools/call",
+        json!({"name": "submit", "arguments": {"output": "tasks", "value": copied}}),
+    )
+    .await;
+    assert_eq!(
+        copied_reply["result"]["structuredContent"]["refused"]["rule"],
+        "proof-declared"
+    );
     let rejected = socket_rpc(
         &mut reader,
         &mut wr,
@@ -432,7 +448,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         criteria: vec![TaskCriterion::Cmd {
             cmd: "NO_RESULT_CMD".into(),
             proves: "never runs".into(),
-            proof: vec!["src/lib.rs".into()],
+            proof: vec![],
             guard: false,
             environment: None,
         }],
@@ -463,7 +479,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         criteria: vec![TaskCriterion::Cmd {
             cmd: "FAIL_ON_BASE".into(),
             proves: "returns 42".into(),
-            proof: vec!["src/lib.rs".into()],
+            proof: vec![],
             guard: false,
             environment: None,
         }],
@@ -1830,6 +1846,7 @@ nodes:
     assert_eq!(quoted, vec![(2, "    assert_eq!(2 + 2, 4);".to_string())]);
 }
 
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/workspace/src/manager.rs`
 #[tokio::test]
 async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let tmp = TempDir::new().unwrap();
@@ -1918,9 +1935,11 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     #[derive(Clone, Copy, PartialEq)]
     enum Scenario {
         Clean,
+        MissingProof,
         PauseBoth,
         PauseFirst,
         PauseRepair,
+        RefuseRepair,
         Regress,
     }
     #[derive(Default)]
@@ -2015,6 +2034,43 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "plan submit failed: {resp}"
                                 );
                             }
+                        } else if scenario == Scenario::MissingProof {
+                            let proof = spec.tree.join("tests/test_a.sh");
+                            if turn.prompt.contains("Current Task (`t1`)") {
+                                std::fs::remove_file(proof).unwrap();
+                                // A later check must not replace the missing file feedback.
+                                std::fs::write(spec.tree.join("tests/second.sh"), "exit 127\n")
+                                    .unwrap();
+                                std::fs::write(spec.tree.join("src/a.txt"), "done-a\n").unwrap();
+                            } else {
+                                assert!(turn.prompt.contains("tests/test_a.sh"), "{}", turn.prompt);
+                                assert!(turn.prompt.contains("task:t1:c1"));
+                                assert_eq!(
+                                    std::fs::read_to_string(spec.tree.join("src/a.txt")).unwrap(),
+                                    "done-a\n"
+                                );
+                                std::fs::write(proof, "grep -qx done-a src/a.txt\n").unwrap();
+                                std::fs::write(
+                                    spec.tree.join("tests/second.sh"),
+                                    "grep -qx done-a src/a.txt\n",
+                                )
+                                .unwrap();
+                            }
+                        } else if scenario == Scenario::RefuseRepair
+                            && turn.prompt.starts_with("Integration failed")
+                        {
+                            use yunta_providers::port::{
+                                SessionEnd, SessionEvent, SessionFailureCause,
+                            };
+                            events_tx
+                                .send(SessionEvent::Ended(SessionEnd::Failed(
+                                    SessionFailureCause::QuotaExhausted {
+                                        message: "quota reached".into(),
+                                    },
+                                )))
+                                .await
+                                .unwrap();
+                            return;
                         } else if scenario == Scenario::PauseRepair
                             && spec.tree.join("src/poison.txt").exists()
                         {
@@ -2108,7 +2164,10 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "done-b\n"
                                 );
                             }
-                            if matches!(scenario, Scenario::Regress | Scenario::PauseRepair) {
+                            if matches!(
+                                scenario,
+                                Scenario::Regress | Scenario::PauseRepair | Scenario::RefuseRepair
+                            ) {
                                 // Add a disjoint file so git cherry-pick succeeds cleanly,
                                 // then judged integration catches that t1's criterion regressed
                                 // and rolls `run_tree` back so `src/poison.txt` never lands!
@@ -2120,7 +2179,9 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             .send(yunta_providers::port::SessionEvent::TurnEnded {
                                 turn_id: turn.id,
                                 stop_reason: yunta_providers::port::StopReason::EndTurn,
-                                usage: None,
+                                usage: Some(yunta_providers::port::Usage::from_counters(
+                                    35, 0, 0, 0, None,
+                                )),
                                 response_text: "ok".into(),
                             })
                             .await;
@@ -2144,6 +2205,8 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
     let wf_real_parallel = r#"
 version: 1
 description: Planner plus parallel tasks wave with proof phase
+inputs:
+  proofs: {type: spec, required: false}
 defaults:
   runner: builder
   on_failure: { "*": ask }
@@ -2157,6 +2220,7 @@ nodes:
     kind: tasks
     after: [plan]
     plan: nodes.plan.tasks
+    spec: inputs.proofs?
     concurrency: 2
     prompt: Implement the assigned task.
 "#;
@@ -2183,6 +2247,16 @@ nodes:
         .start_run(
             &RunRequest {
                 workflow: "real-parallel".into(),
+                inputs: BTreeMap::from([(
+                    "proofs".into(),
+                    json!({
+                        "tasks": {"t1": {"files": [], "tests": [{
+                            "cmd": "grep -qx done-a src/a.txt",
+                            "proves": "the edit changes the existing file"
+                        }]}}
+                    })
+                    .to_string(),
+                )]),
                 ..Default::default()
             },
             Actor::person("alice", Surface::Cli),
@@ -2202,8 +2276,12 @@ nodes:
         .filter(|r| r.phase == yunta_domain::event::CriterionPhase::Proof)
         .collect();
     assert!(
-        proof_judgments.len() >= 2,
-        "expected Proof-phase verdicts for both tasks, got: {proof_judgments:#?}"
+        ["task:t1:c1", "task:t2:c1", "spec:t1:t1"]
+            .iter()
+            .all(|name| proof_judgments
+                .iter()
+                .any(|r| r.name == *name && r.red_on_base)),
+        "expected both task proofs and the supplied test, got: {proof_judgments:#?}"
     );
     assert!(
         proof_judgments
@@ -2217,6 +2295,55 @@ nodes:
         .count();
     assert_eq!(closed_task_count, 2);
     assert!(engine.verify_run(&run.id).unwrap().ok);
+
+    // Missing evidence gets a repair turn. Only a real failing command
+    // on the overlaid base can establish the proof.
+    let mut missing = plan_doc.clone();
+    missing.tasks.truncate(1);
+    missing.tasks[0].scope.push("tests/second.sh".into());
+    missing.tasks[0].criteria.push(TaskCriterion::Cmd {
+        cmd: "test -f tests/second.sh && sh tests/second.sh".into(),
+        proves: "The second check also requires the change".into(),
+        proof: vec!["tests/second.sh".into()],
+        guard: false,
+        environment: None,
+    });
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: None,
+            plan: missing.clone(),
+            scenario: Scenario::MissingProof,
+        })
+    }));
+    let repaired = engine
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let repair_events = engine.events_for_run(&repaired.id).unwrap();
+    assert_eq!(repaired.status, RunStatus::Finished, "{repaired:?}");
+    let evidence: Vec<_> = repair_events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::CriteriaJudged { results, .. } => results.iter().find(|r| {
+                r.name == "task:t1:c1" && r.phase == yunta_domain::event::CriterionPhase::Proof
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evidence.len(), 2);
+    assert!(
+        !evidence[0].red_on_base
+            && matches!(&evidence[0].verdict,
+        yunta_domain::event::CriterionVerdict::NoResult {cause} if cause.contains("tests/test_a.sh"))
+    );
+    assert!(evidence[1].red_on_base);
+    assert!(engine.verify_run(&repaired.id).unwrap().ok);
 
     // Answer A while B is still editing. There must be no second task batch
     // until B has integrated its original tree.
@@ -2537,6 +2664,7 @@ nodes:
         true,
     )
     .unwrap();
+    let refused_plan = plan_reg.clone();
     engine2.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
             race: None,
@@ -2589,6 +2717,96 @@ nodes:
         std::fs::read_to_string(run_tree.join("src/a.txt")).unwrap(),
         "done-a\n"
     );
+
+    // Each turn spends 35. Exhaustion can prevent the repair from starting
+    // or be reported at its end. Neither grants an automatic merge retry.
+    for (limit, used, turns) in [(35, 35, 3), (50, 70, 4)] {
+        let name = format!("repair-limit-{limit}");
+        let workflow = wf_real_parallel.replace(
+            "    concurrency: 2",
+            &format!("    concurrency: 2\n    max_weighted_tokens: {limit}\n    on_failure: {{ merge: {{ retry: 1 }}, \"*\": ask }}"),
+        );
+        engine2
+            .workflows()
+            .save(
+                &name,
+                &WorkflowPlace::Project,
+                &workflow,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let run = engine2
+            .start_run(
+                &RunRequest {
+                    workflow: name,
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let history = engine2.events_for_run(&run.id).unwrap();
+        assert!(
+            run.decisions.iter().any(|d| d.open
+                && d.node.as_str() == "implement"
+                && d.kind == yunta_domain::event::DecisionKind::Cap),
+            "{:?}",
+            run.decisions
+        );
+        let failures: Vec<_> = history
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::NodeFailed { failure, .. } => Some(failure),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [&yunta_domain::event::Failure::Cap {
+                cap: yunta_domain::event::CapKind::SessionTokens,
+                used,
+                allowed: limit
+            }]
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TurnStarted { .. }))
+                .count(),
+            turns
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::SessionOpened { .. }))
+                .count(),
+            3
+        );
+    }
+
+    engine2.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: None,
+            plan: refused_plan.clone(),
+            scenario: Scenario::RefuseRepair,
+        })
+    }));
+    let refused = engine2
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.stop_reason, Some(StopReason::QuotaExhausted));
+    assert!(!engine2
+        .events_for_run(&refused.id)
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event.body, EventBody::NodeFailed { .. })));
 }
 
 #[tokio::test]
@@ -2916,8 +3134,19 @@ nodes:
     assert_eq!(done2.status, RunStatus::Finished);
 }
 
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/tasks.rs`
 #[tokio::test]
 async fn spec_proof_files_untracked_silencers_contested_skills_and_findings_gate() {
+    exercise_proof_revision(false).await;
+}
+
+/// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/closing.rs`
+#[tokio::test]
+async fn revised_proof_uses_the_pre_implementation_baseline() {
+    exercise_proof_revision(true).await;
+}
+
+async fn exercise_proof_revision(revise: bool) {
     let tmp = TempDir::new().unwrap();
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(proj.join(".yunta/skills/my-skill")).unwrap();
@@ -2973,9 +3202,15 @@ nodes:
     skills:
       - my-skill
     prompt: Implement tasks
-  review:
+  followup:
     kind: agent
     after: [impl]
+    permissions: edit
+    scope: tree
+    prompt: Edit a separate file
+  review:
+    kind: agent
+    after: [followup]
     permissions: read
     prompt: Review changes
     outputs:
@@ -3047,7 +3282,7 @@ nodes:
             TaskId::parse("t1").unwrap(),
             TaskSpec {
                 files: vec![SpecFile {
-                    path: "tests/spec_check.sh".into(),
+                    path: "./tests//./spec_check.sh".into(),
                     content: "#!/bin/sh\ngrep -q fixed src/app.txt\n".into(),
                 }],
                 tests: vec![SpecTest {
@@ -3136,6 +3371,12 @@ nodes:
                         let (mut reader, mut wr) = connect_mcp_socket(sock).await;
 
                         if turn.prompt.contains("`tasks`: tasks") {
+                            let mut plan = plan.clone();
+                            if impl_visits.load(Ordering::SeqCst) > 0 {
+                                // Reissue the task without the previously waived criterion.
+                                plan.tasks[0].criteria.truncate(1);
+                                plan.summary = "Keep the fix and verify it again".into();
+                            }
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -3167,6 +3408,29 @@ nodes:
                             )
                             .await;
                             assert_eq!(resp["result"]["isError"], false, "{resp}");
+                        } else if turn.prompt.contains("Edit a separate file") {
+                            std::fs::write(spec.tree.join("src/extra.txt"), "followup\n").unwrap();
+                            let chk = socket_rpc(
+                                &mut reader,
+                                &mut wr,
+                                7,
+                                "tools/call",
+                                json!({ "name": "check", "arguments": {} }),
+                            )
+                            .await;
+                            let result = &chk["result"]["structuredContent"]["result"];
+                            assert_eq!(result["passed"], true, "followup check: {chk}");
+                            let ids: std::collections::BTreeSet<_> = result["verdicts"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|v| v["id"].as_str())
+                                .collect();
+                            assert!(
+                                ids.contains("task:t1:c1") && ids.contains("spec:t1:t1"),
+                                "{ids:?}"
+                            );
+                            assert!(!ids.contains("task:t1:c2"));
                         } else if turn.prompt.contains("`rec`: recommendation") {
                             // Post an open finding AND submit a recommendation for `ship` gate.
                             let f_resp = socket_rpc(
@@ -3360,6 +3624,22 @@ nodes:
         .unwrap();
     let evs_ship = engine.events_for_run(&parked.id).unwrap();
     assert_eq!(at_ship.status, RunStatus::Waiting, "events: {evs_ship:#?}");
+    let followup_ids: std::collections::BTreeSet<_> = evs_ship
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::CriteriaJudged { node, results, .. } if node.as_str() == "followup" => {
+                Some(results)
+            }
+            _ => None,
+        })
+        .flatten()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(
+        followup_ids.contains("task:t1:c1") && followup_ids.contains("spec:t1:t1"),
+        "{followup_ids:?}"
+    );
+    assert!(!followup_ids.contains("task:t1:c2"));
     let ship_dec = at_ship
         .decisions
         .iter()
@@ -3374,6 +3654,45 @@ nodes:
         )),
         "expected discarded_auto recorded when open findings block recommendation auto-answer"
     );
+
+    if revise {
+        let revised = engine
+            .resolve_decision(
+                &DecisionResolveParams {
+                    run_id: parked.id.clone(),
+                    decision_id: ship_dec.id.clone(),
+                    option: OptionId::parse("redo").unwrap(),
+                    text: None,
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: Some(at_ship.revision),
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let history = engine.events_for_run(&parked.id).unwrap();
+        let proofs: Vec<_> = history
+            .iter()
+            .filter(|e| e.seq.get() > at_ship.revision)
+            .filter_map(|e| match &e.body {
+                EventBody::CriteriaJudged { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .filter(|result| result.phase == yunta_domain::event::CriterionPhase::Proof)
+            .collect();
+        assert!(proofs.iter().any(|r| r.red_on_base), "{proofs:?}");
+        assert!(
+            revised
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "ship"),
+            "{:?}",
+            revised.decisions
+        );
+        return;
+    }
 
     // 3. Person approves `ship` -> `FindingSettled` emitted -> DeliveryJudge passes (skipping contested c2) -> Delivered!
     let finished = engine
@@ -4321,26 +4640,25 @@ nodes:
                         let sock = spec.mcp_socket.as_ref().unwrap();
                         let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                         if turn.prompt.contains("Plan tasks") {
-                            let resp = socket_rpc(
-                                &mut reader,
-                                &mut wr,
-                                1,
-                                "tools/call",
-                                json!({
-                                    "name": "submit",
-                                    "arguments": {
-                                        "output": "tasks",
-                                        "value": serde_json::to_value(&plan).unwrap()
-                                    }
-                                }),
-                            )
-                            .await;
+                            let request = if turn.prompt.contains("Review the prior plan") {
+                                let digest = turn
+                                    .prompt
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("Draft base digest: "))
+                                    .expect("revisiting the completed plan");
+                                json!({"name":"patch_submission","arguments":{"base_digest":digest,"path":"/description","value":"Expanded after routing"}})
+                            } else {
+                                json!({"name":"submit","arguments":{"output":"tasks","value":serde_json::to_value(&plan).unwrap()}})
+                            };
+                            let resp =
+                                socket_rpc(&mut reader, &mut wr, 1, "tools/call", request).await;
                             assert_eq!(resp["result"]["isError"], false, "{resp}");
                         } else if turn.prompt.contains("Inspect full plan context") {
                             if turn
                                 .prompt
                                 .contains("Four-task plan exceeding quick depth cap")
                                 && turn.prompt.contains("fix-task-4")
+                                && turn.prompt.contains("Expanded after routing")
                             {
                                 saw_full.store(true, Ordering::SeqCst);
                             }
@@ -5652,6 +5970,7 @@ nodes:
     }
 }
 
+/// Reached by: `crates/engine/src/tools/session_handler.rs`
 #[tokio::test]
 async fn concurrent_review_findings_unique_and_task_files_loads_conditional_skill() {
     let tmp = TempDir::new().unwrap();
@@ -5696,7 +6015,7 @@ runners:
     // `matches(task.files, "**/*.sql")` must evaluate against `task.files()` (`changes[].at`),
     // NOT `task.scope`, so `sql-guide` materializes!
     // Meanwhile `review` runs 2 concurrent runners (`rev-a`, `rev-b`) under a fixed clock,
-    // each posting a finding without an explicit `id`: both MUST receive unique `FindingId`s!
+    // Both supply the same ID. Each role must receive a distinct engine identity.
     let wf = r#"
 version: 1
 description: Conditional task.files skill loading and unique multi-runner finding IDs
@@ -5872,6 +6191,7 @@ nodes:
                                 json!({
                                     "name": "post_finding",
                                     "arguments": {
+                                        "id": "01JABCDEFGHJKMNPQRSTVWXY31",
                                         "title": format!("Minor note #{n}"),
                                         "detail": format!("Reviewer {n} observation"),
                                         "severity": "minor",
@@ -5944,6 +6264,9 @@ nodes:
             _ => None,
         })
         .collect();
+    assert!(posted_ids
+        .iter()
+        .all(|id| id.as_str() != "01JABCDEFGHJKMNPQRSTVWXY31"));
     assert_eq!(
         posted_ids.len(),
         2,
@@ -6560,6 +6883,11 @@ nodes:
         .await
         .unwrap();
     let evs2 = engine.events_for_run(&run2.id).unwrap();
+    assert_eq!(run2.tasks.len(), 1);
+    assert_eq!(
+        (&*run2.tasks[0].id, &*run2.tasks[0].status),
+        ("self1", "passed")
+    );
     assert_eq!(
         run2.status,
         RunStatus::Finished,
@@ -6674,7 +7002,7 @@ nodes:
     );
 
     // Case B: Exceeding `limits.weighted_tokens_per_session` when usage arrives ONLY on `TurnEnded`
-    // must trigger `Failure::Cap { cap: CapKind::Tokens, used: 800, allowed: 500 }`.
+    // must identify the session as the limiting resource.
     let (status_b, evs_b) = run_case(
         r#"version: 1
 limits:
@@ -6706,7 +7034,7 @@ nodes:
             &e.body,
             EventBody::NodeFailed {
                 failure: yunta_domain::event::Failure::Cap {
-                    cap: yunta_domain::event::CapKind::Tokens,
+                    cap: yunta_domain::event::CapKind::SessionTokens,
                     used: 800,
                     allowed: 500,
                 },
@@ -7438,6 +7766,7 @@ nodes:
     kind: tasks
     plan: nodes.plan.tasks
     concurrency: 1
+    context: [changes]
     prompt: "Do task"
 "#,
             &ExpectedRevision::Absent,
@@ -7500,7 +7829,7 @@ nodes:
         ],
     };
 
-    struct TwoTaskSpendDouble(TasksDocument);
+    struct TwoTaskSpendDouble(TasksDocument, Option<Arc<tokio::sync::Notify>>);
     impl yunta_providers::port::ProviderRuntime for TwoTaskSpendDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
             yunta_providers::declaration::ProviderKind::Claude
@@ -7513,6 +7842,7 @@ nodes:
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             let plan = self.0.clone();
+            let steering = self.1.clone();
             Box::pin(async move {
                 struct Ctrl(tokio::sync::mpsc::Sender<yunta_providers::port::Turn>);
                 impl yunta_providers::port::SessionControl for Ctrl {
@@ -7586,10 +7916,31 @@ nodes:
                                 .await;
                         } else {
                             // Task sessions: update a.txt / b.txt and spend 800 weighted tokens each.
-                            if turn.prompt.contains("t1") {
+                            if turn.prompt.contains("Current Task (`t1`)") {
                                 std::fs::write(tree.join("a.txt"), "done\n").unwrap();
                             } else {
+                                if steering.is_none() {
+                                    assert!(
+                                        turn.prompt.contains("diff --git a/a.txt b/a.txt")
+                                            && turn.prompt.contains("+done"),
+                                        "Missing integrated prerequisite diff"
+                                    );
+                                }
                                 std::fs::write(tree.join("b.txt"), "done\n").unwrap();
+                                if let Some(release) = &steering {
+                                    if turn.prompt.contains("Preserve the second instruction") {
+                                        std::fs::write(tree.join("b.txt"), "done after steering\n")
+                                            .unwrap();
+                                    } else {
+                                        events_tx
+                                            .send(yunta_providers::port::SessionEvent::Voice {
+                                                delta: "Waiting for second instruction".into(),
+                                            })
+                                            .await
+                                            .unwrap();
+                                        release.notified().await;
+                                    }
+                                }
                             }
                             let _ = events_tx
                                 .send(yunta_providers::port::SessionEvent::TurnEnded {
@@ -7618,9 +7969,9 @@ nodes:
             })
         }
     }
-    let plan_arc = Arc::new(two_tasks);
+    let plan_arc = Arc::new(two_tasks.clone());
     engine2.set_provider_factory(Arc::new(move |_| {
-        Box::new(TwoTaskSpendDouble((*plan_arc).clone()))
+        Box::new(TwoTaskSpendDouble((*plan_arc).clone(), None))
     }));
     let run2 = engine2
         .start_run(
@@ -7652,6 +8003,155 @@ nodes:
         )),
         "task 2 must observe task 1's live persisted spend and trigger Failure::Cap(1700 > 1200): {evs2:#?}"
     );
+
+    // A completed turn can exhaust its allowance before the closing judgment.
+    // Recheck the recovered edit against the same proof and guards before buying a turn.
+    let resumed = engine2
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run2.id.clone(),
+                decision_id: run2.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+                option: OptionId::parse("grant").unwrap(),
+                text: Some("2000".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: Some(run2.revision),
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, RunStatus::Finished);
+    assert_eq!(resumed.usage.weighted_tokens, 1700);
+    assert_eq!(resumed.sessions.len(), 3);
+    let charges = resumed
+        .sessions
+        .iter()
+        .map(|s| s.accounting.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        charges
+            .iter()
+            .map(|a| a.tokens.weighted_tokens)
+            .sum::<u64>(),
+        resumed.usage.weighted_tokens
+    );
+    assert!(charges
+        .iter()
+        .all(|a| a.in_flight_weighted == 0 && a.prompt_bytes > 0 && a.turns == 1));
+
+    assert_eq!(
+        resumed
+            .tasks
+            .iter()
+            .filter(|t| t.status == "passed")
+            .count(),
+        2
+    );
+
+    // A passing edit is insufficient if the cap cuts off a newly accepted instruction.
+    let (ready, mut editing) = tokio::sync::mpsc::channel(1);
+    engine2.set_voice_sink(Arc::new(move |msg| {
+        if msg.text.contains("Waiting for second instruction") {
+            ready.try_send((msg.run_id, msg.session_id)).unwrap();
+        }
+    }));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let resume = release.clone();
+    engine2.set_provider_factory(Arc::new(move |_| {
+        Box::new(TwoTaskSpendDouble(two_tasks.clone(), Some(resume.clone())))
+    }));
+    let request = RunRequest {
+        workflow: "two-task-cap".into(),
+        ..Default::default()
+    };
+    let actor = Actor::person("alice", Surface::Cli);
+    let start = engine2.start_run(&request, actor.clone());
+    let steer = async {
+        let (run_id, session_id) = editing.recv().await.unwrap();
+        engine2
+            .steer_session(
+                &SessionMessageParams {
+                    run_id,
+                    session_id: Some(session_id),
+                    message: Some("Preserve the second instruction".into()),
+                    delegated_actor: None,
+                },
+                false,
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        release.notify_one();
+    };
+    let (pending, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(start, steer)
+    })
+    .await
+    .unwrap();
+    let pending = pending.unwrap();
+    let resumed = engine2
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: pending.id.clone(),
+                decision_id: pending
+                    .decisions
+                    .iter()
+                    .find(|d| d.open)
+                    .unwrap()
+                    .id
+                    .clone(),
+                option: OptionId::parse("grant").unwrap(),
+                text: Some("2000".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: Some(pending.revision),
+            },
+            actor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, RunStatus::Finished);
+    assert_eq!(resumed.sessions.len(), 4);
+    assert_eq!(resumed.usage.weighted_tokens, 2500);
+    assert!(engine2
+        .events_for_run(&resumed.id)
+        .unwrap()
+        .iter()
+        .any(|e| matches!(
+            &e.body, EventBody::TurnStarted { carried_messages, .. }
+                if carried_messages == &[Digest::of_bytes(b"Preserve the second instruction")]
+        )));
+
+    // The planner can spend from the full allowance. Task workers must leave
+    // the configured balance intact, including when a turn lands exactly on it.
+    let config_path = repo2.join(".yunta/config.yaml");
+    let reserved = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("limits:", "limits:\n  downstream_tokens: 300");
+    std::fs::write(&config_path, reserved).unwrap();
+    let held = engine2
+        .start_run(
+            &RunRequest {
+                workflow: "two-task-cap".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.status, RunStatus::Waiting);
+    assert_eq!(held.usage.weighted_tokens, 900);
+    assert_eq!(held.sessions.len(), 2);
+    assert_eq!(held.tasks.len(), 2);
+    assert!(held
+        .tasks
+        .iter()
+        .any(|t| t.id == "t2" && t.status == "pending"));
+    assert!(held
+        .decisions
+        .iter()
+        .any(|d| d.open && d.kind == yunta_domain::event::DecisionKind::Cap));
 
     // 3. `execute_run_command` must propagate `commands.<name>.secrets` and `commands.<name>.network`
     // declared in `.yunta/config.yaml` when invoked via `run: <name>`.
@@ -7881,5 +8381,1001 @@ nodes:
                 .into_iter()
                 .any(|entry| entry.unwrap().file_name() == "outputs.json"));
         }
+    }
+}
+
+mod review_recovery {
+    use super::*;
+    use tokio::sync::{mpsc, Notify};
+    use yunta_protocol::views::RunView;
+    use yunta_providers::declaration::ProviderKind;
+    use yunta_providers::port::{
+        BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent,
+        SessionSpec, StopReason as TurnStop, Turn, Usage,
+    };
+
+    fn project(implement: bool) -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let project = repo.join(".yunta");
+        std::fs::create_dir_all(project.join("workflows")).unwrap();
+        std::fs::write(
+            project.join("config.yaml"),
+            r#"version: 1
+runners:
+  builder: {provider: claude}
+  substitute: {provider: codex}
+  logic: {provider: claude, model: sonnet}
+  compatibility: {provider: codex, model: gpt-5.3-codex}
+"#,
+        )
+        .unwrap();
+        let (build, after) = if implement {
+            (
+                "  build: {kind: agent, permissions: edit, scope: tree, runner: builder, prompt: Implement}",
+                "    after: [build]",
+            )
+        } else {
+            ("", "")
+        };
+        std::fs::write(
+            project.join("workflows/review.yaml"),
+            format!(
+                r#"version: 1
+defaults: {{on_failure: {{"*": ask}}}}
+nodes:
+{build}
+  review:
+    kind: agent
+{after}
+    permissions: read
+    runners: [logic, compatibility]
+    prompt: Review the candidate
+    outputs: {{summary: text}}
+"#
+            ),
+        )
+        .unwrap();
+        init_git_repo(&repo, tmp.path());
+        tmp
+    }
+
+    fn open(tmp: &TempDir) -> Engine {
+        Engine::open(
+            tmp.path().join("repo"),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap()
+    }
+
+    async fn start(engine: &Engine) -> RunView {
+        engine
+            .start_run(
+                &RunRequest {
+                    workflow: "review".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn resume(engine: &Engine, stopped: &RunView, runner: Option<&str>) -> RunView {
+        engine
+            .resume_run(
+                &RunResumeParams {
+                    run_id: stopped.id.clone(),
+                    runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
+                    grant_tokens: None,
+                    delegated_actor: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap()
+    }
+
+    struct Reviewer {
+        kind: ProviderKind,
+        quota: Option<ProviderKind>,
+        completed: Arc<Notify>,
+        trace: Arc<TestProviderTrace>,
+    }
+
+    impl ProviderRuntime for Reviewer {
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+
+        fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+            Box::pin(async move {
+                self.trace
+                    .opened_providers
+                    .lock()
+                    .unwrap()
+                    .push(spec.provider.id);
+                // Delivery can include a turn error and its terminal cause together.
+                let (tx, events) = mpsc::channel(2);
+                Ok(Session {
+                    control: Arc::new(ReviewControl {
+                        model: spec.model,
+                        tree: spec.tree,
+                        socket: spec.mcp_socket.unwrap(),
+                        summary: if self.kind == ProviderKind::Claude {
+                            "logic passes"
+                        } else {
+                            "API changes"
+                        },
+                        interrupted: self.quota == Some(self.kind),
+                        completed: self.completed.clone(),
+                        tx,
+                    }),
+                    events,
+                    capabilities: Default::default(),
+                    backend: yunta_sandbox::confinement::SandboxBackend::External,
+                })
+            })
+        }
+    }
+
+    struct ReviewControl {
+        tree: std::path::PathBuf,
+        model: Option<String>,
+        socket: std::path::PathBuf,
+        summary: &'static str,
+        interrupted: bool,
+        completed: Arc<Notify>,
+        tx: mpsc::Sender<SessionEvent>,
+    }
+
+    impl SessionControl for ReviewControl {
+        fn resolved_model(&self) -> Option<String> {
+            self.model.as_ref().map(|m| match m.as_str() {
+                "sonnet" => "claude-sonnet-4-6".to_owned(),
+                _ => m.clone(),
+            })
+        }
+
+        fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async move {
+                if let Some(message) = self
+                    .model
+                    .as_deref()
+                    .and_then(|m| m.strip_prefix("refuse-"))
+                {
+                    let charge = Usage {
+                        cost_usd: Some(0.5),
+                        ..Default::default()
+                    };
+                    if message == "429-price-stream" {
+                        self.tx
+                            .send(SessionEvent::Usage(charge))
+                            .await
+                            .map_err(|_| ProviderError::Closed)?;
+                    }
+                    let usage = match message {
+                        "insufficient_quota-partial" => Some(Usage {
+                            uncertain: true,
+                            ..Usage::from_counters(35, 0, 0, 0, None)
+                        }),
+                        "429-price-end" => Some(Usage {
+                            uncertain: true,
+                            ..charge
+                        }),
+                        "429-price-only" => Some(charge),
+                        "429-price-known" => Some(Usage::from_counters(35, 0, 0, 0, Some(0.5))),
+                        _ => None,
+                    };
+                    self.tx
+                        .send(SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: TurnStop::Error {
+                                message: message.into(),
+                            },
+                            usage,
+                            response_text: String::new(),
+                        })
+                        .await
+                        .map_err(|_| ProviderError::Closed)?;
+                    if !message.starts_with("429") {
+                        self.tx
+                            .send(SessionEvent::Ended(
+                                yunta_providers::port::SessionEnd::Failed(
+                                    yunta_providers::port::classify_provider_error(message),
+                                ),
+                            ))
+                            .await
+                            .map_err(|_| ProviderError::Closed)?;
+                    }
+                    return Ok(());
+                }
+                if self.model.as_deref() == Some("lost-ack") {
+                    self.tx
+                        .send(SessionEvent::Usage(Usage::from_counters(35, 0, 0, 0, None)))
+                        .await
+                        .map_err(|_| ProviderError::Closed)?;
+                    return Err(ProviderError::Protocol("start acknowledgement lost".into()));
+                }
+                if matches!(self.model.as_deref(), Some("lost-usage" | "partial-usage")) {
+                    let usage = (self.model.as_deref() == Some("partial-usage")).then(|| Usage {
+                        uncertain: true,
+                        ..Usage::from_counters(35, 0, 0, 0, None)
+                    });
+                    return self
+                        .tx
+                        .send(SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: TurnStop::Interrupted,
+                            usage,
+                            response_text: String::new(),
+                        })
+                        .await
+                        .map_err(|_| ProviderError::Closed);
+                }
+                // A valid submission alone cannot certify a turn that fails before judgment.
+                let summary = if self.interrupted {
+                    "unfinished draft"
+                } else {
+                    self.summary
+                };
+                let (submission, input) = match self.model.as_deref() {
+                    Some("reference-plan") => {
+                        let tasks: Vec<_> = (1..=8).map(|i| {
+                            let page = format!("page-{i}.md");
+                            json!({
+                                "id": format!("page-{i}"), "title": format!("Create page {i}"),
+                                "scope": [page],
+                                "criteria": [{"cmd": format!("test -s {page}"), "proves": "Page contains text", "proof": []}]
+                            })
+                        }).collect();
+                        (
+                            Some(
+                                json!({"output": "tasks", "value": {"summary": "Write the guide", "tasks": tasks}}),
+                            ),
+                            505_222,
+                        )
+                    }
+                    Some("reference-writer") => {
+                        let id = (1..=8)
+                            .find(|i| turn.prompt.contains(&format!("Write page-{i}.")))
+                            .unwrap();
+                        std::fs::write(
+                            self.tree.join(format!("page-{id}.md")),
+                            format!("Page {id}\n"),
+                        )
+                        .unwrap();
+                        (None, 550_000)
+                    }
+                    model => {
+                        let input = if model == Some("reference-logic") {
+                            600_000
+                        } else {
+                            100
+                        };
+                        (
+                            Some(json!({ "output": "summary", "value": summary })),
+                            input,
+                        )
+                    }
+                };
+                if let Some(arguments) = submission {
+                    let (mut reader, mut writer) = connect_mcp_socket(&self.socket).await;
+                    let result = socket_rpc(
+                        &mut reader,
+                        &mut writer,
+                        1,
+                        "tools/call",
+                        json!({"name": "submit", "arguments": arguments}),
+                    )
+                    .await;
+                    assert_eq!(result["result"]["isError"], false, "{result}");
+                }
+                let (stop_reason, charge) = if self.interrupted {
+                    self.completed.notified().await;
+                    (
+                        TurnStop::Error {
+                            message: "insufficient_quota".into(),
+                        },
+                        17,
+                    )
+                } else {
+                    (TurnStop::EndTurn, input)
+                };
+                self.tx
+                    .send(SessionEvent::TurnEnded {
+                        turn_id: turn.id,
+                        stop_reason,
+                        usage: Some(Usage {
+                            uncertain: self.model.as_deref() == Some("uncertain-total"),
+                            ..Usage::from_counters(charge, 0, 0, 0, None)
+                        }),
+                        response_text: summary.into(),
+                    })
+                    .await
+                    .map_err(|_| ProviderError::Closed)
+            })
+        }
+        fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            self.completed.notify_one();
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn resume_handle(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn reviewers(engine: &Engine, quota: Option<ProviderKind>) -> Arc<TestProviderTrace> {
+        let completed = Arc::new(Notify::new());
+        let trace = TestProviderTrace::new();
+        let calls = trace.clone();
+        engine.set_provider_factory(Arc::new(move |kind| {
+            Box::new(Reviewer {
+                kind,
+                quota,
+                completed: completed.clone(),
+                trace: calls.clone(),
+            })
+        }));
+        trace
+    }
+
+    #[tokio::test]
+    async fn complete_turn_with_uncertain_breakdown_releases_the_unused_balance() {
+        let tmp = project(false);
+        let config = tmp.path().join("repo/.yunta/config.yaml");
+        let source = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("model: sonnet", "model: uncertain-total");
+        std::fs::write(config, source).unwrap();
+        let person = tmp.path().join("person");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("config.yaml"),
+            "version: 1\nlimits:\n  weighted_tokens_per_run: 400\n  weighted_tokens_per_session: 0\n"
+        ).unwrap();
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Finished);
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
+        assert_eq!(run.usage.weighted_tokens, 200);
+        assert_eq!(run.available_tokens(), Some(200));
+        assert_eq!(run.pending_tokens(), (0, 0));
+        assert!(run
+            .sessions
+            .iter()
+            .any(|s| s.accounting.as_ref().is_some_and(|a| a.uncertain)));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/providers/src/port.rs`
+    #[tokio::test]
+    async fn refused_turns_release_only_reservations_without_observed_spend() {
+        for message in [
+            "insufficient_quota",
+            "401",
+            "429",
+            "insufficient_quota-partial",
+            "429-price-stream",
+            "429-price-end",
+            "429-price-only",
+            "429-price-known",
+        ] {
+            let tmp = project(false);
+            let config = tmp.path().join("repo/.yunta/config.yaml");
+            let mut source = std::fs::read_to_string(&config)
+                .unwrap()
+                .replace("model: sonnet", &format!("model: refuse-{message}"));
+            source.push_str(
+                "limits:\n  weighted_tokens_per_run: 100\n  weighted_tokens_per_session: 100\n",
+            );
+            std::fs::write(config, source).unwrap();
+            let engine = open(&tmp);
+            let trace = reviewers(&engine, None);
+            let blocked = start(&engine).await;
+            assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
+            assert_eq!(blocked.status, RunStatus::Stopped, "{message}");
+            drop(engine);
+            let run = open(&tmp).get_run(&blocked.id).unwrap();
+            if message.ends_with("-partial") {
+                assert_eq!(run.pending_tokens(), (35, 65));
+                assert_eq!(run.available_tokens(), Some(0));
+            } else if message == "429-price-known" {
+                assert_eq!(run.pending_tokens(), (0, 0));
+                assert_eq!(run.available_tokens(), Some(65));
+            } else if message.starts_with("429-price-") {
+                assert_eq!(run.pending_tokens(), (0, 100), "{message}");
+                assert_eq!(run.available_tokens(), Some(0));
+            } else {
+                assert_eq!(run.pending_tokens(), (0, 0), "{message}");
+                assert_eq!(run.available_tokens(), Some(100), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_handoffs_keep_the_balance_and_any_reported_usage_on_restart() {
+        for (model, observed) in [("lost-ack", 35), ("lost-usage", 0), ("partial-usage", 35)] {
+            let tmp = project(false);
+            let config = tmp.path().join("repo/.yunta/config.yaml");
+            let mut source = std::fs::read_to_string(&config)
+                .unwrap()
+                .replace("model: sonnet", &format!("model: {model}"));
+            source.push_str(
+                "limits:\n  weighted_tokens_per_run: 100\n  weighted_tokens_per_session: 100\n",
+            );
+            std::fs::write(config, source).unwrap();
+            let engine = open(&tmp);
+            let trace = reviewers(&engine, None);
+            let blocked = start(&engine).await;
+            assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
+            drop(engine);
+            let run = open(&tmp).get_run(&blocked.id).unwrap();
+            assert_eq!(run.status, RunStatus::Waiting);
+            assert_eq!(run.pending_tokens(), (observed, 100 - observed), "{model}");
+            assert_eq!(run.available_tokens(), Some(0));
+            assert!(run
+                .sessions
+                .iter()
+                .any(|s| s.accounting.as_ref().is_some_and(|a| a.uncertain)));
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/engine/src/engine.rs`
+    #[tokio::test]
+    async fn opting_into_independent_controls_preserves_open_runs_and_gate_answers() {
+        let root = TempDir::new().unwrap();
+        let repo = root.path().join("repo");
+        let project = repo.join(".yunta");
+        std::fs::create_dir_all(project.join("workflows")).unwrap();
+        std::fs::create_dir_all(project.join("prompts")).unwrap();
+        let config = format!(
+            "# Local choices\n{}",
+            include_str!("../../domain/tests/fixtures/pack-config.yaml")
+                .replace("cargo test", "echo ok")
+        );
+        std::fs::write(project.join("config.yaml"), &config).unwrap();
+        let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/fragua");
+        for entry in std::fs::read_dir(pack.join("prompts")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                project.join("prompts").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        for name in ["fragua", "fragua-guided"] {
+            let file = format!("workflows/{name}.yaml");
+            std::fs::copy(pack.join(&file), project.join(file)).unwrap();
+        }
+        std::fs::write(repo.join("app.txt"), "base\n").unwrap();
+        init_git_repo(&repo, root.path());
+        let engine = open(&root);
+        engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+        let person = Actor::person("alice", Surface::Cli);
+        let mut request = RunRequest {
+            workflow: "fragua".into(),
+            ask_always: true,
+            request: Some("Fix app.txt".into()),
+            ..Default::default()
+        };
+        let original = engine.start_run(&request, person.clone()).await.unwrap();
+        assert!(
+            original
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "kind"),
+            "{original:?}"
+        );
+        request.workflow = "fragua-guided".into();
+        request.ask_always = false;
+        let guided = engine.start_run(&request, person.clone()).await.unwrap();
+        assert!(
+            guided
+                .decisions
+                .iter()
+                .any(|d| d.open && d.node.as_str() == "approve-plan"),
+            "{guided:?}"
+        );
+        request.gates.insert(
+            yunta_domain::id::GateId::parse("depth").unwrap(),
+            OptionId::parse("quick").unwrap(),
+        );
+        let preview = engine.preflight(&request).unwrap();
+        assert!(
+            preview.errors.iter().any(|e| e.contains("depth")),
+            "{preview:?}"
+        );
+        assert_eq!(
+            engine
+                .start_run(&request, person.clone())
+                .await
+                .unwrap_err()
+                .rule
+                .as_deref(),
+            Some("unknown_gate")
+        );
+        request.workflow = "fragua".into();
+        request.gates.insert(
+            yunta_domain::id::GateId::parse("kind").unwrap(),
+            OptionId::parse("bug").unwrap(),
+        );
+        let restored = engine.start_run(&request, person).await.unwrap();
+        assert!(restored
+            .route
+            .nodes
+            .iter()
+            .any(|n| n.path.as_str() == "depth"));
+        drop(engine);
+        let reopened = open(&root);
+        for snapshot in [original, guided] {
+            let current = reopened.get_run(&snapshot.id).unwrap();
+            assert_eq!(current.revision, snapshot.revision);
+            assert_eq!(current.decisions, snapshot.decisions);
+            assert_eq!(current.route, snapshot.route);
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("config.yaml")).unwrap(),
+            config
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_overrun_does_not_request_a_run_grant_when_the_next_slot_fits() {
+        let tmp = project(false);
+        let config = tmp.path().join("repo/.yunta/config.yaml");
+        let mut source = std::fs::read_to_string(&config).unwrap();
+        source.push_str(
+            "limits:\n  weighted_tokens_per_run: 600\n  weighted_tokens_per_session: 90\n",
+        );
+        std::fs::write(config, source).unwrap();
+        let engine = open(&tmp);
+        reviewers(&engine, None);
+        let run = start(&engine).await;
+        let id = &run.decisions.iter().find(|d| d.open).unwrap().id;
+        let decision = engine.get_decision(&run.id, id).unwrap();
+        assert!(
+            decision.question.contains("session"),
+            "{}",
+            decision.question
+        );
+        assert!(!decision.question.contains("Shortfall"));
+        assert!(decision
+            .menu
+            .iter()
+            .any(|e| e.option.as_str() == "retry" && e.offered));
+        assert!(!decision
+            .menu
+            .iter()
+            .any(|e| e.option.as_str() == "grant" && e.offered));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/budget.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn eight_integrated_tasks_and_one_review_survive_a_budget_stop_and_restart() {
+        let tmp = project(false);
+        let project = tmp.path().join("repo/.yunta");
+        let person = tmp.path().join("person");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("config.yaml"),
+            "version: 1\nlimits:\n  weighted_tokens_per_run: 6000000\n  weighted_tokens_per_session: 600000\n"
+        ).unwrap();
+        std::fs::write(
+            project.join("config.yaml"),
+            r#"version: 1
+runners:
+  planner: {provider: claude, model: reference-plan}
+  builder: {provider: claude, model: reference-writer}
+  logic: {provider: claude, model: reference-logic}
+  compatibility: {provider: codex, model: reference-api}
+"#,
+        )
+        .unwrap();
+        std::fs::write(project.join("workflows/review.yaml"), r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, runner: planner, prompt: Plan pages, outputs: {tasks: tasks}}
+  build: {kind: tasks, runner: builder, plan: nodes.plan.tasks, concurrency: 1, prompt: "Write ${task.id}."}
+  review:
+    kind: agent
+    after: [build]
+    permissions: read
+    runners: [logic, compatibility]
+    prompt: Review the guide
+    outputs: {summary: text}
+"#).unwrap();
+        let engine = open(&tmp);
+        let calls = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+        assert_eq!(run.tasks.len(), 8, "{run:?}");
+        assert!(
+            run.tasks
+                .iter()
+                .all(|t| t.status == "passed" && t.commit.is_some()),
+            "{run:?}"
+        );
+        assert_eq!(run.review_progress(), (1, 2), "{run:?}");
+        assert_eq!(calls.opened_providers.lock().unwrap().len(), 10);
+        assert_eq!(run.usage.weighted_tokens, 5_505_222);
+        assert_eq!(run.available_tokens(), Some(494_778));
+        let decision = run.decisions.iter().find(|d| d.open).unwrap();
+        assert_eq!(decision.kind, yunta_domain::event::DecisionKind::Cap);
+        assert_eq!(decision.node.as_str(), "review");
+        let view = engine.get_decision(&run.id, &decision.id).unwrap();
+        assert!(
+            view.question.contains("Shortfall is 105222."),
+            "{}",
+            view.question
+        );
+        assert!(view
+            .menu
+            .iter()
+            .any(|item| item.offered && item.option.as_str() == "grant"));
+        drop(engine);
+
+        let recovered = open(&tmp);
+        let resumed = reviewers(&recovered, None);
+        let reply = yunta_protocol::methods::DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: decision.id.clone(),
+            option: yunta_domain::id::OptionId::parse("grant").unwrap(),
+            expected_revision: Some(run.revision),
+            text: Some("105222".into()),
+            delegated_actor: None,
+            answers: BTreeMap::new(),
+        };
+        let done = recovered
+            .resolve_decision(&reply, Actor::person("owner", Surface::Cli))
+            .await
+            .unwrap();
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(done.review_progress(), (2, 2));
+        assert_eq!(done.tasks, run.tasks);
+        assert_eq!(done.usage.cap, 6_105_222);
+        assert_eq!(done.usage.weighted_tokens, 5_505_322);
+        assert_eq!(*resumed.opened_providers.lock().unwrap(), ["codex"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_role_waits_for_its_full_allocation_before_open() {
+        let tmp = project(false);
+        let config = tmp.path().join("repo/.yunta/config.yaml");
+        let mut source = std::fs::read_to_string(&config).unwrap();
+        source.push_str(
+            "limits:\n  weighted_tokens_per_run: 600050\n  weighted_tokens_per_session: 600000\n",
+        );
+        std::fs::write(config, source).unwrap();
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Waiting, "{run:?}");
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 1);
+        assert_eq!(run.usage.weighted_tokens, 100);
+        assert_eq!(run.available_tokens(), Some(599950));
+        assert_eq!(run.review_progress(), (1, 2));
+        let decision = run.decisions.iter().find(|d| d.open).unwrap();
+        assert_eq!(decision.kind, yunta_domain::event::DecisionKind::Cap);
+        let question = engine.get_decision(&run.id, &decision.id).unwrap().question;
+        assert!(question.contains("Shortfall is 50."), "{question}");
+        let mut reply = yunta_protocol::methods::DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: decision.id.clone(),
+            option: yunta_domain::id::OptionId::parse("grant").unwrap(),
+            expected_revision: Some(run.revision),
+            text: None,
+            delegated_actor: None,
+            answers: BTreeMap::new(),
+        };
+        let actor = Actor::person("owner", Surface::Cli);
+        assert!(engine
+            .resolve_decision(&reply, actor.clone())
+            .await
+            .is_err());
+        assert_eq!(engine.get_run(&run.id).unwrap().revision, run.revision);
+        reply.text = Some("50".into());
+        let done = engine
+            .resolve_decision(&reply, actor.clone())
+            .await
+            .unwrap();
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
+        assert_eq!(done.usage.cap, 600100);
+        assert_eq!(done.usage.weighted_tokens, 200);
+        assert_eq!(
+            engine
+                .resolve_decision(&reply, actor)
+                .await
+                .unwrap()
+                .revision,
+            done.revision
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_profiles_have_separate_seats_and_cannot_be_collapsed_by_an_override() {
+        let tmp = project(false);
+        let workflow = tmp.path().join("repo/.yunta/workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("[logic, compatibility]", "[logic, logic]");
+        std::fs::write(&workflow, &source).unwrap();
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Finished);
+        assert_eq!(run.review_progress(), (2, 2));
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
+        let request = RunRequest {
+            workflow: "review".into(),
+            runners: BTreeMap::from([("review".into(), RunnerName::parse("logic").unwrap())]),
+            ..Default::default()
+        };
+        assert!(!engine.preflight(&request).unwrap().ok);
+        let err = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("review_roles_required"));
+        assert_eq!(trace.opened_providers.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn provider_independence_rejects_two_aliases_of_the_same_cli_before_open() {
+        let tmp = project(false);
+        let project = tmp.path().join("repo/.yunta");
+        let config = project.join("config.yaml");
+        let source = std::fs::read_to_string(&config).unwrap().replace(
+            "compatibility: {provider: codex",
+            "compatibility: {provider: claude",
+        );
+        std::fs::write(config, source).unwrap();
+        let workflow = project.join("workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("    runners:", "    independence: provider\n    runners:");
+        std::fs::write(workflow, source).unwrap();
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let run = start(&engine).await;
+        assert_eq!(run.status, RunStatus::Waiting);
+        assert!(trace.opened_providers.lock().unwrap().is_empty());
+    }
+
+    async fn recover(quota: ProviderKind, covered: &str, pending: &str) {
+        let tmp = project(false);
+        let workflow = tmp.path().join("repo/.yunta/workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("    runners:", "    independence: model\n    runners:");
+        std::fs::write(workflow, source).unwrap();
+        let engine = open(&tmp);
+        let initial = reviewers(&engine, Some(quota));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:?}");
+        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        assert_eq!(stopped.usage.weighted_tokens, 117);
+        assert_eq!(initial.opened_providers.lock().unwrap().len(), 2);
+        let first = stopped
+            .sessions
+            .iter()
+            .find(|s| s.runner == covered)
+            .unwrap();
+        let cut = engine.events_for_run(&stopped.id).unwrap();
+        assert!(!cut
+            .iter()
+            .any(|event| matches!(event.body, EventBody::NodeFinished { .. })));
+        drop(engine);
+
+        let engine = open(&tmp);
+        let retry = reviewers(&engine, None);
+        let done = resume(&engine, &stopped, None).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(
+            retry.opened_providers.lock().unwrap().as_slice(),
+            &[quota.as_str()],
+            "the completed {covered} review must survive a restart"
+        );
+        assert_eq!(done.usage.weighted_tokens, 217);
+        assert_eq!(done.head_commit, stopped.head_commit);
+        let reports = |events: &[yunta_domain::event::Event]| {
+            events
+                .iter()
+                .map(|event| serde_json::to_value(&event.body).unwrap())
+                .filter(|body| body["kind"] == "review_completed")
+                .collect::<Vec<_>>()
+        };
+        let saved = reports(&cut);
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(saved[0]["role"], covered);
+        assert_eq!(saved[0]["session"], first.id.as_str());
+        let all = reports(&engine.events_for_run(&done.id).unwrap());
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(all[0], saved[0]);
+        assert_eq!(all[1]["role"], pending);
+        for report in all {
+            assert_eq!(report["candidate"], stopped.head_commit);
+            let session = done
+                .sessions
+                .iter()
+                .find(|s| report["session"] == s.id.as_str())
+                .unwrap();
+            assert_eq!(report["role"], session.runner);
+            assert_eq!(
+                session.accounting.as_ref().unwrap().tokens.weighted_tokens,
+                100
+            );
+            let expected = if session.runner == "logic" {
+                "logic passes"
+            } else {
+                "API changes"
+            };
+            assert_eq!(report["outputs"]["summary"], expected);
+        }
+        // A flat read keeps the last declared role even when its result arrives first.
+        let state = engine.fold_run_state(&done.id).unwrap();
+        assert_eq!(
+            state.nodes[&NodePath::parse("review").unwrap()].outputs
+                [&OutputName::parse("summary").unwrap()],
+            "API changes"
+        );
+        assert!(engine.verify_run(&done.id).unwrap().ok);
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
+    #[tokio::test]
+    async fn a_dirty_review_checkout_cannot_reuse_a_report_or_start_another_role() {
+        let tmp = project(false);
+        let engine = open(&tmp);
+        let _trace = reviewers(&engine, Some(ProviderKind::Codex));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.status, RunStatus::Stopped);
+        let path = &stopped.trees.last().expect("review checkout").path;
+        std::fs::write(std::path::Path::new(path).join("unreviewed"), "new text").unwrap();
+        drop(engine);
+        let engine = open(&tmp);
+        let trace = reviewers(&engine, None);
+        let next = resume(&engine, &stopped, None).await;
+        assert_ne!(next.status, RunStatus::Finished);
+        assert!(trace.opened_providers.lock().unwrap().is_empty());
+        assert!(std::path::Path::new(path).join("unreviewed").exists());
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`
+    #[tokio::test]
+    async fn changed_skill_requires_both_reviewers_to_read_the_same_instructions() {
+        let tmp = project(false);
+        let project = tmp.path().join("repo/.yunta");
+        let workflow = project.join("workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow)
+            .unwrap()
+            .replace("    runners:", "    skills: [review-guide]\n    runners:");
+        std::fs::write(&workflow, source).unwrap();
+        let directory = project.join("skills/review-guide");
+        std::fs::create_dir_all(&directory).unwrap();
+        let skill = directory.join("SKILL.md");
+        std::fs::write(&skill, "Check names").unwrap();
+        let engine = open(&tmp);
+        let _initial = reviewers(&engine, Some(ProviderKind::Codex));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        drop(engine);
+
+        std::fs::write(&skill, "Check names and types").unwrap();
+        let engine = open(&tmp);
+        let retry = reviewers(&engine, None);
+        let done = resume(&engine, &stopped, None).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(done.head_commit, stopped.head_commit);
+        assert_eq!(retry.opened_providers.lock().unwrap().len(), 2);
+        assert_eq!(done.usage.weighted_tokens, 317);
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/knowledge.rs`
+    #[tokio::test]
+    async fn changed_knowledge_requires_both_reviewers_to_read_the_same_snapshot() {
+        let tmp = project(false);
+        let engine = open(&tmp);
+        let _initial = reviewers(&engine, Some(ProviderKind::Codex));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.stop_reason, Some(StopReason::QuotaExhausted));
+        drop(engine);
+        let guide = tmp.path().join("repo/guidance");
+        std::fs::create_dir_all(&guide).unwrap();
+        std::fs::write(
+            guide.join("rules.md"),
+            "# Conventions\nCheck public types.\n",
+        )
+        .unwrap();
+        let engine = open(&tmp);
+        engine
+            .knowledge()
+            .register_project_source(
+                serde_json::from_value(serde_json::json!({
+                    "source_id": "rules", "kind": "local", "location": "guidance", "mode": "inject"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let retry = reviewers(&engine, None);
+        let done = resume(&engine, &stopped, None).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        assert_eq!(done.head_commit, stopped.head_commit);
+        assert_eq!(retry.opened_providers.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_only_the_second_reviewer_after_quota() {
+        recover(ProviderKind::Codex, "logic", "compatibility").await;
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
+    #[tokio::test]
+    async fn retry_only_the_first_reviewer_when_the_second_finishes_first() {
+        recover(ProviderKind::Claude, "compatibility", "logic").await;
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/session.rs`
+    #[tokio::test]
+    async fn implementation_override_ends_before_review() {
+        let tmp = project(true);
+        let engine = open(&tmp);
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AlwaysQuotaExhausted,
+            TestProviderTrace::new(),
+        ));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:?}");
+        engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+        let done = resume(&engine, &stopped, Some("substitute")).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        let mut reviewers = done
+            .sessions
+            .iter()
+            .filter(|s| s.node.as_str() == "review")
+            .map(|s| s.runner.as_str())
+            .collect::<Vec<_>>();
+        reviewers.sort_unstable();
+        assert!(done
+            .sessions
+            .iter()
+            .any(|s| s.node.as_str() == "build" && s.runner == "substitute"));
+        assert_eq!(reviewers, ["compatibility", "logic"]);
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/engine.rs`
+    #[tokio::test]
+    async fn resume_without_override_restores_the_declared_builder() {
+        let tmp = project(true);
+        let engine = open(&tmp);
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AlwaysQuotaExhausted,
+            TestProviderTrace::new(),
+        ));
+        let stopped = start(&engine).await;
+        assert_eq!(stopped.status, RunStatus::Stopped);
+        let again = resume(&engine, &stopped, Some("substitute")).await;
+        assert_eq!(again.status, RunStatus::Stopped);
+        assert!(again.sessions.iter().any(|s| s.runner == "substitute"));
+
+        engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+        let done = resume(&engine, &again, None).await;
+        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
+        let events = engine.events_for_run(&done.id).unwrap();
+        let builder = events.iter().find_map(|event| match &event.body {
+            EventBody::SessionOpened {
+                node, runner_name, ..
+            } if node.as_str() == "build" && event.seq.get() > again.revision => {
+                runner_name.as_ref().map(RunnerName::as_str)
+            }
+            _ => None,
+        });
+        assert_eq!(builder, Some("builder"));
     }
 }

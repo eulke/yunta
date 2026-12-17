@@ -935,11 +935,8 @@ fn render_session_pane(
             .font_family(mono_font_family())
             .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
             .text_color(theme.ink_muted())
-            .child(SharedString::from(format!(
-                "Tokens: {} weighted / {} cap | Cache hit: {:.0}%",
-                run.usage.weighted_tokens,
-                run.usage.cap,
-                run.usage.cache_hit_rate * 100.0
+            .child(SharedString::from(crate::workspace::format_run_progress(
+                &run,
             ))),
     );
 

@@ -1,9 +1,11 @@
 //! Real execution loop modules driving `Engine::drive_run`.
 //!
+//! Shares live run spend and admission estimates (`budget`) across sessions.
 //! Splits confinement/proxy setup (`confinement`), workspace/command/delivery judgment
 //! (`judge`), prompt compilation & handover (`prompt`), closing judgment (`closing`),
 //! parallel task execution (`tasks`), and core agent sessions (`session`) into cohesive units.
 
+pub(crate) mod budget;
 pub mod closing;
 pub mod confinement;
 pub mod judge;
@@ -258,17 +260,6 @@ impl AcceptedContests {
             scope,
             crit_id,
         )
-    }
-
-    /// Returns `true` when `crit_id` is accepted in any active plan/scope.
-    #[cfg(test)]
-    pub(crate) fn contains(&self, crit_id: &str) -> bool {
-        self.entries.iter().any(|(_, _, _, c)| c == crit_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -898,6 +889,226 @@ pub(crate) fn collect_accepted_contested_criteria(events: &[Event]) -> AcceptedC
     }
 }
 
+/// Maps a submission sequence to the index of the first finish that publishes
+/// that exact output. A later visit can propose the same bytes without finishing.
+/// Roles can submit in either order or complete on separate visits.
+pub(crate) fn published_documents(events: &[Event]) -> BTreeMap<u64, usize> {
+    let mut submitted = BTreeMap::new();
+    let mut selected = BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        match &event.body {
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                digest,
+                ..
+            } => {
+                submitted.insert((node, output, digest.as_str()), event.seq.get());
+            }
+            EventBody::NodeFinished { node, outputs, .. } => {
+                for (output, value) in outputs {
+                    let Some(digest) = value.get("digest").unwrap_or(value).as_str() else {
+                        continue;
+                    };
+                    if let Some(seq) = submitted.get(&(node, output, digest)) {
+                        selected.entry(*seq).or_insert(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    selected
+}
+
+/// Reconstruct the local facts available at an event, before a call closes.
+pub(super) fn state_at(
+    events: &[Event],
+    scope: Option<&yunta_domain::id::NodePath>,
+) -> Result<yunta_domain::fold::RunState, String> {
+    let root = events.iter().fold(
+        yunta_domain::fold::RunState::default(),
+        yunta_domain::fold::fold,
+    );
+    match scope {
+        Some(path) => root
+            .active_calls
+            .get(path)
+            .map(|frame| yunta_domain::scheduler::project_call_state(&root, path, frame))
+            .ok_or_else(|| format!("Missing call frame for {path}")),
+        None => Ok(root),
+    }
+}
+
+/// Resolve the same reads for presentation and delivery against the facts
+/// available when the decision opens, even after the candidate changes.
+pub(crate) fn gate_outputs(
+    blobs: &impl yunta_store::traits::BlobStore,
+    workflow: &yunta_domain::workflow::Workflow,
+    path: &yunta_domain::id::NodePath,
+    history: &[Event],
+    checked: Option<&yunta_domain::check::CheckedWorkflow>,
+) -> Result<Option<yunta_domain::scheduler::GateOutputs>, String> {
+    use yunta_domain::workflow::{NodeKind, ReadKind};
+    let gate = workflow.nodes.get(&path.leaf());
+    let Some(NodeKind::Gate(gate)) = gate.map(|node| &node.kind) else {
+        return Ok(None);
+    };
+    let conditional = gate.shows.iter().any(|read| {
+        matches!(
+            read.kind,
+            ReadKind::NodeOutput { optional: true, .. } | ReadKind::Input { optional: true, .. }
+        ) || read.when.is_some()
+            && matches!(
+                read.kind,
+                ReadKind::NodeOutput { .. } | ReadKind::Input { .. }
+            )
+    });
+    let env = if conditional {
+        let state = state_at(history, path.parent().as_ref())?;
+        Some(if let Some(plan) = checked {
+            yunta_domain::scheduler::value_env_from_state(&state, plan)
+        } else {
+            let mut ctx = yunta_domain::check::CheckContext {
+                call_path_prefix: path.parent(),
+                call_depth: u32::try_from(path.depth().saturating_sub(1)).unwrap_or(u32::MAX),
+                ..Default::default()
+            };
+            crate::engine::Engine::restore_call_definitions(blobs, history, &mut ctx)?;
+            yunta_domain::check::recorded_values(workflow, &state, &ctx)
+                .map_err(|_| format!("Cannot reconstruct gate inputs for {path}"))?
+        })
+    } else {
+        None
+    };
+    Ok(yunta_domain::scheduler::gate_outputs(gate, env.as_ref()))
+}
+
+/// Criterion names are local to the executing node and the documents it uses.
+/// Base exemptions do not release candidate checks or delivery obligations.
+#[derive(Default)]
+pub(crate) struct CriterionEvidence {
+    pub(crate) waived: BTreeSet<String>,
+    pub(crate) waived_proofs: BTreeSet<String>,
+    pub(crate) red_on_base: BTreeSet<String>,
+}
+
+pub(crate) fn criterion_evidence(
+    events: &[Event],
+    checked: &yunta_domain::check::CheckedWorkflow,
+    owner: &yunta_domain::id::NodePath,
+) -> CriterionEvidence {
+    use yunta_domain::document::DocumentKind;
+    use yunta_domain::event::{CriterionPhase, CriterionVerdict, DecisionKind};
+    let mut published = None;
+    let mut evidence = CriterionEvidence::default();
+    let mut open = BTreeSet::new();
+    let mut base_only = BTreeSet::new();
+    let mut bound = BTreeMap::new();
+    let mut approvals = None;
+    let definition = checked.workflow.nodes.get(&owner.leaf());
+    let prefix = owner.parent();
+    let start = prefix
+        .and_then(|p| {
+            events
+                .iter()
+                .rposition(|e| matches!(&e.body, EventBody::CallEntered { node,.. } if node == &p))
+        })
+        .unwrap_or_default();
+    for ev in events.iter().skip(start) {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind,
+                ..
+            } if definition.is_some_and(|wf_node| {
+                tasks::uses_document(wf_node, owner, node, output, *doc_kind)
+            }) =>
+            {
+                // A self-planner judges its own proposal before publication.
+                // Other nodes only consume outputs the producer publishes.
+                if node != owner
+                    && !published
+                        .get_or_insert_with(|| published_documents(events))
+                        .contains_key(&ev.seq.get())
+                {
+                    continue;
+                }
+                open.clear();
+                if *doc_kind == DocumentKind::Tasks {
+                    evidence = CriterionEvidence::default();
+                } else {
+                    evidence.waived.retain(|id| !id.starts_with("spec:"));
+                    evidence.waived_proofs.retain(|id| !id.starts_with("spec:"));
+                    evidence.red_on_base.retain(|id| !id.starts_with("spec:"));
+                }
+            }
+            EventBody::CriterionContested {
+                decision: Some(id),
+                node,
+                plan_digest: Some(plan),
+                plan_origin,
+                spec_digest,
+                spec_origin,
+                ..
+            } if node == owner => {
+                bound.insert(id, (plan, *plan_origin, spec_digest.as_ref(), *spec_origin));
+            }
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind: DecisionKind::Contest,
+                node,
+                ..
+            } if node == owner => {
+                open.insert(decision);
+            }
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } if open.contains(decision) && option.as_str() == "approve_base" => {
+                base_only.insert(decision);
+            }
+            EventBody::ContestResolved {
+                decision,
+                accepted_criterion: Some(criterion),
+            } if open.remove(decision) => {
+                // An owner match alone does not prove identity when a
+                // forwarded document is replaced or its origin is ambiguous.
+                if let Some((plan, origin, spec, spec_origin)) = bound.remove(decision) {
+                    let accepted = approvals
+                        .get_or_insert_with(|| collect_accepted_contested_criteria(events));
+                    if !accepted.is_accepted_for_plan(
+                        Some(plan),
+                        origin,
+                        spec,
+                        spec_origin,
+                        owner.parent().as_ref(),
+                        criterion,
+                    ) {
+                        continue;
+                    }
+                }
+                evidence.waived_proofs.insert(criterion.clone());
+                if !base_only.contains(decision) {
+                    evidence.waived.insert(criterion.clone());
+                }
+            }
+            EventBody::CriteriaJudged { node, results, .. } if node == owner => {
+                for result in results.iter().filter(|r| r.phase == CriterionPhase::Proof) {
+                    if result.red_on_base && matches!(result.verdict, CriterionVerdict::Red { .. })
+                    {
+                        evidence.red_on_base.insert(result.name.clone());
+                    } else {
+                        evidence.red_on_base.remove(&result.name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    evidence
+}
+
 /// Returns `true` when `criterion_id` is a project guard, workflow invariant, or declared
 /// task guard that can never be contested or skipped as an accepted deviation.
 pub(crate) fn is_non_contestable_criterion(criterion_id: &str, is_guard: bool) -> bool {
@@ -970,14 +1181,8 @@ pub(crate) fn session_approved_judge_paths(
         return BTreeSet::new();
     }
     if let Some(task) = current_task {
-        let task_scopes: BTreeSet<String> = task
-            .scope
-            .iter()
-            .map(|p| p.trim().trim_start_matches("./").to_string())
-            .collect();
-        return run_approved
+        return crate::tools::validate::approved_task_paths(&task.scope, &run_approved)
             .into_iter()
-            .filter(|p| task_scopes.contains(p))
             .collect();
     }
     if plan_self {
@@ -1205,6 +1410,24 @@ mod tests {
             actor: Actor::engine(),
             body,
         };
+        let owner = NodePath::parse("implement").unwrap();
+        let workflow = yunta_domain::workflow::parse_workflow(
+            r#"version: 1
+defaults: {runner: worker, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  proofs: {kind: agent, after: [plan], prompt: Prove, outputs: {checks: spec}}
+  implement: {kind: tasks, plan: nodes.plan.tasks, spec: nodes.proofs.checks, prompt: Work}
+"#,
+        )
+        .unwrap();
+        let config = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners: {worker: {provider: claude}}\n",
+        )
+        .unwrap();
+        let checked =
+            yunta_domain::check::check_workflow(workflow, &config, &Default::default()).unwrap();
+        let evidence = |events: &[Event]| criterion_evidence(events, &checked, &owner);
         let open = EventBody::DecisionOpened {
             decision: DecisionId::example(),
             decision_kind: DecisionKind::Contest,
@@ -1219,7 +1442,7 @@ mod tests {
         let replace = EventBody::DocumentAccepted {
             node: NodePath::parse("plan").unwrap(),
             visit: 2,
-            output: OutputName::example(),
+            output: OutputName::parse("tasks").unwrap(),
             doc_kind: DocumentKind::Tasks,
             digest: Digest::example(),
             session: None,
@@ -1229,12 +1452,89 @@ mod tests {
             decision: DecisionId::example(),
             accepted_criterion: Some("task:edit:c1".into()),
         };
+        let mut task = yunta_domain::document::TasksDocument::example()
+            .tasks
+            .remove(0);
+        task.id = yunta_domain::id::TaskId::parse("edit").unwrap();
+        task.criteria.extend(task.criteria.clone());
+        let base = event(
+            2,
+            EventBody::DecisionResolved {
+                decision: DecisionId::example(),
+                option: yunta_domain::id::OptionId::parse("approve_base").unwrap(),
+                text: None,
+                how: yunta_domain::event::DecisionResolutionHow::Person,
+                checked_revision: None,
+            },
+        );
+        let approved = [event(1, open.clone()), base, event(3, reply.clone())];
+        assert!(evidence(&approved).waived.is_empty());
+        let required: Vec<_> = tasks::task_base_criteria(&task, &evidence(&approved).waived_proofs)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(required, ["task:edit:c2"]);
+
+        let publish = EventBody::NodeFinished {
+            node: NodePath::parse("plan").unwrap(),
+            visit: 2,
+            outputs: BTreeMap::from([(
+                OutputName::parse("tasks").unwrap(),
+                serde_json::json!({"digest": Digest::example()}),
+            )]),
+        };
         let mut events = vec![event(1, open.clone()), event(2, reply.clone())];
-        assert!(collect_accepted_contested_criteria(&events).contains("task:edit:c1"));
+        assert!(evidence(&events).waived.contains("task:edit:c1"));
         events.push(event(3, replace.clone()));
-        assert!(collect_accepted_contested_criteria(&events).is_empty());
-        let late = [event(1, open), event(2, replace), event(3, reply)];
-        assert!(collect_accepted_contested_criteria(&late).is_empty());
+        assert!(evidence(&events).waived.contains("task:edit:c1"));
+        let mut proof_only = approved.to_vec();
+        proof_only.push(event(4, replace.clone()));
+        assert!(evidence(&proof_only).waived_proofs.contains("task:edit:c1"));
+        events.push(event(4, publish.clone()));
+        assert!(evidence(&events).waived.is_empty());
+        assert!(evidence(&events).waived_proofs.is_empty());
+        let mut spec_events = vec![
+            event(1, open.clone()),
+            event(
+                2,
+                EventBody::ContestResolved {
+                    decision: DecisionId::example(),
+                    accepted_criterion: Some("spec:edit:t1".into()),
+                },
+            ),
+            event(
+                3,
+                EventBody::DocumentAccepted {
+                    origin_seq: None,
+                    node: NodePath::parse("proofs").unwrap(),
+                    visit: 2,
+                    output: OutputName::parse("checks").unwrap(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: Digest::example(),
+                    session: None,
+                },
+            ),
+        ];
+        assert!(evidence(&spec_events).waived.contains("spec:edit:t1"));
+        spec_events.push(event(
+            4,
+            EventBody::NodeFinished {
+                node: NodePath::parse("proofs").unwrap(),
+                visit: 2,
+                outputs: BTreeMap::from([(
+                    OutputName::parse("checks").unwrap(),
+                    serde_json::json!(Digest::example()),
+                )]),
+            },
+        ));
+        assert!(evidence(&spec_events).waived.is_empty());
+
+        let late = [
+            event(1, open),
+            event(2, replace),
+            event(3, publish),
+            event(4, reply),
+        ];
+        assert!(evidence(&late).waived.is_empty());
     }
 
     #[test]

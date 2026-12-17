@@ -4068,6 +4068,7 @@ contents:
             worker_id: worker.to_string(),
             lease_epoch: lease.lease_epoch,
             bodies: vec![EventBody::TurnFinished {
+                metrics: None,
                 session: SessionId::example(),
                 usage: yunta_domain::document::TokenTotals {
                     uncached_input: 100_000,
@@ -8686,6 +8687,7 @@ nodes:
                 decision: gate_decision_id.clone(),
                 option: OptionId::parse("go").unwrap(),
                 text: None,
+                checked_revision: None,
                 how: yunta_domain::event::DecisionResolutionHow::Person,
             },
         })
@@ -9743,6 +9745,7 @@ nodes:
                     decision: occ_dec_id,
                     option: OptionId::parse("go").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: yunta_domain::event::DecisionResolutionHow::Person,
                 },
             })

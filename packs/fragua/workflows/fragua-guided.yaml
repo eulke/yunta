@@ -1,0 +1,88 @@
+version: 1
+description: Plan a verified change with separate consultation, proof and review requirements.
+inputs:
+  request: { type: text, required: true }
+  consult: { type: bool, default: true, description: Request a plan decision before editing }
+  proof: { type: bool, default: true, description: Prepare a separate proof document }
+  second: { type: bool, default: true, description: Request an additional review }
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    permissions: read
+    prompt: { file: prompts/plan.md }
+    outputs: { tasks: tasks }
+  coordination:
+    kind: agent
+    runner: reviewer
+    permissions: read
+    after: [plan]
+    when: 'count(nodes.plan.tasks) > 3'
+    context: [nodes.plan.tasks]
+    prompt: Check dependency order, missing inputs and conflicting writers. Report blockers as major findings.
+    criteria:
+      - { expect: 'open("major") == 0', proves: Task ownership and dependencies are consistent }
+  spec:
+    kind: agent
+    permissions: read
+    after: [plan, coordination]
+    when: 'inputs.proof'
+    context: [nodes.plan.tasks]
+    prompt: { file: prompts/spec.md }
+    outputs: { spec: spec }
+  approve-plan:
+    kind: gate
+    after: [plan, coordination, spec]
+    when: 'inputs.consult'
+    ask: always
+    message: Approve the proposed scope, criteria and available proofs?
+    shows: [nodes.plan.tasks, nodes.spec.spec?]
+    options:
+      - { id: approve, label: Approve plan }
+      - { id: adjust, label: Request changes, to: plan, max: 2 }
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    spec: nodes.spec.spec?
+    after: [plan, coordination, spec, approve-plan]
+    prompt: { file: prompts/implement.md }
+    concurrency: auto
+  review:
+    kind: agent
+    runner: reviewer
+    permissions: read
+    after: [implement]
+    context: [changes]
+    prompt: { file: prompts/review.md }
+    criteria:
+      - { expect: 'open("major") == 0', proves: No major finding remains open }
+  second-review:
+    kind: agent
+    runner: reviewer-alt
+    permissions: read
+    when: 'inputs.second'
+    after: [review]
+    context: [changes]
+    prompt: { file: prompts/review.md }
+    criteria:
+      - { expect: 'open("major") == 0', proves: No major finding remains open }
+  tests:
+    kind: command
+    run: test
+    invariant: true
+  ship:
+    kind: gate
+    after: [implement, review, second-review]
+    ask: always
+    shows: [changes, findings]
+    message: Publish this verified change?
+    options:
+      - { id: ship, label: Ship pull request }
+      - { id: local, label: Keep on local branch }
+      - { id: adjust, label: Revise plan, to: plan, max: 2 }
+  pr:
+    kind: pull_request
+    after: [ship]
+    when: 'gates.ship == "ship"'

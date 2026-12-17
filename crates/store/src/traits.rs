@@ -26,9 +26,43 @@ pub(crate) fn check_run_admission(active: usize, limit: u32) -> Result<(), Store
     Ok(())
 }
 
+/// The worker protocol carries one final external usage receipt per session.
+/// It cannot authorize provider turns or settle allocations held by the driver.
+/// Both stores check the receipt under the lease and run lock, including prior
+/// entries in the same batch.
+pub(crate) fn check_worker_usage(
+    events: &[Event],
+    body: &yunta_domain::event::EventBody,
+) -> Result<(), StoreError> {
+    use yunta_domain::event::EventBody;
+    match body {
+        EventBody::TurnStarted { .. } => Err(StoreError::WorkerTurnUnsupported),
+        EventBody::TurnFinished {
+            session, metrics, ..
+        } => {
+            if metrics.is_some()
+                || events.iter().any(|e| match &e.body {
+                    EventBody::RunCreated { config, .. } => config.limits.strict_token_budget,
+                    EventBody::TurnStarted { session: id, .. }
+                    | EventBody::TurnFinished { session: id, .. } => id == session,
+                    _ => false,
+                })
+            {
+                return Err(StoreError::WorkerTurnUnsupported);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Error returned by storage and blob operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("delegated bridge webhook event already processed")]
+    DelegatedReplay,
+    #[error("worker cannot authorize provider turns or replace a recorded usage receipt")]
+    WorkerTurnUnsupported,
     #[error("parallel running limit reached")]
     ParallelRuns,
     #[error("run {run} is no longer eligible for deletion")]
@@ -251,6 +285,8 @@ pub enum EnqueueMergeQueueOutcome {
 /// The observed lease (including absence) and log position bind the decision,
 /// any interruption and the stop to the same transaction.
 pub struct WorkerStopFence {
+    /// One-use relay key consumed atomically with a delegated stop decision.
+    pub relay_key: Option<String>,
     pub lease_epoch: Option<u64>,
     pub last_seq: u64,
     pub events: Vec<(yunta_domain::event::Actor, yunta_domain::event::EventBody)>,

@@ -284,6 +284,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
             &run_b.id,
             lease_b.lease_epoch,
             vec![EventBody::TurnStarted {
+                allocation: None,
                 session: SessionId::example(),
                 step: StepId::run_level(StepKind::Turn, 1),
                 carried_messages: vec![checkpoint_digest.clone()],
@@ -295,6 +296,25 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
     assert_eq!(
         turn_launder_err.rule.as_deref(),
         Some("blob_not_scoped_to_run")
+    );
+
+    // A lease for a command does not authorize a provider turn, even without any blobs.
+    let unauthorized = intruder
+        .append_fenced_events(
+            &run_b.id,
+            lease_b.lease_epoch,
+            vec![EventBody::TurnStarted {
+                allocation: None,
+                session: SessionId::example(),
+                step: StepId::run_level(StepKind::Turn, 1),
+                carried_messages: vec![],
+            }],
+        )
+        .await
+        .expect_err("only the driver owns token allocations");
+    assert_eq!(
+        unauthorized.rule.as_deref(),
+        Some("worker_turn_unsupported")
     );
 
     // Cross-owner blob laundering via blob.presign_put on non-`run` owners (ingestion /

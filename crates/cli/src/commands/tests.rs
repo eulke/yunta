@@ -82,6 +82,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("plan").unwrap(),
                     kind: "agent".into(),
                     in_walk: true,
@@ -91,6 +92,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: NodePath::parse("verify").unwrap(),
                     kind: "command".into(),
                     in_walk: true,

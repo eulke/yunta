@@ -1021,6 +1021,7 @@ pub fn read_only_role_notice(role: Role) -> Option<String> {
 /// Exact reason why a Layer 2 confirmation submission was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationBlockReason {
+    InvalidGrantAmount,
     NotArmed,
     ReadOnlyAccess,
     DecisionClosed,
@@ -1044,6 +1045,7 @@ impl ConfirmationBlockReason {
             Self::NotArmed => "No decision option is armed.",
             Self::ReadOnlyAccess => "Read-only role: signing decisions is disabled.",
             Self::DecisionClosed => "Decision has already been resolved or closed.",
+            Self::InvalidGrantAmount => "Enter a positive whole amount to add to this run.",
             Self::OptionNotOffered => "Selected option is not offered on this decision menu.",
             Self::FocusOutsideDialog => {
                 "Click inside the confirmation dialog before pressing Cmd/Ctrl+Enter."
@@ -3413,6 +3415,16 @@ impl DesktopStore {
             if !dec.open {
                 return Err(ConfirmationBlockReason::DecisionClosed);
             }
+            if dec.kind == yunta_domain::event::DecisionKind::Cap
+                && arm.option.as_str() == "grant"
+                && !arm
+                    .adjustment_text
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|amount| amount > 0)
+            {
+                return Err(ConfirmationBlockReason::InvalidGrantAmount);
+            }
             if !dec.menu.is_empty() && !dec.menu.iter().any(|m| m.option == arm.option && m.offered)
             {
                 return Err(ConfirmationBlockReason::OptionNotOffered);
@@ -3851,6 +3863,24 @@ pub fn short_decision_id(id: &DecisionId) -> &str {
     let s = id.as_str();
     let skip = s.len().saturating_sub(6);
     s.get(skip..).unwrap_or(s)
+}
+
+/// Show report coverage beside spending, including after a partial review.
+pub(crate) fn format_run_progress(run: &RunView) -> String {
+    let (done, required) = run.review_progress();
+    let reviews = if required > 0 {
+        format!("Reviews {done}/{required} | ")
+    } else {
+        String::new()
+    };
+    let (live, reserved) = run.pending_tokens();
+    let available = run
+        .available_tokens()
+        .map_or_else(|| "unlimited".into(), |n| n.to_string());
+    format!(
+        "{reviews}{} weighted tokens | {live} live | {reserved} reserved | {available} available",
+        run.usage.weighted_tokens
+    )
 }
 
 /// Returns a concise English status string for a protocol [`RunStatus`].

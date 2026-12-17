@@ -39,7 +39,7 @@ use crate::exec_loop::{
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::projection::decision_diff_files;
-use crate::tools::session_handler::CarriedNoteInfo;
+use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
 
@@ -63,13 +63,24 @@ pub(crate) struct ResolvedRunner {
 pub(crate) fn resolve_runner_chain(
     state: &RunState,
     events: &[Event],
+    node: &NodePath,
     node_runner: Option<&RunnerName>,
 ) -> Vec<ResolvedRunner> {
-    // Check if the most recent `RunResumed` event carried a `--runner` override.
-    let resume_override = events.iter().rev().find_map(|e| match &e.body {
-        EventBody::RunResumed { runner_override } => runner_override.clone(),
-        _ => None,
-    });
+    // Only the interrupted visit owns a resume override. A newer resume
+    // without a runner clears it even if an older resume names one.
+    let resume_override = events.iter().rposition(|e| matches!(e.body, EventBody::RunResumed { .. }))
+        .and_then(|index| {
+            let (before, rest) = events.split_at(index);
+            let EventBody::RunResumed {runner_override: Some(name)} = &rest.first()?.body else {return None};
+            if rest.iter().any(|event| matches!(&event.body, EventBody::NodeFinished {node: completed, ..} if completed == node)) {
+                return None;
+            }
+            let owner = before.iter().rev().find_map(|e| match &e.body {
+                EventBody::SessionOpened { node, .. } | EventBody::NodeStarted { node, .. } => Some(node),
+                _ => None,
+            });
+            (owner == Some(node)).then(|| name.clone())
+        });
 
     let mut names: Vec<RunnerName> = Vec::new();
     if let Some(ov) = resume_override {
@@ -586,13 +597,17 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
     task_id: Option<&TaskId>,
     declared_outputs: &BTreeMap<yunta_domain::id::OutputName, OutputType>,
     plan_self: bool,
+    contested: BTreeSet<String>,
 ) -> crate::tools::session_handler::SessionToolState {
     use serde_json::json;
     use yunta_domain::document::{
         DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument, TasksDocument,
     };
 
-    let mut state = crate::tools::session_handler::SessionToolState::default();
+    let mut state = crate::tools::session_handler::SessionToolState {
+        contested,
+        ..Default::default()
+    };
     let mut start_idx = 0usize;
     for (idx, ev) in events.iter().enumerate() {
         match &ev.body {
@@ -733,11 +748,82 @@ pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
     state
 }
 
+/// Share contracts, not the implementation instructions for unrelated workers.
+/// Explicit workflow context reads remain authoritative and complete.
+fn relevant_plan(plan: &TasksDocument, task: Option<&TaskItem>) -> String {
+    let Some(task) = task else {
+        return serde_json::to_string(plan).unwrap_or_default();
+    };
+    let mut relevant = plan.clone();
+    relevant.tasks.retain(|t| task.depends_on.contains(&t.id));
+    relevant.shapes.retain(|s| {
+        s.owner == task.id || task.depends_on.contains(&s.owner) || task.uses.contains(&s.name)
+    });
+    serde_json::to_string(&relevant).unwrap_or_default()
+}
+
+/// A completed planning visit supplies an editable draft for that same output.
+/// It does not satisfy submit, approval, shape, or base validation on a new visit.
+pub(super) fn prior_plan_output(
+    inv: &SessionInvocation,
+    events: &[Event],
+) -> Option<(String, BoundDocument)> {
+    // Projected state uses local names. Publications in the log use full paths.
+    let prior = inv
+        .state
+        .nodes
+        .get(&NodePath::from_node(&inv.node.leaf()))?;
+    let mut outputs = inv
+        .declared_outputs
+        .iter()
+        .filter(|(_, ty)| matches!(ty, OutputType::Document(DocumentKind::Tasks)));
+    let (name, _) = outputs.next()?;
+    if outputs.next().is_some() || prior.last_finished_visit? >= inv.visit {
+        return None;
+    }
+    let digest = prior.outputs.get(name)?.get("digest")?.as_str()?;
+    let source = PlanSource::NodeOutput(inv.node.clone(), name.clone());
+    let published = frame_documents(events, inv.node.parent().as_ref())
+        .into_iter()
+        .find(|d| {
+            d.kind == DocumentKind::Tasks && d.source == source && d.digest.as_str() == digest
+        })?;
+    Some((name.to_string(), published))
+}
+
+pub(crate) fn task_effort(
+    runner: &ResolvedRunner,
+    task: Option<&TaskItem>,
+    repair: bool,
+) -> Option<String> {
+    let (Some("adaptive"), Some(cli)) = (runner.effort.as_deref(), runner.declaration.builtin)
+    else {
+        // Custom profiles own their effort vocabulary, including a literal "adaptive".
+        return runner.effort.clone();
+    };
+    let t = task?;
+    let levels = cli.profile().efforts;
+    let level =
+        if repair || !t.invariants.is_empty() || t.depends_on.len() > 1 || t.unproven.is_some() {
+            "high"
+        } else if t.scope.len() == 1
+            && t.criteria.len() == 1
+            && t.changes.len() <= 1
+            && !t.scope.iter().any(|s| s.contains(['*', '?', '[']))
+        {
+            "low"
+        } else {
+            "medium"
+        };
+    levels.contains(&level).then(|| level.to_string())
+}
+
 pub(crate) fn build_compiled_visit_prompt(
     inv: &SessionInvocation,
+    draft: Option<&PlanDraft>,
     compiled_knowledge: &str,
     handover: Option<&HandoverDigest>,
-) -> String {
+) -> (String, BTreeMap<String, u64>) {
     // System rules are delivered once via `SessionSpec.system_prompt` (honored by Claude,
     // Codex, and ACP drivers), so leave `stable_rules` empty here to avoid duplicating them.
     let stable_rules = String::new();
@@ -746,7 +832,7 @@ pub(crate) fn build_compiled_visit_prompt(
     let shared_plan = inv
         .accepted_plan
         .as_ref()
-        .and_then(|p| serde_json::to_string_pretty(p).ok())
+        .map(|p| relevant_plan(p, inv.current_task.as_ref()))
         .map(|j| format!("## Accepted Plan\n```json\n{j}\n```"))
         .unwrap_or_default();
 
@@ -759,6 +845,21 @@ pub(crate) fn build_compiled_visit_prompt(
         volatile.push_str(&format!("### Request\n{req}\n\n"));
     }
     volatile.push_str(&inv.prompt_body);
+    if let Some(feedback) = &inv.recovered_feedback {
+        volatile.push_str("\nRecovered checkout needs correction.\n");
+        volatile.push_str(feedback);
+    }
+    if let Some(PlanDraft {
+        output,
+        digest,
+        value,
+    }) = draft
+    {
+        if Some(digest) != inv.accepted_plan_digest.as_ref() {
+            volatile.push_str(&format!("\n### Previous output `{output}`\n{value}\n"));
+        }
+        volatile.push_str(&format!("\nReview the prior plan for `{output}` against the current request and gates. Use `patch_submission` with base_digest and a path or task_id for the first edit, or submit a full replacement. Every revision is validated.\nDraft base digest: {digest}\n"));
+    }
     volatile.push('\n');
 
     if !inv.declared_outputs.is_empty() {
@@ -817,8 +918,10 @@ pub(crate) fn build_compiled_visit_prompt(
         }
     }
 
+    let mut assigned_bytes = 0;
     if let Some(task) = &inv.current_task {
-        if let Ok(tj) = serde_json::to_string_pretty(task) {
+        if let Ok(tj) = serde_json::to_string(task) {
+            assigned_bytes = tj.len();
             volatile.push_str(&format!(
                 "\n### Current Task (`{}`)\n```json\n{tj}\n```\n",
                 task.id
@@ -853,13 +956,27 @@ pub(crate) fn build_compiled_visit_prompt(
         volatile.push_str(&hd.render_markdown());
     }
 
-    compile_visit_prompt(&PromptLayers {
-        stable_rules,
-        org_knowledge: compiled_knowledge.to_string(),
-        repo_context: repo_agents,
-        shared_plan,
-        volatile_visit: volatile,
-    })
+    let parts = [
+        ("knowledge", compiled_knowledge.len()),
+        ("repository", repo_agents.len()),
+        ("plan", shared_plan.len()),
+        ("assignment", assigned_bytes),
+        ("context", inv.context_sections.len()),
+    ]
+    .into_iter()
+    .filter(|(_, bytes)| *bytes > 0)
+    .map(|(k, v)| (k.to_owned(), v as u64))
+    .collect();
+    (
+        compile_visit_prompt(&PromptLayers {
+            stable_rules,
+            org_knowledge: compiled_knowledge.to_string(),
+            repo_context: repo_agents,
+            shared_plan,
+            volatile_visit: volatile,
+        }),
+        parts,
+    )
 }
 
 pub(crate) fn build_handover_digest(
@@ -966,8 +1083,95 @@ impl PlanSource {
     }
 }
 
-/// Resolved `TasksDocument` and `SpecDocument` (with digests, originating sessions, and exact
-/// binding sequence boundary including any spec-producer invalidations).
+/// Publication and original submitter of one document available in a workflow
+/// invocation. A call export has a new publication and the same origin.
+#[derive(Clone, Debug)]
+pub(super) struct BoundDocument {
+    pub source: PlanSource,
+    pub kind: DocumentKind,
+    pub seq: u64,
+    pub digest: yunta_domain::id::Digest,
+    pub session: Option<SessionId>,
+    pub origin: Option<u64>,
+}
+
+impl BoundDocument {
+    pub fn identity(&self) -> (yunta_domain::id::Digest, u64) {
+        (self.digest.clone(), self.origin.unwrap_or(self.seq))
+    }
+
+    pub fn load<T: serde::de::DeserializeOwned>(&self, engine: &Engine) -> Result<T, String> {
+        let bytes = engine
+            .blobs()
+            .get(&self.digest)
+            .map_err(|_| format!("Missing task document {}", self.digest))?;
+        if yunta_domain::id::Digest::of_bytes(&bytes) != self.digest {
+            return Err(format!("Corrupt task document {}", self.digest));
+        }
+        serde_json::from_slice(&bytes).map_err(|_| format!("Invalid task document {}", self.digest))
+    }
+}
+
+/// Select by source and publication before loading bytes. A failed visit
+/// cannot publish a draft. A new invocation evicts its earlier exports.
+pub(super) fn frame_documents(events: &[Event], prefix: Option<&NodePath>) -> Vec<BoundDocument> {
+    let published = super::published_documents(events);
+    let mut bindings = Vec::<BoundDocument>::new();
+    for ev in events {
+        let seq = ev.seq.get();
+        match &ev.body {
+            EventBody::CallEntered {
+                node,
+                input_documents,
+                ..
+            } if Some(node) == prefix => {
+                bindings.clear();
+                for (key, doc) in input_documents.iter().rev() {
+                    bindings.push(BoundDocument {
+                        source: PlanSource::CallInput(key.clone()),
+                        kind: doc.doc_kind,
+                        seq,
+                        digest: doc.digest.clone(),
+                        session: doc.source_session.clone(),
+                        origin: doc.origin_seq,
+                    });
+                }
+            }
+            EventBody::CallEntered { node, .. }
+                if prefix.is_some_and(|p| p.strip_prefix(node).is_some()) =>
+            {
+                bindings.clear()
+            }
+            EventBody::CallEntered { node, .. } if node.parent().as_ref() == prefix => {
+                bindings.retain(|d| !matches!(&d.source,PlanSource::NodeOutput(n,_) if n==node));
+            }
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind,
+                digest,
+                session,
+                origin_seq,
+                ..
+            } if node.parent().as_ref() == prefix && published.contains_key(&seq) => {
+                let source = PlanSource::NodeOutput(node.clone(), output.clone());
+                bindings.retain(|d| d.source != source);
+                bindings.push(BoundDocument {
+                    source,
+                    kind: *doc_kind,
+                    seq,
+                    digest: digest.clone(),
+                    session: session.clone(),
+                    origin: Some(origin_seq.unwrap_or(seq)),
+                });
+            }
+            _ => {}
+        }
+    }
+    bindings
+}
+
+/// Selected documents and submitters for context and note routing.
 #[allow(clippy::type_complexity)]
 pub(crate) struct ResolvedPlanAndSpec {
     pub(crate) plan: Option<(
@@ -988,7 +1192,6 @@ pub(crate) struct ResolvedPlanAndSpec {
     pub(crate) plan_error: Option<String>,
     /// Set when the selected current spec binding failed to load or deserialize from the blob store.
     pub(crate) spec_error: Option<String>,
-    pub(crate) binding_seq: u64,
 }
 
 /// Resolves the bound `TasksDocument` and `SpecDocument` (with their content digests,
@@ -1002,311 +1205,54 @@ pub(crate) fn latest_plan_and_spec_with_digests(
     plan_ref: Option<&str>,
     spec_ref: Option<&ReadKind>,
 ) -> ResolvedPlanAndSpec {
-    let qualify = |ref_node: &str| -> String {
-        match call_prefix {
-            Some(prefix) => format!("{}/{ref_node}", prefix.as_str()),
-            None => ref_node.to_string(),
-        }
+    let docs = frame_documents(events, call_prefix);
+    let select = |kind, explicit, source: Option<PlanSource>| {
+        docs.iter().rev().find(|doc| {
+            doc.kind == kind
+                && if explicit {
+                    source.as_ref() == Some(&doc.source)
+                } else {
+                    match &doc.source {
+                        PlanSource::NodeOutput(node, _) => {
+                            active_nodes.is_none_or(|ids| ids.contains(&node.leaf()))
+                        }
+                        PlanSource::CallInput(_) => true,
+                    }
+                }
+        })
     };
-    let (scoped_events, frame_input_docs): (
-        &[Event],
-        Option<&BTreeMap<String, yunta_domain::event::CallInputDocument>>,
-    ) = if let Some(prefix) = call_prefix {
-        match events.iter().enumerate().rev().find_map(|(idx, ev)| {
-            if let EventBody::CallEntered {
-                node,
-                input_documents,
-                ..
-            } = &ev.body
-            {
-                (node == prefix).then_some((idx, input_documents))
-            } else {
-                None
-            }
-        }) {
-            Some((idx, docs)) => (events.get(idx..).unwrap_or(&[]), Some(docs)),
-            None => (&[], None),
-        }
-    } else {
-        (events, None)
-    };
-
-    let plan_input_name = plan_ref
-        .and_then(|r| r.trim().trim_end_matches('?').strip_prefix("inputs."))
-        .map(str::to_string);
-    let target_node_out = plan_ref.and_then(|r| {
-        let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
-        let (n, o) = rest.split_once('.')?;
-        Some((qualify(n), o.to_string()))
-    });
-    let explicit_plan = plan_ref.is_some();
-
-    let spec_input_name = match spec_ref {
-        Some(ReadKind::Input { name, .. }) => Some(name.as_str().to_string()),
+    let plan_source = plan_ref.and_then(|r| PlanSource::from_plan_ref(call_prefix, r));
+    let spec_source = match spec_ref {
+        Some(ReadKind::NodeOutput { node, output, .. }) => Some(PlanSource::NodeOutput(
+            call_prefix.map_or_else(|| NodePath::from_node(node), |p| p.join(node)),
+            output.clone(),
+        )),
+        Some(ReadKind::Input { name, .. }) => Some(PlanSource::CallInput(name.to_string())),
         _ => None,
     };
-    let target_spec_out = match spec_ref {
-        Some(ReadKind::NodeOutput { node, output, .. }) => {
-            Some((qualify(node.as_str()), output.as_str().to_string()))
-        }
-        _ => None,
-    };
-    let explicit_spec = spec_ref.is_some();
-
-    type DocBindingMeta = (
-        u64,
-        yunta_domain::id::Digest,
-        Option<u64>,
-        Option<yunta_domain::id::SessionId>,
-    );
-    let frame_entry_seq = scoped_events.first().map_or(0, |e| e.seq.get());
-    let mut matched_plan_meta: Option<DocBindingMeta> = None;
-    let mut matched_spec_meta: Option<DocBindingMeta> = None;
-
-    // Only previously accepted documents (`CallEntered.input_documents`) can satisfy
-    // `inputs.*` plan/spec references; raw unaccepted run inputs never bypass document acceptance.
-    let mut matched_plan_source: Option<PlanSource> = None;
-    let mut fallback_plan_source: Option<PlanSource> = None;
-    let mut matched_spec_source: Option<PlanSource> = None;
-    let mut fallback_spec_source: Option<PlanSource> = None;
-    if let Some(ref in_name) = plan_input_name {
-        if let Some(doc_ref) = frame_input_docs
-            .and_then(|docs| docs.get(in_name))
-            .filter(|d| d.doc_kind == DocumentKind::Tasks)
-        {
-            matched_plan_meta = Some((
-                frame_entry_seq,
-                doc_ref.digest.clone(),
-                doc_ref.origin_seq,
-                doc_ref.source_session.clone(),
-            ));
-            matched_plan_source = Some(PlanSource::CallInput(in_name.clone()));
-        }
-    }
-
-    if let Some(ref in_name) = spec_input_name {
-        if let Some(doc_ref) = frame_input_docs
-            .and_then(|docs| docs.get(in_name))
-            .filter(|d| d.doc_kind == DocumentKind::Spec)
-        {
-            matched_spec_meta = Some((
-                frame_entry_seq,
-                doc_ref.digest.clone(),
-                doc_ref.origin_seq,
-                doc_ref.source_session.clone(),
-            ));
-            matched_spec_source = Some(PlanSource::CallInput(in_name.clone()));
-        }
-    }
-
-    // Select the authoritative current producer binding `(node, output) -> (seq, digest, session)`
-    // BEFORE touching the blob store so a missing/corrupt replacement blob can never resurrect
-    // an obsolete earlier document, and evict bindings on `CallEntered`.
-    let mut plans_by_producer: Vec<((NodePath, yunta_domain::id::OutputName), DocBindingMeta)> =
-        Vec::new();
-    let mut specs_by_producer: Vec<((NodePath, yunta_domain::id::OutputName), DocBindingMeta)> =
-        Vec::new();
-    let mut explicit_spec_invalidation_seq = 0u64;
-    let mut implicit_spec_invalidation_seq = 0u64;
-    for ev in scoped_events {
-        let ev_seq = ev.seq.get();
-        match &ev.body {
-            EventBody::CallEntered {
-                node: call_node, ..
-            } => {
-                plans_by_producer
-                    .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
-                let before_specs = specs_by_producer.len();
-                specs_by_producer
-                    .retain(|((p, _), _)| p != call_node && p.strip_prefix(call_node).is_none());
-                if specs_by_producer.len() < before_specs {
-                    implicit_spec_invalidation_seq = implicit_spec_invalidation_seq.max(ev_seq);
-                }
-                if target_spec_out
-                    .as_ref()
-                    .is_some_and(|(rn, _)| call_node.as_str() == rn)
-                {
-                    explicit_spec_invalidation_seq = explicit_spec_invalidation_seq.max(ev_seq);
-                }
-            }
-            EventBody::DocumentAccepted {
-                node,
-                output,
-                doc_kind,
-                digest,
-                session,
-                origin_seq,
-                ..
-            } => {
-                // Enforce strict frame ownership at both root (`None`) and sub-workflows (`Some`)
-                // and ignore producers excluded from the current walk after a gate branch change.
-                if node.parent().as_ref() != call_prefix {
-                    continue;
-                }
-                if active_nodes.is_some_and(|active| !active.contains(&node.leaf())) {
-                    continue;
-                }
-                let doc_origin = Some(origin_seq.unwrap_or(ev_seq));
-                match doc_kind {
-                    DocumentKind::Tasks => {
-                        let key = (node.clone(), output.clone());
-                        plans_by_producer.retain(|(k, _)| k != &key);
-                        plans_by_producer
-                            .push((key, (ev_seq, digest.clone(), doc_origin, session.clone())));
-                    }
-                    DocumentKind::Spec => {
-                        let key = (node.clone(), output.clone());
-                        specs_by_producer.retain(|(k, _)| k != &key);
-                        specs_by_producer
-                            .push((key, (ev_seq, digest.clone(), doc_origin, session.clone())));
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some((ref ref_node, ref ref_out)) = target_node_out {
-        if let Some(((n, o), v)) = plans_by_producer
-            .iter()
-            .rev()
-            .find(|((n, o), _)| n.as_str() == ref_node && o.as_str() == ref_out)
-        {
-            matched_plan_meta = Some(v.clone());
-            matched_plan_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
-        }
-    }
-    let mut fallback_plan_meta = plans_by_producer.last().map(|((n, o), v)| {
-        fallback_plan_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
-        v.clone()
-    });
-
-    if let Some((ref ref_node, ref ref_out)) = target_spec_out {
-        if let Some(((n, o), v)) = specs_by_producer
-            .iter()
-            .rev()
-            .find(|((n, o), _)| n.as_str() == ref_node && o.as_str() == ref_out)
-        {
-            matched_spec_meta = Some(v.clone());
-            matched_spec_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
-        }
-    }
-    let mut fallback_spec_meta = specs_by_producer.last().map(|((n, o), v)| {
-        fallback_spec_source = Some(PlanSource::NodeOutput(n.clone(), o.clone()));
-        v.clone()
-    });
-
-    // For implicit lookups inside a sub-workflow (e.g., spec-writer validation), fall back to
-    // a verified document input passed into this call frame if no local document was produced.
-    if !explicit_plan && fallback_plan_meta.is_none() {
-        if let Some((in_name, doc_ref)) = frame_input_docs
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .find(|(_, d)| d.doc_kind == DocumentKind::Tasks)
-        {
-            fallback_plan_meta = Some((
-                frame_entry_seq,
-                doc_ref.digest.clone(),
-                doc_ref.origin_seq,
-                doc_ref.source_session.clone(),
-            ));
-            fallback_plan_source = Some(PlanSource::CallInput(in_name.clone()));
-        }
-    }
-    if !explicit_spec && fallback_spec_meta.is_none() {
-        if let Some((in_name, doc_ref)) = frame_input_docs
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .find(|(_, d)| d.doc_kind == DocumentKind::Spec)
-        {
-            fallback_spec_meta = Some((
-                frame_entry_seq,
-                doc_ref.digest.clone(),
-                doc_ref.origin_seq,
-                doc_ref.source_session.clone(),
-            ));
-            fallback_spec_source = Some(PlanSource::CallInput(in_name.clone()));
-        }
-    }
-
-    let (selected_plan, selected_plan_source) = if explicit_plan {
-        (matched_plan_meta, matched_plan_source)
-    } else {
-        (fallback_plan_meta, fallback_plan_source)
-    };
-    let (selected_spec, selected_spec_source) = if explicit_spec {
-        (matched_spec_meta, matched_spec_source)
-    } else {
-        (fallback_spec_meta, fallback_spec_source)
-    };
-    let plan_seq = selected_plan.as_ref().map_or(0, |(seq, _, _, _)| *seq);
-    let spec_seq = selected_spec.as_ref().map_or(0, |(seq, _, _, _)| *seq);
-    let spec_invalidation_seq = if explicit_spec {
-        explicit_spec_invalidation_seq
-    } else {
-        implicit_spec_invalidation_seq
-    };
-    let binding_seq = plan_seq.max(spec_seq).max(spec_invalidation_seq);
-
-    let (plan, plan_origin, plan_error) = match selected_plan {
-        Some((_, d, orig, s)) => match engine.blobs().get(&d) {
-            Ok(bytes) => match serde_json::from_slice::<TasksDocument>(&bytes) {
-                Ok(doc) => (Some((d, s, doc)), orig, None),
-                Err(err) => (
-                    None,
-                    orig,
-                    Some(format!(
-                        "accepted `tasks` document blob `{}` is corrupt: {err}",
-                        d.as_str()
-                    )),
-                ),
-            },
-            Err(err) => (
-                None,
-                orig,
-                Some(format!(
-                    "accepted `tasks` document blob `{}` is missing: {err}",
-                    d.as_str()
-                )),
-            ),
-        },
-        None => (None, None, None),
-    };
-    let (spec, spec_origin, spec_error) = match selected_spec {
-        Some((_, d, orig, s)) => match engine.blobs().get(&d) {
-            Ok(bytes) => match serde_json::from_slice::<SpecDocument>(&bytes) {
-                Ok(doc) => (Some((d, s, doc)), orig, None),
-                Err(err) => (
-                    None,
-                    orig,
-                    Some(format!(
-                        "accepted `spec` document blob `{}` is corrupt: {err}",
-                        d.as_str()
-                    )),
-                ),
-            },
-            Err(err) => (
-                None,
-                orig,
-                Some(format!(
-                    "accepted `spec` document blob `{}` is missing: {err}",
-                    d.as_str()
-                )),
-            ),
-        },
-        None => (None, None, None),
-    };
+    let plan_doc = select(DocumentKind::Tasks, plan_ref.is_some(), plan_source);
+    let spec_doc = select(DocumentKind::Spec, spec_ref.is_some(), spec_source);
+    let plan = plan_doc
+        .map(|d| {
+            d.load(engine)
+                .map(|v| (d.digest.clone(), d.session.clone(), v))
+        })
+        .transpose();
+    let spec = spec_doc
+        .map(|d| {
+            d.load(engine)
+                .map(|v| (d.digest.clone(), d.session.clone(), v))
+        })
+        .transpose();
     ResolvedPlanAndSpec {
-        plan,
-        plan_origin,
-        plan_source: selected_plan_source,
-        spec,
-        spec_origin,
-        spec_source: selected_spec_source,
-        plan_error,
-        spec_error,
-        binding_seq,
+        plan_origin: plan_doc.and_then(|d| d.origin),
+        plan_source: plan_doc.map(|d| d.source.clone()),
+        spec_origin: spec_doc.and_then(|d| d.origin),
+        spec_source: spec_doc.map(|d| d.source.clone()),
+        plan_error: plan.as_ref().err().cloned(),
+        spec_error: spec.as_ref().err().cloned(),
+        plan: plan.ok().flatten(),
+        spec: spec.ok().flatten(),
     }
 }
 
@@ -1344,7 +1290,7 @@ pub(crate) async fn resolve_context_reads(
                     engine
                         .workspace()
                         .git()
-                        .diff_unified(tree, &state.base_sha, None)
+                        .diff_unified(tree, &state.base_sha, Some(&state.head_commit))
                         .unwrap_or_default()
                 } else {
                     String::new()
@@ -3345,6 +3291,157 @@ mod tests {
     use yunta_domain::config::ProviderConfig;
 
     #[test]
+    fn task_context_preserves_dependencies_without_copying_every_assignment() {
+        let mut plan = TasksDocument::example();
+        let common = plan.tasks[0].clone();
+        for index in 1..=27 {
+            let mut worker = common.clone();
+            worker.id = TaskId::parse(format!("consumer-{index}")).unwrap();
+            worker.scope = vec![format!("page-{index}.md")];
+            if index < 27 {
+                worker.depends_on = vec![common.id.clone()];
+            } else {
+                worker.depends_on.clear();
+                worker.uses.clear();
+                worker.notes = Some("private assignment instructions".into());
+            }
+            plan.tasks.push(worker);
+        }
+        let full = relevant_plan(&plan, None);
+        assert_eq!(serde_json::from_str::<TasksDocument>(&full).unwrap(), plan);
+        let mut sent = 0;
+        for assignment in &plan.tasks {
+            let scoped = relevant_plan(&plan, Some(assignment));
+            sent += scoped.len();
+            assert!(!scoped.contains("private assignment instructions"));
+            let narrowed: TasksDocument = serde_json::from_str(&scoped).unwrap();
+            assert_eq!(narrowed.summary, plan.summary);
+            if assignment.depends_on.is_empty() {
+                assert!(narrowed.tasks.is_empty());
+            } else {
+                assert_eq!(narrowed.tasks, vec![common.clone()]);
+                assert_eq!(narrowed.shapes, plan.shapes);
+            }
+        }
+        let repeated = full.len() * plan.tasks.len();
+        assert!(sent < repeated);
+        eprintln!("Plan bytes across 28 assignments, complete {repeated}, scoped {sent}");
+    }
+
+    /// Reached by: `crates/domain/src/config.rs`, `crates/providers/src/declaration.rs`, `crates/engine/src/exec_loop/session.rs`
+    #[test]
+    fn effort_follows_the_effective_profile_after_an_override() {
+        use yunta_domain::event::Actor;
+        use yunta_domain::id::{Seq, Timestamp};
+
+        let config = yunta_domain::config::parse_single_config(
+            r#"version: 1
+providers:
+  custom: {acp: [custom]}
+  named: {cli: claude}
+runners:
+  default: {provider: claude}
+  native: {provider: codex, effort: adaptive}
+  alias: {provider: agy, effort: adaptive}
+  named: {provider: named, effort: adaptive}
+  explicit: {provider: claude, effort: medium}
+  literal: {provider: custom, effort: adaptive}
+"#,
+        )
+        .unwrap();
+        let state = RunState {
+            config,
+            ..RunState::default()
+        };
+        let node = NodePath::parse("build").unwrap();
+        let mut simple = TasksDocument::example().tasks[0].clone();
+        simple.invariants.clear();
+        simple.unproven = None;
+        simple.criteria.truncate(1);
+        simple.changes.truncate(1);
+        simple.scope = vec!["one".into()];
+        simple.depends_on.clear();
+        let mut complex = simple.clone();
+        complex.depends_on = vec![TaskId::parse("a").unwrap(), TaskId::parse("b").unwrap()];
+        for (name, narrow, broad, other) in [
+            ("default", None, None, None),
+            ("explicit", Some("medium"), Some("medium"), Some("medium")),
+            ("native", Some("low"), Some("high"), None),
+            ("alias", Some("low"), Some("high"), None),
+            ("named", Some("low"), Some("high"), None),
+            (
+                "literal",
+                Some("adaptive"),
+                Some("adaptive"),
+                Some("adaptive"),
+            ),
+        ] {
+            let runner = RunnerName::parse(name).unwrap();
+            let chain = resolve_runner_chain(&state, &[], &node, Some(&runner));
+            assert_eq!(
+                task_effort(&chain[0], Some(&simple), false).as_deref(),
+                narrow,
+                "{name}"
+            );
+            assert_eq!(
+                task_effort(&chain[0], Some(&complex), false).as_deref(),
+                broad,
+                "{name}"
+            );
+            assert_eq!(
+                task_effort(&chain[0], Some(&simple), true).as_deref(),
+                broad,
+                "{name}"
+            );
+            assert_eq!(
+                task_effort(&chain[0], None, false).as_deref(),
+                other,
+                "{name}"
+            );
+        }
+        let event = |seq, body| Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            body,
+            actor: Actor::engine(),
+            at: Timestamp::from_millis(100),
+        };
+        let events = [
+            event(
+                1,
+                EventBody::NodeStarted {
+                    node: node.clone(),
+                    visit: 1,
+                    base_commit: "base".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            event(
+                2,
+                EventBody::RunResumed {
+                    runner_override: Some(RunnerName::parse("explicit").unwrap()),
+                },
+            ),
+        ];
+        let chain = resolve_runner_chain(
+            &state,
+            &events,
+            &node,
+            Some(&RunnerName::parse("native").unwrap()),
+        );
+        assert_eq!(
+            task_effort(&chain[0], Some(&complex), false).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            task_effort(&chain[1], Some(&complex), false).as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
     fn prompt_preserves_document_input_and_evaluates_its_count() {
         use yunta_domain::check::{check_workflow, CheckContext};
         let wf = yunta_domain::workflow::parse_workflow(
@@ -3464,6 +3561,7 @@ nodes:
                 binding_seq: None,
             },
             EventBody::SessionOpened {
+                review_role: None,
                 session: session.clone(),
                 node: node.clone(),
                 task: None,
@@ -3499,6 +3597,7 @@ nodes:
                 decision: id,
                 option: OptionId::parse(choice).unwrap(),
                 text: None,
+                checked_revision: None,
                 how: DecisionResolutionHow::Person,
             });
             bodies.push(EventBody::ScopeDecided {
@@ -3560,6 +3659,7 @@ nodes:
             mk(
                 1,
                 EventBody::SessionOpened {
+                    review_role: None,
                     task: None,
                     session: s1.clone(),
                     node: node.clone(),
@@ -3591,6 +3691,7 @@ nodes:
                     decision: d1.clone(),
                     option: OptionId::parse("reopen").expect("opt"),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -3605,6 +3706,7 @@ nodes:
             mk(
                 1,
                 EventBody::SessionOpened {
+                    review_role: None,
                     task: None,
                     session: s1.clone(),
                     node: node.clone(),
@@ -3636,6 +3738,7 @@ nodes:
                     decision: d1.clone(),
                     option: OptionId::parse("answer").expect("opt"),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -3716,6 +3819,7 @@ nodes:
             mk(
                 6,
                 EventBody::SessionOpened {
+                    review_role: None,
                     task: None,
                     session: s2.clone(),
                     node: node.clone(),
@@ -3747,6 +3851,7 @@ nodes:
                     decision: d2,
                     option: OptionId::parse("answer").expect("opt"),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -3907,8 +4012,15 @@ nodes:
             (out_txt.clone(), OutputType::Document(DocumentKind::Text)),
         ]);
 
-        let hydrated =
-            hydrate_parked_tool_state(&blobs, &events, &node_b, None, &declared_outputs, false);
+        let hydrated = hydrate_parked_tool_state(
+            &blobs,
+            &events,
+            &node_b,
+            None,
+            &declared_outputs,
+            false,
+            BTreeSet::new(),
+        );
         assert_eq!(
             hydrated.accepted_outputs.get(&out_rec),
             Some(&serde_json::json!({

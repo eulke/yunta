@@ -99,6 +99,7 @@ impl HttpClient {
         let http = build_http_client(ca_pem, client_identity_pem)?;
         let surface_header = surface_wire_name(surface);
         let placeholder_info = InitializeResult {
+            supports_criterion_scopes: false,
             protocol_version: PROTOCOL_VERSION,
             server_version: String::new(),
             capabilities: Vec::new(),

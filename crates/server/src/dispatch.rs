@@ -42,16 +42,16 @@ use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
     BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult, BoxRunParams, Capability,
     ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DaemonStopParams, DecisionGetParams,
-    DecisionListParams, DecisionMarkOpenedParams, DecisionNoteRequest, DecisionResolveParams,
-    DelegatedActor, DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
-    EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
-    InitializeResult, InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams,
-    KnowledgeResolveParams, KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams,
-    LearningDismissParams, LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams,
-    LearningTriggerParams, MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams,
-    MergeQueueStatusParams, MetricsSummaryParams, PackParams, PolicySaveParams, ProjectInitParams,
-    ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
-    RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
+    DecisionListParams, DecisionMarkOpenedParams, DecisionNoteRequest, DelegatedActor,
+    DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
+    EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams, InitializeResult,
+    InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams,
+    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
+    LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
+    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
+    MetricsSummaryParams, PackParams, PolicySaveParams, ProjectInitParams, ProjectParams,
+    RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams, RunListParams,
+    RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
     ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
     ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
     TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
@@ -727,7 +727,7 @@ impl Dispatcher {
         ));
     }
 
-    /// Auto-resumes every run still marked `Running` after a daemon crash or restart,
+    /// Recover interrupted processes after a restart without advancing waiting decisions,
     /// dispatching each run strictly to its owning project's engine and forge with
     /// bounded concurrency across projects and within each repository.
     pub async fn resume_interrupted_runs(&self) -> Vec<RunId> {
@@ -740,7 +740,9 @@ impl Dispatcher {
         ));
         let mut project_slots = BTreeMap::new();
         for run in runs {
-            if run.status != RunStatus::Running {
+            if run.status != RunStatus::Running
+                && !(run.status == RunStatus::Waiting && run.sessions.iter().any(|s| s.active))
+            {
                 continue;
             }
             let target_engine = match self.engine_for_run(&run.id) {
@@ -1970,6 +1972,7 @@ impl Dispatcher {
                     (self.build_id(), self.exe_path(), self.exe_fingerprint())
                 };
                 to_val(InitializeResult {
+                    supports_criterion_scopes: true,
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities,
@@ -3052,8 +3055,8 @@ impl Dispatcher {
                 })
             }
             "decision.resolve" => {
-                let p: DecisionResolveParams = parse_params(params)?;
-                let expected_revision = p.expected_revision;
+                let request: yunta_protocol::methods::DecisionSubmission = parse_params(params)?;
+                let p = &request.answer;
                 let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng =
@@ -3062,64 +3065,42 @@ impl Dispatcher {
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    let run_snap = eng.get_run(&p.run_id)?;
-                    if let Some(exp_rev) = expected_revision {
-                        if run_snap.revision != exp_rev {
-                            return Err(ProtocolError::conflict(
-                                "stale_review_revision",
-                                json!({
-                                    "expected_revision": exp_rev,
-                                    "current_revision": run_snap.revision,
-                                }),
-                                format!(
-                                    "review changed from revision {exp_rev} to {}; reload and confirm again",
-                                    run_snap.revision
-                                ),
-                            ));
+                let continue_run = eng.commit_decision(
+                    &request,
+                    effective_actor.clone(),
+                    &auth.groups,
+                    replay.map(|r| r.replay_key),
+                )?;
+                let mut run = eng.get_run(&p.run_id)?;
+                if continue_run {
+                    let remote = auth.remote;
+                    let dispatcher = self
+                        .self_weak
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref()?.upgrade());
+                    if request.return_after_commit && (!remote || dispatcher.is_some()) {
+                        let id = p.run_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = eng.drive_run(&id, effective_actor).await {
+                                tracing::warn!(run = %id, ?error, "Cannot continue after recording a decision");
+                            }
+                            if let (Some(dispatcher), Ok(current)) = (dispatcher, eng.get_run(&id))
+                            {
+                                if remote {
+                                    dispatcher.maybe_publish_verified_check(&current);
+                                }
+                                dispatcher.outbox.notify_deliveries();
+                                dispatcher.publish_decisions_change(&current);
+                            }
+                        });
+                    } else {
+                        eng.drive_run(&p.run_id, effective_actor).await?;
+                        run = eng.get_run(&p.run_id)?;
+                        if remote {
+                            self.maybe_publish_verified_check(&run);
                         }
                     }
-                    let open_dec = eng.get_decision(&p.run_id, &p.decision_id)?;
-                    if !open_dec.open {
-                        return Err(ProtocolError::not_found("decision", p.decision_id.as_str()));
-                    }
-                    if !open_dec.menu.is_empty() {
-                        match open_dec.menu.iter().find(|o| o.option == p.option) {
-                            None => {
-                                return Err(ProtocolError::invalid(
-                                    "unknown_option",
-                                    format!("option `{}` is not on this decision menu", p.option),
-                                ));
-                            }
-                            Some(opt) if !opt.offered => {
-                                return Err(ProtocolError::refused(
-                                    "option_not_offered",
-                                    opt.not_offered_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "option is not offered".to_string()),
-                                ));
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                    eng.check_decision_gate_approvers(
-                        &p.run_id,
-                        &p.decision_id,
-                        &effective_actor.id,
-                        &auth.groups,
-                    )?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                let run = eng
-                    .resolve_decision_checked_with_groups(
-                        &p,
-                        expected_revision,
-                        effective_actor,
-                        &auth.groups,
-                    )
-                    .await?;
-                if auth.remote {
-                    self.maybe_publish_verified_check(&run);
                 }
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
@@ -5776,11 +5757,15 @@ impl Dispatcher {
                 })
             })
             .unwrap_or_default();
-        let head_sha = eng
-            .forge()
-            .get_pull_request(pr.number)
-            .map(|rec| rec.head_sha)
-            .unwrap_or_default();
+        let head_sha = run.head_commit.clone();
+        if head_sha.is_empty()
+            || !eng
+                .forge()
+                .get_pull_request(pr.number)
+                .is_ok_and(|pr| pr.head_sha == head_sha)
+        {
+            return;
+        }
         // best-effort: publish `yunta/verified` status check tied to exact commit, workflow, and receipt.
         let _ = eng.forge().publish_commit_check(
             pr.number,

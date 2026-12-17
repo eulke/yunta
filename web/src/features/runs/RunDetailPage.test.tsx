@@ -83,7 +83,36 @@ const LOOPBACK_RUN: RunView = {
   ],
   delivery: [],
   findings: [],
-  sessions: [],
+  sessions: [
+    {
+      id: "session",
+      node: "draft",
+      model: "small",
+      runner: "writer",
+      provider: "test",
+      visit: 1,
+      backend: "external",
+      active: false,
+      parked: false,
+      accounting: {
+        task: "abstract",
+        turns: 1,
+        repair_turns: 0,
+        prompt_bytes: 1400,
+        tool_calls: 2,
+        tool_errors: 1,
+        reasoning: 53,
+        tokens: {
+          uncached_input: 500,
+          output: 100,
+          cache_read: 0,
+          cache_write: 0,
+          weighted_tokens: 1000,
+        },
+        in_flight_weighted: 0,
+      },
+    },
+  ],
   tasks: [],
   trees: [],
   usage: {
@@ -148,6 +177,11 @@ describe("RunDetailPage", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
     });
+
+    fireEvent.click(screen.getByText("Token usage by session"));
+    expect(screen.getByText("abstract")).toBeTruthy();
+    expect(screen.getByText("53")).toBeTruthy();
+    expect(screen.getByText("2 / 1")).toBeTruthy();
 
     // Triggering a failing Stop surfaces ErrorBanner cleanly instead of swallowing the error.
     fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));

@@ -23,7 +23,7 @@ use crate::knowledge::KnowledgeRegistry;
 use crate::tools::validate::{
     self, apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
     is_safe_tree_relative_path, path_matches_pattern_list, validate_adoption_level_0_tasks,
-    validate_recommendation, validate_spec_against_plan, validate_tasks_static,
+    validate_recommendation, validate_spec_for_run, validate_tasks_static,
 };
 use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
 
@@ -88,6 +88,15 @@ pub struct CarriedNoteInfo {
     pub excerpt: Option<String>,
 }
 
+/// A previous publication of this output. Its content and digest come from
+/// one verified blob, independent of the input plan used for proof checks.
+#[derive(Debug)]
+pub struct PlanDraft {
+    pub output: String,
+    pub digest: Digest,
+    pub value: Value,
+}
+
 /// Mutable per-session tool state shared between the live MCP tool server and the engine visit loop.
 #[derive(Debug, Default)]
 pub struct SessionToolState {
@@ -107,6 +116,8 @@ pub struct SessionToolState {
     pub accepted_spec_origin: Option<u64>,
     /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
     pub last_submission: Option<(String, Value)>,
+    /// Immutable source of a draft imported from an earlier completed visit.
+    pub published_draft: Option<Arc<PlanDraft>>,
     /// Decision id currently parking this session (`ask`, `request_scope`, `contest`, `request_reopen`).
     pub parked_decision: Option<DecisionId>,
     /// Note keys already answered via `answer_note` during this visit.
@@ -119,6 +130,9 @@ pub struct SessionToolState {
     pub knowledge_calls: u32,
     /// Number of `contest` rounds opened during this session.
     pub contest_rounds: u32,
+    /// One open or accepted exception per criterion in the current plan.
+    pub contested: BTreeSet<String>,
+    pub independent_review: bool,
 }
 
 /// Canonical label prefix on `DecisionKind::JudgeChange` approve options carrying
@@ -171,12 +185,16 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
 /// Full 17-tool [`RunToolHandler`] wired into every real agent/tasks session.
 pub struct SessionRunToolHandler<B: BlobStore + Send + Sync + 'static> {
     rt: SessionToolRuntime<B>,
+    submissions: Mutex<()>,
 }
 
 impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     /// Creates a live [`SessionRunToolHandler`] from `rt`.
     pub fn new(rt: SessionToolRuntime<B>) -> Self {
-        Self { rt }
+        Self {
+            rt,
+            submissions: Mutex::new(()),
+        }
     }
 
     /// Creates a [`KnowledgeRunToolHandler`] helper for wiring `rt.knowledge`.
@@ -223,7 +241,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .collect()
     }
 
-    fn handle_task(&self) -> Result<Value, ToolRefusal> {
+    fn handle_task(&self, args: &Value) -> Result<Value, ToolRefusal> {
         let Some(task) = &self.rt.current_task else {
             return Ok(json!({
                 "node": self.rt.node.as_str(),
@@ -257,7 +275,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             })
             .collect();
         Ok(json!({
-            "task": task,
+            "task": if args.get("include_contract").and_then(Value::as_bool)==Some(true) {json!(task)} else {json!({"id":task.id})},
             "spec_files": spec_files,
             "contestable_criteria": self.contestable_ids(task),
             "carried_notes": notes,
@@ -270,6 +288,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     }
 
     fn handle_submit(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let _submission = self
+            .submissions
+            .lock()
+            .map_err(|_| refusal(RuleId::Shape, Some("submission lock poisoned")))?;
         let output_raw = args
             .get("output")
             .and_then(Value::as_str)
@@ -283,23 +305,45 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     }
 
     fn handle_patch_submission(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let _submission = self
+            .submissions
+            .lock()
+            .map_err(|_| refusal(RuleId::Shape, Some("submission lock poisoned")))?;
         let (last_output, last_val) = {
             let guard = self
                 .rt
                 .state
                 .lock()
                 .map_err(|_| refusal(RuleId::Shape, Some("session state lock poisoned")))?;
-            guard.last_submission.clone().ok_or_else(|| {
-                refusal(
-                    RuleId::Shape,
-                    Some("no previous submission to patch; call `submit` first"),
-                )
-            })?
+            if let Some(base) = args.get("base_digest").filter(|v| !v.is_null()) {
+                let draft = guard.published_draft.as_deref()
+                    .filter(|d| base.as_str() == Some(d.digest.as_str()))
+                    .ok_or_else(|| refusal(RuleId::Shape, Some(
+                        "draft base mismatch. Use the supplied base_digest only for the first edit of a completed plan"
+                    )))?;
+                (draft.output.clone(), draft.value.clone())
+            } else {
+                guard.last_submission.clone().ok_or_else(|| {
+                    refusal(
+                        RuleId::Shape,
+                        Some("submit a document or supply the base_digest of the prior plan"),
+                    )
+                })?
+            }
         };
         let output = args
             .get("output")
             .and_then(Value::as_str)
             .unwrap_or(&last_output);
+        if output != last_output
+            || args.get("path").is_some_and(|v| !v.is_null())
+                && args.get("task_id").is_some_and(|v| !v.is_null())
+        {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("edit the same output using exactly one path or task_id"),
+            ));
+        }
         let path = args.get("path").and_then(Value::as_str);
         let task_id = args.get("task_id").and_then(Value::as_str);
         let replacement = args
@@ -317,6 +361,13 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     ) -> Result<Value, ToolRefusal> {
         // Cache for `patch_submission` even if validation rejects this attempt.
         if let Ok(mut st) = self.rt.state.lock() {
+            if st
+                .published_draft
+                .as_ref()
+                .is_some_and(|draft| draft.output == output_raw)
+            {
+                st.published_draft = None;
+            }
             st.last_submission = Some((output_raw.to_string(), value.clone()));
         }
 
@@ -474,7 +525,12 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         Some("no accepted `tasks` plan available to validate `spec` against"),
                     ));
                 };
-                validate_spec_against_plan(&doc, plan)?;
+                let doc = validate_spec_for_run(
+                    doc,
+                    plan,
+                    &self.rt.config,
+                    &self.rt.approved_judge_paths,
+                )?;
                 if let Some(level) = self.rt.effective_level {
                     crate::tools::validate::validate_adoption_level_0_spec(
                         level,
@@ -548,6 +604,14 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 let doc: FindingsDocument = serde_json::from_value(value).map_err(|e| {
                     refusal(RuleId::Shape, Some(&format!("invalid `findings`: {e}")))
                 })?;
+                let mut doc = doc;
+                if self.independent_review() {
+                    for item in &mut doc.findings {
+                        item.id = (self.rt.next_finding_id)();
+                    }
+                }
+                let raw_bytes = serde_json::to_vec(&doc)
+                    .map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
                 for item in &doc.findings {
                     if let Some(crit) = &item.proposed_criterion {
                         self.validate_finding_criterion_fails_now(crit)?;
@@ -1056,6 +1120,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 Some("project guards and workflow invariants cannot be contested"),
             ));
         }
+        let mut has_proof = false;
         // Use the judge's identifiers. Free prose belongs in reason, never in a waiver key.
         if self.rt.current_task.is_some() || self.rt.plan_self {
             let submitted = self
@@ -1071,6 +1136,16 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 .map(std::slice::from_ref)
                 .or_else(|| submitted.as_ref().map(|p| p.tasks.as_slice()))
                 .unwrap_or_default();
+            has_proof = tasks
+                .iter()
+                .flat_map(|task| {
+                    crate::exec_loop::closing::task_check_specs(
+                        task,
+                        &self.rt.config,
+                        self.rt.accepted_spec.as_ref(),
+                    )
+                })
+                .any(|spec| spec.id == criterion && !spec.is_guard && spec.requires_base_proof);
             let allowed: Vec<_> = tasks
                 .iter()
                 .flat_map(|task| self.contestable_ids(task))
@@ -1102,6 +1177,12 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     Some(&format!(
                         "contest rounds cap reached (`limits.contest_rounds` = {contest_cap})"
                     )),
+                ));
+            }
+            if !st.contested.insert(criterion.clone()) {
+                return Err(refusal(
+                    RuleId::Shape,
+                    Some("This criterion already has a requested or accepted exception"),
                 ));
             }
             st.contest_rounds = st.contest_rounds.saturating_add(1);
@@ -1175,7 +1256,29 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             decision: dec_id.clone(),
             decision_kind: DecisionKind::Contest,
             node: self.rt.node.clone(),
-            menu: approve_deny_menu(),
+            menu: vec![
+                DecisionOption {
+                    id: OptionId::parse("approve_base").unwrap_or_else(|_| OptionId::example()),
+                    label: "Waive the base proof only. Keep candidate and delivery checks".into(),
+                    offered: has_proof,
+                    withheld_reason: (!has_proof).then(|| "No base proof is required".to_string()),
+                    to: None,
+                },
+                DecisionOption {
+                    id: OptionId::parse("approve").unwrap_or_else(|_| OptionId::example()),
+                    label: "Waive this criterion at all stages".into(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+                DecisionOption {
+                    id: OptionId::parse("deny").unwrap_or_else(|_| OptionId::example()),
+                    label: "Keep all checks".into(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+            ],
             commit: None,
             expires_at: None,
             parked_session: Some(self.rt.session_id.clone()),
@@ -1267,9 +1370,18 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         }))
     }
 
+    // Independent roles only own identities minted in their sessions.
+    // Both document submission and individual posts follow this rule.
+    fn independent_review(&self) -> bool {
+        self.rt
+            .state
+            .lock()
+            .map_or(true, |st| st.independent_review)
+    }
+
     fn handle_post_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
         let mut obj = args.clone();
-        if obj.get("id").is_none() {
+        if self.independent_review() || obj.get("id").is_none() {
             let fid = (self.rt.next_finding_id)();
             if let Some(m) = obj.as_object_mut() {
                 m.insert("id".to_string(), json!(fid.as_str()));
@@ -1370,17 +1482,21 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     }
 
     fn is_finding_owned_by_node(&self, fid: &FindingId) -> bool {
-        let posted_here = self
-            .rt
-            .state
-            .lock()
-            .map(|st| st.posted_findings.contains(fid))
-            .unwrap_or(false);
-        posted_here
-            || (self.rt.list_findings)(true).iter().any(|f| {
-                f.get("id").and_then(Value::as_str) == Some(fid.as_str())
-                    && f.get("node").and_then(Value::as_str) == Some(self.rt.node.as_str())
-            })
+        {
+            let Ok(state) = self.rt.state.lock() else {
+                return false;
+            };
+            if state.posted_findings.contains(fid) {
+                return true;
+            }
+            if state.independent_review {
+                return false;
+            }
+        }
+        (self.rt.list_findings)(true).iter().any(|f| {
+            f.get("id").and_then(Value::as_str) == Some(fid.as_str())
+                && f.get("node").and_then(Value::as_str) == Some(self.rt.node.as_str())
+        })
     }
 
     fn handle_update_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
@@ -1548,7 +1664,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
 impl<B: BlobStore + Send + Sync + 'static> RunToolHandler for SessionRunToolHandler<B> {
     fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal> {
         match tool {
-            RunTool::Task => self.handle_task(),
+            RunTool::Task => self.handle_task(&arguments),
             RunTool::Check => self.handle_check(&arguments),
             RunTool::Submit => self.handle_submit(&arguments),
             RunTool::PatchSubmission => self.handle_patch_submission(&arguments),

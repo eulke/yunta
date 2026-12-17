@@ -58,7 +58,10 @@ fn fragua_and_starter_packs_pass_check_and_pack_contents() {
     let cfg = fixture_config();
 
     for (pack_dir, wf_files) in [
-        ("../../packs/fragua", vec!["workflows/fragua.yaml"]),
+        (
+            "../../packs/fragua",
+            vec!["workflows/fragua.yaml", "workflows/fragua-guided.yaml"],
+        ),
         (
             "../../packs/starter",
             vec!["workflows/fix.yaml", "workflows/review.yaml"],
@@ -117,6 +120,119 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/projection.rs`
+#[test]
+fn gate_selection_preserves_conditional_document_positions() {
+    let config = fixture_config();
+    let source = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {also: {type: bool, default: false}}
+nodes:
+  a: {kind: agent, prompt: A, outputs: {doc: tasks}}
+  b: {kind: agent, prompt: B, outputs: {doc: tasks}}
+  agree:
+    kind: gate
+    shows: [nodes.a.doc, nodes.b.doc]
+    ask: always
+    options: [{id: ok, label: Approve}]
+"#;
+    for kind in ["tasks", "spec"] {
+        let source = source.replace("doc: tasks", &format!("doc: {kind}"));
+        check_workflow(
+            parse_workflow(&source).unwrap(),
+            &config,
+            &Default::default(),
+        )
+        .unwrap();
+        let conditional = source.replace(
+            ", nodes.b.doc]",
+            ", {read: nodes.b.doc, when: 'inputs.also'}]",
+        );
+        let plan = check_workflow(
+            parse_workflow(&conditional).unwrap(),
+            &config,
+            &Default::default(),
+        )
+        .unwrap();
+        for also in [false, true] {
+            let mut state = RunState {
+                config: config.clone(),
+                status: RunStatus::Running,
+                inputs: BTreeMap::from([("also".into(), also.to_string())]),
+                ..Default::default()
+            };
+            for (offset, name) in [(1, "a"), (2, "b")] {
+                let node = state
+                    .nodes
+                    .entry(NodePath::parse(name).unwrap())
+                    .or_default();
+                node.last_started_seq = Some(offset);
+                node.last_finished_seq = Some(offset);
+                node.outputs.insert(
+                    yunta_domain::id::OutputName::parse("doc").unwrap(),
+                    serde_json::json!({"digest":name}),
+                );
+            }
+            let steps = next(&state, &plan);
+            assert!(
+                matches!(steps.as_slice(), [Step::OpenGate { .. }]),
+                "{steps:?}"
+            );
+            let env = yunta_domain::scheduler::value_env_from_state(&state, &plan);
+            let yunta_domain::workflow::NodeKind::Gate(gate) =
+                &plan.workflow.nodes[&NodeId::parse("agree").unwrap()].kind
+            else {
+                unreachable!()
+            };
+            let slots = yunta_domain::scheduler::gate_outputs(gate, Some(&env)).unwrap();
+            assert!(slots.includes(0));
+            assert_eq!(slots.includes(1), also);
+            let preview = simulate_walk(
+                &plan,
+                &WalkOptions {
+                    inputs: state.inputs.clone(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(preview.blocked.as_ref().map(NodeId::as_str), None);
+        }
+    }
+}
+
+/// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `packs/fragua/workflows/fragua.yaml`
+#[test]
+fn preview_pins_never_replace_a_required_read_from_the_adviser() {
+    let source = fragua_src().replace("  depth:\n", "  depth:\n    shows: [nodes.sort.files]\n");
+    let plan = check_workflow(
+        parse_workflow(&source).unwrap(),
+        &fixture_config(),
+        &CheckContext::default(),
+    )
+    .unwrap();
+    let sort = NodeId::parse("sort").unwrap();
+    let depth = NodeId::parse("depth").unwrap();
+    assert!(plan.has_required_read(&depth, &sort));
+    let opts = WalkOptions {
+        gates: BTreeMap::from([
+            (
+                NodeId::parse("kind").unwrap(),
+                OptionId::parse("bug").unwrap(),
+            ),
+            (depth, OptionId::parse("quick").unwrap()),
+        ]),
+        ..WalkOptions::default()
+    };
+    let preview = simulate_walk(&plan, &opts);
+    assert_eq!(preview.blocked, None);
+    let steps: Vec<_> = preview
+        .entries
+        .iter()
+        .map(|entry| entry.node.as_str())
+        .collect();
+    assert_eq!(steps, ["sort", "kind", "depth", "change", "ship", "pr"]);
+    assert!(!preview.entries[4].delivery_invariants.is_empty());
+}
+
 #[test]
 fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus() {
     let cfg = fixture_config();
@@ -124,7 +240,7 @@ fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus(
     let checked = check_workflow(wf, &cfg, &CheckContext::default()).unwrap();
 
     // 1. `quick` walk: `change` runs with `plan: self`, `tests` is under ship delivery judgment,
-    //    `ship` does NOT offer `adjust` (only `ship` and `adjust-change`), `sort` is skipped when both gates pinned.
+    //    `ship` does NOT offer `adjust` (only `ship` and `adjust-change`), `sort` still supplies the file count when both gates have answers.
     let mut quick_opts = WalkOptions::default();
     quick_opts.gates.insert(
         NodeId::parse("kind").unwrap(),
@@ -141,7 +257,7 @@ fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus(
         .map(|e| e.node.as_str())
         .collect();
     assert!(quick_nodes.contains(&"change"));
-    assert!(!quick_nodes.contains(&"sort"));
+    assert!(quick_nodes.contains(&"sort"));
     assert!(!quick_nodes.contains(&"plan"));
     assert!(!quick_nodes.contains(&"tests"));
     let ship = quick_trace
@@ -252,6 +368,382 @@ fn fragua_walks_cover_all_three_depths_reopenings_findings_invariants_and_menus(
         diags.iter().any(|d| d.rule == CheckRule::RouteTargetBuilds),
         "expected route-target-builds, got: {diags:?}"
     );
+}
+
+mod fragua_guided {
+    use super::*;
+    use yunta_domain::check::CheckedWorkflow;
+    use yunta_domain::document::FindingSeverity;
+    use yunta_domain::event::{CriterionJudgment, CriterionPhase, CriterionVerdict, Failure};
+    use yunta_domain::id::OutputName;
+    use yunta_domain::workflow::{NodeCriterion, NodeKind, ReadKind, TaskPlanSource};
+
+    fn workflow() -> CheckedWorkflow {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/fragua/workflows/fragua-guided.yaml");
+        let wf = parse_workflow(&std::fs::read_to_string(path).unwrap()).unwrap();
+        check_workflow(wf, &fixture_config(), &CheckContext::default()).unwrap()
+    }
+
+    fn script(counts: &[u32], delivery: &str) -> PureScript {
+        let mut script = PureScript::default();
+        script
+            .inputs
+            .insert("request".into(), "Fix broken links".into());
+        script.committing_nodes.insert("implement".into());
+        script
+            .gate_answers
+            .insert(("ship".into(), 1), OptionId::parse(delivery).unwrap());
+        for (visit, &count) in (1..).zip(counts) {
+            let mut tasks = Vec::new();
+            let mut proofs = BTreeMap::new();
+            for n in 1..=count {
+                let page = format!("docs/page-{n}.md");
+                let id = format!("page-{n}");
+                tasks.push(serde_json::json!({
+                    "id": id, "title": "Repair link", "scope": [page],
+                    "criteria": [{"gone": "broken-link", "in": page, "proves": "Old link removed"}]
+                }));
+                proofs.insert(id, serde_json::json!({
+                    "files": [],
+                    "tests": [{"cmd": format!("grep -q fixed-link {page}"), "proves": "New link present"}]
+                }));
+            }
+            let plan = serde_json::json!({"summary": "Fix broken links", "tasks": tasks});
+            let spec = serde_json::json!({"tasks": proofs});
+            for (node, key, output) in [("plan", "tasks", plan), ("spec", "spec", spec)] {
+                script.node_outputs.insert(
+                    (node.into(), visit),
+                    BTreeMap::from([(OutputName::parse(key).unwrap(), output)]),
+                );
+            }
+            let answer = if usize::try_from(visit).unwrap() == counts.len() {
+                "approve"
+            } else {
+                "adjust"
+            };
+            script.gate_answers.insert(
+                ("approve-plan".into(), visit),
+                OptionId::parse(answer).unwrap(),
+            );
+        }
+        script
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/check.rs`
+    #[test]
+    fn only_the_implementation_writes_and_reviews_reject_major_findings() {
+        let checked = workflow();
+        let nodes = &checked.workflow.nodes;
+        let plan = NodeId::parse("plan").unwrap();
+        let implement = NodeId::parse("implement").unwrap();
+        assert!(nodes[&plan].common.when.is_none());
+        for reader in ["coordination", "spec", "approve-plan", "implement"] {
+            assert!(
+                checked.has_required_read(&NodeId::parse(reader).unwrap(), &plan),
+                "{reader}"
+            );
+        }
+        assert!(checked
+            .workflow
+            .inputs
+            .iter()
+            .all(|(key, input)| key.as_str() == "request" || !input.required));
+        assert!(nodes
+            .iter()
+            .all(|(id, node)| !node.writes_tree() || id == &implement));
+        let NodeKind::Tasks(tasks) = &nodes[&implement].kind else {
+            panic!("implement must run the tasks in the accepted plan")
+        };
+        assert_eq!(tasks.plan, TaskPlanSource::Ref("nodes.plan.tasks".into()));
+        assert!(
+            matches!(&tasks.spec, Some((_, ReadKind::NodeOutput {node, output, optional: true}))
+            if node.as_str() == "spec" && output.as_str() == "spec")
+        );
+        assert!(checked
+            .invariants
+            .contains(&NodeId::parse("tests").unwrap()));
+        for (id, role) in [
+            ("coordination", "reviewer"),
+            ("review", "reviewer"),
+            ("second-review", "reviewer-alt"),
+        ] {
+            let NodeKind::Agent(agent) = &nodes[&NodeId::parse(id).unwrap()].kind else {
+                panic!("{id} must use a read-only reviewer")
+            };
+            assert_eq!(agent.runner.as_ref().unwrap().as_str(), role);
+            if id != "coordination" {
+                assert!(agent.context.iter().any(|r| r.kind == ReadKind::Changes));
+            }
+            let mut env = MapValueEnv::default();
+            env.findings.push(FindingSeverity::Major);
+            assert!(agent.criteria.iter().any(|c| matches!(c, NodeCriterion::Expect { expr, .. }
+                if eval_expr(expr, &env).unwrap() == Some(ExprValue::Bool(false))
+                    && eval_expr(expr, &MapValueEnv::default()).unwrap() == Some(ExprValue::Bool(true))
+            )), "{id} must reject major findings");
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/check.rs`
+    #[test]
+    fn independent_controls_join_before_writes_and_delivery() {
+        let checked = workflow();
+        let pinned = BTreeMap::from([
+            (
+                GateId::parse("approve-plan").unwrap(),
+                OptionId::parse("approve").unwrap(),
+            ),
+            (
+                GateId::parse("ship").unwrap(),
+                OptionId::parse("ship").unwrap(),
+            ),
+        ]);
+        let cases: &[(&[u32], &[&str], &str, &str)] = &[
+            (&[1], &[], "local", "plan spec approve-plan implement review second-review ship"),
+            (&[3], &["consult", "proof", "second"], "local", "plan implement review ship"),
+            (&[3], &["proof"], "ship", "plan approve-plan implement review second-review ship pr"),
+            (&[4], &["consult"], "local", "plan coordination spec implement review second-review ship"),
+            (&[4], &["second"], "local", "plan coordination spec approve-plan implement review ship"),
+            (&[28], &["consult", "proof", "second"], "local", "plan coordination implement review ship"),
+            (&[3, 4], &["proof"], "local", "plan approve-plan plan coordination approve-plan implement review second-review ship"),
+        ];
+        for &(counts, disabled, delivery, expected) in cases {
+            let mut script = script(counts, delivery);
+            for &key in disabled {
+                script.inputs.insert(key.into(), "false".into());
+            }
+            let (events, state) =
+                run_pure_driver(RunId::example(), &checked, pinned.clone(), &script);
+            let mut replay = RunState::default();
+            let mut started = Vec::new();
+            for event in &events {
+                if let EventBody::NodeStarted { node, .. } = &event.body {
+                    let steps = next(&replay, &checked);
+                    assert_eq!(
+                        steps.len(),
+                        1,
+                        "unexpected concurrent work at {node}: {steps:?}"
+                    );
+                    if node.as_str() == "ship" {
+                        assert!(replay.delivery_judgments.contains_key(&replay.head_commit));
+                    }
+                    started.push(node.as_str());
+                }
+                if let EventBody::DecisionResolved {
+                    how,
+                    option,
+                    decision,
+                    ..
+                } = &event.body
+                {
+                    assert_eq!(*how, DecisionResolutionHow::Person);
+                    assert!(replay.open_decisions[decision]
+                        .menu
+                        .iter()
+                        .any(|o| o.offered && &o.id == option));
+                }
+                replay = fold(replay, event);
+                if matches!(
+                    event.body,
+                    EventBody::NodeStarted { .. } | EventBody::DecisionOpened { .. }
+                ) {
+                    assert!(
+                        next(&replay, &checked).is_empty(),
+                        "premature progress after {event:?}"
+                    );
+                }
+            }
+            assert_eq!(started.join(" "), expected);
+            if let [count] = counts {
+                let preview = WalkOptions {
+                    inputs: script.inputs.clone(),
+                    outputs: BTreeMap::from([(
+                        "nodes.plan.tasks".into(),
+                        ExprValue::DocumentCount(i64::from(*count)),
+                    )]),
+                    gates: BTreeMap::from([(
+                        NodeId::parse("ship").unwrap(),
+                        OptionId::parse(delivery).unwrap(),
+                    )]),
+                    ..WalkOptions::default()
+                };
+                let trace = simulate_walk(&checked, &preview);
+                assert_eq!(trace.blocked, None);
+                let simulated: Vec<_> = trace.entries.iter().map(|e| e.node.as_str()).collect();
+                assert_eq!(simulated, started);
+            }
+            assert_eq!(state.status, RunStatus::Finished);
+            assert_eq!(replay, state);
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/check.rs`
+    #[test]
+    fn asking_for_another_plan_is_not_a_forward_approval_in_a_preview() {
+        let checked = workflow();
+        let approve = NodeId::parse("approve-plan").unwrap();
+        for choice in ["adjust", "unknown"] {
+            let preview = WalkOptions {
+                outputs: BTreeMap::from([("nodes.plan.tasks".into(), ExprValue::DocumentCount(1))]),
+                gates: BTreeMap::from([(approve.clone(), OptionId::parse(choice).unwrap())]),
+                ..WalkOptions::default()
+            };
+            let trace = simulate_walk(&checked, &preview);
+            assert_eq!(trace.blocked.as_ref(), Some(&approve));
+            assert!(!trace.final_gates.contains_key(&approve));
+            assert!(!trace
+                .entries
+                .iter()
+                .any(|e| matches!(e.node.as_str(), "implement" | "ship")));
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`, `crates/domain/src/check.rs`
+    #[test]
+    fn an_unknown_plan_or_invalid_consultation_cannot_skip_to_implementation() {
+        let checked = workflow();
+        for guard in ["coordination", "approve-plan"] {
+            let mut script = script(&[1], "local");
+            if guard == "coordination" {
+                script.node_outputs.remove(&("plan".into(), 1));
+            } else {
+                script.inputs.insert("consult".into(), "sometimes".into());
+            }
+            let (_, state) = run_pure_driver(RunId::example(), &checked, BTreeMap::new(), &script);
+            assert_eq!(state.status, RunStatus::Waiting);
+            let pending = state.open_decisions.values().next().unwrap();
+            assert_eq!(pending.kind, DecisionKind::Failure);
+            assert_eq!(pending.node.as_str(), guard);
+            let mut preview = WalkOptions {
+                inputs: script.inputs.clone(),
+                ..WalkOptions::default()
+            };
+            if guard != "coordination" {
+                preview
+                    .outputs
+                    .insert("nodes.plan.tasks".into(), ExprValue::DocumentCount(1));
+            }
+            let trace = simulate_walk(&checked, &preview);
+            assert_eq!(trace.blocked.as_ref().map(NodeId::as_str), Some(guard));
+            assert!(!trace
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.node.as_str(), "implement" | "ship")));
+            assert!(!state
+                .nodes
+                .contains_key(&NodePath::parse("implement").unwrap()));
+        }
+    }
+
+    /// Reached by: `packs/fragua/workflows/fragua-guided.yaml`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`
+    #[test]
+    fn failed_prerequisites_block_the_writer_and_delivery() {
+        let checked = workflow();
+        let (events, _) = run_pure_driver(
+            RunId::example(),
+            &checked,
+            BTreeMap::new(),
+            &script(&[4], "ship"),
+        );
+        for name in [
+            "plan",
+            "coordination",
+            "spec",
+            "implement",
+            "review",
+            "second-review",
+        ] {
+            let index = events.iter().position(|e| {
+                matches!(&e.body, EventBody::NodeFinished { node, .. } if node.as_str() == name)
+            }).unwrap();
+            let prefix = events[..index].iter().fold(RunState::default(), fold);
+            let failure = match name {
+                "plan" | "spec" => Failure::Document {
+                    output: OutputName::parse(if name == "plan" { "tasks" } else { "spec" })
+                        .unwrap(),
+                    problems: vec!["missing proof".into()],
+                },
+                "implement" => Failure::Scope {
+                    paths: vec!["publish.sh".into()],
+                },
+                _ => Failure::Findings {
+                    severity: FindingSeverity::Major,
+                    open_count: 1,
+                },
+            };
+            let failed = Event {
+                body: EventBody::NodeFailed {
+                    node: NodePath::parse(name).unwrap(),
+                    visit: 1,
+                    failure: failure.clone(),
+                    retry_at: None,
+                },
+                ..events[index].clone()
+            };
+            let steps = next(&fold(prefix, &failed), &checked);
+            assert!(
+                matches!(&steps[..], [Step::OpenFailureDecision { node, failure: actual, .. }]
+                if node.as_str() == name && actual == &failure),
+                "{name} failed, got {steps:?}"
+            );
+        }
+
+        let mut replay = RunState::default();
+        for event in events {
+            if let EventBody::DeliveryJudged {
+                step,
+                delivery_point,
+                ..
+            } = &event.body
+            {
+                assert_eq!(delivery_point, "ship");
+                for (sha, verdict) in [
+                    ("stale", CriterionVerdict::Green),
+                    (
+                        replay.head_commit.as_str(),
+                        CriterionVerdict::NoResult {
+                            cause: "timeout".into(),
+                        },
+                    ),
+                ] {
+                    let result = CriterionJudgment {
+                        name: "tests".into(),
+                        verdict,
+                        output: None,
+                        duration_ms: 1,
+                        reused: false,
+                        phase: CriterionPhase::Delivered,
+                        red_on_base: false,
+                    };
+                    let judged = Event {
+                        body: EventBody::DeliveryJudged {
+                            includes_enclosing_invariants: true,
+                            step: step.clone(),
+                            commit: sha.into(),
+                            delivery_point: delivery_point.clone(),
+                            results: vec![result],
+                        },
+                        ..event.clone()
+                    };
+                    let blocked = fold(replay.clone(), &judged);
+                    assert!(!blocked
+                        .delivery_judgments
+                        .contains_key(&blocked.head_commit));
+                    let steps = next(&blocked, &checked);
+                    assert!(
+                        steps.iter().all(|s| matches!(
+                            s,
+                            Step::DeliveryJudge { .. } | Step::OpenFailureDecision { .. }
+                        )),
+                        "{steps:?}"
+                    );
+                }
+                return;
+            }
+            replay = fold(replay, &event);
+        }
+        panic!("the candidate reaches ship without a delivery judgment")
+    }
 }
 
 #[test]
@@ -964,6 +1456,7 @@ proptest! {
                     decision: dec,
                     option: OptionId::parse("accept").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             });
@@ -1174,6 +1667,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             at: Timestamp::example(),
             actor: Actor::engine(),
             body: EventBody::TurnFinished {
+                metrics: None,
                 session: SessionId::example(),
                 usage: TokenTotals {
                     uncached_input: 100,
@@ -1243,12 +1737,14 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         log_digest: Digest::example(),
         delivered_commit: Some("abc".to_string()),
         accepted_without_evidence: vec![AcceptedDeviation {
+            base_only: false,
             node: NodePath::parse("plan").unwrap(),
             task: None,
             criterion: "tests".to_string(),
             reason: "manual check".to_string(),
             accepted_by: "alice".to_string(),
         }],
+        pending_usage: BTreeMap::new(),
         sessions: vec![ReceiptSession {
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".to_string(),
@@ -1296,4 +1792,34 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
     let decoded_rejudgment: RejudgmentReceipt =
         serde_json::from_value(rejudgment_val).expect("RejudgmentReceipt with extra fields");
     assert_eq!(decoded_rejudgment, rejudgment);
+}
+
+#[test]
+fn a_plan_edit_invalidates_only_the_changed_contract_and_transitive_dependents() {
+    use yunta_domain::{document::TasksDocument, id::TaskId};
+    let mut old = TasksDocument::example();
+    let id = |n| TaskId::parse(format!("part-{n}")).unwrap();
+    old.tasks = (1..=8)
+        .map(|n| {
+            let mut t = old.tasks[0].clone();
+            t.id = id(n);
+            if n == 7 {
+                t.depends_on = vec![id(5)];
+            }
+            if n == 8 {
+                t.depends_on = vec![id(7)];
+            }
+            t
+        })
+        .collect();
+    old.shapes.clear();
+    let mut changed = old.clone();
+    changed.tasks[4].criteria.clear();
+    assert_eq!(
+        changed.impacted_tasks(&old),
+        BTreeSet::from([id(5), id(7), id(8)])
+    );
+    assert!(old.impacted_tasks(&old).is_empty());
+    changed.design = None;
+    assert_eq!(changed.impacted_tasks(&old).len(), 8);
 }

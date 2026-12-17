@@ -8,14 +8,14 @@ ${inputs.request}
 
 ## Procedure
 
-1. Read the codebase thoroughly around every affected module, boundary, and existing test suite.
+1. Inspect the relevant boundaries and checks first. Use the smallest plan that covers the request. Keep mechanical edits with a common verification together when the scope permits it. Reuse a supplied draft and revise only the affected parts.
 2. Decompose the work into small, cohesive tasks with clean ownership boundaries so independent tasks can run in parallel without write conflicts:
    - Keep each task's `scope` tight and non-overlapping wherever possible.
    - When multiple tasks share a new type, trait, or function signature, declare it once in `shapes` (`name`, `owner`, `file`, and optional `code` signature) and list that shape in downstream tasks' `uses` so the scheduler enforces owner-first ordering and single-writer ownership.
    - Express explicit ordering between tasks via `depends_on` with zero cycles (`depends-acyclic`).
 3. Record key engineering trade-offs in `choices` (`id`, `question`, `choice`, `alternatives`, `why`), explicit `risks`, and explicit `out_of_scope` items so human reviewers can inspect your reasoning directly at the approval gate.
 4. Give every task verifiable `criteria`:
-   - Non-guard criteria (`cmd`, `run`, or `gone`) must **fail on the base commit** (`red-at-base`) and declare the `proof` file(s) that verify them.
+   - Non-guard criteria (`cmd`, `run`, or `gone`) must **fail on the base commit** (`red-at-base`) and declare the independent verification files in `proof`. Copying a changed deliverable into the base also copies the solution. Use a self-contained command with `proof: []` when it needs no extra files.
    - Guard criteria (`guard: true`) must already pass on the base commit (`guard-green-at-base`).
    - A task with only guard criteria must include an explicit `unproven` reason explaining why a base-red criterion is not applicable.
    - Never put protected paths (`.git`, `.yunta`) inside a task `scope`.

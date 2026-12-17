@@ -30,6 +30,28 @@ import {
 } from "./DecisionPlaces";
 import { OverviewPlace, TaskPlace } from "./DecisionPlaceViews";
 
+it("shows proposed proof commands without a plan or attached files", () => {
+  const decision = {
+    ...SAMPLE_DECISION,
+    plan: undefined,
+    proof_files: {},
+    base_criteria: [
+      {
+        criterion_id: "spec:manual:t1",
+        task_id: "manual",
+        proves: "The manual exists",
+        command: "test -f manual",
+        base_status: "pending",
+        is_guard: false,
+        proof_files: [],
+      },
+    ],
+  };
+  render(<OverviewPlace decision={decision} onJumpPlace={() => {}} />);
+  expect(screen.getByText("test -f manual")).toBeTruthy();
+  expect(screen.getByText(/The manual exists/)).toBeTruthy();
+});
+
 it("shows the exact request even when a plan is attached", () => {
   const question = "Allow cli-reference to edit checks.rs?\nThe renderer needs an exception.";
   render(
@@ -354,6 +376,58 @@ describe("TaskPlace deep link line activation", () => {
 });
 
 describe("DecisionBar 2-step confirmation", () => {
+  it("requires an explicit positive amount before signing a cap grant", () => {
+    vi.useFakeTimers();
+    const onResolve = vi.fn();
+    const decision: DecisionView = {
+      ...SAMPLE_DECISION,
+      kind: "cap",
+      menu: [
+        {
+          option: "grant",
+          offered: true,
+          recommended: false,
+          next_nodes: [],
+          note_routing: [],
+          settles_findings: {},
+        },
+      ],
+    };
+    const bar = (text: string) => (
+      <DecisionBar
+        decision={decision}
+        otherDecisions={0}
+        runRevision={7}
+        noteCount={0}
+        places={[]}
+        openedPlaces={[]}
+        missingQuestions={[]}
+        answerText={text}
+        canResolve
+        resolving={false}
+        resolveError={null}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={onResolve}
+        containerRef={createRef<HTMLDivElement>()}
+      />
+    );
+    const { rerender } = render(bar(""));
+    fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+    vi.advanceTimersByTime(500);
+    const sign = () => screen.getByRole("button", { name: /sign grant/i }) as HTMLButtonElement;
+    for (const input of ["", "0", "-1", "1.5"]) {
+      rerender(bar(input));
+      expect(sign().disabled).toBe(true);
+      fireEvent.click(sign());
+    }
+    expect(onResolve).not.toHaveBeenCalled();
+    rerender(bar("55222"));
+    expect(sign().disabled).toBe(false);
+    fireEvent.click(sign());
+    expect(onResolve).toHaveBeenCalledTimes(1);
+  });
   it("enforces >= 400 ms arm lock, unopened ack, revision invalidation, no_session routing warning, and decision-switch reset", () => {
     vi.useFakeTimers();
     const onResolve = vi.fn();

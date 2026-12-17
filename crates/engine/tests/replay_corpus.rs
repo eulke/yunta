@@ -190,3 +190,237 @@ fn version_one_bundled_pack_workflows_remain_valid() {
         "expected at least 5 bundled pack workflows in compatibility corpus, checked {checked}"
     );
 }
+
+/// An outstanding charge belongs to one start through a snapshot, a stop and a delayed close.
+/// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/projection.rs`, `crates/engine/src/exec_loop/budget.rs`
+#[test]
+fn partial_usage_survives_snapshot_and_late_settlement_is_idempotent() {
+    use yunta_domain::event::{EventBody, TurnAllocation, TurnMetrics};
+    use yunta_domain::id::{Seq, SessionId, StepId, StepKind};
+    let seed = load_fixture_events("one_line_fix.jsonl")[0].clone();
+    let session = SessionId::example();
+    let event = |seq, body| Event {
+        seq: Seq::new(seq).unwrap(),
+        body,
+        ..seed.clone()
+    };
+    let allocation = TurnAllocation {
+        node: NodePath::example(),
+        visit: 1,
+        task: None,
+        role: None,
+        implementation: false,
+        tokens: 100,
+    };
+    let opened = event(
+        2,
+        EventBody::TurnStarted {
+            session: session.clone(),
+            step: StepId::run_level(StepKind::Turn, 1),
+            carried_messages: vec![],
+            allocation: Some(allocation),
+        },
+    );
+    let mut state = fold_all(&[seed.clone(), opened.clone()]);
+    assert_eq!(
+        state.committed_and_reserved(&[(session.clone(), 35)].into()),
+        100
+    );
+    assert_eq!(
+        state.committed_and_reserved(&[(session.clone(), 120)].into()),
+        120
+    );
+    let finish = |seq, count, unsettled| {
+        event(
+            seq,
+            EventBody::TurnFinished {
+                session: session.clone(),
+                usage: yunta_domain::document::TokenTotals {
+                    weighted_tokens: count,
+                    uncached_input: count,
+                    ..Default::default()
+                },
+                stop_reason: "interrupted".into(),
+                metrics: Some(TurnMetrics {
+                    start: Some(2),
+                    unsettled,
+                    ..Default::default()
+                }),
+            },
+        )
+    };
+    let partial = finish(3, 35, true);
+    let stopped = event(
+        4,
+        EventBody::RunStopped {
+            reason: yunta_domain::event::StopReason::Person,
+        },
+    );
+    state = fold(fold(state, &partial), &stopped);
+    assert_eq!(state.tokens.weighted_tokens, 0);
+    let snapshot = serde_json::to_vec(&state).unwrap();
+    let restored: RunState = serde_json::from_slice(&snapshot).unwrap();
+    assert_eq!(restored.committed_and_reserved(&Default::default()), 100);
+    let exposure = restored.pending_usage();
+    assert_eq!(exposure["2"].reported.unwrap().weighted_tokens, 35);
+    assert_eq!(exposure["2"].reserved_weighted, 65);
+    let confirmed = finish(5, 50, false);
+    let duplicate = finish(6, 50, false);
+    let actual = fold(fold(restored, &confirmed), &duplicate);
+    assert_eq!(actual.committed_and_reserved(&Default::default()), 50);
+    assert_eq!(actual.tokens.weighted_tokens, 50);
+    assert!(actual.allocations.is_empty());
+    assert!(actual.pending_usage().is_empty());
+    let events = [seed, opened, partial, stopped, confirmed, duplicate];
+    assert_eq!(actual, fold_all(&events));
+    let tmp = TempDir::new().unwrap();
+    let store = SqliteStore::open(tmp.path().join("receipts.db")).unwrap();
+    for event in &events {
+        store.append(event).unwrap();
+    }
+    let summary = || {
+        store
+            .compute_metrics_summary_for_project_since(None, None)
+            .unwrap()
+            .economics
+            .unwrap()
+            .total_weighted_tokens
+    };
+    assert_eq!(summary(), 50);
+    store.rebuild_projections().unwrap();
+    assert_eq!(summary(), 50);
+}
+
+/// A plan queues every assignment before any of them starts. Review results are a different denominator.
+/// Reached by: `crates/engine/src/projection.rs`, `crates/domain/src/fold.rs`
+#[test]
+fn eight_assignments_and_one_report_keep_the_pre_review_shortfall_separate() {
+    use yunta_domain::event::{EventBody, TurnMetrics};
+    use yunta_domain::id::{Digest, OutputName, ProviderId, RunnerName, Seq, SessionId, TaskId};
+    let mut first = load_fixture_events("one_line_fix.jsonl")[0].clone();
+    if let EventBody::RunCreated { config, .. } = &mut first.body {
+        config.limits.weighted_tokens_per_run = 6_000_000;
+    }
+    let run = first.run.clone();
+    let mut events = vec![first.clone()];
+    let wf=parse_workflow(r#"version: 1
+nodes:
+  plan: {kind: agent, prompt: Propose, outputs: {work: tasks}}
+  build: {kind: tasks, plan: nodes.plan.work, prompt: Build}
+  review: {kind: agent, after: [build], runners: [logic, compatibility], permissions: read, prompt: Review}
+"#).unwrap();
+    let push = |events: &mut Vec<Event>, body| {
+        events.push(Event {
+            seq: Seq::new(events.len() as u64 + 1).unwrap(),
+            body,
+            ..first.clone()
+        })
+    };
+    let ids = (1..=8).map(|i| format!("task-{i}")).collect::<Vec<_>>();
+    push(
+        &mut events,
+        EventBody::NodeFinished {
+            node: NodePath::parse("plan").unwrap(),
+            visit: 2,
+            outputs: [(
+                OutputName::parse("work").unwrap(),
+                serde_json::json!({"tasks":ids}),
+            )]
+            .into(),
+        },
+    );
+    let view = |events: &[Event]| {
+        yunta_engine::projection::project_run_view(&run, events, Some(&wf), None)
+    };
+    assert_eq!(
+        view(&events)
+            .tasks
+            .iter()
+            .filter(|t| t.status == "pending")
+            .count(),
+        8
+    );
+    for id in ids {
+        push(
+            &mut events,
+            EventBody::TaskClosed {
+                plan_digest: None,
+                plan_origin: None,
+                spec_digest: None,
+                spec_origin: None,
+                node: NodePath::parse("build").unwrap(),
+                task: TaskId::parse(id).unwrap(),
+                passed: true,
+                commit: None,
+            },
+        );
+    }
+    let charge = |session, count| EventBody::TurnFinished {
+        session,
+        usage: yunta_domain::document::TokenTotals {
+            weighted_tokens: count,
+            uncached_input: count,
+            ..Default::default()
+        },
+        metrics: Some(TurnMetrics::default()),
+        stop_reason: "end_turn".into(),
+    };
+    push(&mut events, charge(SessionId::from_parts(1, 0), 4_905_222));
+    assert_eq!(view(&events).available_tokens(), Some(1_094_778));
+    let node = NodePath::parse("review").unwrap();
+    for (index, role, amount) in [(1, "logic", 602_117), (2, "compatibility", 825_370)] {
+        let role = RunnerName::parse(role).unwrap();
+        let session = SessionId::from_parts(1, index);
+        push(
+            &mut events,
+            EventBody::SessionOpened {
+                node: node.clone(),
+                visit: 1,
+                session: session.clone(),
+                task: None,
+                model: "test".into(),
+                requested_model: None,
+                review_role: Some(role.clone()),
+                runner_name: Some(role.clone()),
+                provider: ProviderId::example(),
+                resume_handle: None,
+            },
+        );
+        push(&mut events, charge(session.clone(), amount));
+        if index == 1 {
+            push(
+                &mut events,
+                EventBody::ReviewCompleted {
+                    node: node.clone(),
+                    role,
+                    session: session.clone(),
+                    visit: 1,
+                    candidate: first.run.to_string(),
+                    contract: Digest::example(),
+                    outputs: Default::default(),
+                },
+            );
+        }
+    }
+    let final_view = view(&events);
+    assert_eq!(
+        final_view
+            .tasks
+            .iter()
+            .filter(|t| t.status == "passed")
+            .count(),
+        8
+    );
+    assert_eq!(
+        final_view.usage.weighted_tokens - final_view.usage.cap,
+        332_709
+    );
+    assert_eq!(
+        final_view
+            .sessions
+            .iter()
+            .filter(|s| s.accounting.as_ref().unwrap().reviewed_commit.is_some())
+            .count(),
+        1
+    );
+}

@@ -1698,10 +1698,10 @@ impl FactoryWorkspaceView {
                                                 )
                                                 .text_color(theme.ink_muted())
                                                 .child(SharedString::from(format!(
-                                                    "{} | branch {} | {} weighted tokens",
+                                                    "{} | branch {} | {}",
                                                     format_run_status(run.status),
                                                     branch,
-                                                    run.usage.weighted_tokens
+                                                    crate::workspace::format_run_progress(&run)
                                                 ))),
                                         ),
                                 )

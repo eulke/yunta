@@ -669,7 +669,7 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items, None, None)
+        self.append_batch_internal(run, None, at, items, None, None, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -682,9 +682,10 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_batch_internal(
         &self,
         run: &RunId,
@@ -693,6 +694,7 @@ impl SqliteStore {
         items: Vec<(Actor, EventBody)>,
         enqueue_worker: Option<crate::traits::WorkerQueueRow>,
         parallel_runs: Option<u32>,
+        relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
@@ -721,6 +723,7 @@ impl SqliteStore {
                 });
             }
         }
+        claim_relay_key(&tx, relay_key.as_deref(), at)?;
         if let Some(limit) = parallel_runs {
             crate::traits::check_run_admission(count_live_and_waiting_on_conn(&tx)?.0, limit)?;
         }
@@ -846,10 +849,15 @@ impl SqliteStore {
             tx.commit()?;
             return Ok(Some(Vec::new()));
         }
-        let has_retry_consume = bodies
-            .iter()
-            .any(|b| matches!(b, EventBody::WorkerRetryConsumed { .. }));
-        if has_retry_consume {
+        let needs_validation = bodies.iter().any(|b| {
+            matches!(
+                b,
+                EventBody::WorkerRetryConsumed { .. }
+                    | EventBody::TurnStarted { .. }
+                    | EventBody::TurnFinished { .. }
+            )
+        });
+        if needs_validation {
             if status_s != "running" && status_s != "waiting" {
                 return Err(StoreError::RetryAuthorizationConsumed(format!(
                     "cannot consume worker retry authorization for `{status_s}` run `{run}`"
@@ -883,6 +891,7 @@ impl SqliteStore {
             };
             let mut sim_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
             for body in bodies {
+                crate::traits::check_worker_usage(&existing_events, body)?;
                 if let EventBody::WorkerRetryConsumed {
                     worker_id: ev_wid,
                     lease_epoch: ev_ep,
@@ -3166,6 +3175,7 @@ impl SqliteStore {
             append_event_unchecked_in_tx(&tx, &rel_ev)?;
             next_seq = next_seq.saturating_add(1);
         }
+        claim_relay_key(&tx, fence.relay_key.as_deref(), at)?;
         for (actor, body) in fence.events {
             let event = Event {
                 run: run.clone(),
@@ -4697,9 +4707,45 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                 insert_run_object_ref(tx, run_id, digest)?;
             }
         }
-        EventBody::TurnFinished { usage, .. } => {
-            let wt = i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX);
-            let cr = i64::try_from(usage.cache_read).unwrap_or(i64::MAX);
+        EventBody::TurnFinished {
+            usage,
+            metrics,
+            session,
+            ..
+        } => {
+            // Rebuilds see events past the projection cursor. Fold only this
+            // allocation's window up to the receipt, including partial reports.
+            let mut prior = RunState::default();
+            if let Some(start) = metrics.as_ref().and_then(|m| m.start) {
+                let mut stmt=tx.prepare_cached("SELECT seq, body_json FROM events
+                    WHERE run_id=?1 AND seq>=?2 AND seq<?3 AND kind IN ('turn_started','turn_finished')
+                    ORDER BY seq")?;
+                let rows = stmt.query_map(
+                    params![run_id, i64::try_from(start).unwrap_or(i64::MAX), seq],
+                    |r| Ok((r.get::<_, i64>(0)?.unsigned_abs(), r.get::<_, String>(1)?)),
+                )?;
+                for row in rows {
+                    let (ordinal, json) = row?;
+                    let turn = Event {
+                        seq: Seq::new(ordinal)?,
+                        body: deserialize_event_body(&json)?,
+                        ..event.clone()
+                    };
+                    prior = fold(prior, &turn);
+                }
+            }
+            let confirmed = prior.owns_charge(session, metrics.as_ref())
+                && !metrics.as_ref().is_some_and(|m| m.unsettled);
+            let wt = if confirmed {
+                i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX)
+            } else {
+                0
+            };
+            let cr = if confirmed {
+                i64::try_from(usage.cache_read).unwrap_or(i64::MAX)
+            } else {
+                0
+            };
             tx.prepare_cached(
                 "UPDATE runs SET weighted_tokens = weighted_tokens + ?2,
                  cache_read_tokens = cache_read_tokens + ?3,
@@ -4835,6 +4881,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::NodeFinished { .. }
         | EventBody::NodeRouted { .. }
         | EventBody::SessionOpened { .. }
+        | EventBody::ReviewCompleted { .. }
         | EventBody::SessionModelResolved { .. }
         | EventBody::TurnFinished { .. }
         | EventBody::SessionClosed { .. }
@@ -4894,6 +4941,19 @@ fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
         "no_changes" => Some(RunOutcome::NoChanges),
         _ => None,
     }
+}
+
+fn claim_relay_key(tx: &Connection, key: Option<&str>, at: Timestamp) -> Result<(), StoreError> {
+    if let Some(key) = key {
+        if tx.execute(
+            "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id,at_ms) VALUES (?1,?2)",
+            params![key, at.as_millis()],
+        )? == 0
+        {
+            return Err(StoreError::DelegatedReplay);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5015,6 +5075,7 @@ mod tests {
                     decision: dec_id,
                     option: OptionId::example(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             })
@@ -5357,6 +5418,7 @@ mod tests {
                         decision: dec,
                         option: OptionId::parse("ok").unwrap(),
                         text: None,
+                        checked_revision: None,
                         how: DecisionResolutionHow::Person,
                     },
                 )],

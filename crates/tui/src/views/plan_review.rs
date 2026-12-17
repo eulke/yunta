@@ -451,7 +451,29 @@ fn build_the_change_lines(
         lines.push(Line::default());
     }
 
-    if !dec.base_criteria.is_empty() {
+    for proposed in dec
+        .base_criteria
+        .iter()
+        .filter(|c| c.base_status == "pending")
+    {
+        push_wrapped(
+            &mut lines,
+            &format!(
+                "Proposed check {} · {}",
+                proposed.criterion_id, proposed.proves
+            ),
+            width,
+            theme.tone(Tone::Info),
+        );
+        push_wrapped(&mut lines, &proposed.command, width, theme.body());
+        lines.push(Line::default());
+    }
+    let judged = dec
+        .base_criteria
+        .iter()
+        .filter(|c| c.base_status != "pending")
+        .count();
+    if judged > 0 {
         let green = dec
             .base_criteria
             .iter()
@@ -462,9 +484,9 @@ fn build_the_change_lines(
             .count();
         push_wrapped(
             &mut lines,
-            &format!("Base criteria: {green}/{} green", dec.base_criteria.len()),
+            &format!("Base criteria: {green}/{judged} green"),
             width,
-            if green == dec.base_criteria.len() {
+            if green == judged {
                 theme.tone(Tone::Success)
             } else {
                 theme.tone(Tone::Warning)
@@ -1345,7 +1367,16 @@ fn render_confirm_footer(
     }
 
     let (before, after) = confirm.answer_text.split_at_cursor();
-    let note_prompt = format_confirm_note_prompt(before, after);
+    let note_prompt = if confirm.option.as_str() == "grant"
+        && app
+            .plan_review
+            .as_ref()
+            .is_some_and(|pr| pr.decision.kind == yunta_domain::event::DecisionKind::Cap)
+    {
+        format!("Amount to add to this run: {before}▏{after}")
+    } else {
+        format_confirm_note_prompt(before, after)
+    };
     lines.push(Line::from(Span::styled(
         truncate_to_width(&note_prompt, inner_w, theme.ellipsis()),
         theme.muted(),

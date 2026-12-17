@@ -3252,8 +3252,13 @@ async fn handle_slack_view_submission(
         delegated_actor: Some(delegated),
         expected_revision: Some(pending.review_rev),
     };
-    let res: Result<RunView, ProtocolError> =
-        state.client.call("decision.resolve", &resolve_params).await;
+    let res: Result<RunView, ProtocolError> = state
+        .client
+        .call(
+            "decision.resolve",
+            &yunta_protocol::methods::DecisionSubmission::scoped(resolve_params),
+        )
+        .await;
     match res {
         Ok(_) => (StatusCode::OK, Json(json!({ "response_action": "clear" }))).into_response(),
         Err(err) => view_submission_error_response(err.to_string()),

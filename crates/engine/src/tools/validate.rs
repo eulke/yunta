@@ -60,8 +60,9 @@ pub(crate) fn validate_tasks_static(
                 )),
             ));
         }
+        let file = plan_file(&shape.file);
         if let Some(owner_scope) = task_scopes.get(&shape.owner) {
-            if !path_in_scope_list(&shape.file, owner_scope) {
+            if !path_in_scope_list(&file, owner_scope) {
                 return Err(refusal(
                     RuleId::ShapesOwned,
                     Some(&format!(
@@ -71,10 +72,7 @@ pub(crate) fn validate_tasks_static(
                 ));
             }
         }
-        shape_owners.insert(
-            shape.name.clone(),
-            (shape.owner.clone(), shape.file.clone()),
-        );
+        shape_owners.insert(shape.name.clone(), (shape.owner.clone(), file));
     }
 
     // Build dependency graph (`depends_on` + `uses` -> shape owner) and verify `depends-acyclic`.
@@ -115,8 +113,9 @@ pub(crate) fn validate_tasks_static(
         }
         // Only the shape owner may change the shape's file.
         for ch in &task.changes {
+            let file = plan_file(&ch.at);
             for (shape_name, (owner, shape_file)) in &shape_owners {
-                if ch.at == *shape_file && owner != &task.id {
+                if file == *shape_file && owner != &task.id {
                     return Err(refusal(
                         RuleId::ShapesOwned,
                         Some(&format!(
@@ -146,6 +145,7 @@ pub(crate) fn validate_tasks_static(
         }
 
         // `proof-declared` and `unproven-declared`
+        let changes: BTreeSet<_> = task.changes.iter().map(|c| plan_file(&c.at)).collect();
         let mut all_guards = true;
         let raw_criteria = raw_tasks
             .and_then(|arr| arr.get(t_idx))
@@ -153,8 +153,13 @@ pub(crate) fn validate_tasks_static(
             .and_then(Value::as_array);
         for (c_idx, crit) in task.criteria.iter().enumerate() {
             match crit {
-                TaskCriterion::Cmd { guard, .. } | TaskCriterion::Run { guard, .. } => {
+                TaskCriterion::Cmd { guard, proof, .. }
+                | TaskCriterion::Run { guard, proof, .. } => {
                     if !*guard {
+                        let overlay = proof.iter().map(|p| plan_file(p)).collect();
+                        if !changes.is_empty() && changes.is_subset(&overlay) {
+                            return Err(refusal(RuleId::ProofDeclared, Some("Copying every planned change to the base also copies the solution. List only independent proof files or use an empty proof list for a self-contained check.")));
+                        }
                         all_guards = false;
                         // Require explicit `proof` key in the submitted JSON (even `proof: []`).
                         let has_proof_key = raw_criteria
@@ -244,12 +249,12 @@ pub(crate) fn validate_tasks_static(
                 ));
             }
             for file in &tspec.files {
-                accepted_proof_files.insert(file.path.clone(), tid.clone());
+                accepted_proof_files.insert(plan_file(&file.path), tid.clone());
             }
         }
         for task in &doc.tasks {
             for ch in &task.changes {
-                if let Some(spec_owner) = accepted_proof_files.get(&ch.at) {
+                if let Some(spec_owner) = accepted_proof_files.get(&plan_file(&ch.at)) {
                     return Err(refusal(
                         RuleId::PlanAgainstSpec,
                         Some(&format!(
@@ -305,6 +310,71 @@ pub(crate) fn validate_adoption_level_0_tasks(
         }
     }
     Ok(())
+}
+
+/// Only the exact approved scope entries follow a task into a session or
+/// its engine-written proof files.
+pub(crate) fn approved_task_paths(scope: &[String], approved: &BTreeSet<String>) -> Vec<String> {
+    scope
+        .iter()
+        .filter_map(|pattern| {
+            approved
+                .get(pattern.trim().trim_start_matches("./"))
+                .cloned()
+        })
+        .collect()
+}
+
+/// Concrete paths in a plan, including proof sources, share a file identity.
+/// Keep invalid inputs intact so an absolute path cannot become a relative grant.
+fn plan_file(value: &str) -> String {
+    let value = value.trim();
+    if !is_safe_tree_relative_path(value) {
+        return value.to_owned();
+    }
+    value
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Immutable contents shared by assignments, independent of the spelling
+/// of a relative path. Keep only digests outside the accepted document.
+#[derive(Clone, Default)]
+pub(crate) struct ProofFiles(BTreeMap<String, yunta_domain::id::Digest>);
+
+impl ProofFiles {
+    pub(crate) fn include(
+        &mut self,
+        spec: &yunta_domain::document::TaskSpec,
+    ) -> Result<(), String> {
+        for file in &spec.files {
+            let path = plan_file(&file.path);
+            let digest = yunta_domain::id::Digest::of_bytes(file.content.as_bytes());
+            let prior = self.0.entry(path.clone()).or_insert_with(|| digest.clone());
+            if prior != &digest {
+                return Err(format!(
+                    "Conflicting proof contents at `{}`",
+                    path.escape_debug()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// A missing, unreadable or redirected proof also loses its identity.
+    pub(crate) fn changed(&self, tree: &Path) -> Option<String> {
+        self.0.iter().find_map(|(path, expected)| {
+            let matches = crate::workflows::read_confined_text_file(tree, path)
+                .is_ok_and(|body| yunta_domain::id::Digest::of_bytes(body.as_bytes()) == *expected);
+            (!matches).then(|| path.clone())
+        })
+    }
 }
 
 /// Validates that every concrete proof file in a [`SpecDocument`] stays strictly inside
@@ -424,6 +494,7 @@ pub fn validate_spec_against_plan(
         .iter()
         .map(|t| (&t.id, t.scope.as_slice()))
         .collect();
+    let mut files = ProofFiles::default();
     for (tid, tspec) in &spec.tasks {
         let Some(scope) = scopes.get(tid) else {
             return Err(refusal(
@@ -447,7 +518,8 @@ pub fn validate_spec_against_plan(
                     )),
                 ));
             }
-            if is_hard_protected_path(&file.path) || !path_in_scope_list(&file.path, scope) {
+            let path = plan_file(&file.path);
+            if is_hard_protected_path(&path) || !path_in_scope_list(&path, scope) {
                 return Err(refusal(
                     RuleId::SpecCoversPlan,
                     Some(&format!(
@@ -457,8 +529,49 @@ pub fn validate_spec_against_plan(
                 ));
             }
         }
+        files
+            .include(tspec)
+            .map_err(|problem| refusal(RuleId::SpecCoversPlan, Some(&problem)))?;
     }
     Ok(())
+}
+
+/// The engine installs proofs before a worker opens. Check each concrete
+/// path under the same policy and approvals as a task's own edits.
+/// Return the checked document with the same relative paths Git uses.
+/// Event digests remain bound to the original, unmodified submission.
+pub(crate) fn validate_spec_for_run(
+    mut spec: SpecDocument,
+    plan: &TasksDocument,
+    config: &Config,
+    approved: &BTreeSet<String>,
+) -> Result<SpecDocument, ToolRefusal> {
+    validate_spec_against_plan(&spec, plan)?;
+    for task in &plan.tasks {
+        let Some(proofs) = spec.tasks.get_mut(&task.id) else {
+            continue;
+        };
+        let grants = approved_task_paths(&task.scope, approved);
+        for file in &mut proofs.files {
+            file.path = plan_file(&file.path);
+            let path = file.path.as_str();
+            let protected = path_matches_pattern_list(path, &config.permissions.paths_deny)
+                || path_matches_pattern_list(path, &config.judges);
+            if path_matches_pattern_list(path, &config.permissions.org_paths_deny)
+                || (protected && !path_matches_pattern_list(path, &grants))
+            {
+                return Err(refusal(
+                    RuleId::ProtectedPaths,
+                    Some(&format!(
+                        "Proof file `{}` is protected for task `{}`",
+                        path.escape_debug(),
+                        task.id
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(spec)
 }
 
 /// Validates a submitted [`RecommendationDocument`] (`recommendation-valid`):
@@ -832,12 +945,122 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
+    #[test]
+    fn overlapping_tasks_cannot_replace_a_proof_with_different_contents() {
+        let mut plan = TasksDocument::example();
+        let mut other = plan.tasks[0].clone();
+        other.id = TaskId::parse("second").unwrap();
+        other.depends_on = vec![plan.tasks[0].id.clone()];
+        plan.tasks.push(other.clone());
+        let mut spec = SpecDocument::example();
+        let mut proofs = spec.tasks[&plan.tasks[0].id].clone();
+        proofs.files[0].path = "./tests/parse.rs".into();
+        spec.tasks.insert(other.id.clone(), proofs.clone());
+        validate_spec_against_plan(&spec, &plan).unwrap();
+        proofs.files[0].content = "unrelated test".into();
+        spec.tasks.insert(other.id, proofs);
+        let err = validate_spec_against_plan(&spec, &plan).unwrap_err();
+        assert_eq!(err.rule, RuleId::SpecCoversPlan);
+        assert!(!err.why.contains("unrelated test"));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
+    #[test]
+    fn a_broad_task_scope_cannot_grant_proof_writes_on_protected_paths() {
+        let mut plan = TasksDocument::example();
+        let mut spec = SpecDocument::example();
+        spec.tasks.values_mut().next().unwrap().files[0].path = "./tests//./parse.rs".into();
+        let mut cfg = Config::default();
+        let file = "tests/parse.rs".to_string();
+        cfg.judges.push(file.clone());
+        let approved = BTreeSet::from([file.clone()]);
+        let validate = |plan: &TasksDocument, cfg: &Config, grants: &BTreeSet<String>| {
+            validate_spec_for_run(spec.clone(), plan, cfg, grants)
+                .map(|_| ())
+                .map_err(|e| e.rule)
+        };
+        assert_eq!(
+            validate(&plan, &cfg, &BTreeSet::new()),
+            Err(RuleId::ProtectedPaths)
+        );
+        assert_eq!(validate(&plan, &cfg, &approved), Ok(()));
+        plan.tasks[0].scope = vec!["**".into()];
+        assert_eq!(
+            validate(&plan, &cfg, &approved),
+            Err(RuleId::ProtectedPaths)
+        );
+        cfg.judges.clear();
+        cfg.permissions.paths_deny.push("tests/*.rs".into());
+        assert_eq!(
+            validate(&plan, &cfg, &approved),
+            Err(RuleId::ProtectedPaths)
+        );
+        plan.tasks[0].scope = vec![file];
+        assert_eq!(validate(&plan, &cfg, &approved), Ok(()));
+        cfg.permissions.org_paths_deny.push("tests/**".into());
+        assert_eq!(
+            validate(&plan, &cfg, &approved),
+            Err(RuleId::ProtectedPaths)
+        );
+    }
+
+    /// Reached by: `crates/engine/src/tools/session_handler.rs`, `crates/workspace/src/manager.rs`
+    #[test]
+    fn proof_overlays_cannot_copy_the_solution_under_another_name() {
+        let check = |plan: &TasksDocument| {
+            let raw = serde_json::to_value(plan).unwrap();
+            validate_tasks_static(plan, &raw, &Config::default(), None, &[])
+                .map(|_| ())
+                .map_err(|err| err.rule)
+        };
+        let mut plan = TasksDocument::example();
+        plan.tasks[0].criteria[0] = TaskCriterion::Cmd {
+            cmd: "grep -q fixed src/parse.rs".into(),
+            proves: "The parser handles empty input".into(),
+            proof: vec!["tests/parse.rs".into(), "./src//./parse.rs".into()],
+            guard: false,
+            environment: None,
+        };
+        assert_eq!(check(&plan), Err(RuleId::ProofDeclared));
+
+        plan.tasks[0].changes[0].at = "./src/./parse.rs".into();
+        plan.tasks[0].criteria[0] = TaskCriterion::Run {
+            run: yunta_domain::id::CommandName::parse("verify").unwrap(),
+            proves: "The parser handles empty input".into(),
+            proof: vec!["src/parse.rs".into()],
+            guard: false,
+            environment: None,
+        };
+        assert_eq!(check(&plan), Err(RuleId::ProofDeclared));
+
+        let mut separate = plan.tasks[0].changes[0].clone();
+        separate.at = "src/error.rs".into();
+        plan.tasks[0].changes.push(separate);
+        assert_eq!(check(&plan), Ok(()));
+
+        let mut other = plan.tasks[0].clone();
+        other.id = TaskId::parse("consumer").unwrap();
+        plan.tasks.push(other);
+        assert_eq!(check(&plan), Err(RuleId::ShapesOwned));
+    }
+
     #[test]
     fn validates_tasks_rules_and_catches_cycles_missing_proof_and_unproven() {
         let cfg = Config::default();
         let valid = TasksDocument::example();
         let raw = serde_json::to_value(&valid).unwrap();
         assert!(validate_tasks_static(&valid, &raw, &cfg, None, &[]).is_ok());
+
+        let mut revised = valid.clone();
+        let mut edit = revised.tasks[0].changes[0].clone();
+        edit.at = "tests//./parse.rs".into();
+        revised.tasks[0].changes.push(edit);
+        let mut spec = SpecDocument::example();
+        spec.tasks.values_mut().next().unwrap().files[0].path = "./tests/parse.rs".into();
+        let revision = serde_json::to_value(&revised).unwrap();
+        let err = validate_tasks_static(&revised, &revision, &cfg, Some(&spec), &[]).unwrap_err();
+        assert_eq!(err.rule, RuleId::PlanAgainstSpec);
 
         // Missing `proof` key -> ProofDeclared
         let mut no_proof = raw.clone();

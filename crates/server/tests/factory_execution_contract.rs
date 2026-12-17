@@ -771,7 +771,13 @@ merge_queue:
   max_repairs: 1
 commands:
   junit-guard:
-    cmd: "cat <<'XML' > \"$YUNTA_REPORT\"\n<testsuite name=\"unit\"><testcase classname=\"a\" name=\"ok\"><system-out><error>harmless log</error></system-out></testcase></testsuite>\nXML\ntest -f ok.flag"
+    cmd: |
+      if test -f ok.flag; then
+        echo '<testsuite name="unit"><testcase classname="a" name="ok"><system-out><error>harmless log</error></system-out></testcase></testsuite>' > "$YUNTA_REPORT"
+      else
+        echo '<testsuite name="unit"><testcase classname="a" name="ok"><failure>missing flag</failure></testcase></testsuite>' > "$YUNTA_REPORT"
+        exit 1
+      fi
     report: junit_xml
     repeatable: true
 "#,

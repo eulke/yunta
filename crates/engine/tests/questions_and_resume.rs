@@ -89,12 +89,14 @@ enum ResumeMode {
     CapabilitiesResumeFalseOnResume,
     /// Submits declared `handoff` output before calling `ask`, then completes without re-submitting.
     SubmitOutputBeforeAsk,
+    /// Submits a self-plan and parks on two independent proof exceptions.
+    ContestBase { regress: bool },
 }
 
 #[derive(Clone)]
 struct QuestionsTestDriver {
     mode: ResumeMode,
-    questions_payload: Value,
+    tool_payload: Value,
     open_calls: Arc<AtomicUsize>,
     recorded: Arc<Mutex<Vec<RecordedOpen>>>,
 }
@@ -137,7 +139,7 @@ impl ProviderRuntime for QuestionsTestDriver {
         spec: SessionSpec,
     ) -> yunta_providers::port::BoxFuture<'_, Result<Session, ProviderError>> {
         let mode = self.mode;
-        let questions_payload = self.questions_payload.clone();
+        let tool_payload = self.tool_payload.clone();
         let call_idx = self.open_calls.fetch_add(1, Ordering::SeqCst);
         let recorded = Arc::clone(&self.recorded);
 
@@ -161,6 +163,7 @@ impl ProviderRuntime for QuestionsTestDriver {
             let initial_handle = match mode {
                 ResumeMode::SyncHandleResume
                 | ResumeMode::CapabilitiesResumeFalseOnResume
+                | ResumeMode::ContestBase { .. }
                 | ResumeMode::SubmitOutputBeforeAsk
                     if call_idx == 0 =>
                 {
@@ -252,22 +255,29 @@ impl ProviderRuntime for QuestionsTestDriver {
                                     "submit tool call must succeed: {sub_resp}"
                                 );
                             }
-                            let resp = socket_rpc(
-                                &mut reader,
-                                &mut wr,
-                                2,
-                                "tools/call",
-                                json!({
-                                    "name": "ask",
-                                    "arguments": questions_payload,
-                                }),
-                            )
-                            .await;
-                            assert!(
-                                resp.get("error").is_none()
-                                    && resp.pointer("/result/isError") != Some(&json!(true)),
-                                "ask tool call must succeed: {resp}"
-                            );
+                            let calls = if matches!(mode, ResumeMode::ContestBase { .. }) {
+                                let mut calls = vec![json!({
+                                    "name": "submit",
+                                    "arguments": {"output": "tasks", "value": tool_payload}
+                                })];
+                                for criterion in ["task:cli-reference:c2", "task:enforce:c1"] {
+                                    calls.push(json!({
+                                        "name": "contest",
+                                        "arguments": {
+                                            "criterion": criterion,
+                                            "reason": "The fixture alone passes on the base"
+                                        }
+                                    }));
+                                }
+                                calls
+                            } else {
+                                vec![json!({"name": "ask", "arguments": tool_payload})]
+                            };
+                            for (id, call) in (2..).zip(calls) {
+                                let resp =
+                                    socket_rpc(&mut reader, &mut wr, id, "tools/call", call).await;
+                                assert_eq!(resp["result"]["isError"], false, "{resp}");
+                            }
                         }
                         let _ = events_tx
                             .send(SessionEvent::TurnEnded {
@@ -297,6 +307,9 @@ impl ProviderRuntime for QuestionsTestDriver {
                         );
                         std::fs::write(tree.join("src/result.txt"), "completed\n")
                             .expect("write result file");
+                        if matches!(mode, ResumeMode::ContestBase { regress: true }) {
+                            std::fs::write(tree.join("src/rejected.txt"), "rejected\n").unwrap();
+                        }
                         let _ = events_tx
                             .send(SessionEvent::TurnEnded {
                                 turn_id: turn.id,
@@ -328,7 +341,7 @@ impl ProviderRuntime for QuestionsTestDriver {
     }
 }
 
-fn setup_engine_with_workflow(name: &str) -> (TempDir, Engine) {
+fn setup_engine() -> (TempDir, Engine) {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let data = tmp.path().join("data");
@@ -356,7 +369,11 @@ fn setup_engine_with_workflow(name: &str) -> (TempDir, Engine) {
         true,
     )
     .expect("open engine");
+    (tmp, engine)
+}
 
+fn setup_engine_with_workflow(name: &str) -> (TempDir, Engine) {
+    let (tmp, engine) = setup_engine();
     let yaml = r#"version: 1
 description: Ask clarifying questions then edit
 defaults:
@@ -382,13 +399,179 @@ nodes:
     (tmp, engine)
 }
 
+/// Reached by: `crates/engine/src/tools/session_handler.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
+#[tokio::test]
+async fn base_only_contests_keep_candidate_and_delivery_checks_mandatory() {
+    use yunta_domain::event::{CriterionPhase, CriterionVerdict, Failure};
+
+    for regress in [true, false] {
+        let (_tmp, engine) = setup_engine();
+        engine
+            .workflows()
+            .save(
+                "proof-exceptions",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: tasks
+    plan: self
+    attempts: 1
+    prompt: Check the reference and enforce the fixture.
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let driver = QuestionsTestDriver {
+            mode: ResumeMode::ContestBase { regress },
+            tool_payload: json!({
+                "summary": "Validate generated reference",
+                "tasks": [
+                    {
+                        "id": "cli-reference", "title": "Generate reference", "scope": ["src/**"],
+                        "criteria": [
+                            {"cmd": "test -s src/result.txt", "proves": "output exists", "proof": []},
+                            {"cmd": "test -s src/pre_park.txt && test ! -f src/rejected.txt",
+                             "proves": "fixture has no rejection", "proof": ["src/pre_park.txt"]}
+                        ]
+                    },
+                    {
+                        "id": "enforce", "title": "Keep fixture", "scope": ["src/**"],
+                        "criteria": [
+                            {"cmd": "test -s src/pre_park.txt", "proves": "fixture exists",
+                             "proof": ["src/pre_park.txt"]}
+                        ]
+                    }
+                ]
+            }),
+            open_calls: Arc::clone(&opens),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+        };
+        engine.set_provider_factory(Arc::new(move |_| Box::new(driver.clone())));
+        let actor = Actor::person("alice", Surface::Cli);
+        let mut run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "proof-exceptions".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        let contests: Vec<_> = run
+            .decisions
+            .iter()
+            .filter(|d| d.open && d.kind == DecisionKind::Contest)
+            .map(|d| engine.get_decision(&run.id, &d.id).unwrap())
+            .collect();
+        assert_eq!(contests.len(), 2, "{run:?}");
+
+        for criterion in ["task:enforce:c1", "task:cli-reference:c2"] {
+            let decision = contests
+                .iter()
+                .find(|d| d.question.contains(criterion))
+                .unwrap();
+            assert!(decision.question.contains("Full approval waives all three"));
+            let option = OptionId::parse("approve_base").unwrap();
+            assert!(
+                decision
+                    .menu
+                    .iter()
+                    .any(|m| m.offered && m.option == option),
+                "the person needs a base-only choice for {criterion}: {:?}",
+                decision.menu
+            );
+            run = engine
+                .resolve_decision(
+                    &DecisionResolveParams {
+                        run_id: run.id.clone(),
+                        decision_id: decision.id.clone(),
+                        option,
+                        text: None,
+                        answers: BTreeMap::new(),
+                        delegated_actor: None,
+                        expected_revision: None,
+                    },
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+            if criterion == "task:enforce:c1" {
+                assert_eq!(run.status, RunStatus::Waiting);
+                assert_eq!(run.decisions.iter().filter(|d| d.open).count(), 1);
+                assert_eq!(opens.load(Ordering::SeqCst), 1);
+            }
+        }
+        let events = engine.events_for_run(&run.id).unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::CriteriaJudged { results, .. }
+                | EventBody::DeliveryJudged { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let check = |name: &str, phase: CriterionPhase| {
+            results
+                .iter()
+                .copied()
+                .find(|r| r.name == name && r.phase == phase)
+                .unwrap_or_else(|| panic!("missing {phase:?} check for {name}: {results:?}"))
+        };
+        for name in ["task:enforce:c1", "task:cli-reference:c2"] {
+            let proof = check(name, CriterionPhase::Proof);
+            assert!(matches!(proof.verdict, CriterionVerdict::Skipped { .. }));
+            assert!(!proof.red_on_base);
+        }
+        for name in ["task:cli-reference:c1", "task:enforce:c1"] {
+            assert_eq!(
+                check(name, CriterionPhase::Head).verdict,
+                CriterionVerdict::Green
+            );
+        }
+        let candidate = check("task:cli-reference:c2", CriterionPhase::Head);
+        if regress {
+            assert!(matches!(candidate.verdict, CriterionVerdict::Red { .. }));
+            assert_eq!(run.status, RunStatus::Waiting);
+            assert!(events.iter().any(|event| matches!(
+                &event.body, EventBody::NodeFailed {failure: Failure::Criteria { red }, ..}
+                    if red == &["task:cli-reference:c2"]
+            )));
+            assert!(!events.iter().any(|event| matches!(
+                event.body,
+                EventBody::TaskClosed { passed: true, .. } | EventBody::DeliveryJudged { .. }
+            )));
+        } else {
+            assert_eq!(candidate.verdict, CriterionVerdict::Green);
+            assert_eq!(run.status, RunStatus::Finished);
+            for name in [
+                "task:cli-reference:c1",
+                "task:cli-reference:c2",
+                "task:enforce:c1",
+            ] {
+                assert!(!check(name, CriterionPhase::Delivered).red_on_base);
+                assert_eq!(
+                    check(name, CriterionPhase::Delivered).verdict,
+                    CriterionVerdict::Green
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn questions_answers_validated_defaults_applied_and_resumed_natively() {
     let (_tmp, engine) = setup_engine_with_workflow("ask-and-resume");
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::SyncHandleResume,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [
                 {
                     "id": "mode",
@@ -524,7 +707,7 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::SyncHandleResume,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [
                 {
                     "id": "mode",
@@ -686,7 +869,7 @@ async fn parked_resume_degrades_cleanly_when_driver_open_fails_with_handle() {
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::FailOpenOnResume,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [{
                 "id": "target",
                 "text": "Target env?",
@@ -763,7 +946,7 @@ async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_f
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::LateHandleFailResumedTurn1,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [{
                 "id": "confirm",
                 "text": "Proceed?",
@@ -857,7 +1040,7 @@ async fn parked_resume_degrades_cleanly_when_parked_session_recorded_no_handle()
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::NoHandleRecorded,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [{
                 "id": "branch-name",
                 "text": "Branch suffix?",
@@ -932,7 +1115,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::SyncHandleResume,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [
                 {
                     "id": "mode",
@@ -1106,7 +1289,7 @@ nodes:
     let recorded = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver = QuestionsTestDriver {
         mode: ResumeMode::SubmitOutputBeforeAsk,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [{
                 "id": "confirm",
                 "text": "Proceed?",
@@ -1181,7 +1364,7 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
     let recorded1 = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver1 = QuestionsTestDriver {
         mode: ResumeMode::CapabilitiesResumeFalseOnResume,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [{
                 "id": "env",
                 "text": "Env?",
@@ -1293,7 +1476,7 @@ nodes:
     let recorded2 = Arc::new(Mutex::new(Vec::<RecordedOpen>::new()));
     let driver2 = QuestionsTestDriver {
         mode: ResumeMode::SyncHandleResume,
-        questions_payload: json!({
+        tool_payload: json!({
             "questions": [{
                 "id": "confirm",
                 "text": "Go?",

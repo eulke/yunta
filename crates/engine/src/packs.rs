@@ -625,6 +625,10 @@ impl PackManager {
                         include_str!("../../../packs/fragua/workflows/fragua.yaml"),
                     ),
                     (
+                        "workflows/fragua-guided.yaml",
+                        include_str!("../../../packs/fragua/workflows/fragua-guided.yaml"),
+                    ),
+                    (
                         "prompts/change.md",
                         include_str!("../../../packs/fragua/prompts/change.md"),
                     ),

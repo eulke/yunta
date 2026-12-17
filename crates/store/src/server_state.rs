@@ -2094,6 +2094,7 @@ impl SqliteStore {
     }
 
     /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id`.
+    /// A capped addition reserves capacity until settlement. An uncapped addition records spend.
     /// Returns `(total_weighted_tokens, allowed)` where `allowed == false` when the addition
     /// would exceed `limit_tokens` (and the stored total is left unchanged).
     pub fn add_gateway_run_usage(
@@ -2118,14 +2119,20 @@ impl SqliteStore {
             }
         }
         let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+        let reserved = if limit_tokens.is_some_and(|cap| cap > 0) {
+            i64::try_from(delta_tokens).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
         tx.prepare_cached(
-            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms, reserved_tokens)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(run_id) DO UPDATE SET
                weighted_tokens = excluded.weighted_tokens,
+               reserved_tokens = gateway_run_usage.reserved_tokens + excluded.reserved_tokens,
                updated_at_ms = excluded.updated_at_ms",
         )?
-        .execute(params![run_id, next_i, now_ms])?;
+        .execute(params![run_id, next_i, now_ms, reserved])?;
         tx.commit()?;
         Ok((next, true))
     }
@@ -2151,14 +2158,16 @@ impl SqliteStore {
             .saturating_sub(reserved_tokens)
             .saturating_add(observed_tokens);
         let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+        let released = i64::try_from(reserved_tokens).unwrap_or(i64::MAX);
         tx.prepare_cached(
             "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(run_id) DO UPDATE SET
                weighted_tokens = excluded.weighted_tokens,
+               reserved_tokens = MAX(0, gateway_run_usage.reserved_tokens - ?4),
                updated_at_ms = excluded.updated_at_ms",
         )?
-        .execute(params![run_id, next_i, now_ms])?;
+        .execute(params![run_id, next_i, now_ms, released])?;
         tx.commit()?;
         Ok(next)
     }
@@ -2187,7 +2196,8 @@ impl SqliteStore {
             "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(run_id) DO UPDATE SET
-               weighted_tokens = MAX(gateway_run_usage.weighted_tokens, excluded.weighted_tokens),
+               weighted_tokens = MAX(gateway_run_usage.weighted_tokens,
+                 MIN(9223372036854775807, excluded.weighted_tokens + gateway_run_usage.reserved_tokens)),
                updated_at_ms = MAX(gateway_run_usage.updated_at_ms, excluded.updated_at_ms)",
         )?
         .execute(params![run_id, floor_i, now_ms])?;

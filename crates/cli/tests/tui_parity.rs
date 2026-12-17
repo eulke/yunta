@@ -258,6 +258,25 @@ nodes:
         }
         send_key(&mut app, &tui_tx, KeyCode::Enter).await;
 
+        // The reply acknowledges the decision before the driver opens a PR.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while app
+                .active_run
+                .as_ref()
+                .is_none_or(|run| run.pull_request.is_none())
+            {
+                pump_effects(
+                    &mut app,
+                    &tui_tx,
+                    vec![Effect::GetRun {
+                        run_id: tui_run_id.clone(),
+                    }],
+                )
+                .await;
+            }
+        })
+        .await
+        .expect("delivery after decision acknowledgement");
         // Approve PR on forge and sync via TUI effect.
         let tui_pr_num = app
             .active_run

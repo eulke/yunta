@@ -150,7 +150,15 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
 
   const pending = run.decisions.filter((d) => d.open);
   const openDecision = pending[0];
-  const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens);
+  const measured = run.sessions.flatMap((s) =>
+    s.accounting ? [{ session: s, totals: s.accounting }] : [],
+  );
+  const live = measured.reduce((sum, s) => sum + s.totals.in_flight_weighted, 0);
+  const roles = run.route.nodes
+    .filter((node) => node.in_walk)
+    .flatMap((node) => Object.values(node.review_roles ?? {}));
+  const reserved = measured.reduce((sum, s) => sum + (s.totals.reserved_weighted ?? 0), 0);
+  const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens - live - reserved);
   const activeSession = run.sessions.find((s) => s.active);
   const stopReasonText = formatStopReason(run.stop_reason);
 
@@ -228,8 +236,18 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
             <span>·</span>
             <span>{formatTokens(run.usage.weighted_tokens)} weighted tokens</span>
             <span>·</span>
+            {live > 0 && <span>{formatTokens(live)} in progress</span>}
+            {reserved > 0 && <span>{formatTokens(reserved)} reserved</span>}
+            {measured.some(({ totals }) => totals.uncertain) && <span>Usage uncertain</span>}
             {run.usage.cap > 0 && <span>{formatTokens(remaining)} remaining</span>}
-            <span>{run.tasks.length} tasks</span>
+            <span>
+              {run.tasks.filter((t) => t.status === "passed").length}/{run.tasks.length} tasks
+            </span>
+            {roles.length > 0 && (
+              <span>
+                {roles.filter(Boolean).length}/{roles.length} review reports on this candidate
+              </span>
+            )}
           </div>
         </div>
 
@@ -294,6 +312,95 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
           ) : null}
         </div>
       </div>
+
+      {measured.length > 0 && (
+        <details className="mt-4 rounded-md border border-line-subtle px-4 py-3">
+          <summary className="cursor-pointer text-label text-ink-primary">
+            Token usage by session
+          </summary>
+          <p className="mt-2 text-caption text-ink-muted">
+            Completed turns include reasoning in output. A blank breakdown means the provider did
+            not report it. Live usage appears separately.
+          </p>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full whitespace-nowrap text-right text-caption tabular-nums">
+              <thead className="text-ink-muted">
+                <tr>
+                  {[
+                    "Task or node",
+                    "Model",
+                    "Visit",
+                    "Turns",
+                    "Repairs",
+                    "Weighted",
+                    "Live",
+                    "Reserved",
+                    "New input",
+                    "Cache read",
+                    "Cache write",
+                    "Output",
+                    "Reasoning",
+                    "Prompt bytes",
+                    "Tools / errors",
+                  ].map((label) => (
+                    <th key={label} className="px-2 py-1.5 font-medium first:text-left">
+                      {label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {measured.map(({ session: s, totals: a }) => (
+                  <tr key={s.id} className="border-t border-line-subtle">
+                    <th className="px-2 py-2 text-left font-medium" title={s.id}>
+                      {a.task ?? a.review_role ?? s.node}
+                      {a.reviewed_commit === run.head_commit && a.reviewed_commit
+                        ? " · reviewed"
+                        : ""}
+                      {a.uncertain ? " · uncertain" : ""}
+                    </th>
+                    <td className="px-2">
+                      {s.model}
+                      {a.requested_effort ? ` · ${a.requested_effort}` : ""}
+                    </td>
+                    {Object.entries({
+                      visit: s.visit,
+                      turns: a.turns,
+                      repairs: a.repair_turns,
+                      weighted: a.tokens.weighted_tokens,
+                      live: a.in_flight_weighted,
+                      reserved: a.reserved_weighted,
+                      input: a.tokens.uncached_input,
+                      read: a.tokens.cache_read,
+                      write: a.tokens.cache_write,
+                      output: a.tokens.output,
+                      reasoning: a.reasoning,
+                      bytes: a.prompt_bytes,
+                    }).map(([key, n]) => (
+                      <td
+                        key={key}
+                        title={
+                          key === "bytes"
+                            ? Object.entries(a.prompt_parts ?? {})
+                                .map(([part, n]) => `${part} ${n} bytes`)
+                                .join(", ")
+                            : undefined
+                        }
+                        className="px-2"
+                      >
+                        {n?.toLocaleString() ?? "—"}
+                      </td>
+                    ))}
+                    <td className="px-2">
+                      {a.tool_calls} / {a.tool_errors}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
 
       {mutations.stopRun.isError ? (
         <div className="mt-4">
@@ -427,7 +534,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                                     : "neutral"
                           }
                         >
-                          {node.status}
+                          {node.excluded_reason ?? node.status}
                         </TonePill>
                         {node.visits > 0 ? (
                           <span className="text-caption text-ink-muted tabular-nums">

@@ -506,6 +506,26 @@ nodes:
         }
         send_tui_key(&mut app, &tx, KeyCode::Enter).await;
 
+        // The decision response acknowledges the durable answer. Delivery
+        // follows on the driver, observed through the same refresh as a live TUI.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while app
+                .active_run
+                .as_ref()
+                .is_none_or(|run| run.pull_request.is_none())
+            {
+                pump_tui_effects(
+                    &mut app,
+                    &tx,
+                    vec![Effect::GetRun {
+                        run_id: run_id.clone(),
+                    }],
+                )
+                .await;
+            }
+        })
+        .await
+        .expect("delivery after decision acknowledgement");
         let pr_num = app
             .active_run
             .as_ref()

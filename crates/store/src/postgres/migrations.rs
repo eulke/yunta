@@ -8,7 +8,7 @@ use crate::migrations::PROJECTION_VERSION;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 5;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 6;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -575,12 +575,16 @@ WHERE fingerprint NOT LIKE 'proj:%'
   );
 "#;
 
+const POSTGRES_MIGRATION_6_SQL: &str =
+    "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens BIGINT NOT NULL DEFAULT 0;";
+
 const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
     (1, POSTGRES_MIGRATION_1_SQL),
     (2, POSTGRES_MIGRATION_2_SQL),
     (3, POSTGRES_MIGRATION_3_SQL),
     (4, POSTGRES_MIGRATION_4_SQL),
     (5, POSTGRES_MIGRATION_5_SQL),
+    (6, POSTGRES_MIGRATION_6_SQL),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -1014,6 +1018,10 @@ mod tests {
             (
                 5u32,
                 "01ebe1059c6e45b46b57119a77a613143bf1425dd84780418db714f57bfb302c",
+            ),
+            (
+                6u32,
+                "99434cf20a1c9871cbc67d9a2a3a5dbc9a678e367af4bb8550743ae3ca944d0d",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

@@ -952,6 +952,20 @@ pub fn render_decision(view: &DecisionView) -> Document {
     ))
     .with(prose(&view.question));
 
+    for proposed in view
+        .base_criteria
+        .iter()
+        .filter(|c| c.base_status == "pending")
+    {
+        doc = doc.with(section(
+            format!("Proposed check {}", proposed.criterion_id),
+            vec![
+                prose(&proposed.proves),
+                kv_block(vec![kv("command", &proposed.command)]),
+            ],
+        ));
+    }
+
     if let Some(prior) = &view.previous_round {
         doc = doc.with(build_prior_round_block(prior));
     }

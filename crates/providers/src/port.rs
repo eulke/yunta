@@ -22,6 +22,9 @@ use crate::skills::{
 /// Error returned by a provider driver when opening or driving a session.
 #[derive(Debug, Error)]
 pub enum ProviderError {
+    /// The driver refuses a turn before writing any part of it to the transport.
+    #[error("turn not dispatched: {0}")]
+    NotSent(String),
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
     #[error("io error: {0}")]
@@ -54,6 +57,12 @@ pub struct Usage {
     pub output: u64,
     /// Cost-weighted normalized token units (`1.0*uncached + 1.25*cache_write + 0.1*cache_read + 5.0*output`).
     pub weighted_tokens: u64,
+    /// Separately reported reasoning already included in output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    /// The transport cannot reconcile its counters with the reported total.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
     pub cost_usd: Option<f64>,
 }
 
@@ -77,8 +86,18 @@ impl Usage {
                 cache_read,
                 output,
             ),
+            reasoning: None,
+            uncertain: false,
             cost_usd,
         }
+    }
+
+    /// A downward correction must replace the complete snapshot atomically.
+    pub(crate) fn corrects(&self, previous: &Self) -> bool {
+        self.uncached_input < previous.uncached_input
+            || self.cache_read < previous.cache_read
+            || self.cache_write < previous.cache_write
+            || self.output < previous.output
     }
 
     /// Computes a monotonic non-negative delta from `prev` to `self`, advancing `prev` to the high-water mark.
@@ -97,11 +116,20 @@ impl Usage {
             prev.cache_read,
             prev.output,
         );
-        Self::from_counters(du, dw, dr, do_, self.cost_usd)
+        let mut delta = Self::from_counters(du, dw, dr, do_, self.cost_usd);
+        delta.uncertain = self.uncertain;
+        prev.uncertain = self.uncertain;
+        if let Some(total) = self.reasoning {
+            let last = prev.reasoning.unwrap_or_default();
+            delta.reasoning = Some(total.saturating_sub(last));
+            prev.reasoning = Some(last.max(total));
+        }
+        delta
     }
 
     /// Adds `other` into `self` saturating on overflow.
     pub fn saturating_add_assign(&mut self, other: Self) {
+        self.uncertain |= other.uncertain;
         self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
@@ -112,6 +140,9 @@ impl Usage {
             self.cache_read,
             self.output,
         );
+        if let Some(n) = other.reasoning {
+            self.reasoning = Some(self.reasoning.unwrap_or_default().saturating_add(n));
+        }
         if let Some(c) = other.cost_usd {
             self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
         }
@@ -229,6 +260,7 @@ pub enum SessionEvent {
     TurnEnded {
         turn_id: String,
         stop_reason: StopReason,
+        /// Authoritative turn totals, including any previously streamed deltas.
         usage: Option<Usage>,
         response_text: String,
     },

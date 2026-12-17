@@ -460,6 +460,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                         let result = match req.method.as_str() {
                             "initialize" => {
                                 serde_json::to_value(yunta_protocol::methods::InitializeResult {
+                                    supports_criterion_scopes: false,
                                     protocol_version: yunta_protocol::methods::PROTOCOL_VERSION,
                                     server_version: "0.1.0-test".into(),
                                     capabilities: vec![yunta_protocol::methods::Capability::Web],

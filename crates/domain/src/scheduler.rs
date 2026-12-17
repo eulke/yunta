@@ -134,6 +134,98 @@ pub fn expiry_option<'a>(
         .then_some(option)
 }
 
+/// A diff on the path to a writer is a preview of work so far. It must
+/// still pass project guards and invariants, but it cannot certify delivery.
+pub fn precedes_edits(gate: &NodeId, plan: &CheckedWorkflow, state: &RunState) -> bool {
+    let walk = resolve_walk(state, plan);
+    plan.workflow.nodes.iter().any(|(id, node)| {
+        plan.can_edit(id, node)
+            && (walk.active.contains(id) || walk.unresolved.contains(id))
+            && plan.ancestors(id).contains(gate)
+    })
+}
+
+/// Publishing a document or approving it can add checks to an unchanged tree.
+/// A final gate showing only the diff can reuse its preceding judgment.
+/// A check before a new implementation cannot certify the finished work.
+fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow, publishing: bool) -> bool {
+    if !state.has_changes() {
+        return false;
+    }
+    let Some(at) = state.delivery_judgments.get(&state.head_commit) else {
+        return true;
+    };
+    if publishing && !at.includes_enclosing_invariants {
+        return true;
+    }
+    let obligation = |kind: &OutputType| {
+        matches!(
+            kind,
+            OutputType::Document(DocumentKind::Tasks | DocumentKind::Spec)
+        )
+    };
+    let newer = |id: &NodeId| {
+        state
+            .nodes
+            .get(&NodePath::from_node(id))
+            .and_then(|visit| visit.last_finished_seq)
+            .is_some_and(|seq| seq > at.at.get())
+    };
+    plan.workflow.nodes.iter().any(|(id, node)| {
+        match &node.kind {
+            NodeKind::Gate(gate) => {
+                let approves = gate.shows.iter().any(|read| {
+                    let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
+                        return matches!(read.kind, ReadKind::Input { .. });
+                    };
+                    plan.declared_outputs_for(node).get(output).is_some_and(obligation)
+                });
+                // A predicate producer can put an earlier approval back
+                // in the walk without a new answer at the gate itself.
+                (approves && (newer(id) || plan.ancestors(id).iter().any(newer)))
+                    || (newer(id)
+                        && gate.shows.iter().any(|r| r.kind == ReadKind::Changes)
+                        // The answer can exclude a previously possible writer.
+                        // Invalidate every possible preview, including that case.
+                        && plan.workflow.nodes.iter().any(|(writer, node)| {
+                            plan.can_edit(writer, node) && !node.common.standby && plan.ancestors(writer).contains(id)
+                        }))
+            }
+            NodeKind::Agent(agent) => newer(id) && agent.outputs.values().any(obligation),
+            NodeKind::Tasks(_) | NodeKind::Call(_) => newer(id),
+            _ => false,
+        }
+    })
+}
+
+/// Every entry to a delivery point checks the same obligations, including
+/// a route directly from an intermediate diff to a standby publisher.
+fn judgment_before(
+    id: &NodeId,
+    kind: &NodeKind,
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> Option<Step> {
+    let delivery = matches!(kind, NodeKind::PullRequest(_))
+        || matches!(kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
+    if !delivery || !needs_delivery_judgment(state, plan, matches!(kind, NodeKind::PullRequest(_)))
+    {
+        return None;
+    }
+    let path = NodePath::from_node(id);
+    Some(Step::DeliveryJudge {
+        step: StepId::derive(
+            &path,
+            state.nodes.get(&path).map_or(1, |s| s.visits + 1),
+            None,
+            StepKind::DeliveryJudge,
+            1,
+        ),
+        commit: state.head_commit.clone(),
+        delivery_point: id.as_str().to_string(),
+    })
+}
+
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     next_inner(state, plan, false)
@@ -219,8 +311,9 @@ pub fn project_call_state(
         tokens: root_state.tokens,
         grants: root_state.grants.clone(),
         open_findings: root_state.open_findings.clone(),
-        delivered_judged_commits: frame.delivered_judged_commits.clone(),
-        delivered_pr_judged_commits: frame.delivered_pr_judged_commits.clone(),
+        delivery_judgments: frame.delivery_judgments.clone(),
+        allocations: root_state.allocations.clone(),
+        partial_usage: root_state.partial_usage.clone(),
         expired_decisions,
         total_node_visits: root_state.total_node_visits,
         writer_lease_held_by,
@@ -628,29 +721,8 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
         if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
-            let is_pr = matches!(&node.kind, NodeKind::PullRequest(_));
-            let is_changes_gate = matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-            let needs_judgment = if is_pr {
-                !state
-                    .delivered_pr_judged_commits
-                    .contains(&state.head_commit)
-            } else if is_changes_gate {
-                !state.delivered_judged_commits.contains(&state.head_commit)
-            } else {
-                false
-            };
-            if needs_judgment && state.has_changes() {
-                return vec![Step::DeliveryJudge {
-                    step: StepId::derive(
-                        &path,
-                        ns.map_or(1, |s| s.visits + 1),
-                        None,
-                        StepKind::DeliveryJudge,
-                        1,
-                    ),
-                    commit: state.head_commit.clone(),
-                    delivery_point: nid.as_str().to_string(),
-                }];
+            if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
+                return vec![step];
             }
             if !matches!(node.kind, NodeKind::Gate(_)) {
                 let visits_cap = state.effective_visits_cap();
@@ -715,31 +787,8 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
             continue;
         }
 
-        // Delivery judgment before a delivery point (`pull_request` or gate showing `changes`)
-        // when the commit changed and has not yet been judged at the required coverage level.
-        let is_pr = matches!(&node.kind, NodeKind::PullRequest(_));
-        let is_changes_gate = matches!(&node.kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-        let needs_judgment = if is_pr {
-            !state
-                .delivered_pr_judged_commits
-                .contains(&state.head_commit)
-        } else if is_changes_gate {
-            !state.delivered_judged_commits.contains(&state.head_commit)
-        } else {
-            false
-        };
-        if needs_judgment && state.has_changes() {
-            return vec![Step::DeliveryJudge {
-                step: StepId::derive(
-                    &path,
-                    state.nodes.get(&path).map_or(1, |s| s.visits + 1),
-                    None,
-                    StepKind::DeliveryJudge,
-                    1,
-                ),
-                commit: state.head_commit.clone(),
-                delivery_point: nid.as_str().to_string(),
-            }];
+        if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
+            return vec![step];
         }
 
         if node.writes_tree() || matches!(node.kind, NodeKind::Call(_)) {
@@ -810,10 +859,8 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
     }
 
     // 8. Final delivery judgment at `end` when changes exist and have not been judged.
-    // Sub-workflows without their own invariants defer end-of-run delivery judgment to the root.
     if (!is_subworkflow || !plan.invariants.is_empty())
-        && state.has_changes()
-        && !state.delivered_judged_commits.contains(&state.head_commit)
+        && needs_delivery_judgment(state, plan, false)
     {
         return vec![Step::DeliveryJudge {
             step: StepId::run_level(StepKind::DeliveryJudge, 1),
@@ -901,10 +948,101 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
     }
 }
 
+/// The original positions of visible document reads in a gate. Positions
+/// stay stable when a conditional read disappears, including across calls.
+#[derive(Default)]
+pub struct GateOutputs(BTreeSet<usize>);
+
+impl GateOutputs {
+    /// Whether a read at this zero-based position belongs to the decision.
+    pub fn includes(&self, slot: usize) -> bool {
+        self.0.contains(&slot)
+    }
+}
+
+/// No explicit sources permits the implicit display. An empty selection
+/// excludes every explicit document without falling back to another one.
+pub fn gate_outputs(
+    gate: &crate::workflow::GateNode,
+    env: Option<&MapValueEnv>,
+) -> Option<GateOutputs> {
+    let mut sources = None;
+    for (slot, read) in gate.shows.iter().enumerate() {
+        let key = match &read.kind {
+            ReadKind::NodeOutput {
+                node,
+                output,
+                optional,
+            } => optional.then(|| format!("nodes.{node}.{output}")),
+            ReadKind::Input { name, optional } => optional.then(|| format!("inputs.{name}")),
+            _ => continue,
+        };
+        let selected = sources.get_or_insert_with(GateOutputs::default);
+        if key.is_some_and(|key| {
+            matches!(
+                env.and_then(|values| values.values.get(&key)),
+                None | Some(ExprValue::Absent)
+            )
+        }) {
+            continue;
+        }
+        if read.when.as_ref().is_none_or(|condition| {
+            env.is_some_and(|values| {
+                matches!(
+                    eval_expr(condition, values),
+                    Ok(Some(ExprValue::Bool(true)))
+                )
+            })
+        }) {
+            selected.0.insert(slot);
+        }
+    }
+    sources
+}
+
 /// Builds a [`MapValueEnv`] containing typed run inputs, built-in run/project/workflow/work_item/vars
 /// roots, resolved gate choices, accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
     resolve_walk(state, plan).env
+}
+
+/// Explain membership with the same facts and topological ordering used for execution.
+/// An unresolved condition can still enter the walk once its producer completes.
+pub fn excluded_reasons(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> BTreeMap<NodePath, &'static str> {
+    let walk = resolve_walk(state, plan);
+    plan.workflow
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            let path = NodePath::from_node(id);
+            let reason = if node.is_invariant() {
+                "checked at delivery"
+            } else if node.common.standby {
+                if state
+                    .nodes
+                    .get(&path)
+                    .is_some_and(|n| n.in_flight || n.owed_by_route)
+                {
+                    return None;
+                }
+                "standby"
+            } else if walk.unresolved.contains(id) {
+                "waiting for a condition"
+            } else if walk.active.contains(id) {
+                return None;
+            } else if is_recommender_skipped(id, node, state, plan) {
+                "a decision already supplies the answer"
+            } else if when_matches(node, &walk.env) == Some(false) {
+                "condition is false or its operand is absent"
+            } else {
+                "required input is outside this branch"
+            };
+            Some((path, reason))
+        })
+        .collect()
 }
 
 /// Returns the set of node IDs active on the current walk of `plan` under `state`.
@@ -913,15 +1051,52 @@ pub fn active_walk_nodes(state: &RunState, plan: &CheckedWorkflow) -> BTreeSet<N
     resolve_walk(state, plan).active
 }
 
-struct Walk {
-    env: MapValueEnv,
-    active: BTreeSet<NodeId>,
-    unresolved: BTreeSet<NodeId>,
+/// Edits cannot cancel the checks that authorize them. Re-evaluate membership
+/// with the paths known at entry or approval, retaining current routing,
+/// published outputs and open findings so later decisions still take effect.
+pub fn retains_checks(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    node: &NodeId,
+    history: &[Event],
+) -> bool {
+    if plan
+        .workflow
+        .nodes
+        .get(node)
+        .is_some_and(|n| n.common.standby)
+        || resolve_walk(state, plan).active.contains(node)
+    {
+        return true;
+    }
+    if state.changed_paths.is_empty() {
+        return false;
+    }
+    let paths = history
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::TreeAudited { changed_paths, .. } => Some(changed_paths),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    paths != state.changed_paths
+        && resolve_walk_with_paths(state, plan, &paths)
+            .active
+            .contains(node)
 }
 
-fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
+pub(crate) struct Walk {
+    pub(crate) env: MapValueEnv,
+    pub(crate) active: BTreeSet<NodeId>,
+    pub(crate) unresolved: BTreeSet<NodeId>,
+}
+
+/// Apply declared types and defaults to the raw inputs of a run or simulation.
+pub(crate) fn input_env(inputs: &BTreeMap<String, String>, plan: &CheckedWorkflow) -> MapValueEnv {
     let mut env = MapValueEnv::default();
-    for (k, v) in &state.inputs {
+    for (k, v) in inputs {
         let is_declared = InputName::parse(k)
             .ok()
             .is_some_and(|id| plan.workflow.inputs.contains_key(&id));
@@ -931,7 +1106,7 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         }
     }
     for (name, input) in &plan.workflow.inputs {
-        let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
+        let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) else {
             continue;
         };
         if let Ok(value) = input_value(input, raw) {
@@ -939,9 +1114,22 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         }
     }
 
+    env
+}
+
+fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
+    resolve_walk_with_paths(state, plan, &state.changed_paths)
+}
+
+fn resolve_walk_with_paths(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    paths: &BTreeSet<String>,
+) -> Walk {
+    let mut env = input_env(&state.inputs, plan);
     env.values.insert(
         "run.changed".to_string(),
-        ExprValue::Paths(state.changed_paths.iter().cloned().collect()),
+        ExprValue::Paths(paths.iter().cloned().collect()),
     );
     env.values.insert(
         "run.base".to_string(),
@@ -1028,12 +1216,21 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         );
     }
     for (path, ns) in &state.nodes {
-        if ns.outputs.is_empty() {
-            continue;
-        }
         let declared = NodeId::parse(path.as_str())
             .ok()
             .map(|id| plan.declared_outputs_for(&id));
+        // A completed producer that omits an optional export supplies absence.
+        // A preview without simulated facts must still wait for the producer.
+        if NodeId::parse(path.as_str()).is_ok_and(|id| plan.call_outputs.contains_key(&id))
+            && ns.last_finished_seq.is_some()
+            && !ns.in_flight
+            && ns.last_failed.is_none()
+        {
+            for name in declared.iter().flat_map(|d| d.keys()) {
+                env.values
+                    .insert(format!("nodes.{path}.{name}"), ExprValue::Absent);
+            }
+        }
         for (out_name, val) in &ns.outputs {
             let key = format!("nodes.{}.{}", path.as_str(), out_name.as_str());
             let kind = declared
@@ -1047,6 +1244,17 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
     }
     env.findings = state.open_findings.values().copied().collect();
 
+    resolve_conditions(plan, env, |nid, node| {
+        is_recommender_skipped(nid, node, state, plan)
+    })
+}
+
+/// Evaluate one concrete set of facts, keeping pending and excluded branches distinct.
+pub(crate) fn resolve_conditions(
+    plan: &CheckedWorkflow,
+    mut env: MapValueEnv,
+    skip_advice: impl Fn(&NodeId, &crate::workflow::Node) -> bool,
+) -> Walk {
     // Mark outputs of nodes definitively excluded by `when == false` (or a required read of a
     // definitively excluded node) as `ExprValue::Absent` in topological order so downstream
     // `present(nodes.X.out?)` resolves to `false` instead of staying `NotYetKnown` forever.
@@ -1072,26 +1280,14 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
             .filter(|dep| plan.has_required_read(nid, dep));
         let absent = condition == Some(false)
             || required.clone().any(|dep| excluded.contains(dep))
-            || is_recommender_skipped(nid, node, state, plan);
+            || skip_advice(nid, node);
         if absent {
+            env.absent_nodes.insert(nid.to_string());
             excluded.insert(nid.clone());
         } else if condition.is_none() || required.any(|dep| unresolved.contains(dep)) {
             unresolved.insert(nid.clone());
         } else {
             active.insert(nid.clone());
-            // Completed nodes that omitted an optional declared output (such as a `call`
-            // omitting an optional branch export) resolve that output to `Absent` so downstream
-            // `present(nodes.X.out?)` settles cleanly instead of staying unknown indefinitely.
-            let np = NodePath::from_node(nid);
-            if let Some(ns) = state.nodes.get(&np) {
-                if ns.last_finished_seq.is_some() && !ns.in_flight && ns.last_failed.is_none() {
-                    for out in plan.declared_outputs_for(nid).keys() {
-                        env.values
-                            .entry(format!("nodes.{nid}.{out}"))
-                            .or_insert(ExprValue::Absent);
-                    }
-                }
-            }
             continue;
         }
         // Previous visits stay in the log, but cannot authorize a different branch.
@@ -1221,7 +1417,7 @@ fn open_failure_decision_step(
     route_target: Option<&NodeId>,
 ) -> Step {
     let mut menu = Vec::new();
-    if matches!(failure, Failure::Cap { .. }) {
+    if matches!(failure, Failure::Cap { cap, .. } if *cap != CapKind::SessionTokens) {
         if let Ok(grant_id) = OptionId::parse("grant") {
             menu.push(DecisionOption {
                 id: grant_id,
@@ -1324,7 +1520,7 @@ fn when_matches(node: &crate::workflow::Node, env: &MapValueEnv) -> Option<bool>
     }
 }
 
-fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
+pub(crate) fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
     match &opt.requires {
         None => true,
         Some((_, req, _)) => matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(true)))),
@@ -1367,52 +1563,59 @@ fn is_recommender_skipped(
     state: &RunState,
     plan: &CheckedWorkflow,
 ) -> bool {
-    let NodeKind::Agent(a) = &node.kind else {
+    can_skip_advice(nid, node, plan, state.config.default_ask, |gid| {
+        GateId::parse(gid.as_str())
+            .ok()
+            .is_some_and(|g| state.given_gates.contains_key(&g))
+    })
+}
+
+/// A supplied answer replaces advice alone. Other outputs, required reads and
+/// mandatory approvals keep the producer in the walk.
+pub(crate) fn can_skip_advice(
+    nid: &NodeId,
+    node: &crate::workflow::Node,
+    plan: &CheckedWorkflow,
+    default_ask: crate::config::AskPolicy,
+    has_answer: impl Fn(&NodeId) -> bool,
+) -> bool {
+    use crate::config::AskPolicy;
+    let NodeKind::Agent(agent) = &node.kind else {
         return false;
     };
-    let only_rec = !a.outputs.is_empty()
-        && a.outputs
+    if plan.ignore_given_gates
+        || default_ask == AskPolicy::Always
+        || plan.workflow.defaults.ask == Some(AskPolicy::Always)
+        || agent.outputs.is_empty()
+        || agent
+            .outputs
             .values()
-            .all(|t| *t == OutputType::Document(DocumentKind::Recommendation));
-    if !only_rec {
+            .any(|ty| *ty != OutputType::Document(DocumentKind::Recommendation))
+        || plan
+            .required_reads
+            .values()
+            .any(|reads| reads.contains(nid))
+    {
         return false;
     }
-    let gates: Vec<&NodeId> = plan
-        .workflow
-        .nodes
-        .iter()
-        .filter_map(|(gid, gn)| match &gn.kind {
-            NodeKind::Gate(g) if g.recommended_by.as_ref().is_some_and(|(_, r)| r == nid) => {
-                Some(gid)
-            }
-            _ => None,
-        })
-        .collect();
-    // Supplying a gate choice replaces advice, but cannot supply a required document
-    // or bypass active policy / `ask: always` / explicit approver confirmation.
-    if plan.ignore_given_gates {
-        return false;
-    }
-    !gates.is_empty()
-        && gates.iter().all(|gid| {
-            let Some(NodeKind::Gate(g)) = plan.workflow.nodes.get(*gid).map(|n| &n.kind) else {
-                return false;
-            };
-            if !g.approvers.is_empty()
-                || g.ask == Some(crate::config::AskPolicy::Always)
-                || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
-                || state.config.default_ask == crate::config::AskPolicy::Always
+    let mut recommends = false;
+    for (id, candidate) in &plan.workflow.nodes {
+        let NodeKind::Gate(gate) = &candidate.kind else {
+            continue;
+        };
+        if gate
+            .recommended_by
+            .as_ref()
+            .is_some_and(|(_, producer)| producer == nid)
+        {
+            if !gate.approvers.is_empty() || gate.ask == Some(AskPolicy::Always) || !has_answer(id)
             {
                 return false;
             }
-            GateId::parse(gid.as_str())
-                .ok()
-                .is_some_and(|g| state.given_gates.contains_key(&g))
-        })
-        && !plan
-            .forward_deps
-            .iter()
-            .any(|(reader, deps)| deps.contains(nid) && plan.has_required_read(reader, nid))
+            recommends = true;
+        }
+    }
+    recommends
 }
 
 /// Nodes blocked by unfinished work have no entry. Skipped nodes carry the
@@ -1679,6 +1882,8 @@ fn extract_recommended_option(
 /// Scripted responses used by [`run_pure_driver`] to test workflows without processes or I/O.
 #[derive(Debug, Clone, Default)]
 pub struct PureScript {
+    /// Frozen run inputs for conditions evaluated in the same way as a live run.
+    pub inputs: BTreeMap<String, String>,
     /// Gate answers keyed by `(gate_node_id, visit_number)`.
     pub gate_answers: BTreeMap<(String, u32), OptionId>,
     /// Node outputs keyed by `(node_id, visit_number)`.
@@ -1721,7 +1926,7 @@ pub fn run_pure_driver(
             workflow_digest: Digest::example(),
             config: Box::new(crate::config::Config::default()),
             base_sha: "0000000000000000000000000000000000000000".to_string(),
-            inputs: BTreeMap::new(),
+            inputs: script.inputs.clone(),
             given_gates,
             work_item_fingerprint: None,
             effective_level: None,
@@ -1849,6 +2054,7 @@ pub fn run_pure_driver(
                         option: chosen.clone(),
                         text: None,
                         how,
+                        checked_revision: None,
                     },
                     &mut state,
                     &mut events,
@@ -1893,6 +2099,7 @@ pub fn run_pure_driver(
                         decision,
                         option: to,
                         text: None,
+                        checked_revision: None,
                         how: DecisionResolutionHow::Fit,
                     },
                     &mut state,
@@ -1964,6 +2171,7 @@ pub fn run_pure_driver(
                         decision,
                         option,
                         text: None,
+                        checked_revision: None,
                         how: DecisionResolutionHow::Expiry,
                     },
                     &mut state,
@@ -2052,6 +2260,83 @@ mod tests {
         }
     }
 
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/exec_loop/tasks.rs`
+    #[test]
+    fn settled_findings_reactivate_delivery_checks_on_the_same_commit() {
+        let workflow = parse_workflow(
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks]
+    when: 'open("major") == 0'
+    options: [{id: ok, label: Approve}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &Default::default()).unwrap();
+        let mut state = RunState {
+            head_commit: "candidate".into(),
+            ..Default::default()
+        };
+        let gate = NodePath::parse("approve").unwrap();
+        state
+            .nodes
+            .entry(gate.clone())
+            .or_default()
+            .last_finished_seq = Some(1);
+        state.gates.insert(
+            GateId::parse("approve").unwrap(),
+            OptionId::parse("ok").unwrap(),
+        );
+        let id = crate::id::FindingId::example();
+        state = fold(
+            state,
+            &mk_ev(
+                2,
+                EventBody::FindingPosted {
+                    id: id.clone(),
+                    node: NodePath::parse("review").unwrap(),
+                    severity: crate::document::FindingSeverity::Major,
+                    title: "Review".into(),
+                    location: crate::document::FindingLocation::Tree {
+                        path: "README.md".into(),
+                        line: None,
+                    },
+                },
+            ),
+        );
+        assert!(excluded_reasons(&state, &plan).contains_key(&gate));
+        state = fold(
+            state,
+            &mk_ev(
+                3,
+                EventBody::DeliveryJudged {
+                    step: StepId::run_level(StepKind::DeliveryJudge, 1),
+                    commit: "candidate".into(),
+                    delivery_point: "settle".into(),
+                    includes_enclosing_invariants: true,
+                    results: vec![],
+                },
+            ),
+        );
+        assert!(!needs_delivery_judgment(&state, &plan, false));
+        state = fold(
+            state,
+            &mk_ev(
+                4,
+                EventBody::FindingSettled {
+                    id,
+                    how: "fixed".into(),
+                },
+            ),
+        );
+        assert!(!excluded_reasons(&state, &plan).contains_key(&gate));
+        assert!(needs_delivery_judgment(&state, &plan, false));
+    }
+
     fn test_cfg() -> Config {
         let mut cfg = Config::default();
         cfg.runners.insert(
@@ -2132,6 +2417,7 @@ nodes:
                     decision,
                     option: OptionId::parse("approve").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2379,6 +2665,7 @@ nodes:
                     decision: d_gate,
                     option: OptionId::parse("redo").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2437,6 +2724,7 @@ nodes:
                     decision: d_ask,
                     option: OptionId::parse("answer").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -2489,6 +2777,7 @@ nodes:
                 decision: d_fail,
                 option: OptionId::parse("retry").unwrap(),
                 text: None,
+                checked_revision: None,
                 how: DecisionResolutionHow::Person,
             },
         ));
@@ -2614,6 +2903,7 @@ nodes:
                     decision: d_fail,
                     option: OptionId::parse("retry").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),
@@ -3125,6 +3415,7 @@ nodes:
         assert_eq!(visits, ["suggest", "approve", "publish"]);
     }
 
+    /// Reached by: `crates/domain/src/check.rs`
     #[test]
     fn given_gate_skips_recommendation_but_waits_for_its_review() {
         let workflow = parse_workflow(
@@ -3150,6 +3441,31 @@ nodes:
         )
         .unwrap();
         let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        for policy in [
+            crate::config::AskPolicy::WhenNeeded,
+            crate::config::AskPolicy::Always,
+        ] {
+            let options = crate::check::WalkOptions {
+                default_ask: policy,
+                gates: BTreeMap::from([(
+                    NodeId::parse("ship").unwrap(),
+                    OptionId::parse("ship").unwrap(),
+                )]),
+                ..Default::default()
+            };
+            let preview = crate::check::simulate_walk(&plan, &options);
+            let steps: Vec<_> = preview
+                .entries
+                .iter()
+                .map(|entry| entry.node.as_str())
+                .collect();
+            match policy {
+                crate::config::AskPolicy::WhenNeeded => assert_eq!(steps, ["review", "ship"]),
+                crate::config::AskPolicy::Always => {
+                    assert_eq!(steps, ["review", "suggest", "ship"])
+                }
+            }
+        }
         let mut state = replay(&[mk_ev(1, base_created())]);
         state.given_gates.insert(
             GateId::parse("ship").unwrap(),
@@ -3372,6 +3688,7 @@ nodes:
                     decision: dec1,
                     option: OptionId::parse("direct").unwrap(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Person,
                 },
             ),

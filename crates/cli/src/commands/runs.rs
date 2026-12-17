@@ -739,17 +739,27 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     };
 
     if let Some(opt) = args.option {
-        ctx.exec(
-            Method::DecisionResolve,
-            json!({
-                "run_id": canonical_run,
-                "decision_id": target_decision,
-                "option": opt,
-                "text": args.text,
-                "answers": answers,
-            }),
-        )
-        .await
+        let interactive = ctx.stream.stdout_tty && !ctx.flags.json && !ctx.flags.tsv;
+        let mut output = ctx
+            .exec(
+                Method::DecisionResolve,
+                json!({
+                    "run_id": canonical_run,
+                    "decision_id": target_decision,
+                    "option": opt,
+                    "text": args.text,
+                    "answers": answers,
+                    "return_after_commit": interactive,
+                    "supports_criterion_scopes": true,
+                }),
+            )
+            .await;
+        if interactive && output.exit_code == 0 {
+            output.stdout.insert_str(0, &format!(
+                "Decision {target_decision} recorded. Follow with yunta status {canonical_run} --follow.\n"
+            ));
+        }
+        output
     } else if let Some(val) = last_decision_val {
         if ctx.flags.tsv && !submitted_notes.is_empty() {
             if let Ok(dec) = serde_json::from_value::<DecisionView>(val.clone()) {

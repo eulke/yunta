@@ -44,6 +44,12 @@ const TEST_OUTPUT_TOKENS: u64 = 60;
 pub enum ProtocolTestMode {
     /// Fulfill declared outputs and carried notes via the real `RunToolServer` socket.
     AutoFulfill,
+    /// Supply a guard whose verdict can change with the candidate checkout.
+    AutoFulfillWithPlanGuard { command: String },
+    /// Submit the supplied assignment through the same validation as a planner.
+    AutoFulfillWithPlan { plan: Box<TasksDocument> },
+    /// Publish a distinct proposal, then patch only its description on a return visit.
+    RevisePlan,
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
     /// concrete resolved model when an auto-model session opens (`spec.model.is_none()`).
     AutoFulfillWithResolvedModel { model: String },
@@ -305,7 +311,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .send(SessionEvent::TurnEnded {
                                     turn_id: turn.id.clone(),
                                     stop_reason: StopReason::Interrupted,
-                                    usage: None,
+                                    usage: Some(Usage::from_counters(35, 0, 0, 0, None)),
                                     response_text: "interrupted".to_string(),
                                 })
                                 .await;
@@ -355,7 +361,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                     } else {
                         &initial_prompt
                     };
-                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt).await {
+                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt, &mode).await {
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx
                             .send(SessionEvent::Notice {
@@ -427,7 +433,12 @@ async fn ask_questions_via_socket(spec: &SessionSpec) -> Result<(), String> {
         .await
         .map_err(|e| format!("flush initialized notification: {e}"))?;
 
-    let payload = build_output_value("questions", &spec.tree, &BTreeMap::new());
+    let payload = build_output_value(
+        "questions",
+        &spec.tree,
+        &BTreeMap::new(),
+        &ProtocolTestMode::AutoFulfill,
+    );
     let _resp = rpc_roundtrip(
         &mut reader,
         &mut wr,
@@ -448,7 +459,11 @@ async fn ask_questions_via_socket(_spec: &SessionSpec) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), String> {
+async fn fulfill_via_socket(
+    spec: &SessionSpec,
+    prompt: &str,
+    mode: &ProtocolTestMode,
+) -> Result<(), String> {
     let Some(sock) = &spec.mcp_socket else {
         return Ok(());
     };
@@ -518,21 +533,24 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), Stri
         let outputs = parse_declared_outputs(prompt);
         let gate_menus = parse_gate_menus(prompt);
         for (name, ty) in outputs {
-            let value = build_output_value(&ty, &spec.tree, &gate_menus);
-            let _resp = rpc_roundtrip(
-                &mut reader,
-                &mut wr,
-                rpc_id,
-                "tools/call",
-                json!({
-                    "name": "submit",
-                    "arguments": {
-                        "output": name,
-                        "value": value
-                    }
-                }),
-            )
-            .await?;
+            let mut value = build_output_value(&ty, &spec.tree, &gate_menus, mode);
+            let revision =
+                matches!(mode, ProtocolTestMode::RevisePlan) && ty == "tasks" && name != "tasks";
+            let digest = prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Draft base digest: "));
+            let request = if let (true, Some(digest)) = (revision, digest) {
+                json!({"name": "patch_submission", "arguments": {
+                    "output": name, "base_digest": digest, "path": "/description", "value": "Feedback addressed"
+                }})
+            } else {
+                if revision {
+                    let summary = value.get_mut("summary").ok_or("Missing task summary")?;
+                    *summary = json!("Independent revision");
+                }
+                json!({"name": "submit", "arguments": {"output": name, "value": value}})
+            };
+            let _resp = rpc_roundtrip(&mut reader, &mut wr, rpc_id, "tools/call", request).await?;
             rpc_id += 1;
         }
     }
@@ -541,7 +559,11 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), Stri
 }
 
 #[cfg(not(unix))]
-async fn fulfill_via_socket(_spec: &SessionSpec, _prompt: &str) -> Result<(), String> {
+async fn fulfill_via_socket(
+    _spec: &SessionSpec,
+    _prompt: &str,
+    _mode: &ProtocolTestMode,
+) -> Result<(), String> {
     Ok(())
 }
 
@@ -645,9 +667,19 @@ fn parse_gate_menus(prompt: &str) -> BTreeMap<String, Vec<String>> {
     menus
 }
 
-fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<String>>) -> Value {
+fn build_output_value(
+    ty: &str,
+    tree: &Path,
+    gate_menus: &BTreeMap<String, Vec<String>>,
+    mode: &ProtocolTestMode,
+) -> Value {
     match ty {
         "tasks" => {
+            let guard = match mode {
+                ProtocolTestMode::AutoFulfillWithPlan { plan } => return json!(plan),
+                ProtocolTestMode::AutoFulfillWithPlanGuard { command } => command.as_str(),
+                _ => "true",
+            };
             let task_id = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
             let doc = TasksDocument {
                 summary: "Implement requested change cleanly.".to_string(),
@@ -664,7 +696,7 @@ fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<S
                     title: "Apply requested change".to_string(),
                     scope: vec!["**".to_string()],
                     criteria: vec![TaskCriterion::Cmd {
-                        cmd: "true".to_string(),
+                        cmd: guard.to_string(),
                         proves: "Baseline guard remains green".to_string(),
                         proof: Vec::new(),
                         guard: true,
@@ -685,8 +717,21 @@ fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<S
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }
         "spec" => {
+            let task = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
             let doc = SpecDocument {
-                tasks: BTreeMap::new(),
+                tasks: BTreeMap::from([(
+                    task,
+                    yunta_domain::document::TaskSpec {
+                        files: vec![yunta_domain::document::SpecFile {
+                            path: "tests/check-feature.sh".into(),
+                            content: "test -f feature.txt\n".into(),
+                        }],
+                        tests: vec![yunta_domain::document::SpecTest {
+                            cmd: "sh tests/check-feature.sh".into(),
+                            proves: "The feature file exists".into(),
+                        }],
+                    },
+                )]),
             };
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }

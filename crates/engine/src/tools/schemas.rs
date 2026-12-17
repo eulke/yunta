@@ -10,10 +10,14 @@ use yunta_contract::tools::RunTool;
 use yunta_domain::document::{FindingLocation, FindingSeverity, QuestionsDocument, TaskCriterion};
 use yunta_domain::id::FindingId;
 
-/// Parameters for `task` (no input fields).
+/// Task context lookup.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TaskToolParams {}
+pub struct TaskToolParams {
+    /// Request the assigned contract again if the initial prompt is unavailable.
+    #[serde(default)]
+    pub include_contract: bool,
+}
 
 /// Parameters for `check`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -38,6 +42,9 @@ pub struct SubmitToolParams {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSubmissionToolParams {
+    /// Required for the first edit of a completed visit, as printed in the prompt.
+    #[serde(default)]
+    pub base_digest: Option<String>,
     /// Optional output name; defaults to the last submitted output.
     #[serde(default)]
     pub output: Option<String>,
@@ -226,7 +233,7 @@ pub fn rmcp_tool(tool: RunTool) -> Tool {
 fn tool_descriptor_object(tool: RunTool) -> (&'static str, JsonObject) {
     match tool {
         RunTool::Task => (
-            "Read the current task contract: scope, criteria, planned changes, spec proofs, and carried person notes.",
+            "Read proof files, contestable criteria and notes. Set include_contract to repeat the assigned task from the prompt.",
             schema_object::<TaskToolParams>(),
         ),
         RunTool::Check => (

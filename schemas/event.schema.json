@@ -91,16 +91,25 @@
     },
     "CapKind": {
       "description": "Resource cap discriminant.",
-      "enum": [
-        "tokens",
-        "wall_time",
-        "visits",
-        "depth",
-        "memory",
-        "processes",
-        "disk"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "tokens",
+            "wall_time",
+            "visits",
+            "depth",
+            "memory",
+            "processes",
+            "disk"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "session_tokens",
+          "description": "A per-session allowance, including a tighter ceiling supplied by the node.",
+          "type": "string"
+        }
+      ]
     },
     "CommandName": {
       "description": "Identifier of a configured project command.",
@@ -1163,6 +1172,17 @@
                 "null"
               ]
             },
+            "review_role": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A review seat owns instructions even before the first turn starts.\nIts fallback runner can differ from this role."
+            },
             "runner_name": {
               "anyOf": [
                 {
@@ -1227,6 +1247,16 @@
         },
         {
           "properties": {
+            "allocation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnAllocation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "carried_messages": {
               "default": [],
               "items": {
@@ -1282,6 +1312,16 @@
               "const": "turn_finished",
               "type": "string"
             },
+            "metrics": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnMetrics"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "session": {
               "$ref": "#/$defs/SessionId"
             },
@@ -1297,6 +1337,50 @@
             "session",
             "usage",
             "stop_reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The read-only role satisfies its criteria for this candidate and set of inputs.",
+          "properties": {
+            "candidate": {
+              "type": "string"
+            },
+            "contract": {
+              "$ref": "#/$defs/Digest"
+            },
+            "kind": {
+              "const": "review_completed",
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodePath"
+            },
+            "outputs": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "role": {
+              "$ref": "#/$defs/RunnerName"
+            },
+            "session": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "visit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "node",
+            "visit",
+            "role",
+            "session",
+            "candidate",
+            "contract",
+            "outputs"
           ],
           "type": "object"
         },
@@ -2203,6 +2287,15 @@
         },
         {
           "properties": {
+            "checked_revision": {
+              "description": "Revision verified before the complete transaction, including any worker release.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "decision": {
               "$ref": "#/$defs/DecisionId"
             },
@@ -3640,6 +3733,15 @@
           ],
           "default": null
         },
+        "downstream_tokens": {
+          "description": "Weighted tokens unavailable to task workers, for downstream agents.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "inline_context": {
           "$ref": "#/$defs/ByteSize"
         },
@@ -3708,6 +3810,10 @@
             }
           ],
           "default": null
+        },
+        "strict_token_budget": {
+          "description": "Require enforceable weighted limits before calling a provider.",
+          "type": "boolean"
         },
         "tool_output_inline": {
           "$ref": "#/$defs/ByteSize"
@@ -4739,6 +4845,136 @@
         "cache_read",
         "output",
         "weighted_tokens"
+      ],
+      "type": "object"
+    },
+    "TurnAllocation": {
+      "description": "Ownership and remaining exposure of a paid turn. The log sequence identifies\none attempt even if a new session derives the same workflow step.",
+      "properties": {
+        "implementation": {
+          "description": "Includes a writer planning its own work before individual tasks exist.",
+          "type": "boolean"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "node",
+        "visit",
+        "implementation",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "TurnMetrics": {
+      "description": "Measured turn activity. Reasoning is a subset of output when reported.\nTool counts and prompt byte lengths never include tool arguments or content.",
+      "properties": {
+        "prompt_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prompt_parts": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Bytes of supplied context by source. Includes no document content.",
+          "type": "object"
+        },
+        "provisional": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenTotals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimate visible before the provider supplies its final turn totals."
+        },
+        "reasoning": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repair": {
+          "type": "boolean"
+        },
+        "requested_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "description": "Sequence of the start that owns these counters.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_errors": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uncertain": {
+          "description": "Provider counters do not reconcile or the turn ends without a usage report.",
+          "type": "boolean"
+        },
+        "unsettled": {
+          "description": "A partial snapshot after loss of contact keeps the allocation open.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "prompt_bytes",
+        "tool_calls",
+        "tool_errors",
+        "repair"
       ],
       "type": "object"
     },

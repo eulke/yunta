@@ -42,13 +42,13 @@ use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, BoxRunResult,
-    DecisionNoteParams, DecisionResolveParams, IngestionSubmitParams, IngestionSubmitResult,
-    KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult,
-    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult,
-    LearningDismissParams, LearningProposalsResult, LearningSignalsParams, LearningSignalsResult,
-    LearningTriggerParams, LearningTriggerResult, MetricsExportResult, MetricsFlakyResult,
-    RunDeleteParams, RunDeleteResult, RunGrantParams, RunPruneParams, RunPruneResult, RunRequest,
-    RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
+    DecisionNoteParams, DecisionResolveParams, DecisionSubmission, IngestionSubmitParams,
+    IngestionSubmitResult, KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams,
+    KnowledgeResolveResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams,
+    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
+    LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
+    MetricsFlakyResult, RunDeleteParams, RunDeleteResult, RunGrantParams, RunPruneParams,
+    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind, PreflightReport,
@@ -87,6 +87,8 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// A complete check set and the validated configuration used to resolve it.
 struct QueueChecks {
+    pending_proofs: Vec<(yunta_exec::judge::CheckSpec, Vec<String>)>,
+    proofs: crate::tools::validate::ProofFiles,
     target_commit: String,
     cfg: Config,
     specs: Vec<yunta_exec::judge::CheckSpec>,
@@ -130,6 +132,14 @@ pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<Strin
     let url = res?;
     let trimmed = url.stdout.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn empty_append() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        Some("store"),
+        "atomic event append returned no event",
+    )
 }
 
 /// Verifies that the SQLite database file at `path` passes `PRAGMA integrity_check`.
@@ -696,6 +706,49 @@ fn apply_run_request_overrides(
     req: &RunRequest,
     cfg: &Config,
 ) -> Result<(), ProtocolError> {
+    // Check explicit answers on new requests only. Replaying frozen workflows
+    // must preserve the gate choices that the run originally accepted.
+    for (name, answer) in &req.gates {
+        let gate = NodeId::parse(name.as_str()).ok()
+            .and_then(|id| wf.nodes.get(&id))
+            .and_then(|node| match &node.kind {
+                NodeKind::Gate(gate) => Some(gate),
+                _ => None,
+            })
+            .ok_or_else(|| ProtocolError::invalid("unknown_gate",
+                format!("Workflow {} has no gate {name}. Remove that answer or select the workflow that defines it.", req.workflow)))?;
+        if !gate.options.iter().any(|option| option.id == *answer) {
+            return Err(ProtocolError::invalid(
+                "unknown_gate_option",
+                format!(
+                    "Gate {name} in {} has no option {answer}. Check the workflow before starting.",
+                    req.workflow
+                ),
+            ));
+        }
+    }
+    // Stored overrides replay the choices accepted when the run started.
+    for key in req
+        .runners
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "*" | "default"))
+    {
+        let Ok(nid) = NodeId::parse(key.trim()) else {
+            continue;
+        };
+        if wf
+            .nodes
+            .get(&nid)
+            .is_some_and(|node| matches!(&node.kind, NodeKind::Agent(a) if a.runners.len() > 1))
+        {
+            return Err(ProtocolError::invalid(
+                "review_roles_required",
+                format!(
+                    "Node {nid} requires multiple reviewers. A single runner cannot replace them."
+                ),
+            ));
+        }
+    }
     apply_run_request_overrides_raw(wf, effective_gates, req.ask_always, &req.runners, cfg)
 }
 
@@ -804,6 +857,10 @@ fn validate_hierarchical_runner_overrides(
                         )
                     })?;
                 cur_wf = sub_wf;
+            } else if matches!(&node.kind, NodeKind::Agent(a) if a.runners.len() > 1) {
+                return Err(ProtocolError::invalid("review_roles_required", format!(
+                    "Node {node_key} requires multiple reviewers. A single runner cannot replace them."
+                )));
             } else if !matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 return Err(ProtocolError::invalid(
                     "invalid_runner_override",
@@ -1265,6 +1322,7 @@ pub struct Engine {
     model_discovery_cache: Arc<ModelDiscoveryCache>,
     codex_discovery_lock: Arc<tokio::sync::Mutex<()>>,
     run_drivers: RunDrivers,
+    pub(crate) budgets: Arc<crate::exec_loop::budget::Budgets>,
     provider_search_path: Arc<Mutex<Option<String>>>,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
@@ -1279,6 +1337,58 @@ pub struct Engine {
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) struct RecordedCall {
+    pub(crate) frame: Option<ActiveCallFrame>,
+    pub(crate) completed: bool,
+}
+/// Preserve the final state of each call, including its resolved gates,
+/// until its parent starts a replacement invocation.
+pub(crate) fn recorded_calls(events: &[Event]) -> (RunState, BTreeMap<NodePath, RecordedCall>) {
+    let mut records: BTreeMap<NodePath, RecordedCall> = BTreeMap::new();
+    let mut replay_state = RunState::default();
+    for ev in events {
+        if let EventBody::NodeFinished { node, .. } = &ev.body {
+            if let Some(live_frame) = replay_state.active_calls.get(node).cloned() {
+                if let Some(rec) = records.get_mut(node) {
+                    rec.frame = Some(live_frame);
+                    rec.completed = true;
+                }
+            }
+        }
+        replay_state = yunta_domain::fold::fold(replay_state, ev);
+        match &ev.body {
+            EventBody::CallEntered { node: cp, .. } => {
+                records.retain(|p, _| p.strip_prefix(cp).is_none());
+                let live_frame = replay_state.active_calls.get(cp).cloned();
+                records.insert(
+                    cp.clone(),
+                    RecordedCall {
+                        frame: live_frame,
+                        completed: false,
+                    },
+                );
+            }
+            EventBody::NodeFailed { node, .. } => {
+                for (p, rec) in &mut records {
+                    if p == node || p.strip_prefix(node).is_some() {
+                        rec.completed = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Synchronize live `ActiveCallFrame`s (including resolved gates) for still-active
+    // enclosing calls so nested child PR delivery evaluates walk membership accurately.
+    for (cp, live_frame) in &replay_state.active_calls {
+        if let Some(rec) = records.get_mut(cp) {
+            rec.frame = Some(live_frame.clone());
+        }
+    }
+
+    (replay_state, records)
 }
 
 impl Engine {
@@ -1397,6 +1507,7 @@ impl Engine {
             model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
             codex_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             run_drivers: Arc::default(),
+            budgets: Arc::default(),
             provider_search_path: Arc::new(Mutex::new(None)),
             voice_sink: Arc::new(Mutex::new(None)),
             run_event_sink: Arc::new(Mutex::new(None)),
@@ -1493,6 +1604,7 @@ impl Engine {
             model_discovery_cache: Arc::clone(&self.model_discovery_cache),
             codex_discovery_lock: Arc::clone(&self.codex_discovery_lock),
             run_drivers: Arc::clone(&self.run_drivers),
+            budgets: Arc::clone(&self.budgets),
             provider_search_path: Arc::clone(&self.provider_search_path),
             voice_sink: Arc::clone(&self.voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
@@ -1731,7 +1843,7 @@ impl Engine {
         yunta_sandbox::env::SecretRedactor::with_patterns(secrets, &patterns)
     }
 
-    fn emit_run_event(&self, run_id: &RunId) {
+    pub(crate) fn emit_run_event(&self, run_id: &RunId) {
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);
@@ -2151,6 +2263,112 @@ impl Engine {
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
+        self.append_next_event_with_handoff(run_id, actor, body, || {})
+    }
+
+    /// Commit only on the version that supplied both the owner and the balance.
+    /// The caller notifies subscribers after releasing its live accounting lock.
+    pub(crate) fn try_append_at_revision(
+        &self,
+        run: &RunId,
+        seq: u64,
+        body: EventBody,
+    ) -> Result<bool, ProtocolError> {
+        if self.is_shutting_down() {
+            return Err(ProtocolError::refused(
+                "daemon_shutting_down",
+                "The daemon is stopping",
+            ));
+        }
+        match self.store.append_checked_batch(
+            run,
+            seq,
+            (self.clock)(),
+            vec![(Actor::engine(), body)],
+        ) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Err(ProtocolError::not_found("run", run.as_str())),
+            Err(StoreError::SequenceMismatch { .. }) => Ok(false),
+            Err(error) => Err(store_err(error)),
+        }
+    }
+
+    /// Two drivers may compute the same next step. Only the writer holding the
+    /// scheduling revision can claim it, including the interval spent judging.
+    pub(crate) fn claim_visit(
+        &self,
+        run: &RunId,
+        state: &RunState,
+        node: &NodePath,
+        visit: u32,
+    ) -> Result<bool, ProtocolError> {
+        let owned = self.try_append_at_revision(
+            run,
+            state.last_seq,
+            EventBody::NodeStarted {
+                node: node.clone(),
+                visit,
+                base_commit: state.head_commit.clone(),
+                reads: Vec::new(),
+                owed_by_route: None,
+                run_changed_digest: None,
+            },
+        )?;
+        if owned {
+            self.emit_run_event(run);
+        }
+        Ok(owned)
+    }
+
+    /// Close a review only if its owner, visit and checkout still match after provider teardown.
+    pub(crate) fn commit_review(
+        &self,
+        run: &RunId,
+        node: &NodePath,
+        visit: u32,
+        candidate: &str,
+        owner: Option<&SessionId>,
+        batch: Vec<(Actor, EventBody)>,
+    ) -> Result<bool, ProtocolError> {
+        loop {
+            let state = self.fold_run_state(run)?;
+            if self.is_shutting_down()
+                || !(state.status == RunStatus::Running
+                    || owner.is_some() && state.status == RunStatus::Waiting)
+                || state.head_commit != candidate
+                || !state
+                    .nodes
+                    .get(node)
+                    .is_some_and(|n| n.in_flight && n.visits == visit)
+                || owner.is_some_and(|session| state.active_sessions.get(session) != Some(node))
+            {
+                return Ok(false);
+            }
+            match self.store.append_checked_batch(
+                run,
+                state.last_seq,
+                (self.clock)(),
+                batch.clone(),
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(run);
+                    return Ok(true);
+                }
+                Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(false),
+                Err(StoreError::SequenceMismatch { .. }) => continue,
+                Err(error) => return Err(store_err(error)),
+            }
+        }
+    }
+
+    /// Transfer any live state to the durable event before subscribers read the run.
+    pub(crate) fn append_next_event_with_handoff(
+        &self,
+        run_id: &RunId,
+        actor: Actor,
+        body: EventBody,
+        handoff: impl FnOnce(),
+    ) -> Result<(), ProtocolError> {
         if self.is_shutting_down() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
@@ -2158,7 +2376,12 @@ impl Engine {
                 "daemon is shutting down",
             ));
         }
-        self.append_next(run_id, actor, body).map(|_| ())
+        self.persist_next_batch(run_id, vec![(actor, body)])?
+            .pop()
+            .ok_or_else(empty_append)?;
+        handoff();
+        self.emit_run_event(run_id);
+        Ok(())
     }
 
     fn append_next_batch(
@@ -2235,18 +2458,22 @@ impl Engine {
         run_id: &RunId,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Vec<Event>, ProtocolError> {
-        let at = (self.clock)();
-        let appended = {
-            let store = &*self.store;
-            store
-                .append_next_batch(run_id, at, items)
-                .map_err(store_err)?
-                .ok_or_else(|| ProtocolError::not_found("run", run_id.as_str()))?
-        };
+        let appended = self.persist_next_batch(run_id, items)?;
         if !appended.is_empty() {
             self.emit_run_event(run_id);
         }
         Ok(appended)
+    }
+
+    fn persist_next_batch(
+        &self,
+        run_id: &RunId,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        self.store
+            .append_next_batch(run_id, (self.clock)(), items)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("run", run_id.as_str()))
     }
 
     /// Allocates a new monotonic [`SessionId`].
@@ -5458,7 +5685,7 @@ impl Engine {
                     issues.push(PreflightIssue {
                         kind: PreflightIssueKind::WorkflowInvalid { rule },
                         message: err.fix,
-                        fix: "check `--runner` / `--ask` overrides against declared nodes and config runners"
+                        fix: "check the workflow gates, options, overrides and configured runners"
                             .to_string(),
                         remediation: Some(RemediationAction::InspectWorkflow {
                             workflow: req.workflow.clone(),
@@ -5553,6 +5780,21 @@ impl Engine {
                         .any(|n| matches!(n.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)))
                 });
 
+                if workflow_uses_providers
+                    && cfg.limits.strict_token_budget
+                    && (cfg.limits.weighted_tokens_per_run > 0
+                        || cfg.limits.weighted_tokens_per_session > 0
+                        || wf.nodes.values().any(|n| match &n.kind {
+                            NodeKind::Agent(a) => a.max_weighted_tokens.is_some_and(|v| v > 0),
+                            NodeKind::Tasks(t) => t.max_weighted_tokens.is_some_and(|v| v > 0),
+                            _ => false,
+                        }))
+                {
+                    errors.push(
+                        "Strict weighted token limits require an enforceable provider ceiling"
+                            .to_string(),
+                    );
+                }
                 if let Some(pol) = active_policy.as_ref() {
                     let pol_res = self
                         .enforce_packs_require_signature(Some(pol))
@@ -6317,6 +6559,7 @@ impl Engine {
             batch,
             None,
             admission,
+            None,
         ) {
             Ok(Some(_)) => {
                 self.emit_run_event(run);
@@ -6357,6 +6600,7 @@ impl Engine {
                     decision: open.decision.clone(),
                     option: option.clone(),
                     text: None,
+                    checked_revision: None,
                     how: DecisionResolutionHow::Expiry,
                 },
             ));
@@ -6392,8 +6636,45 @@ impl Engine {
             {
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                // Clients may already have a durable acknowledgment. Preserve a
+                // recoverable stop under the driver lock even after they disconnect.
+                self.stop_failed_drive(run_id, &err)?;
+                Err(err)
+            }
         }
+    }
+
+    fn stop_failed_drive(
+        &self,
+        run_id: &RunId,
+        error: &ProtocolError,
+    ) -> Result<(), ProtocolError> {
+        for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
+            let events = self.events_for_run(run_id)?;
+            if events.is_empty()
+                || events.iter().fold(RunState::default(), fold).status != RunStatus::Running
+            {
+                return Ok(());
+            }
+            let fault_id = error.rule.clone().unwrap_or_else(|| "run_execution".into());
+            if self.try_stop_and_fence(
+                run_id,
+                Actor::engine(),
+                StopReason::EngineFault { fault_id },
+                &events,
+                Vec::new(),
+                None,
+            )? {
+                self.release_all_leases_for_run(run_id);
+                return Ok(());
+            }
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("concurrent_run_event"),
+            "The run changed while recording an execution fault",
+        ))
     }
 
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
@@ -6801,6 +7082,7 @@ impl Engine {
                                     decision: dec_id,
                                     option: to,
                                     text: None,
+                                    checked_revision: None,
                                     how: DecisionResolutionHow::Fit,
                                 },
                             ));
@@ -6935,27 +7217,24 @@ impl Engine {
                         // invariants from every completed, non-evicted, active-walk (or standby)
                         // sub-workflow across all nesting depths (matching merge-queue rejudgment).
                         if includes_enclosing_invariants {
-                            let active_cp = active_call_frame.as_ref().map(|(p, _)| p);
-                            let (call_invs, inv_errors) = self
-                                .collect_completed_call_invariant_workflows(
-                                    run_id, &events, &state, &checked, active_cp,
-                                );
-                            if let Some(first_err) = inv_errors.into_iter().next() {
-                                crate::exec_loop::judge::emit_run_stopped(
-                                    self,
-                                    run_id,
-                                    StopReason::EngineFault {
-                                        fault_id: "call_rehydration".into(),
-                                    },
-                                )?;
-                                return Err(ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("call_rehydration"),
-                                    first_err,
-                                ));
-                            }
-                            for (scope_label, sub_wf, _) in call_invs {
-                                extra_invariant_plans.push((scope_label, sub_wf));
+                            match crate::exec_loop::tasks::completed_invariants(
+                                self, &state, &events, &checked,
+                            ) {
+                                Ok(invariants) => extra_invariant_plans.extend(invariants),
+                                Err(error) => {
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault {
+                                            fault_id: "call_rehydration".into(),
+                                        },
+                                    )?;
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Internal,
+                                        Some("call_rehydration"),
+                                        error,
+                                    ));
+                                }
                             }
                         }
                         if crate::exec_loop::judge::execute_delivery_judge(
@@ -7515,7 +7794,8 @@ impl Engine {
         params: &DecisionResolveParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
-        self.resolve_decision_checked(params, None, actor).await
+        self.resolve_decision_checked(params, params.expected_revision, actor)
+            .await
     }
 
     /// Pre-checks gate approver authorization for an open `Gate` or `Reopen` decision without
@@ -7605,6 +7885,7 @@ impl Engine {
 
     fn already_resolved(
         &self,
+        actor: &Actor,
         params: &DecisionResolveParams,
         expected_revision: Option<u64>,
         events: &[Event],
@@ -7623,6 +7904,7 @@ impl Engine {
                     decision,
                     option,
                     text: existing_text,
+                    checked_revision,
                     ..
                 } if decision == &params.decision_id => {
                     let same_answer = if option != &params.option {
@@ -7651,11 +7933,24 @@ impl Engine {
                             None => false,
                         }
                     } else {
-                        true
+                        params.answers.is_empty()
+                            && format_resolved_decision_payload(
+                                &BTreeMap::new(),
+                                params.text.as_deref(),
+                            )
+                            .filter(|p| !p.is_empty())
+                            .map(|p| Digest::of_bytes(p.as_bytes()))
+                                == *existing_text
                     };
+                    // Unversioned equivalent answers are idempotent across authorized callers.
+                    let same_answer = same_answer
+                        && (expected_revision.is_none()
+                            || (actor.kind == ev.actor.kind
+                                && actor.id == ev.actor.id
+                                && actor.relayed_by == ev.actor.relayed_by));
                     if let Some(expected_rev) = expected_revision {
                         let current_rev = events.last().map_or(0, |e| e.seq.get());
-                        if current_rev != expected_rev {
+                        if *checked_revision != Some(expected_rev) {
                             return Err(ProtocolError::conflict(
                                 "stale_review_revision",
                                 serde_json::json!({
@@ -7699,9 +7994,28 @@ impl Engine {
         actor: Actor,
         actor_groups: &[String],
     ) -> Result<RunView, ProtocolError> {
+        let mut request = DecisionSubmission::scoped(params.clone());
+        request.answer.expected_revision = expected_revision;
+        if self.commit_decision(&request, actor.clone(), actor_groups, None)? {
+            self.drive_run(&params.run_id, actor).await?;
+        }
+        self.get_run(&params.run_id)
+    }
+
+    /// Records the answer and its effects together. Only the winning writer may
+    /// continue execution. Stops and equivalent replays need no continuation.
+    pub fn commit_decision(
+        &self,
+        request: &DecisionSubmission,
+        actor: Actor,
+        actor_groups: &[String],
+        relay_key: Option<String>,
+    ) -> Result<bool, ProtocolError> {
+        let params = &request.answer;
+        let expected_revision = params.expected_revision;
         let events = self.events_for_run(&params.run_id)?;
-        if self.already_resolved(params, expected_revision, &events)? {
-            return self.get_run(&params.run_id);
+        if self.already_resolved(&actor, params, expected_revision, &events)? {
+            return Ok(false);
         }
         let mut state = RunState::default();
         for ev in &events {
@@ -7756,11 +8070,30 @@ impl Engine {
             }
         }
 
+        if open_dec.kind == DecisionKind::Contest
+            && !request.supports_criterion_scopes
+            && matches!(params.option.as_str(), "approve" | "approve_base")
+            && open_dec
+                .menu
+                .iter()
+                .any(|option| option.offered && option.id.as_str() == "approve_base")
+        {
+            return Err(ProtocolError::refused(
+                "criterion_scopes_required",
+                "Use a client that distinguishes waiving the base proof from waiving all checks for this criterion",
+            ));
+        }
         if open_dec.kind == DecisionKind::Reopen
             && open_dec.parked_session.is_some()
             && params.option.as_str() != "keep"
         {
             self.check_session_reopen(&params.run_id, &state, &open_dec.node, &params.option)?;
+        }
+        if open_dec.kind != DecisionKind::Questions && !params.answers.is_empty() {
+            return Err(ProtocolError::invalid(
+                "unexpected_answers",
+                "Only a question accepts structured answers",
+            ));
         }
         let resolved_answers = if open_dec.kind == DecisionKind::Questions {
             if let Some(qdoc) = load_questions_document_for_decision(
@@ -7790,7 +8123,7 @@ impl Engine {
 
         let cap_grant_spec =
             if open_dec.kind == DecisionKind::Cap && params.option.as_str() == "grant" {
-                let (cap, failed_limit) = events
+                let (cap, _) = events
                     .iter()
                     .rev()
                     .find_map(|ev| match &ev.body {
@@ -7807,7 +8140,12 @@ impl Engine {
                     .as_deref()
                     .and_then(|raw| raw.trim().parse::<u64>().ok())
                     .filter(|&v| v > 0)
-                    .unwrap_or_else(|| failed_limit.max(1));
+                    .ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "grant_amount",
+                            "Enter a positive amount to add to the run budget",
+                        )
+                    })?;
                 if cap == CapKind::Tokens {
                     self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
                 }
@@ -7826,6 +8164,7 @@ impl Engine {
             decision: params.decision_id.clone(),
             option: params.option.clone(),
             text: text_digest,
+            checked_revision: Some(state.last_seq),
             how: DecisionResolutionHow::Person,
         };
         // The last answer unblocks scheduling. Make its grant or waiver visible
@@ -7922,13 +8261,31 @@ impl Engine {
                             _ => None,
                         }
                     });
+                if params.option.as_str() != "deny"
+                    && (contested_crit.is_none()
+                        || events.iter().skip(open_idx).any(|ev| {
+                            matches!(
+                                ev.body,
+                                EventBody::DocumentAccepted {
+                                    doc_kind: yunta_domain::document::DocumentKind::Tasks
+                                        | yunta_domain::document::DocumentKind::Spec,
+                                    ..
+                                }
+                            )
+                        }))
+                {
+                    return Err(ProtocolError::refused("stale_criterion", "The proof or plan changed. Review the current criterion before granting an exception."));
+                }
                 batch.push((
                     actor.clone(),
                     EventBody::ContestResolved {
                         decision: params.decision_id.clone(),
-                        accepted_criterion: (params.option.as_str() == "approve")
-                            .then_some(contested_crit)
-                            .flatten(),
+                        accepted_criterion: matches!(
+                            params.option.as_str(),
+                            "approve" | "approve_base"
+                        )
+                        .then_some(contested_crit)
+                        .flatten(),
                     },
                 ));
             }
@@ -7980,9 +8337,17 @@ impl Engine {
                     ));
                 }
             }
-            if self.try_stop_and_fence(&params.run_id, actor, reason, &events, batch)? {
+            if self.try_stop_and_fence(
+                &params.run_id,
+                actor.clone(),
+                reason,
+                &events,
+                batch,
+                relay_key,
+            )? {
                 self.release_all_leases_for_run(&params.run_id);
             } else if !self.already_resolved(
+                &actor,
                 params,
                 expected_revision,
                 &self.events_for_run(&params.run_id)?,
@@ -7993,7 +8358,7 @@ impl Engine {
                     "review changed concurrently before stop",
                 ));
             }
-            return self.get_run(&params.run_id);
+            return Ok(false);
         }
         if let Some((cap, amount)) = cap_grant_spec {
             batch.push((actor.clone(), EventBody::GrantRecorded { cap, amount }));
@@ -8061,18 +8426,20 @@ impl Engine {
                 batch,
                 enqueue,
                 admission,
+                relay_key,
             );
             match appended {
                 Ok(Some(_)) => self.emit_run_event(&params.run_id),
                 Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
                 Err(StoreError::SequenceMismatch { .. } | StoreError::RunFinalized { .. })
                     if self.already_resolved(
+                        &actor,
                         params,
                         expected_revision,
                         &self.events_for_run(&params.run_id)?,
                     )? =>
                 {
-                    return self.get_run(&params.run_id);
+                    return Ok(false);
                 }
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
@@ -8120,8 +8487,7 @@ impl Engine {
                 }
             }
         }
-        self.drive_run(&params.run_id, actor).await?;
-        self.get_run(&params.run_id)
+        Ok(true)
     }
 
     /// Queries the forge for the run's PR and resolves any matching open `external` gate.
@@ -8190,6 +8556,7 @@ impl Engine {
                                     decision: dec.decision.clone(),
                                     option: option.clone(),
                                     text: None,
+                                    checked_revision: None,
                                     how: DecisionResolutionHow::Forge,
                                 },
                             ),
@@ -8937,6 +9304,7 @@ impl Engine {
                 reason.clone(),
                 &events,
                 Vec::new(),
+                None,
             )? {
                 return Ok(());
             }
@@ -8955,6 +9323,7 @@ impl Engine {
         reason: StopReason,
         events: &[Event],
         mut batch: Vec<(Actor, EventBody)>,
+        relay_key: Option<String>,
     ) -> Result<bool, ProtocolError> {
         use yunta_store::traits::{AtomicLeaseTransition, WorkerStopFence};
         let lease = self
@@ -8974,6 +9343,7 @@ impl Engine {
             }
         }
         let fence = WorkerStopFence {
+            relay_key,
             lease_epoch: lease.map(|l| l.lease_epoch),
             last_seq: events.last().map_or(0, |ev| ev.seq.get()),
             events: batch,
@@ -9851,11 +10221,16 @@ impl Engine {
 
     /// Returns the folded [`RunView`] snapshot for `run_id`.
     pub fn get_run(&self, run_id: &RunId) -> Result<RunView, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
+        let (events, live) = self.budgets.snapshot(self, run_id)?;
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
-        let wf = self.workflow_for_run(run_id);
+        let checked = self.checked_workflow_for_run(run_id);
+        let fallback = checked
+            .is_none()
+            .then(|| self.workflow_for_run(run_id))
+            .flatten();
+        let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
         let req = self
             .requests
             .lock()
@@ -9867,7 +10242,27 @@ impl Engine {
                     _ => None,
                 })
             });
-        Ok(project_run_view(run_id, &events, wf.as_ref(), req))
+        let mut view = project_run_view(run_id, &events, wf, req);
+        if let Some(checked) = checked.as_ref() {
+            let state = events.iter().fold(RunState::default(), fold);
+            let reasons = yunta_domain::scheduler::excluded_reasons(&state, checked);
+            for entry in &mut view.route.nodes {
+                entry.excluded_reason = reasons.get(&entry.path).map(|s| s.to_string());
+                entry.in_walk = entry.excluded_reason.is_none();
+            }
+            view.usage.cap =
+                crate::exec_loop::budget::ceiling(self, &state, false).unwrap_or_default();
+        }
+        for session in &mut view.sessions {
+            if let Some(a) = &mut session.accounting {
+                if let Some(reported) = live.get(&session.id) {
+                    let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
+                    a.in_flight_weighted = *reported;
+                    a.reserved_weighted = held.saturating_sub(*reported);
+                }
+            }
+        }
+        Ok(view)
     }
 
     /// Returns `(live_running_count, waiting_count)` from the lock-free atomic snapshot
@@ -9877,38 +10272,29 @@ impl Engine {
         self.run_counts.snapshot()
     }
 
-    /// Returns `true` only when `run_id` exists in durable storage and is still active
-    /// (`Running` or `Waiting`, since in-flight tool-call turns and parallel task waves
-    /// continue finishing their active provider turn while a decision is open). Rejects
-    /// `Stopped`, `Finished`, `Closed`, and missing runs immediately.
-    #[must_use]
-    pub fn is_run_live(&self, run_id: &str) -> bool {
-        matches!(
-            self.store.get_run_status(run_id),
-            Ok(Some(ref s))
-                if s == yunta_domain::event::RunStatus::Running.as_str()
-                    || s == yunta_domain::event::RunStatus::Waiting.as_str()
-        )
-    }
-
-    /// Returns cumulative tokens already recorded in the durable event log for `run_id`
-    /// (`TurnFinished` events), so gateway run-token caps survive daemon restarts.
-    #[must_use]
-    pub fn persisted_run_tokens(&self, run_id: &str) -> u64 {
+    /// Returns the observed raw token floor and liveness at one log revision.
+    /// A waiting run can have sibling turns in flight. Storage failure cannot
+    /// authorize an empty budget.
+    pub fn live_gateway_usage(&self, run_id: &str) -> Result<Option<u64>, ProtocolError> {
         let Ok(parsed) = RunId::parse(run_id) else {
-            return 0;
+            return Ok(None);
         };
-        let Ok(events) = self.store.events_for_run(&parsed) else {
-            return 0;
-        };
-        events.iter().fold(0u64, |acc, ev| match &ev.body {
-            EventBody::TurnFinished { usage, .. } => acc
-                .saturating_add(usage.uncached_input)
-                .saturating_add(usage.cache_write)
-                .saturating_add(usage.cache_read)
-                .saturating_add(usage.output),
-            _ => acc,
-        })
+        let state = self.fold_run_state(&parsed)?;
+        if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+            return Ok(None);
+        }
+        let mut t = state.tokens;
+        // Gateway quotas count raw observed tokens. A final receipt removes the
+        // partial observation in the same fold that adds its settled counters.
+        for reported in state.partial_usage.values() {
+            t.add_assign(*reported);
+        }
+        Ok(Some(
+            t.uncached_input
+                .saturating_add(t.cache_write)
+                .saturating_add(t.cache_read)
+                .saturating_add(t.output),
+        ))
     }
 
     /// Lists all runs in the store as [`RunView`] snapshots.
@@ -10108,11 +10494,9 @@ impl Engine {
         })
     }
 
-    /// Resumes one interrupted `Running` run after a daemon crash or restart.
-    ///
-    /// If the folded event log still shows any node `in_flight` from the previous process,
-    /// appends `EventBody::RunResumed` first so replay clears stale in-flight flags before
-    /// driving the run forward.
+    /// Recover a driver's state after restart. A waiting run can lose its process
+    /// between opening a question and closing the session. Release only process
+    /// ownership, preserving parked handles, pending decisions and token claims.
     pub async fn resume_interrupted_run(
         &self,
         run_id: &RunId,
@@ -10120,27 +10504,64 @@ impl Engine {
     ) -> Result<(), ProtocolError> {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let state = self.fold_run_state(run_id)?;
-            if state.status != RunStatus::Running {
+            if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
+                || self
+                    .run_drivers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(run_id)
+                    .and_then(|driver| driver.upgrade())
+                    .is_some()
+            {
                 return Ok(());
             }
-            if let Some(org) = self.active_policy() {
-                self.validate_run_continuation_or_fault(run_id, &state, &org)?;
-            }
-            if state.nodes.values().any(|ns| ns.in_flight) {
-                let resumed = EventBody::RunResumed {
-                    runner_override: None,
-                };
+            let waiting = state.status == RunStatus::Waiting;
+            let recovery = if waiting {
+                state
+                    .active_sessions
+                    .keys()
+                    .map(|session| {
+                        (
+                            actor.clone(),
+                            EventBody::SessionLost {
+                                session: session.clone(),
+                                cause: "Driver restarted while waiting for a decision".to_string(),
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                if let Some(org) = self.active_policy() {
+                    self.validate_run_continuation_or_fault(run_id, &state, &org)?;
+                }
+
+                if !state.active_sessions.is_empty() || state.nodes.values().any(|ns| ns.in_flight)
+                {
+                    vec![(
+                        actor.clone(),
+                        EventBody::RunResumed {
+                            runner_override: None,
+                        },
+                    )]
+                } else {
+                    Vec::new()
+                }
+            };
+            if !recovery.is_empty() {
                 match self.store.append_checked_batch(
                     run_id,
                     state.last_seq,
                     (self.clock)(),
-                    vec![(actor.clone(), resumed)],
+                    recovery,
                 ) {
                     Ok(Some(_)) => self.emit_run_event(run_id),
                     Err(StoreError::SequenceMismatch { .. }) => continue,
                     Ok(None) | Err(StoreError::RunFinalized { .. }) => return Ok(()),
                     Err(err) => return Err(store_err(err)),
                 }
+            }
+            if waiting {
+                return Ok(());
             }
             return self.drive_run(run_id, actor).await;
         }
@@ -11993,6 +12414,8 @@ impl Engine {
         item: &yunta_domain::merge_queue::MergeQueueItem,
     ) -> Result<QueueChecks, String> {
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
+        let mut proofs = crate::tools::validate::ProofFiles::default();
+        let mut pending_proofs = Vec::new();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
         let mut evidence_errors: Vec<String> = Vec::new();
         let allow_person = !self.is_remote_mode();
@@ -12042,7 +12465,7 @@ impl Engine {
                     command: def.cmd.clone(),
                     is_guard: true,
                     is_compile_fast_fail: false,
-                    has_proof_files: false,
+                    requires_base_proof: false,
                     report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
                     flake_sensitive: def.flake_sensitive,
                     repeatable: def.repeatable,
@@ -12128,7 +12551,7 @@ impl Engine {
                                         command,
                                         is_guard: true,
                                         is_compile_fast_fail: false,
-                                        has_proof_files: false,
+                                        requires_base_proof: false,
                                         report_junit: cmd_spec.is_some_and(|d| {
                                             d.report
                                                 == yunta_domain::config::CommandReportFormat::JunitXml
@@ -12172,27 +12595,19 @@ impl Engine {
                             let parent_state = events
                                 .iter()
                                 .fold(RunState::default(), yunta_domain::fold::fold);
-                            let (call_invs, inv_errors) = self
-                                .collect_completed_call_invariant_workflows(
-                                    &parent_id,
-                                    &events,
-                                    &parent_state,
-                                    root_checked,
-                                    None,
-                                );
-                            evidence_errors.extend(inv_errors);
-                            let mut seen_call_invariants: BTreeSet<(String, NodeId, Digest)> =
-                                BTreeSet::new();
-                            for (call_path_str, sub_wf, sub_digest) in call_invs {
+                            let call_invs = crate::exec_loop::tasks::completed_invariants(
+                                self,
+                                &parent_state,
+                                &events,
+                                root_checked,
+                            )
+                            .unwrap_or_else(|error| {
+                                evidence_errors.push(error);
+                                Vec::new()
+                            });
+                            for (call_path_str, sub_wf) in call_invs {
                                 for (inv_id, node) in &sub_wf.nodes {
                                     if !node.is_invariant() {
-                                        continue;
-                                    }
-                                    if !seen_call_invariants.insert((
-                                        call_path_str.clone(),
-                                        inv_id.clone(),
-                                        sub_digest.clone(),
-                                    )) {
                                         continue;
                                     }
                                     let check_id = format!("invariant:{call_path_str}/{inv_id}");
@@ -12225,7 +12640,7 @@ impl Engine {
                                                 command,
                                                 is_guard: true,
                                                 is_compile_fast_fail: false,
-                                                has_proof_files: false,
+                                                requires_base_proof: false,
                                                 report_junit: cmd_spec.is_some_and(|d| {
                                                     d.report
                                                         == yunta_domain::config::CommandReportFormat::JunitXml
@@ -12249,139 +12664,29 @@ impl Engine {
                                 }
                             }
                         }
-                        let active_plans =
-                            crate::exec_loop::judge::collect_active_plans_and_closed_tasks(
-                                self, &events,
-                            );
-                        evidence_errors.extend(active_plans.evidence_errors);
-                        let accepted_contested =
-                            crate::exec_loop::collect_accepted_contested_criteria(&events);
-                        let multi_plan = active_plans.plans.len() > 1;
-                        let run_has_any_task_closed = events
-                            .iter()
-                            .any(|ev| matches!(ev.body, EventBody::TaskClosed { .. }));
-                        let run_uses_calls = events
-                            .iter()
-                            .any(|ev| matches!(ev.body, EventBody::CallEntered { .. }));
-                        for (plan_idx, entry) in active_plans.plans.iter().enumerate() {
-                            let mut seen_spec_check_ids: BTreeSet<String> = BTreeSet::new();
-                            for task in &entry.plan.tasks {
-                                // Enforce criteria for every closed task (falling back to all tasks
-                                // only for synthetic historical parent logs without `CallEntered`
-                                // and with zero `TaskClosed`).
-                                let bindings: Vec<crate::exec_loop::judge::ClosedTaskSpecBinding> =
-                                    if !run_has_any_task_closed
-                                        && !run_uses_calls
-                                        && entry.closed_task_bindings.is_empty()
-                                    {
-                                        vec![
-                                            crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback,
-                                        ]
-                                    } else if let Some(b) =
-                                        entry.closed_task_bindings.get(task.id.as_str())
-                                    {
-                                        b.iter().cloned().collect()
-                                    } else {
-                                        continue;
-                                    };
-                                for (idx, crit) in task.criteria.iter().enumerate() {
-                                    if let yunta_domain::document::TaskCriterion::Run {
-                                        run,
-                                        guard,
-                                        ..
-                                    } = crit
-                                    {
-                                        let crit_id = format!("task:{}:c{}", task.id, idx + 1);
-                                        let contested_ok =
-                                            !crate::exec_loop::is_non_contestable_criterion(
-                                                &crit_id, *guard,
-                                            ) && accepted_contested.is_accepted_for_lineage(
-                                                Some((&entry.plan_digest, entry.plan_lineage)),
-                                                None,
-                                                entry.scope.as_ref(),
-                                                &crit_id,
-                                            );
-                                        if !contested_ok && !cfg.commands.contains_key(run) {
-                                            evidence_errors.push(format!(
-                                                "task criterion `{crit_id}` references missing command `{run}`"
-                                            ));
-                                        }
-                                    }
-                                }
-                                let multi_binding = bindings.len() > 1;
-                                for (bind_idx, binding) in bindings.iter().enumerate() {
-                                    let (spec, bound_spec) = match binding {
-                                        crate::exec_loop::judge::ClosedTaskSpecBinding::Exact(
-                                            sd,
-                                        ) => (
-                                            sd.as_ref()
-                                                .and_then(|(d, _)| active_plans.spec_docs.get(d)),
-                                            sd.as_ref().map(|(d, lin)| (d, *lin)),
-                                        ),
-                                        crate::exec_loop::judge::ClosedTaskSpecBinding::LegacyFallback => (
-                                            entry.default_spec.as_ref(),
-                                            entry.default_spec_digest.as_ref().map(|d| {
-                                                (
-                                                    d,
-                                                    entry.default_spec_lineage.unwrap_or(
-                                                        crate::exec_loop::DocLineage::UniqueHistorical,
-                                                    ),
-                                                )
-                                            }),
-                                        ),
-                                    };
-                                    for mut spec_item in crate::exec_loop::closing::task_check_specs(
-                                        task, &cfg, spec,
-                                    ) {
-                                        let raw_id = spec_item.id.clone();
-                                        if !crate::exec_loop::is_non_contestable_criterion(
-                                            &raw_id,
-                                            spec_item.is_guard,
-                                        ) && accepted_contested.is_accepted_for_lineage(
-                                            Some((&entry.plan_digest, entry.plan_lineage)),
-                                            bound_spec,
-                                            entry.scope.as_ref(),
-                                            &raw_id,
-                                        ) {
-                                            continue;
-                                        }
-                                        let scoped_id =
-                                            crate::exec_loop::judge::scoped_plan_criterion_id(
-                                                multi_plan,
-                                                entry.scope.as_ref(),
-                                                plan_idx,
-                                                multi_binding,
-                                                bind_idx,
-                                                &raw_id,
-                                            );
-                                        if !seen_spec_check_ids.insert(scoped_id.clone()) {
-                                            continue;
-                                        }
-                                        spec_item.id = scoped_id;
-                                        specs.push(spec_item);
-                                    }
-                                }
-                                for (id, needle, in_glob, _) in
-                                    crate::exec_loop::closing::task_gone_specs(task)
-                                {
-                                    if accepted_contested.is_accepted_for_lineage(
-                                        Some((&entry.plan_digest, entry.plan_lineage)),
-                                        None,
-                                        entry.scope.as_ref(),
-                                        &id,
-                                    ) {
-                                        continue;
-                                    }
-                                    let gone_id = crate::exec_loop::judge::scoped_plan_criterion_id(
-                                        multi_plan,
-                                        entry.scope.as_ref(),
-                                        plan_idx,
-                                        false,
-                                        0,
-                                        &id,
+                        if let Some(checked) = parent_checked {
+                            let state = events.iter().fold(RunState::default(), fold);
+                            match crate::exec_loop::tasks::delivery_tasks(
+                                self, &state, &events, &checked, &cfg,
+                            ) {
+                                Ok(tasks) => {
+                                    proofs = tasks.proofs;
+                                    pending_proofs = tasks.pending_proofs;
+                                    specs.extend(
+                                        tasks
+                                            .specs
+                                            .into_iter()
+                                            .filter(|spec| !tasks.waived.contains(&spec.id)),
                                     );
-                                    gone_checks.push((gone_id, needle, in_glob));
+                                    gone_checks.extend(
+                                        tasks
+                                            .gone
+                                            .into_iter()
+                                            .filter(|(id, ..)| !tasks.waived.contains(id))
+                                            .map(|(id, needle, glob, _)| (id, needle, glob)),
+                                    );
                                 }
+                                Err(error) => evidence_errors.push(error),
                             }
                         }
                     }
@@ -12396,7 +12701,9 @@ impl Engine {
             ));
         }
         Ok(QueueChecks {
+            pending_proofs,
             cfg,
+            proofs,
             specs,
             gone_checks,
             target_commit,
@@ -12409,7 +12716,9 @@ impl Engine {
         synced_sha: &str,
     ) -> QueueJudgment {
         let QueueChecks {
+            pending_proofs,
             cfg,
+            proofs,
             specs,
             gone_checks,
             target_commit,
@@ -12448,7 +12757,7 @@ impl Engine {
             }
         }
 
-        if specs.is_empty() && gone_checks.is_empty() {
+        if specs.is_empty() && gone_checks.is_empty() && proofs.is_empty() {
             return QueueJudgment::Passed;
         }
 
@@ -12464,6 +12773,15 @@ impl Engine {
             ));
         }
 
+        if let Some(path) = proofs.changed(&wt_path) {
+            // best-effort: remove the temporary checkout after a rejected proof.
+            let _ = git.remove_worktree(&self.project_root, &wt_path);
+            return QueueJudgment::Unavailable(format!(
+                "Proof file differs from the accepted specification: {}",
+                path.escape_debug()
+            ));
+        }
+
         // Provision virgin isolated environments via shared helper (enforces `parallel_environments` + `seed_command`).
         let needed_envs: Vec<yunta_domain::id::EnvName> = specs
             .iter()
@@ -12473,6 +12791,17 @@ impl Engine {
             .into_iter()
             .collect();
         let synth_run_id = RunId::parse(&item.run_id).unwrap_or_else(|_| RunId::example());
+        let base = crate::exec_loop::closing::ProofBase {
+            run_id: &synth_run_id,
+            config: &cfg,
+            commit: &target_commit,
+            candidate: &wt_path,
+        };
+        if let Err(cause) = Box::pin(base.verify_pending(self, &pending_proofs)).await {
+            // best-effort: preserve the proof failure on checkout cleanup errors.
+            let _ = git.remove_worktree(&self.project_root, &wt_path);
+            return QueueJudgment::Unavailable(cause);
+        }
         let nonce = u64::try_from(self.bump_counter()).unwrap_or(1);
         let virgin_lease = if !needed_envs.is_empty() {
             match crate::environments::provision_virgin_envs_for_delivery(
@@ -15316,225 +15645,6 @@ impl Engine {
         String::from_utf8(bytes).ok()
     }
 
-    /// Replays `events` to collect every completed, non-evicted, active-walk (or standby)
-    /// sub-workflow that declares at least one `invariant: true` command across all nesting depths.
-    /// Shared by root/PR delivery judgment and merge-queue rejudgment so both enforce identical
-    /// invariants while ignoring failed or gate-excluded calls and preserving completed standby calls.
-    fn collect_completed_call_invariant_workflows(
-        &self,
-        run_id: &RunId,
-        events: &[Event],
-        root_state: &RunState,
-        root_checked: &CheckedWorkflow,
-        exclude_path: Option<&NodePath>,
-    ) -> (Vec<(String, Workflow, Digest)>, Vec<String>) {
-        struct RecordedCall {
-            workflow: WorkflowName,
-            workflow_digest: Digest,
-            frame: Option<ActiveCallFrame>,
-            completed: bool,
-        }
-        let mut records: BTreeMap<NodePath, RecordedCall> = BTreeMap::new();
-        let mut replay_state = RunState::default();
-        for ev in events {
-            if let EventBody::NodeFinished { node, .. } = &ev.body {
-                if let Some(live_frame) = replay_state.active_calls.get(node).cloned() {
-                    if let Some(rec) = records.get_mut(node) {
-                        rec.frame = Some(live_frame);
-                        rec.completed = true;
-                    }
-                }
-            }
-            replay_state = yunta_domain::fold::fold(replay_state, ev);
-            match &ev.body {
-                EventBody::CallEntered {
-                    node: cp,
-                    workflow,
-                    workflow_digest,
-                    ..
-                } => {
-                    records.retain(|p, _| p.strip_prefix(cp).is_none());
-                    let live_frame = replay_state.active_calls.get(cp).cloned();
-                    records.insert(
-                        cp.clone(),
-                        RecordedCall {
-                            workflow: workflow.clone(),
-                            workflow_digest: workflow_digest.clone(),
-                            frame: live_frame,
-                            completed: false,
-                        },
-                    );
-                }
-                EventBody::NodeFailed { node, .. } => {
-                    for (p, rec) in &mut records {
-                        if p == node || p.strip_prefix(node).is_some() {
-                            rec.completed = false;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Synchronize live `ActiveCallFrame`s (including resolved gates) for still-active
-        // enclosing calls so nested child PR delivery evaluates walk membership accurately.
-        for (cp, live_frame) in &replay_state.active_calls {
-            if let Some(rec) = records.get_mut(cp) {
-                rec.frame = Some(live_frame.clone());
-            }
-        }
-
-        let mut errors = Vec::new();
-        let mut parsed_wfs: BTreeMap<NodePath, Workflow> = BTreeMap::new();
-        for (cp, rec) in &records {
-            match self.blobs.get(&rec.workflow_digest) {
-                Err(err) => {
-                    if rec.completed && exclude_path != Some(cp) {
-                        errors.push(format!(
-                            "missing called workflow blob `{}` for `{}` at `{cp}`: {err}",
-                            rec.workflow_digest.as_str(),
-                            rec.workflow
-                        ));
-                    }
-                }
-                Ok(bytes) => {
-                    if Digest::of_bytes(&bytes) != rec.workflow_digest {
-                        if rec.completed && exclude_path != Some(cp) {
-                            errors.push(format!(
-                                "called workflow blob digest mismatch for `{}` at `{cp}`",
-                                rec.workflow
-                            ));
-                        }
-                        continue;
-                    }
-                    let Ok(src) = String::from_utf8(bytes) else {
-                        if rec.completed && exclude_path != Some(cp) {
-                            errors.push(format!(
-                                "called workflow blob `{}` at `{cp}` is not valid UTF-8",
-                                rec.workflow
-                            ));
-                        }
-                        continue;
-                    };
-                    let Ok(wf) = parse_workflow(&src) else {
-                        if rec.completed && exclude_path != Some(cp) {
-                            errors.push(format!(
-                                "called workflow blob `{}` at `{cp}` failed to parse",
-                                rec.workflow
-                            ));
-                        }
-                        continue;
-                    };
-                    parsed_wfs.insert(cp.clone(), wf);
-                }
-            }
-        }
-
-        let root_active = yunta_domain::scheduler::active_walk_nodes(root_state, root_checked);
-        let mut active_by_prefix: BTreeMap<NodePath, Option<BTreeSet<NodeId>>> = BTreeMap::new();
-        let mut out = Vec::new();
-        for (cp, rec) in &records {
-            if !rec.completed || exclude_path == Some(cp) {
-                continue;
-            }
-            let Some(sub_wf) = parsed_wfs.get(cp) else {
-                continue;
-            };
-            if !sub_wf.nodes.values().any(|n| n.is_invariant()) {
-                continue;
-            }
-            // Verify walk membership at every enclosing workflow boundary (`seg_0`, `seg_0/seg_1`, ...),
-            // allowing completed `standby: true` repair calls while skipping gate-excluded calls.
-            let segments: Vec<&str> = cp.as_str().split('/').collect();
-            let mut included = true;
-            let mut prefix_opt: Option<NodePath> = None;
-            for seg in segments {
-                let Ok(nid) = NodeId::parse(seg) else {
-                    included = false;
-                    break;
-                };
-                if let Some(ref prefix) = prefix_opt {
-                    let Some(parent_wf) = parsed_wfs.get(prefix) else {
-                        included = false;
-                        break;
-                    };
-                    let Some(parent_rec) = records.get(prefix) else {
-                        included = false;
-                        break;
-                    };
-                    if !parent_rec.completed && !replay_state.active_calls.contains_key(prefix) {
-                        included = false;
-                        break;
-                    }
-                    let is_standby = parent_wf.nodes.get(&nid).is_some_and(|n| n.common.standby);
-                    if !is_standby {
-                        if !active_by_prefix.contains_key(prefix) {
-                            let mut ancestor_wfs: Vec<WorkflowName> = Vec::new();
-                            let mut anc_cursor = prefix.parent();
-                            let mut anc_rev = Vec::new();
-                            while let Some(anc) = anc_cursor {
-                                if let Some(ar) = records.get(&anc) {
-                                    anc_rev.push(ar.workflow.clone());
-                                }
-                                anc_cursor = anc.parent();
-                            }
-                            anc_rev.reverse();
-                            ancestor_wfs.extend(anc_rev);
-                            let computed = parent_rec.frame.as_ref().and_then(|frame| {
-                                let checked = self.checked_workflow_for_recorded_call(
-                                    run_id,
-                                    events,
-                                    root_state,
-                                    prefix,
-                                    frame,
-                                    &ancestor_wfs,
-                                )?;
-                                let projected = project_call_state(root_state, prefix, frame);
-                                Some(yunta_domain::scheduler::active_walk_nodes(
-                                    &projected, &checked,
-                                ))
-                            });
-                            if computed.is_none() {
-                                errors.push(format!(
-                                    "failed to reconstruct enclosing call workflow `{}` at `{prefix}` for invariant verification",
-                                    parent_rec.workflow
-                                ));
-                            }
-                            active_by_prefix.insert(prefix.clone(), computed);
-                        }
-                        let Some(Some(parent_active)) = active_by_prefix.get(prefix) else {
-                            included = false;
-                            break;
-                        };
-                        if !parent_active.contains(&nid) {
-                            included = false;
-                            break;
-                        }
-                    }
-                    prefix_opt = Some(prefix.join(&nid));
-                } else {
-                    let is_standby = root_checked
-                        .workflow
-                        .nodes
-                        .get(&nid)
-                        .is_some_and(|n| n.common.standby);
-                    if !is_standby && !root_active.contains(&nid) {
-                        included = false;
-                        break;
-                    }
-                    prefix_opt = Some(NodePath::from_node(&nid));
-                }
-            }
-            if included {
-                out.push((
-                    cp.as_str().to_string(),
-                    sub_wf.clone(),
-                    rec.workflow_digest.clone(),
-                ));
-            }
-        }
-        (out, errors)
-    }
-
     /// Overlays recorded `CallEntered` blobs and prompt files onto `ctx` (keyed by exact call
     /// path as well as workflow name) with strict precedence over mutable on-disk files so
     /// replay preserves per-invocation definitions and prompt-derived dependencies.
@@ -15545,6 +15655,29 @@ impl Engine {
         max_call_depth: u32,
         ctx: &mut yunta_domain::check::CheckContext,
     ) -> Result<(), String> {
+        let restored_wfs = Self::restore_call_definitions(self.blobs.as_ref(), events, ctx)?;
+        if !restored_wfs.is_empty() {
+            // Traverse restored call definitions to discover still-valid unentered leaf
+            // dependencies when an intermediate workflow disappeared from disk after entry.
+            let seed_refs: Vec<(&Workflow, u32)> =
+                restored_wfs.iter().map(|(w, d)| (w, *d)).collect();
+            self.workflows.discover_called_workflows_into(
+                &seed_refs,
+                max_call_depth,
+                !self.is_remote_mode(),
+                ctx,
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolve exact per-invocation definitions from the log. Projection
+    /// and execution use the same exports even after local files change.
+    pub(crate) fn restore_call_definitions(
+        blobs: &impl BlobStore,
+        events: &[Event],
+        ctx: &mut yunta_domain::check::CheckContext,
+    ) -> Result<Vec<(Workflow, u32)>, String> {
         let mut surviving: BTreeMap<
             NodePath,
             (WorkflowName, Digest, BTreeMap<String, Digest>, u32),
@@ -15574,7 +15707,7 @@ impl Engine {
         }
         let mut restored_wfs: Vec<(Workflow, u32)> = Vec::new();
         for (call_node, (sub_name, sub_digest, prompt_files, call_depth)) in surviving {
-            let sub_bytes = self.blobs.get(&sub_digest).map_err(|err| {
+            let sub_bytes = blobs.get(&sub_digest).map_err(|err| {
                 format!(
                     "missing recorded workflow blob `{}` for `{sub_name}` at `{call_node}`: {err}",
                     sub_digest.as_str()
@@ -15599,7 +15732,7 @@ impl Engine {
             let mut prompt_contents = BTreeMap::new();
             let mut known_prompts = BTreeSet::new();
             for (rel, d) in &prompt_files {
-                let pbytes = self.blobs.get(d).map_err(|err| {
+                let pbytes = blobs.get(d).map_err(|err| {
                     format!(
                         "missing recorded prompt blob `{}` (`{rel}`) for `{sub_name}` at `{call_node}`: {err}",
                         d.as_str()
@@ -15638,19 +15771,7 @@ impl Engine {
             }
             restored_wfs.push((sub_wf, call_depth));
         }
-        if !restored_wfs.is_empty() {
-            // Traverse restored call definitions to discover still-valid unentered leaf
-            // dependencies when an intermediate workflow disappeared from disk after entry.
-            let seed_refs: Vec<(&Workflow, u32)> =
-                restored_wfs.iter().map(|(w, d)| (w, *d)).collect();
-            self.workflows.discover_called_workflows_into(
-                &seed_refs,
-                max_call_depth,
-                !self.is_remote_mode(),
-                ctx,
-            );
-        }
-        Ok(())
+        Ok(restored_wfs)
     }
 
     /// Rehydrates a [`CheckedWorkflow`] for an active `kind: call` invocation from its immutable
@@ -15682,8 +15803,8 @@ impl Engine {
     }
 
     /// Canonical call-frame reconstruction helper shared by live execution (`checked_workflow_for_call`)
-    /// and replay-based invariant verification (`collect_completed_call_invariant_workflows`).
-    fn checked_workflow_for_recorded_call(
+    /// and replay-based invariant verification (`completed_invariants`).
+    pub(crate) fn checked_workflow_for_recorded_call(
         &self,
         run_id: &RunId,
         events: &[Event],
@@ -15694,6 +15815,9 @@ impl Engine {
     ) -> Option<CheckedWorkflow> {
         let (active_pol, _) = self.active_policy_snapshot();
         let bytes = self.blobs.get(&frame.workflow_digest).ok()?;
+        if Digest::of_bytes(&bytes) != frame.workflow_digest {
+            return None;
+        }
         let src = String::from_utf8(bytes).ok()?;
         let mut wf = parse_workflow(&src).ok()?;
         let mut dummy_gates = BTreeMap::new();
@@ -16478,13 +16602,7 @@ impl Engine {
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
         let mut appended = self.append_next_batch_raw(run_id, vec![(actor, body)])?;
-        appended.pop().ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("store"),
-                "atomic event append returned no event",
-            )
-        })
+        appended.pop().ok_or_else(empty_append)
     }
 
     fn next_run_id(&self) -> RunId {
@@ -17408,6 +17526,8 @@ pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> Protocol
             Some("run_finalized"),
             format!("cannot append event to finalized run `{run}`"),
         ),
+        StoreError::DelegatedReplay=>ProtocolError::conflict("delegated_approval_replay",serde_json::json!({}),"delegated bridge webhook event already processed"),
+        StoreError::WorkerTurnUnsupported=>ProtocolError::refused("worker_turn_unsupported","Workers cannot authorize provider turns or replace a recorded usage receipt"),
         StoreError::RetryAuthorizationConsumed(detail) => {
             ProtocolError::refused("retry_authorization_consumed", detail)
         }
@@ -17468,8 +17588,11 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
             | EventBody::CommitRecorded { .. }
             | EventBody::SessionOpened { .. }
             | EventBody::SessionModelResolved { .. }
-            | EventBody::TurnStarted { .. }
-            | EventBody::TurnFinished { .. }
+            | EventBody::TurnStarted {
+                allocation: None,
+                ..
+            }
+            | EventBody::TurnFinished { metrics: None, .. }
             | EventBody::SessionClosed { .. }
             | EventBody::SessionLost { .. }
             | EventBody::CapabilityDegraded { .. }
@@ -17579,8 +17702,13 @@ mod tests {
         }
     }
 
+    /// A plan approved before a command edit keeps its checks through delivery and queue sync.
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
     #[tokio::test]
     async fn engine_runs_gate_notes_external_pr_sync_and_receipt_verification() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
@@ -17605,9 +17733,12 @@ mod tests {
             true,
         )
         .unwrap();
-        engine.set_provider_factory(
-            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
-        );
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfillWithPlanGuard {
+                command: "grep -q base README.md".into(),
+            },
+            TestProviderTrace::new(),
+        ));
 
         let wf_yaml = r#"
 version: 1
@@ -17638,7 +17769,7 @@ nodes:
     after: [approve]
     permissions: edit
     scope: tree
-    script: "printf 'updated\n' > README.md"
+    script: "printf 'updated base\n' > README.md"
   open-pr:
     kind: pull_request
     after: [apply]
@@ -17693,6 +17824,57 @@ nodes:
 
         assert_eq!(run.status, RunStatus::Waiting);
         let approve_dec = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+
+        // A concurrent submission can arrive last without winning the declared output.
+        let mut log = engine.events_for_run(&run.id).unwrap();
+        let shown = engine
+            .get_decision(&run.id, &approve_dec)
+            .unwrap()
+            .plan
+            .unwrap();
+        let mut other = shown.clone();
+        other.summary = "Unpublished sibling proposal".into();
+        let index = log
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.body,
+                    EventBody::DocumentAccepted {
+                        doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let mut sibling = log[index].clone();
+        if let EventBody::DocumentAccepted { digest, .. } = &mut sibling.body {
+            *digest = engine
+                .blobs
+                .put(&serde_json::to_vec(&other).unwrap(), 65536)
+                .unwrap();
+        }
+        log.insert(index + 1, sibling);
+        for (i, event) in log.iter_mut().enumerate() {
+            event.seq = yunta_domain::id::Seq::new(i as u64 + 1).unwrap();
+        }
+        let projected = project_decision_view(
+            &run.id,
+            &approve_dec,
+            &log,
+            engine.workflow_for_run(&run.id).as_ref(),
+            engine.blobs.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(projected.plan.as_ref(), Some(&shown));
+        assert_eq!(
+            crate::exec_loop::prompt::latest_plan_and_spec_with_digests(
+                &engine, &log, None, None, None, None
+            )
+            .plan
+            .map(|(_, _, plan)| plan)
+            .as_ref(),
+            Some(&shown)
+        );
 
         let noted = engine
             .note_decision(
@@ -17775,6 +17957,10 @@ nodes:
             })
             .unwrap();
         let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|event| matches!(&event.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter()
+                .any(|check| check.name == "task:implement-change:c1")
+        )));
         let tasks = events
             .iter()
             .find_map(|event| match &event.body {
@@ -17786,6 +17972,25 @@ nodes:
                 _ => None,
             })
             .unwrap();
+        assert!(matches!(
+            engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
+            QueueJudgment::Passed
+        ));
+        git.run(&proj, &["checkout", "-b", "synced"]).unwrap();
+        std::fs::write(proj.join("README.md"), "updated\n").unwrap();
+        git.run(&proj, &["commit", "-am", "Change the checked text"])
+            .unwrap();
+        let changed = git.rev_parse(&proj, "HEAD").unwrap();
+        let result = engine
+            .evaluate_merge_queue_rejudgment(&item, &changed)
+            .await;
+        match result {
+            QueueJudgment::Failed(reason) => {
+                assert!(reason.contains("task:implement-change:c1"), "{reason}")
+            }
+            QueueJudgment::Passed => panic!("sync removed the approved text"),
+            QueueJudgment::Unavailable(reason) => panic!("{reason}"),
+        }
         engine.blobs.delete(tasks).unwrap();
         assert!(matches!(
             engine.evaluate_merge_queue_rejudgment(&item, &sha).await,
@@ -17828,6 +18033,1039 @@ nodes:
         )
         .unwrap();
         (tmp, engine, forge)
+    }
+
+    async fn open_approval_case(source: &str) -> (TempDir, Engine, yunta_protocol::views::RunView) {
+        open_approval_workflows(source, &[]).await
+    }
+
+    async fn open_approval_workflows(
+        source: &str,
+        calls: &[(&str, &str)],
+    ) -> (TempDir, Engine, yunta_protocol::views::RunView) {
+        open_approval_with_provider(
+            source,
+            calls,
+            yunta_testkit::agent_double::ProtocolTestMode::AutoFulfillWithPlanGuard {
+                command: "grep -q base README.md".into(),
+            },
+        )
+        .await
+    }
+
+    async fn open_approval_with_provider(
+        source: &str,
+        calls: &[(&str, &str)],
+        mode: yunta_testkit::agent_double::ProtocolTestMode,
+    ) -> (TempDir, Engine, yunta_protocol::views::RunView) {
+        use yunta_testkit::agent_double::{ProtocolTestProvider, TestProviderTrace};
+        let (temp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root.join(".yunta/config.yaml"),
+            "version: 1\nrunners: {builder: {provider: codex}}\n",
+        )
+        .unwrap();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            mode,
+            TestProviderTrace::new(),
+        ));
+        for (name, body) in calls {
+            engine
+                .workflows()
+                .save(
+                    name,
+                    &WorkflowPlace::Project,
+                    body,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+        }
+        engine
+            .workflows()
+            .save(
+                "approval",
+                &WorkflowPlace::Project,
+                source,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "approval".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        (temp, engine, run)
+    }
+
+    async fn answer_open(
+        engine: &Engine,
+        run: &yunta_protocol::views::RunView,
+        choice: &str,
+    ) -> yunta_protocol::views::RunView {
+        let gate = run.decisions.iter().find(|d| d.open).unwrap();
+        engine
+            .resolve_decision(
+                &DecisionResolveParams {
+                    run_id: run.id.clone(),
+                    decision_id: gate.id.clone(),
+                    option: OptionId::parse(choice).unwrap(),
+                    text: None,
+                    answers: BTreeMap::new(),
+                    delegated_actor: None,
+                    expected_revision: Some(run.revision),
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/tools/session_handler.rs`
+    #[tokio::test]
+    async fn a_proof_author_can_also_publish_a_plan_revision() {
+        use yunta_domain::document::{DocumentKind, TasksDocument};
+        use yunta_testkit::agent_double::ProtocolTestMode;
+        let root = "version: 1\nnodes:\n  sub: {kind: call, workflow: inner}\n";
+        for outputs in ["draft: tasks, tests: spec", "revised: tasks, checks: spec"] {
+            let source = format!(
+                r#"version: 1
+defaults: {{runner: builder, on_failure: {{"*": ask}}}}
+nodes:
+  plan: {{kind: agent, prompt: Plan, outputs: {{tasks: tasks}}}}
+  revise: {{kind: agent, prompt: Revise, context: [nodes.plan.tasks], outputs: {{{outputs}}}}}
+  confirm:
+    kind: gate
+    after: [revise]
+    ask: always
+    options:
+      - {{id: adjust, label: Adjust, to: revise, max: 1}}
+      - {{id: ok, label: Approve}}
+"#
+            );
+            for (workflow, calls, path) in [
+                (source.as_str(), vec![], "revise"),
+                (root, vec![("inner", source.as_str())], "sub/revise"),
+            ] {
+                let (_tmp, engine, run) =
+                    open_approval_with_provider(workflow, &calls, ProtocolTestMode::RevisePlan)
+                        .await;
+                assert!(
+                    run.decisions
+                        .iter()
+                        .any(|d| d.open && d.node.leaf().as_str() == "confirm"),
+                    "{run:?}"
+                );
+                let revised = answer_open(&engine, &run, "adjust").await;
+                let events = engine.events_for_run(&revised.id).unwrap();
+                assert_eq!(events.iter().filter(|e| matches!(&e.body, EventBody::NodeFinished { node, outputs, .. } if node.as_str()==path && outputs.len()==2)).count(), 2, "{path} {outputs}: {revised:?}");
+                let digest = events
+                    .iter()
+                    .rev()
+                    .find_map(|e| match &e.body {
+                        EventBody::DocumentAccepted {
+                            node,
+                            doc_kind: DocumentKind::Tasks,
+                            digest,
+                            ..
+                        } if node.as_str() == path => Some(digest),
+                        _ => None,
+                    })
+                    .unwrap();
+                let plan: TasksDocument =
+                    serde_json::from_slice(&engine.blobs().get(digest).unwrap()).unwrap();
+                assert_eq!(plan.summary, "Independent revision", "{path} {outputs}");
+                assert_eq!(
+                    plan.description.as_deref(),
+                    Some("Feedback addressed"),
+                    "{path} {outputs}"
+                );
+            }
+        }
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn returned_calls_and_local_plans_retain_approval_after_their_edits() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+  publish: {kind: pull_request, after: [sub], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+"#;
+        let local =
+            format!("{child}  publish: {{kind: pull_request, after: [edit], title: Publish}}\n");
+        for (source, calls) in [
+            (root.to_owned(), vec![("inner", child)]),
+            (
+                local.replace(
+                    "prompt: Plan",
+                    "prompt: Plan, when: 'count(run.changed) == 0'",
+                ),
+                vec![],
+            ),
+            (
+                local.replace(
+                    "ask: always",
+                    "ask: always, when: 'count(run.changed) == 0'",
+                ),
+                vec![],
+            ),
+        ] {
+            let (_tmp, engine, run) = open_approval_workflows(&source, &calls).await;
+            let run = answer_open(&engine, &run, "ok").await;
+            let events = engine.events_for_run(&run.id).unwrap();
+            assert!(events.iter().any(|e| matches!(&e.body,
+                EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+                  r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{source}");
+            assert!(run.pull_request.is_none());
+        }
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn a_call_cannot_drop_its_checks_by_changing_its_entry_condition() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        assert!(
+            run.decisions
+                .iter()
+                .any(|d| d.open && d.kind == DecisionKind::Gate),
+            "{run:?}"
+        );
+        let run = answer_open(&engine, &run, "ok").await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+              r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{events:#?}");
+        assert!(!events.iter().any(|e| matches!(&e.body, EventBody::NodeStarted {node,..} if node.as_str() == "sub/publish")));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_completed_call_keeps_its_invariant_after_the_parent_edits() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+  edit: {kind: command, after: [sub], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  prepare: {kind: command, script: 'test -s README.md'}
+  intact: {kind: command, invariant: true, script: 'grep -q base README.md'}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(
+            |e| matches!(&e.body,EventBody::NodeFinished { node, .. } if node.as_str()=="sub")
+        ));
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+              r.name.contains("invariant:sub/intact") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{run:?}");
+        assert!(run.pull_request.is_none());
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_completed_assignment_is_still_checked_after_its_call_returns() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+  edit: {kind: command, after: [sub], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  work: {kind: tasks, plan: nodes.plan.tasks, prompt: Implement}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::TaskClosed {node,passed:true,..} if node.as_str() == "sub/work")), "{events:#?}");
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+              r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{events:#?}");
+        assert!(run.pull_request.is_none());
+    }
+
+    /// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_preview_before_a_nested_edit_cannot_certify_the_final_candidate() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: 'echo seed > README.md'}
+  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  confirm: {kind: gate, after: [approve], shows: [changes], ask: always, options: [{id: ok, label: Continue}]}
+  apply: {kind: call, after: [confirm], workflow: inner}
+  publish: {kind: pull_request, after: [apply], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  work: {kind: call, workflow: leaf}
+"#;
+        let leaf = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  adjust: {kind: command, permissions: edit, scope: tree, script: 'true'}
+"#;
+        let (_tmp, engine, run) =
+            open_approval_workflows(root, &[("leaf", leaf), ("inner", child)]).await;
+        let preview = answer_open(&engine, &run, "ok").await;
+        assert!(
+            preview
+                .decisions
+                .iter()
+                .any(|d| d.open && d.kind == DecisionKind::Gate && d.node.as_str() == "confirm"),
+            "{:?}",
+            preview.decisions
+        );
+        let run = answer_open(&engine, &preview, "ok").await;
+        assert!(run.pull_request.is_none());
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::NodeFinished{node,..} if node.as_str() == "apply/work/adjust")));
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+            r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn an_omitted_optional_proof_export_does_not_block_the_parent_plan() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  child: {kind: call, workflow: inner, after: [plan]}
+  work:
+    kind: tasks
+    after: [child]
+    plan: nodes.plan.tasks
+    spec: nodes.child.checks?
+    prompt: Implement
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+outputs: {checks: 'nodes.prove.checks?'}
+nodes:
+  prepare: {kind: command, script: 'true'}
+  prove: {kind: agent, after: [prepare], prompt: Prove, when: 'false', outputs: {checks: spec}}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::TaskClosed{node, passed:true,..} if node.as_str()=="work")), "{events:#?}");
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_child_diff_and_invariant_leave_the_enclosing_plan_for_its_writer() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  prep: {kind: call, workflow: inner, after: [approve]}
+  apply: {kind: command, after: [prep], permissions: edit, scope: tree, script: 'echo base > README.md'}
+"#;
+        let child = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  seed: {kind: command, permissions: edit, scope: tree, script: 'echo seed > README.md'}
+  inspect: {kind: gate, after: [seed], shows: [changes], ask: always, options: [{id: ok, label: Continue}]}
+  exists: {kind: command, invariant: true, script: 'test -s README.md'}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let preview = answer_open(&engine, &run, "ok").await;
+        assert!(
+            preview.decisions.iter().any(|d| d.open
+                && d.kind == DecisionKind::Gate
+                && d.node.as_str() == "prep/inspect"),
+            "{:?}",
+            preview.decisions
+        );
+        let run = answer_open(&engine, &preview, "ok").await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.body, EventBody::NodeFinished{node,..} if node.as_str()=="apply")
+            ),
+            "{events:#?}"
+        );
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::DeliveryJudged{results,..} if results.iter().any(|r| r.name.contains("implement-change:c1")))));
+    }
+
+    /// Reached by: `crates/engine/src/projection.rs`, `crates/engine/src/exec_loop/mod.rs`
+    #[tokio::test]
+    async fn a_gate_before_a_call_can_show_its_conditional_proposal() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {consult: {type: bool, default: true}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [{read: nodes.plan.tasks, when: 'inputs.consult'}], ask: always, options: [{id: ok, label: Approve}]}
+  sub: {kind: call, workflow: inner, after: [approve]}
+  apply: {kind: tasks, plan: nodes.sub.tasks, prompt: Apply}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+outputs: {tasks: nodes.author.tasks}
+nodes:
+  author: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let gate = run.decisions.iter().find(|d| d.open).unwrap();
+        let decision = engine.get_decision(&run.id, &gate.id).unwrap();
+        assert!(decision.plan.is_some());
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/mod.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/expr.rs`
+    #[tokio::test]
+    async fn a_skipped_call_has_absent_outputs_when_replaying_an_approval() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'false'}
+  plan: {kind: agent, after: [sub], prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [{read: nodes.plan.tasks, when: '!present(nodes.sub.tasks?)'}], ask: always, options: [{id: ok, label: Approve}]}
+  edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+outputs: {tasks: nodes.author.tasks}
+nodes:
+  author: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let gate = run.decisions.iter().find(|d| d.open).unwrap();
+        let decision = engine.get_decision(&run.id, &gate.id).unwrap();
+        assert!(decision.plan.is_some());
+        let after = answer_open(&engine, &run, "ok").await;
+        assert!(after
+            .decisions
+            .iter()
+            .any(|d| d.open && d.kind == DecisionKind::Failure));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/closing.rs`
+    #[tokio::test]
+    async fn an_approved_command_must_demonstrate_its_proof_on_the_base() {
+        use yunta_domain::document::{TaskCriterion, TasksDocument};
+        use yunta_testkit::agent_double::ProtocolTestMode;
+        let workflow = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  edit:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: |
+      mkdir -p src tests
+      echo correct > src/parse.rs
+      echo 'SCRIPT' > tests/parse.rs
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        for (script, allowed) in [("exit 0", false), ("grep -q correct src/parse.rs", true)] {
+            let mut plan = TasksDocument::example();
+            let TaskCriterion::Cmd { cmd, .. } = &mut plan.tasks[0].criteria[0] else {
+                panic!("expected shell command")
+            };
+            *cmd = "test -f tests/parse.rs && sh tests/parse.rs".into();
+            let (_tmp, engine, run) = open_approval_with_provider(
+                &workflow.replace("SCRIPT", script),
+                &[],
+                ProtocolTestMode::AutoFulfillWithPlan {
+                    plan: Box::new(plan),
+                },
+            )
+            .await;
+            assert!(
+                run.decisions
+                    .iter()
+                    .any(|d| d.open && d.kind == DecisionKind::Gate),
+                "{:?}",
+                run.decisions
+            );
+            let after = answer_open(&engine, &run, "ok").await;
+            assert_eq!(
+                after.pull_request.is_some(),
+                allowed,
+                "{script}: {:?}",
+                after.decisions
+            );
+            if !allowed {
+                assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+                    EventBody::DeliveryJudged{results,..} if results.iter().any(|v|matches!(&v.verdict,
+                        yunta_domain::event::CriterionVerdict::NoResult{cause} if cause.contains("passes on the base"))))));
+                continue;
+            }
+            let sha = engine.fold_run_state(&run.id).unwrap().head_commit;
+            let item = engine
+                .merge_queue_enqueue(&yunta_protocol::methods::MergeQueueEnqueueParams {
+                    project_id: None,
+                    pr_number: 1,
+                    run_id: run.id.clone(),
+                    branch_name: engine.forge.get_pull_request(1).unwrap().head_branch,
+                    target_branch: "main".into(),
+                    pr_head_sha: sha.clone(),
+                })
+                .unwrap();
+            let check = engine.evaluate_merge_queue_rejudgment(&item, &sha).await;
+            match check {
+                QueueJudgment::Passed => {}
+                QueueJudgment::Unavailable(msg) | QueueJudgment::Failed(msg) => panic!("{msg}"),
+            }
+            let repo = engine.project_root();
+            let git = engine.workspace().git();
+            git.run(repo, &["checkout", "-b", "sync-proof", &sha])
+                .unwrap();
+            std::fs::write(repo.join("tests/parse.rs"), "exit 0\n").unwrap();
+            git.run(repo, &["commit", "-am", "Change the proof"])
+                .unwrap();
+            let sync = git.rev_parse(repo, "HEAD").unwrap();
+            let result = engine.evaluate_merge_queue_rejudgment(&item, &sync).await;
+            match result {
+                QueueJudgment::Unavailable(detail) => {
+                    assert!(detail.contains("passes on the base"), "{detail}")
+                }
+                QueueJudgment::Failed(msg) => panic!("{msg}"),
+                QueueJudgment::Passed => panic!("sync replaced the proof"),
+            }
+        }
+    }
+
+    /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn multiple_visible_plans_keep_distinct_checks_at_delivery() {
+        let (_temp, engine, run) = open_approval_case(
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {also: {type: bool, default: true}}
+nodes:
+  a: {kind: agent, prompt: A, outputs: {doc: tasks}}
+  b: {kind: agent, prompt: B, outputs: {doc: tasks}}
+  seed: {kind: command, after: [a, b], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  agree:
+    after: [seed]
+    kind: gate
+    shows: [nodes.a.doc, {read: nodes.b.doc, when: 'inputs.also'}]
+    ask: always
+    options: [{id: ok, label: Approve}]
+  ship: {kind: gate, after: [agree], shows: [changes], ask: always, options: [{id: ok, label: Ship}]}
+"#,
+        )
+        .await;
+        let id = &run.decisions.iter().find(|d| d.open).unwrap().id;
+        let view = engine.get_decision(&run.id, id).unwrap();
+        assert_eq!(view.kind, DecisionKind::Gate);
+        assert!(view.plan.is_some());
+        for index in [1, 2] {
+            assert!(
+                view.base_criteria
+                    .iter()
+                    .any(|c| c.criterion_id == format!("shown:{index}/task:implement-change:c1")),
+                "{:?}",
+                view.base_criteria
+            );
+        }
+        let run = answer_open(&engine, &run, "ok").await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged{results,..} if results.iter().filter(|r| r.name.contains("implement-change:c1")).map(|r|&r.name).collect::<BTreeSet<_>>().len() == 2)), "{events:#?}");
+    }
+
+    /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn an_excluded_writer_cannot_downgrade_a_delivery_gate() {
+        let (_tmp, engine, run) = open_approval_case(r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {extra: {type: bool, default: false}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  ship: {kind: gate, after: [approve], shows: [changes], ask: always, options: [{id: ok, label: Ship}]}
+  extra: {kind: command, after: [ship], when: inputs.extra, permissions: edit, scope: tree, script: "true"}
+"#).await;
+        let run = answer_open(&engine, &run, "ok").await;
+        assert!(!run
+            .decisions
+            .iter()
+            .any(|d| d.open && d.kind == DecisionKind::Gate));
+        assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn routed_approval_after_edit_keeps_the_plan_shown_to_the_person() {
+        let source = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0', outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  confirm:
+    kind: gate
+    after: [seed]
+    ask: always
+    options: [{id: check, label: Check, to: approve, max: 1}, {id: ok, label: Continue}]
+  approve: {kind: gate, standby: true, shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  publish: {kind: pull_request, after: [confirm]}
+"#;
+        let (_tmp, engine, first) = open_approval_case(source).await;
+        let review = answer_open(&engine, &first, "check").await;
+        let gate = review
+            .decisions
+            .iter()
+            .find(|d| d.open && d.node.as_str() == "approve")
+            .unwrap();
+        assert!(engine
+            .get_decision(&review.id, &gate.id)
+            .unwrap()
+            .plan
+            .is_some());
+        let approved = answer_open(&engine, &review, "ok").await;
+        let run = answer_open(&engine, &approved, "ok").await;
+        assert!(run.pull_request.is_none(), "{run:?}");
+        assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn routed_delivery_preserves_approved_checks() {
+        let start = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+"#;
+        for (path, choices) in [
+            (
+                r#"  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  confirm:
+    kind: gate
+    after: [approve]
+    shows: [changes]
+    ask: always
+    options: [{id: now, label: Publish, to: publish, max: 1}, {id: ok, label: Continue}]
+  implement: {kind: command, after: [confirm], permissions: edit, scope: tree, script: "true"}
+  publish: {kind: pull_request, standby: true}
+"#,
+                &["ok", "now"][..],
+            ),
+            (
+                r#"  confirm:
+    kind: gate
+    after: [seed]
+    ask: always
+    options: [{id: check, label: Check, to: approve, max: 1}, {id: ok, label: Continue}]
+  approve: {kind: gate, standby: true, shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  publish: {kind: pull_request, after: [confirm]}
+"#,
+                &["check", "ok", "ok"][..],
+            ),
+        ] {
+            let (_tmp, engine, mut run) = open_approval_case(&format!("{start}{path}")).await;
+            for choice in choices {
+                run = answer_open(&engine, &run, choice).await;
+            }
+            assert!(run.pull_request.is_none(), "{path}");
+            assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+                EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                    matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{path}");
+        }
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn an_intermediate_diff_cannot_demand_or_certify_future_work() {
+        let source = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  confirm: {kind: gate, after: [approve], shows: [changes], ask: always, options: [{id: ok, label: Continue}]}
+  implement: {kind: command, after: [confirm], permissions: edit, scope: tree, script: "true"}
+  publish: {kind: pull_request, after: [implement]}
+"#;
+        for tasks in [true, false] {
+            let workflow = if tasks {
+                source.replace("kind: command, after: [confirm], permissions: edit, scope: tree, script: \"true\"","kind: tasks, after: [confirm], plan: nodes.plan.tasks, prompt: Apply")
+            } else {
+                source.into()
+            };
+            let (_tmp, engine, run) = open_approval_case(&workflow).await;
+            let confirm = answer_open(&engine, &run, "ok").await;
+            let decision = confirm.decisions.iter().find(|d| d.open).unwrap();
+            assert_eq!(
+                (decision.node.as_str(), decision.kind),
+                ("confirm", DecisionKind::Gate),
+                "{:?}",
+                confirm.decisions
+            );
+            if !tasks {
+                let final_check = answer_open(&engine, &confirm, "ok").await;
+                assert!(final_check.pull_request.is_none());
+                assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e|matches!(&e.body,
+                    EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                        matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+            }
+        }
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn a_revised_plan_can_be_approved_before_its_implementation_restarts() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+        let (_temp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root.join(".yunta/config.yaml"),
+            "version: 1\nrunners: {builder: {provider: codex}}\n",
+        )
+        .unwrap();
+        engine.set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfill,
+            TestProviderTrace::new(),
+        ));
+        engine
+            .workflows()
+            .save(
+                "adjust-plan",
+                &WorkflowPlace::Project,
+                r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks, changes]
+    ask: always
+    options: [{id: approve, label: Approve}]
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    after: [approve]
+    prompt: Implement
+  apply:
+    kind: command
+    after: [implement]
+    permissions: edit
+    scope: tree
+    script: "echo updated >> README.md"
+  ship:
+    kind: gate
+    after: [apply]
+    ask: always
+    shows: [changes]
+    options:
+      - {id: adjust, label: Revise, to: plan, max: 2}
+      - {id: local, label: Keep locally}
+"#,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let actor = Actor::person("alice", Surface::Cli);
+        let mut run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "adjust-plan".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        for (node, option) in [
+            ("approve", "approve"),
+            ("ship", "adjust"),
+            ("approve", "approve"),
+            ("ship", "local"),
+        ] {
+            let gate = run.decisions.iter().find(|d| d.open).unwrap();
+            assert_eq!(
+                (gate.node.as_str(), gate.kind),
+                (node, DecisionKind::Gate),
+                "{:?}",
+                run.decisions
+            );
+            run = engine
+                .resolve_decision(
+                    &DecisionResolveParams {
+                        run_id: run.id.clone(),
+                        decision_id: gate.id.clone(),
+                        option: OptionId::parse(option).unwrap(),
+                        text: None,
+                        answers: BTreeMap::new(),
+                        delegated_actor: None,
+                        expected_revision: Some(run.revision),
+                    },
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(run.status, RunStatus::Finished);
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::TaskClosed { passed: true, .. }))
+                .count(),
+            2
+        );
+        assert!(events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                EventBody::DeliveryJudged { results, .. } =>
+                    Some(results.iter().any(|r| r.name == "task:implement-change:c1")),
+                _ => None,
+            })
+            .unwrap());
+    }
+
+    /// An approval can bind a new check without changing the candidate commit.
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`, `crates/domain/src/fold.rs`, `crates/engine/src/projection.rs`
+    #[tokio::test]
+    async fn a_conditional_plan_approval_rechecks_the_same_commit_only_when_shown() {
+        use yunta_testkit::agent_double::{
+            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
+        };
+        for required in [false, true] {
+            let (_temp, engine, _) = open_test_engine();
+            std::fs::write(
+                engine.project_root.join(".yunta/config.yaml"),
+                "version: 1\nrunners: {builder: {provider: codex}}\n",
+            )
+            .unwrap();
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                ProtocolTestMode::AutoFulfillWithPlanGuard {
+                    command: "grep -q base README.md".into(),
+                },
+                TestProviderTrace::new(),
+            ));
+            engine
+                .workflows()
+                .save(
+                    "check-plan",
+                    &WorkflowPlace::Project,
+                    r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {consult: {type: bool, default: false}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  apply:
+    kind: command
+    after: [plan]
+    permissions: edit
+    scope: tree
+    script: "echo updated > README.md"
+  approve:
+    kind: gate
+    after: [apply]
+    shows: [{read: nodes.plan.tasks, when: 'inputs.consult'}, changes]
+    ask: always
+    options: [{id: approve, label: Approve}]
+  publish: {kind: pull_request, after: [approve]}
+"#,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+            let actor = Actor::person("alice", Surface::Cli);
+            let before = engine
+                .start_run(
+                    &RunRequest {
+                        workflow: "check-plan".into(),
+                        inputs: BTreeMap::from([("consult".into(), required.to_string())]),
+                        ..Default::default()
+                    },
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+            let gate = before
+                .decisions
+                .iter()
+                .find(|d| d.open && d.node.as_str() == "approve")
+                .unwrap();
+            let shown = engine.get_decision(&before.id, &gate.id).unwrap();
+            assert_eq!(shown.plan.is_some(), required);
+            let after = engine
+                .resolve_decision(
+                    &DecisionResolveParams {
+                        run_id: before.id.clone(),
+                        decision_id: gate.id.clone(),
+                        option: OptionId::parse("approve").unwrap(),
+                        text: None,
+                        answers: BTreeMap::new(),
+                        delegated_actor: None,
+                        expected_revision: None,
+                    },
+                    actor,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                after.pull_request.is_some(),
+                !required,
+                "consult={required}"
+            );
+            let events = engine.events_for_run(&before.id).unwrap();
+            let results: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::DeliveryJudged {
+                        commit, results, ..
+                    } => Some((commit, results)),
+                    _ => None,
+                })
+                .collect();
+            if required {
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0].0, results[1].0);
+                assert!(results[1]
+                    .1
+                    .iter()
+                    .any(|c| c.name == "task:implement-change:c1"
+                        && matches!(c.verdict, yunta_domain::event::CriterionVerdict::Red { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_runner_choices_replay_but_cannot_replace_new_review_groups() {
+        let config = yunta_domain::config::parse_single_config(
+            "version: 1\nrunners:\n  one: {provider: claude}\n  two: {provider: codex}\n",
+        )
+        .unwrap();
+        let mut workflow = parse_workflow(
+            "version: 1\nnodes:\n  review: {kind: agent, runners: [one, two], permissions: read, prompt: Review}\n"
+        ).unwrap();
+        let request = RunRequest {
+            workflow: "review".into(),
+            runners: BTreeMap::from([(
+                "review".into(),
+                yunta_domain::id::RunnerName::parse("one").unwrap(),
+            )]),
+            ..Default::default()
+        };
+        let err =
+            apply_run_request_overrides(&mut workflow, &mut BTreeMap::new(), &request, &config)
+                .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("review_roles_required"));
+        apply_run_request_overrides_raw(
+            &mut workflow,
+            &mut BTreeMap::new(),
+            false,
+            &request.runners,
+            &config,
+        )
+        .unwrap();
+        assert!(
+            matches!(&workflow.nodes.values().next().unwrap().kind, NodeKind::Agent(a) if a.runners.is_empty() && a.runner.as_ref().is_some_and(|r| r.as_str() == "one"))
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_answer_with_missing_workflow_stops_before_continuation() {
+        let (_tmp, engine, _) = open_test_engine();
+        std::fs::write(
+            engine.project_root().join(".yunta/config.yaml"),
+            "version: 1\n",
+        )
+        .unwrap();
+        engine.workflows().save(
+            "gate", &WorkflowPlace::Project,
+            "version: 1\nnodes:\n  review:\n    kind: gate\n    ask: always\n    options: [{id: accept, label: Accept}]\n",
+            &ExpectedRevision::Absent,
+        ).unwrap();
+        let actor = Actor::person("alice", Surface::Web);
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gate".into(),
+                    ..Default::default()
+                },
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+        let params = DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+            option: OptionId::parse("accept").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: Some(run.revision),
+        };
+        assert!(engine
+            .commit_decision(
+                &DecisionSubmission::scoped(params.clone()),
+                actor.clone(),
+                &[],
+                None
+            )
+            .unwrap());
+        let source = engine
+            .events_for_run(&run.id)
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match event.body {
+                EventBody::RunCreated {
+                    workflow_digest, ..
+                } => Some(workflow_digest),
+                _ => None,
+            })
+            .unwrap();
+        engine.run_workflows.lock().unwrap().clear();
+        assert!(engine.blobs.delete(&source).unwrap());
+        let err = engine.drive_run(&run.id, actor).await.unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("workflow_rehydration"));
+        let stopped = engine.fold_run_state(&run.id).unwrap();
+        assert_eq!(stopped.status, RunStatus::Stopped);
+        assert!(stopped.open_decisions.is_empty());
+        assert!(matches!(
+            stopped.stop_reason,
+            Some(StopReason::EngineFault { .. })
+        ));
     }
 
     async fn start_parent_without_checks(engine: &Engine) -> RunId {

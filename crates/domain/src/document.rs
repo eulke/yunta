@@ -3,7 +3,7 @@
 //! Every document type carries a deterministic `example()` constructor and
 //! derives `JsonSchema` so `cargo xtask schema` emits its public contract.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -50,6 +50,44 @@ pub struct TasksDocument {
 }
 
 impl TasksDocument {
+    /// Contracts to judge again after a plan edit. Shared instructions or a new
+    /// integration order affect everyone. Local edits propagate along dependencies.
+    pub fn impacted_tasks(&self, before: &Self) -> BTreeSet<TaskId> {
+        let mut here = self.clone();
+        let mut there = before.clone();
+        let current = std::mem::take(&mut here.tasks);
+        let previous = std::mem::take(&mut there.tasks);
+        if here != there
+            || current
+                .iter()
+                .map(|t| &t.id)
+                .ne(previous.iter().map(|t| &t.id))
+        {
+            return current.into_iter().map(|t| t.id).collect();
+        }
+        let mut changed: BTreeSet<_> = current
+            .iter()
+            .zip(previous)
+            .filter_map(|(new, old)| (*new != old).then(|| new.id.clone()))
+            .collect();
+        loop {
+            let count = changed.len();
+            for t in &current {
+                if t.depends_on.iter().any(|id| changed.contains(id))
+                    || self
+                        .shapes
+                        .iter()
+                        .any(|s| t.uses.contains(&s.name) && changed.contains(&s.owner))
+                {
+                    changed.insert(t.id.clone());
+                }
+            }
+            if count == changed.len() {
+                return changed;
+            }
+        }
+    }
+
     /// Deterministic example `tasks` document for schemas and tests.
     pub fn example() -> Self {
         Self {
@@ -924,6 +962,9 @@ pub struct Receipt {
     pub accepted_without_evidence: Vec<AcceptedDeviation>,
     #[serde(default)]
     pub sessions: Vec<ReceiptSession>,
+    /// Pending usage indexed by turn start. These counters remain outside settled tokens.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_usage: BTreeMap<String, PendingUsage>,
     pub tokens: TokenTotals,
     #[serde(default)]
     pub cited_objects: Vec<Digest>,
@@ -955,6 +996,7 @@ impl Receipt {
             delivered_commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             accepted_without_evidence: Vec::new(),
             sessions: Vec::new(),
+            pending_usage: BTreeMap::new(),
             tokens: TokenTotals::default(),
             cited_objects: vec![Digest::example()],
             knowledge_pins: Vec::new(),
@@ -967,6 +1009,9 @@ impl Receipt {
 /// Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AcceptedDeviation {
+    /// Only the proof on the original base is waived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_only: bool,
     pub node: NodePath,
     #[serde(default)]
     pub task: Option<TaskId>,
@@ -981,6 +1026,14 @@ pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
     pub sandbox: String,
+}
+
+/// Exposure unresolved when a receipt is issued. A missing observation is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingUsage {
+    pub reported: Option<TokenTotals>,
+    /// Only the unused portion remains reserved in addition to the observation.
+    pub reserved_weighted: u64,
 }
 
 /// Four-counter raw token usage plus cost-weighted normalized total.

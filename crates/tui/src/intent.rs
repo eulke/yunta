@@ -476,14 +476,18 @@ impl Effect {
                 text,
                 answers,
                 expected_revision,
-            } => to_json(DecisionResolveParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                option: option.clone(),
-                text: text.clone(),
-                answers: answers.clone().unwrap_or_default(),
-                delegated_actor: None,
-                expected_revision: *expected_revision,
+            } => to_json(yunta_protocol::methods::DecisionSubmission {
+                return_after_commit: true,
+                supports_criterion_scopes: true,
+                answer: DecisionResolveParams {
+                    run_id: run_id.clone(),
+                    decision_id: decision_id.clone(),
+                    option: option.clone(),
+                    text: text.clone(),
+                    answers: answers.clone().unwrap_or_default(),
+                    delegated_actor: None,
+                    expected_revision: *expected_revision,
+                },
             }),
             Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
@@ -683,7 +687,12 @@ impl Effect {
                     submission_id: sub_id,
                 })
             }
-            Self::ResolveDecision { .. } => decode_or_err::<RunView>(val, News::DecisionResolved),
+            Self::ResolveDecision { decision_id, .. } => {
+                decode_or_err::<RunView>(val, |run| News::DecisionResolved {
+                    decision_id: decision_id.clone(),
+                    run,
+                })
+            }
             Self::SteerSession { .. } => News::SessionSteered,
             Self::InterruptSession { .. } => News::SessionInterrupted,
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
@@ -940,7 +949,10 @@ pub enum News {
         scope: Option<SettingsScope>,
         error: ProtocolError,
     },
-    DecisionResolved(RunView),
+    DecisionResolved {
+        decision_id: DecisionId,
+        run: RunView,
+    },
     DecisionPlaceMarked,
     DecisionRequested {
         run_id: RunId,

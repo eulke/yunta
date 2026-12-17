@@ -92,6 +92,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_plan.clone(),
                     kind: "agent".to_string(),
                     in_walk: true,
@@ -101,6 +102,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_gate.clone(),
                     kind: "gate".to_string(),
                     in_walk: true,
@@ -110,6 +112,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: Some(dec_plan.clone()),
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_impl.clone(),
                     kind: "tasks".to_string(),
                     in_walk: true,
@@ -119,6 +122,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_verify.clone(),
                     kind: "check".to_string(),
                     in_walk: true,
@@ -164,6 +168,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             answer: Some("Added unique constraint on stripe_event_id".to_string()),
         }],
         sessions: vec![SessionView {
+            accounting: None,
             id: sess_plan.clone(),
             node: node_plan.clone(),
             visit: 2,
@@ -213,6 +218,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_plan.clone(),
                     kind: "agent".to_string(),
                     in_walk: true,
@@ -222,6 +228,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                     parked_by: None,
                 },
                 NodeRouteView {
+                    review_roles: Default::default(),
                     path: node_impl.clone(),
                     kind: "tasks".to_string(),
                     in_walk: true,
@@ -242,6 +249,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         decisions: Vec::new(),
         findings: Vec::new(),
         sessions: vec![SessionView {
+            accounting: None,
             id: sess_impl.clone(),
             node: node_impl.clone(),
             visit: 1,

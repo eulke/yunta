@@ -26,8 +26,8 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 #[cfg(unix)]
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
-/// Current SQLite schema version supported by this build (nine numbered forward migrations).
-pub const SCHEMA_VERSION: u32 = 9;
+/// Current SQLite schema version supported by this build.
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Current derived-projection format version stored in `meta.projection_version`.
 pub const PROJECTION_VERSION: u32 = 1;
@@ -553,6 +553,11 @@ WHERE fingerprint NOT LIKE 'proj:%'
   );
 "#;
 
+// The aggregate includes live reservations. A late receipt can raise its
+// settled component independently without releasing another request's share.
+const MIGRATION_10_SQL: &str =
+    "ALTER TABLE gateway_run_usage ADD COLUMN reserved_tokens INTEGER NOT NULL DEFAULT 0;";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -577,6 +582,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         "\n",
         MIGRATION_9_INCIDENTS_BACKFILL_SQL,
     ],
+    &[MIGRATION_10_SQL],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -595,7 +601,19 @@ pub fn sqlite_migrations() -> Migrations<'static> {
             MIGRATION_9_TABLES_SQL,
             schema_9_add_worker_lease_heartbeat_hook,
         ),
+        M::up_with_hook("", add_gateway_reservation_column),
     ])
+}
+
+// Restoring an older schema marker can leave the physical column in place.
+// Reapplying the migration must preserve live reservations.
+fn add_gateway_reservation_column(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "gateway_run_usage", "reserved_tokens")? {
+        tx.execute_batch(MIGRATION_10_SQL)?;
+    }
+    Ok(())
 }
 
 fn schema_9_add_worker_lease_heartbeat_hook(
@@ -1780,6 +1798,31 @@ mod tests {
     }
 
     #[test]
+    fn gateway_migration_preserves_existing_spend_and_reservations_on_replay() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let migrations = sqlite_migrations();
+        migrations.to_version(&mut conn, 9).unwrap();
+        conn.execute_batch("INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms) VALUES ('job', 950, 1)").unwrap();
+        let balance = |db: &Connection| -> (i64, i64) {
+            db.query_row(
+                "SELECT weighted_tokens, reserved_tokens FROM gateway_run_usage WHERE run_id = 'job'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap()
+        };
+        migrations.to_latest(&mut conn).unwrap();
+        assert_eq!(balance(&conn), (950, 0));
+
+        conn.execute_batch(
+            "UPDATE gateway_run_usage SET weighted_tokens = 970, reserved_tokens = 20",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        migrations.to_latest(&mut conn).unwrap();
+        assert_eq!(balance(&conn), (970, 20));
+    }
+
+    #[test]
     fn upgrades_prior_schema_4_without_user_version_and_writes_backup() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("yunta.db");
@@ -1944,6 +1987,7 @@ mod tests {
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
             "c521da1705ec2ac35bb9735aafede16a36819263a1d18cf906e27ad7df132a00",
+            "a7bd28bda48db47b49bf276ca18d66a05a68561ab2b77a1682b731a73f1a553f",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

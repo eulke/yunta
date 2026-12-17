@@ -26,6 +26,11 @@ use thiserror::Error;
 /// Error returned by hermetic git operations or workspace management.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
+    /// The writer can repair missing or non-regular evidence in its own tree.
+    #[error("Provide a regular proof file inside the candidate checkout at {0}")]
+    InvalidProofSource(String),
+    #[error("The base checkout cannot accept a proof file at {0}")]
+    InvalidProofDestination(String),
     #[error("resolve the Git conflict markers before submitting the repair")]
     ConflictMarkers,
     #[error("git command `{args}` failed (status {}): {stderr}", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string()))]

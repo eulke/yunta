@@ -618,6 +618,9 @@ export function useRun(runId: string, enabled = true) {
     queryFn: () => yuntaClient.call("run.get", { run_id: runId }),
     enabled: enabled && runId.length > 0,
     staleTime: 5_000,
+    // Active counters can advance without a durable event or a new revision.
+    refetchInterval: ({ state }) =>
+      state.data?.sessions.some((s) => s.active && s.accounting) ? 5_000 : false,
   });
 }
 
@@ -1212,7 +1215,12 @@ export function useDecisionMutations() {
       },
     }),
     resolveDecision: useMutation({
-      mutationFn: (params: DecisionResolveParams) => yuntaClient.call("decision.resolve", params),
+      mutationFn: (params: DecisionResolveParams) =>
+        yuntaClient.call("decision.resolve", {
+          ...params,
+          return_after_commit: true,
+          supports_criterion_scopes: true,
+        }),
       onSuccess: (run, vars) => {
         qc.setQueryData<RunView>(queryKeys.run(run.id), (old) =>
           old && old.revision > run.revision ? old : run,

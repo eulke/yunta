@@ -635,7 +635,7 @@ pub async fn execute_bridge_command(
             let _: RunView = client
                 .call(
                     "decision.resolve",
-                    &DecisionResolveParams {
+                    &yunta_protocol::methods::DecisionSubmission::scoped(DecisionResolveParams {
                         run_id: run_id.clone(),
                         decision_id: decision_id.clone(),
                         option,
@@ -643,7 +643,7 @@ pub async fn execute_bridge_command(
                         answers: BTreeMap::new(),
                         delegated_actor,
                         expected_revision: None,
-                    },
+                    }),
                 )
                 .await?;
             Ok(BridgeCommandOutcome::DecisionResolved { decision_id })

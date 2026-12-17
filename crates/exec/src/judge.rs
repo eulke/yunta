@@ -40,7 +40,10 @@ pub struct CheckSpec {
     pub command: String,
     pub is_guard: bool,
     pub is_compile_fast_fail: bool,
-    pub has_proof_files: bool,
+    /// The proof phase requires a failing check on the base. Specification
+    /// tests can use files already present there. Keep the serialized key stable.
+    #[serde(rename = "has_proof_files")]
+    pub requires_base_proof: bool,
     #[serde(default)]
     pub report_junit: bool,
     #[serde(default)]
@@ -104,6 +107,7 @@ pub struct JudgeOptions<'a> {
 
 /// Evaluates `specs` for `phase` inside `confinement`.
 ///
+/// An inconclusive result stops the phase because it requires an infrastructure retry.
 /// In `Work` and `Delivery` phases, any `is_compile_fast_fail` check runs first;
 /// a definitive failure skips heavier checks. A red delivery guard with a JUnit
 /// report remains provisional until the base comparison finishes.
@@ -138,19 +142,19 @@ where
     let mut verdicts = Vec::with_capacity(ordered.len());
     let mut total_command_ms = 0u64;
     let mut all_ok = true;
-    let mut fast_failed = false;
+    let mut skip_reason: Option<&str> = None;
 
     for (check_idx, spec) in ordered.into_iter().enumerate() {
-        if phase == JudgmentPhase::Proof && !spec.has_proof_files {
+        if phase == JudgmentPhase::Proof && !spec.requires_base_proof {
             verdicts.push(CheckVerdict {
                 id: spec.id.clone(),
                 proves: spec.proves.clone(),
                 is_guard: spec.is_guard,
                 status: CheckStatus::Skipped,
                 exit_code: None,
-                cause: Some("no proof files declared".to_string()),
+                cause: Some("base proof not required".to_string()),
                 duration_ms: 0,
-                distilled_output: "skipped: no proof files declared".to_string(),
+                distilled_output: "skipped: base proof not required".to_string(),
                 full_output: String::new(),
                 report_xml: None,
                 infra_retries: 0,
@@ -158,16 +162,16 @@ where
             continue;
         }
 
-        if fast_failed {
+        if let Some(reason) = skip_reason {
             verdicts.push(CheckVerdict {
                 id: spec.id.clone(),
                 proves: spec.proves.clone(),
                 is_guard: spec.is_guard,
                 status: CheckStatus::Skipped,
                 exit_code: None,
-                cause: Some("earlier compile check failed".to_string()),
+                cause: Some(reason.to_string()),
                 duration_ms: 0,
-                distilled_output: "skipped: earlier compile check failed".to_string(),
+                distilled_output: format!("skipped: {reason}"),
                 full_output: String::new(),
                 report_xml: None,
                 infra_retries: 0,
@@ -198,11 +202,13 @@ where
                 && spec.is_guard
                 && spec.report_junit
                 && status == CheckStatus::Red;
-            if spec.is_compile_fast_fail
+            if status == CheckStatus::NoResult {
+                skip_reason = Some("earlier check could not complete");
+            } else if spec.is_compile_fast_fail
                 && !provisional
                 && matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery)
             {
-                fast_failed = true;
+                skip_reason = Some("earlier compile check failed");
             }
         }
 
@@ -215,6 +221,14 @@ where
         total_command_ms,
         clone_ms,
     })
+}
+
+/// A shell that cannot start the command supplies no evidence about the code.
+pub fn unavailable_command(code: Option<i32>) -> Option<String> {
+    match code {
+        Some(code @ (126 | 127)) => Some(format!("check command unavailable (shell exit {code})")),
+        _ => None,
+    }
 }
 
 /// Executes one check and returns its verdict and elapsed command time including retries.
@@ -285,8 +299,24 @@ pub async fn judge_check(
                 } else {
                     format!("{}\n{}", outcome.stdout, outcome.stderr)
                 };
+                let unavailable = unavailable_command(outcome.exit_code).or_else(|| {
+                    if !spec.report_junit {
+                        return None;
+                    }
+                    let report = report_xml
+                        .as_deref()
+                        .and_then(|xml| yunta_domain::flakiness::parse_junit_xml(xml).ok());
+                    match (outcome.exit_code, report) {
+                        (Some(0), Some(r)) if r.total_tests > 0 && r.failing_ids.is_empty() => None,
+                        (Some(code), Some(r)) if code != 0 && !r.failing_ids.is_empty() => None,
+                        _ => Some(
+                            "JUnit evidence is absent, empty or inconsistent with the exit status"
+                                .into(),
+                        ),
+                    }
+                });
                 match outcome.exit_code {
-                    Some(0) => (
+                    Some(0) if unavailable.is_none() => (
                         CheckStatus::Green,
                         Some(0),
                         None,
@@ -294,6 +324,16 @@ pub async fn judge_check(
                         outcome.distilled,
                         full,
                         report_xml,
+                    ),
+                    // A missing command or missing declared evidence cannot supply a verdict.
+                    Some(code) if unavailable.is_some() => (
+                        CheckStatus::NoResult,
+                        Some(code),
+                        unavailable,
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                        None,
                     ),
                     Some(code) => (
                         CheckStatus::Red,
@@ -346,7 +386,10 @@ pub async fn judge_check(
             Err(other) => return Err(other),
         };
 
-        if outcome_tuple.0 == CheckStatus::NoResult && attempt < max_attempts {
+        if outcome_tuple.0 == CheckStatus::NoResult
+            && outcome_tuple.1.is_none()
+            && attempt < max_attempts
+        {
             infra_retries = infra_retries.saturating_add(1);
             continue;
         }
@@ -459,6 +502,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn unavailable_command_cannot_supply_red_proof() {
+        let mark = "judge-missing-command";
+        let (_dir, conf) = test_confinement(mark);
+        let spec = CheckSpec {
+            id: "proof".into(),
+            command: "yunta-absent-executable".into(),
+            requires_base_proof: true,
+            repeatable: true,
+            ..CheckSpec::default()
+        };
+        let report = judge_phase(
+            JudgmentPhase::Proof,
+            &[
+                spec,
+                CheckSpec {
+                    id: "later".into(),
+                    command: "exit 1".into(),
+                    requires_base_proof: true,
+                    ..CheckSpec::default()
+                },
+            ],
+            &conf,
+            &JudgeOptions {
+                session_mark: mark,
+                timeout: Duration::from_secs(10),
+                inline_limit: 4096,
+                redactor: &SecretRedactor::default(),
+                clone_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.verdicts[0].status, CheckStatus::NoResult);
+        assert_eq!(report.verdicts[0].infra_retries, 0);
+        assert_eq!(report.verdicts[1].status, CheckStatus::Skipped);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn proof_deadline_discards_partial_reports_without_red_or_retries() {
         let mark = "judge-proof-deadline";
         let (_dir, conf) = test_confinement(mark);
@@ -468,7 +551,7 @@ mod tests {
             command: r#"echo '<testsuite/>' > "$YUNTA_REPORT" && mkfifo pipe && exec cat pipe"#
                 .into(),
             report_junit: true,
-            has_proof_files: true,
+            requires_base_proof: true,
             repeatable: true,
             ..CheckSpec::default()
         };
@@ -577,6 +660,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn an_empty_junit_report_proves_neither_success_nor_failure() {
+        let (_dir, conf) = test_confinement("empty-report");
+        let redactor = SecretRedactor::default();
+        for code in [0, 1] {
+            let spec = CheckSpec {
+                id: "proof".into(),
+                report_junit: true,
+                requires_base_proof: true,
+                command: format!(r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit {code}"#),
+                ..CheckSpec::default()
+            };
+            let report = judge_phase(
+                JudgmentPhase::Proof,
+                &[spec],
+                &conf,
+                &JudgeOptions {
+                    session_mark: "empty-report",
+                    timeout: Duration::from_secs(10),
+                    inline_limit: 4096,
+                    redactor: &redactor,
+                    clone_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.verdicts[0].status, CheckStatus::NoResult);
+            assert!(!report.passed);
+        }
+    }
+
+    #[tokio::test]
     async fn work_phase_fast_fails_after_compile_red() {
         let (_dir, conf) = test_confinement("judge-test");
         let specs = vec![
@@ -586,7 +700,7 @@ mod tests {
                 command: "echo should-not-run && exit 0".into(),
                 is_guard: false,
                 is_compile_fast_fail: false,
-                has_proof_files: false,
+                requires_base_proof: false,
                 ..CheckSpec::default()
             },
             CheckSpec {
@@ -595,7 +709,7 @@ mod tests {
                 command: "echo compile error >&2 && exit 1".into(),
                 is_guard: true,
                 is_compile_fast_fail: true,
-                has_proof_files: false,
+                requires_base_proof: false,
                 ..CheckSpec::default()
             },
         ];
@@ -624,7 +738,7 @@ mod tests {
 
         let mut delivery = specs;
         delivery[1].report_junit = true;
-        delivery[1].command = r#"echo '<testsuite/>' > "$YUNTA_REPORT"; exit 1"#.into();
+        delivery[1].command = r#"echo '<testsuite name="compile"><testcase name="build"><failure/></testcase></testsuite>' > "$YUNTA_REPORT"; exit 1"#.into();
         delivery[0].command = "exit 7".into();
         let report = judge_phase(
             JudgmentPhase::Delivery,

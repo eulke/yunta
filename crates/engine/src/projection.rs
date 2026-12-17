@@ -15,9 +15,9 @@ use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::{
     BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
-    DocumentDelivererView, FindingView, NodeRouteView, NoteAnswerView, NoteView, PullRequestView,
-    RecommendationView, RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView,
-    TreeView, UsageView, VerifyReport,
+    DocumentDelivererView, FindingView, NodeRouteView, NoteAnswerView, NoteView, PartDiffState,
+    PullRequestView, RecommendationView, RoundComparisonView, RouteView, RunView, SessionView,
+    StatsView, TaskView, TreeView, UsageView, VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
@@ -35,8 +35,23 @@ pub fn project_run_view(
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
     let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
-    let mut session_tasks: BTreeMap<SessionId, (NodePath, String)> = BTreeMap::new();
-    let mut tasks_map: BTreeMap<(NodePath, String), TaskView> = BTreeMap::new();
+    let mut session_tasks = BTreeMap::new();
+    let mut tasks_map: BTreeMap<(String, NodePath), TaskView> = BTreeMap::new();
+    // Only a referenced task document queues work. A self-planned node closes
+    // its own assignments before NodeFinished and must not queue them again.
+    let mut assignments = BTreeMap::new();
+    if let Some(wf) = workflow {
+        for (id, n) in &wf.nodes {
+            if let NodeKind::Tasks(t) = &n.kind {
+                if let yunta_domain::workflow::TaskPlanSource::Ref(source) = &t.plan {
+                    assignments
+                        .entry(source.trim().trim_end_matches('?'))
+                        .or_insert_with(Vec::new)
+                        .push(NodePath::from_node(id));
+                }
+            }
+        }
+    }
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
     let mut pr_view: Option<PullRequestView> = None;
@@ -46,7 +61,11 @@ pub fn project_run_view(
     let mut interrupted_non_repeatable = false;
 
     for ev in events {
+        let duplicate = matches!(&ev.body, EventBody::TurnFinished { session,metrics,.. } if !state.owns_charge(session,metrics.as_ref()));
         state = fold(state, ev);
+        if duplicate {
+            continue;
+        }
         match &ev.body {
             EventBody::SessionOpened {
                 session,
@@ -59,11 +78,15 @@ pub fn project_run_view(
                 ..
             } => {
                 if let Some(id) = task {
-                    session_tasks.insert(session.clone(), (node.clone(), id.to_string()));
+                    session_tasks.insert(session.clone(), id.to_string());
                 }
                 sessions_map.insert(
                     session.clone(),
                     SessionView {
+                        accounting: Some(yunta_protocol::views::SessionAccounting {
+                            task: task.as_ref().map(ToString::to_string),
+                            ..Default::default()
+                        }),
                         id: session.clone(),
                         node: node.clone(),
                         visit: *visit,
@@ -79,19 +102,74 @@ pub fn project_run_view(
                     },
                 );
             }
+            EventBody::TurnStarted {
+                session,
+                allocation: Some(grant),
+                ..
+            } => {
+                if let Some(a) = sessions_map
+                    .get_mut(session)
+                    .and_then(|s| s.accounting.as_mut())
+                {
+                    a.reserved_weighted = grant.tokens;
+                    a.review_role = grant.role.as_ref().map(ToString::to_string);
+                }
+            }
+            EventBody::ReviewCompleted {
+                session,
+                role,
+                candidate,
+                ..
+            } => {
+                if let Some(accounting) = sessions_map
+                    .get_mut(session)
+                    .and_then(|s| s.accounting.as_mut())
+                {
+                    accounting.review_role = Some(role.to_string());
+                    accounting.reviewed_commit = Some(candidate.clone());
+                }
+            }
+            EventBody::TurnFinished {
+                session,
+                usage,
+                metrics,
+                ..
+            } => {
+                if let Some(a) = sessions_map
+                    .get_mut(session)
+                    .and_then(|s| s.accounting.as_mut())
+                {
+                    if metrics.as_ref().is_some_and(|m| m.unsettled) {
+                        let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
+                        a.in_flight_weighted = a.in_flight_weighted.max(usage.weighted_tokens);
+                        a.reserved_weighted = held.saturating_sub(a.in_flight_weighted);
+                        continue;
+                    }
+                    a.reserved_weighted = 0;
+                    a.in_flight_weighted = 0;
+                    a.turns = a.turns.saturating_add(1);
+                    a.tokens.add_assign(*usage);
+                    if let Some(m) = metrics {
+                        a.uncertain |= m.uncertain;
+                        a.reconciled_turns += u64::from(m.provisional.is_some());
+                        for (source, bytes) in &m.prompt_parts {
+                            let count = a.prompt_parts.entry(source.clone()).or_default();
+                            *count = count.saturating_add(*bytes);
+                        }
+                        a.prompt_bytes = a.prompt_bytes.saturating_add(m.prompt_bytes);
+                        a.tool_calls = a.tool_calls.saturating_add(m.tool_calls);
+                        a.tool_errors = a.tool_errors.saturating_add(m.tool_errors);
+                        a.repair_turns = a.repair_turns.saturating_add(u64::from(m.repair));
+                        a.requested_effort = m.requested_effort.clone();
+                        if let Some(n) = m.reasoning {
+                            a.reasoning = Some(a.reasoning.unwrap_or_default().saturating_add(n));
+                        }
+                    }
+                }
+            }
             EventBody::SessionModelResolved { session, model } => {
                 if let Some(s) = sessions_map.get_mut(session) {
                     s.model = model.clone();
-                }
-            }
-            EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
-                if let Some(s) = sessions_map.get_mut(session) {
-                    s.active = false;
-                }
-            }
-            EventBody::RunClosed | EventBody::RunFinished { .. } => {
-                for s in sessions_map.values_mut() {
-                    s.active = false;
                 }
             }
             EventBody::DecisionOpened {
@@ -155,9 +233,35 @@ pub fn project_run_view(
                     f.settled = true;
                 }
             }
+            EventBody::NodeFinished { node, outputs, .. } => {
+                for (key, value) in outputs {
+                    let source = format!("nodes.{node}.{key}");
+                    let Some(owners) = assignments.get(source.as_str()) else {
+                        continue;
+                    };
+                    let Some(ids) = value.get("tasks").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    for owner in owners {
+                        tasks_map.retain(|(_, path), _| path != owner);
+                        for id in ids.iter().filter_map(|v| v.as_str()) {
+                            tasks_map.insert(
+                                (id.to_owned(), owner.clone()),
+                                TaskView {
+                                    id: id.into(),
+                                    title: id.into(),
+                                    status: "pending".into(),
+                                    commit: None,
+                                    carried_notes: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             EventBody::TaskStarted { node, task, .. } => {
                 tasks_map.insert(
-                    (node.clone(), task.to_string()),
+                    (task.to_string(), node.clone()),
                     TaskView {
                         id: task.to_string(),
                         title: task.to_string(),
@@ -175,7 +279,7 @@ pub fn project_run_view(
                 ..
             } => {
                 let entry = tasks_map
-                    .entry((node.clone(), task.to_string()))
+                    .entry((task.to_string(), node.clone()))
                     .or_insert_with(|| TaskView {
                         id: task.to_string(),
                         title: task.to_string(),
@@ -284,13 +388,24 @@ pub fn project_run_view(
 
     // Process exit and pending human input are independent. Several questions can share a session.
     for session in sessions_map.values_mut() {
+        session.active = state.active_sessions.contains_key(&session.id);
         session.parked = state.parked_sessions.contains_key(&session.id);
     }
-    for (task_key, task) in tasks_map
-        .iter_mut()
-        .filter(|(_, task)| task.status == "running")
-    {
-        let linked = |s: &&SessionView| session_tasks.get(&s.id) == Some(task_key);
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    for (id, _) in tasks_map.keys() {
+        if !seen.insert(id) {
+            shared.insert(id.clone());
+        }
+    }
+    for ((id, owner), task) in &mut tasks_map {
+        if shared.contains(id) || owner.parent().is_some() {
+            task.id = format!("{owner}/{id}");
+        }
+        if task.status != "running" {
+            continue;
+        }
+        let linked = |s: &&SessionView| &s.node == owner && session_tasks.get(&s.id) == Some(id);
         if sessions_map.values().filter(linked).any(|s| s.parked) {
             task.status = "waiting".into();
         } else if !state.open_decisions.is_empty()
@@ -339,7 +454,49 @@ pub fn project_run_view(
                     .map(|d| d.decision.clone())
             });
             if let Some(path) = np {
+                let mut review_roles = BTreeMap::new();
+                if let NodeKind::Agent(agent) = &node.kind {
+                    if agent.runners.len() > 1 {
+                        review_roles.extend(
+                            agent
+                                .review_roles()
+                                .into_iter()
+                                .map(|role| (role.to_string(), None)),
+                        );
+                        let mut current = None;
+                        for e in events.iter().rev() {
+                            match &e.body {
+                                EventBody::NodeFinished { node, visit, .. }
+                                    if node == &path
+                                        && Some(*visit) != visit_state.map(|n| n.visits) =>
+                                {
+                                    break
+                                }
+                                EventBody::ReviewCompleted {
+                                    node,
+                                    role,
+                                    session,
+                                    candidate,
+                                    contract,
+                                    ..
+                                } if node == &path => {
+                                    if candidate != &state.head_commit
+                                        || current.is_some_and(|c| c != contract)
+                                    {
+                                        break;
+                                    }
+                                    current = Some(contract);
+                                    if let Some(slot) = review_roles.get_mut(role.as_str()) {
+                                        slot.get_or_insert_with(|| session.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 route_nodes.push(NodeRouteView {
+                    review_roles,
                     path,
                     kind: kind.to_string(),
                     in_walk: !node.common.standby,
@@ -352,7 +509,17 @@ pub fn project_run_view(
         }
     }
 
-    let total_in = state.tokens.uncached_input + state.tokens.cache_read + state.tokens.cache_write;
+    for id in state.allocations.keys() {
+        if let Some(a) = sessions_map.get_mut(id).and_then(|s| s.accounting.as_mut()) {
+            a.uncertain = true;
+        }
+    }
+
+    let total_in = state
+        .tokens
+        .uncached_input
+        .saturating_add(state.tokens.cache_read)
+        .saturating_add(state.tokens.cache_write);
     let cache_hit_rate = if total_in > 0 {
         state.tokens.cache_read as f64 / total_in as f64
     } else {
@@ -366,22 +533,7 @@ pub fn project_run_view(
         cache_hit_rate,
     };
 
-    let mut task_id_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, tid) in tasks_map.keys() {
-        *task_id_counts.entry(tid.clone()).or_insert(0) += 1;
-    }
-    let tasks: Vec<TaskView> = tasks_map
-        .into_iter()
-        .map(|((owner, tid), mut view)| {
-            let duplicate = task_id_counts.get(&tid).copied().unwrap_or(0) > 1;
-            view.id = if duplicate || owner.parent().is_some() {
-                format!("{owner}:{tid}")
-            } else {
-                tid
-            };
-            view
-        })
-        .collect();
+    let tasks = tasks_map.into_values().collect();
 
     RunView {
         id: run_id.clone(),
@@ -424,12 +576,94 @@ pub fn project_run_view(
 /// Resolved per-slot documents for a gate decision's 1-based `shows:` list.
 #[derive(Clone, Default)]
 pub(crate) struct ShownSlotDocs {
+    checks: Vec<BaseCriterionView>,
     pub(crate) plan: Option<TasksDocument>,
     pub(crate) proof_files: BTreeMap<String, String>,
     pub(crate) task_proof_files: BTreeMap<(TaskId, String), String>,
     pub(crate) spec_writer_node: Option<NodePath>,
     pub(crate) unstarted_tasks: Option<BTreeSet<TaskId>>,
     pub(crate) shown_output: Option<(NodePath, yunta_domain::id::OutputName)>,
+}
+
+impl ShownSlotDocs {
+    fn add_proof(&mut self, tid: &TaskId, proof: &yunta_domain::document::TaskSpec) {
+        for file in &proof.files {
+            self.proof_files
+                .insert(file.path.clone(), file.content.clone());
+            self.task_proof_files
+                .insert((tid.clone(), file.path.clone()), file.content.clone());
+        }
+        self.checks.extend(
+            crate::exec_loop::closing::proof_checks(tid, proof).map(|test| BaseCriterionView {
+                task_id: tid.to_string(),
+                criterion_id: test.id,
+                proves: test.proves,
+                command: test.command,
+                is_guard: test.is_guard,
+                base_status: "pending".into(),
+                proof_files: proof.files.iter().map(|f| f.path.clone()).collect(),
+            }),
+        );
+    }
+
+    fn append_proposals(
+        &self,
+        slot: usize,
+        multiple_plans: bool,
+        multiple_specs: bool,
+        out: &mut Vec<BaseCriterionView>,
+    ) {
+        use yunta_domain::document::TaskCriterion;
+        if multiple_plans {
+            if let Some(plan) = &self.plan {
+                for task in &plan.tasks {
+                    for (index, c) in task.criteria.iter().enumerate() {
+                        let (command, proves, files, guard) = match c {
+                            TaskCriterion::Cmd {
+                                cmd,
+                                proves,
+                                proof,
+                                guard,
+                                ..
+                            } => (cmd.clone(), proves, proof.clone(), *guard),
+                            TaskCriterion::Run {
+                                run,
+                                proves,
+                                proof,
+                                guard,
+                                ..
+                            } => (format!("run {run}"), proves, proof.clone(), *guard),
+                            TaskCriterion::Gone {
+                                gone,
+                                in_glob,
+                                proves,
+                            } => (
+                                format!("Remove {gone} from {in_glob}"),
+                                proves,
+                                Vec::new(),
+                                false,
+                            ),
+                        };
+                        out.push(BaseCriterionView {
+                            task_id: task.id.to_string(),
+                            criterion_id: format!("shown:{slot}/task:{}:c{}", task.id, index + 1),
+                            proves: format!("{} · {proves}", task.title),
+                            command,
+                            is_guard: guard,
+                            base_status: "pending".into(),
+                            proof_files: files,
+                        });
+                    }
+                }
+            }
+        }
+        for mut check in self.checks.iter().cloned() {
+            if multiple_specs {
+                check.criterion_id = format!("shown:{slot}/{}", check.criterion_id);
+            }
+            out.push(check);
+        }
+    }
 }
 
 /// Companion slot context returned alongside [`DecisionView`] so note validation,
@@ -498,6 +732,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
+    let mut caps = BTreeMap::new();
     let mut session_tasks = BTreeMap::new();
     let mut scope_requests = BTreeMap::new();
     let mut contests = BTreeMap::new();
@@ -605,6 +840,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 );
             }
             EventBody::SessionModelResolved { session, model } => {
+                if let Some((_, _, _, observed)) = sessions_by_id.get_mut(session) {
+                    *observed = model.clone();
+                }
                 for (sid, _, m) in sessions_by_node_visit.values_mut() {
                     if sid == session {
                         *m = model.clone();
@@ -625,6 +863,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 failure,
                 ..
             } => {
+                if let yunta_domain::event::Failure::Cap { cap, used, allowed } = failure {
+                    caps.insert(node, (*cap, *used, *allowed));
+                }
                 if let yunta_domain::event::Failure::Infra { detail, .. } = failure {
                     infrastructure.insert(node, detail);
                 } else {
@@ -764,10 +1005,60 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         .and_then(|s| session_tasks.get(s))
                         .map_or_else(|| node.to_string(), ToString::to_string);
                     match decision_kind {
+                        DecisionKind::Cap => {
+                            if let Some((cap, used, allowed)) = caps.get(node) {
+                                let needed = workflow
+                                    .and_then(|workflow| {
+                                        workflow.nodes.get(
+                                            &yunta_domain::id::NodeId::parse(node.as_str()).ok()?,
+                                        )
+                                    })
+                                    .and_then(|n| match &n.kind {
+                                        NodeKind::Agent(a)
+                                            if a.runners.len() > 1
+                                                && *cap == yunta_domain::event::CapKind::Tokens =>
+                                        {
+                                            let ceiling =
+                                                events.iter().find_map(|e| match &e.body {
+                                                    EventBody::RunCreated { config, .. } => Some(
+                                                        config.limits.weighted_tokens_per_session,
+                                                    ),
+                                                    _ => None,
+                                                });
+                                            ceiling
+                                                .into_iter()
+                                                .chain(a.max_weighted_tokens)
+                                                .filter(|v| *v > 0)
+                                                .min()
+                                        }
+                                        _ => None,
+                                    });
+                                let gap = needed
+                                    .map(|n| {
+                                        format!(
+                                            " The next review needs {n}. Shortfall is {}.",
+                                            used.saturating_add(n).saturating_sub(*allowed)
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                request_question = Some(
+                                    if *cap == yunta_domain::event::CapKind::SessionTokens {
+                                        format!("The session at {node} used {used} of {allowed} tokens. Retry checks the remaining run balance before starting a new session. A run grant cannot raise this session limit.")
+                                    } else {
+                                        let resource = yunta_domain::fold::cap_key(*cap);
+                                        format!("The {resource} limit at {node} is {allowed}. Usage or commitments total {used}.{gap} Grant adds the amount entered to the run only. Session, node and organization limits still apply.")
+                                    },
+                                );
+                            }
+                        }
                         DecisionKind::Failure => {
                             if let Some(detail) = infrastructure.get(node) {
                                 request_question =
                                     Some(format!("Check unavailable on `{node}`. {detail}"));
+                            } else if let [stop] = menu.as_slice() {
+                                if stop.id.as_str() == "stop" {
+                                    request_question = Some(stop.label.clone());
+                                }
                             }
                         }
                         DecisionKind::Scope => {
@@ -789,7 +1080,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             {
                                 let task = owner.as_ref().map_or(task, ToString::to_string);
                                 request_question = Some(format!(
-                                    "Accept {criterion} without proof for {task}?\n{reason}"
+                                    "Accept {criterion} without proof for {task}? Waiving the base proof keeps candidate and delivery checks. Full approval waives all three.\n{reason}"
                                 ));
                             }
                         }
@@ -932,11 +1223,47 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     let mut explicit_spec_digest: Option<Digest> = None;
     let mut explicit_spec_writer: Option<NodePath> = None;
 
+    let until_decision = events.partition_point(|e| e.seq.get() < target_opened_seq);
+    let history = events.get(..until_decision).unwrap_or_default();
+    let sources = match (kind, effective_workflow) {
+        (DecisionKind::Failure, _) if gate_node_def.is_some() => {
+            Some(yunta_domain::scheduler::GateOutputs::default())
+        }
+        (DecisionKind::Gate | DecisionKind::Reopen, Some(wf)) => {
+            crate::exec_loop::gate_outputs(blobs, wf, &node, history, None)
+                .map_err(|detail| ProtocolError::refused("gate_inputs", &detail))?
+        }
+        _ => None,
+    };
+    // Detached decision histories can contain only accepted documents. A
+    // full log must tie each draft to a finish before it can be reviewed.
+    let published = crate::exec_loop::published_documents(history);
+    let detached = !history.iter().any(|ev| {
+        matches!(
+            ev.body,
+            EventBody::RunCreated { .. }
+                | EventBody::NodeStarted { .. }
+                | EventBody::NodeFinished { .. }
+        )
+    });
+    let visible = |seq: &u64, cutoff: u64| {
+        detached
+            || published
+                .get(seq)
+                .and_then(|i| history.get(*i))
+                .is_some_and(|ev| ev.seq.get() < cutoff)
+    };
     let mut shown_node_outputs: BTreeSet<(NodePath, yunta_domain::id::OutputName)> =
         BTreeSet::new();
     let mut shown_input_names: Vec<String> = Vec::new();
     if let Some(gate) = gate_node_def {
-        for r in &gate.shows {
+        for (index, r) in gate.shows.iter().enumerate() {
+            if sources
+                .as_ref()
+                .is_some_and(|selected| !selected.includes(index))
+            {
+                continue;
+            }
             match &r.kind {
                 yunta_domain::workflow::ReadKind::NodeOutput {
                     node: src_nid,
@@ -1082,6 +1409,12 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         if doc_node.parent() != call_parent || is_evicted(*seq, doc_node) {
             continue;
         }
+        if sources.is_some()
+            && matches!(doc_kind, DocumentKind::Tasks | DocumentKind::Spec)
+            && !visible(seq, target_opened_seq)
+        {
+            continue;
+        }
         let deliverer =
             resolve_lineage_deliverer(*seq, doc_node, *doc_visit, doc_session.as_ref(), digest);
         document_deliverers.insert(doc_out.to_string(), deliverer.clone());
@@ -1179,14 +1512,14 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             }
         }
     }
-    if explicit_plan_digest.is_some() {
+    if explicit_plan_digest.is_some() || sources.is_some() {
         latest_plan_digest = explicit_plan_digest;
         prev_round_plan_digest = explicit_prev_plan_digest;
         latest_plan_deliverer = explicit_plan_deliverer;
         latest_plan_seq = explicit_plan_seq.unwrap_or(invocation_start_seq);
         latest_plan_source = explicit_plan_source;
     }
-    if explicit_spec_digest.is_some() {
+    if explicit_spec_digest.is_some() || sources.is_some() {
         latest_spec_digest = explicit_spec_digest;
         spec_writer_node = explicit_spec_writer;
         latest_spec_deliverer = explicit_spec_deliverer;
@@ -1625,8 +1958,23 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             return Vec::new();
         };
         let mut slots = Vec::with_capacity(g.shows.len());
-        for read_spec in &g.shows {
+        let prior;
+        let selection = if cutoff_seq == target_opened_seq {
+            sources.as_ref()
+        } else {
+            let before = history.partition_point(|e| e.seq.get() < cutoff_seq);
+            prior = effective_workflow.and_then(|wf| {
+                crate::exec_loop::gate_outputs(blobs, wf, &node, history.get(..before)?, None)
+                    .unwrap_or_else(|_| Some(Default::default()))
+            });
+            prior.as_ref()
+        };
+        for (index, read_spec) in g.shows.iter().enumerate() {
             let mut slot = ShownSlotDocs::default();
+            if selection.is_some_and(|s| !s.includes(index)) {
+                slots.push(slot);
+                continue;
+            }
             match &read_spec.kind {
                 yunta_domain::workflow::ReadKind::NodeOutput {
                     node: src_nid,
@@ -1646,6 +1994,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                 && *s <= cutoff_seq
                                 && doc_node == &full_src
                                 && doc_out == src_out
+                                && visible(s, cutoff_seq)
                                 && !is_evicted_at(*s, doc_node, cutoff_seq)
                         })
                     {
@@ -1693,16 +2042,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                             .cloned()
                                             .collect();
                                         for (tid, task_spec) in &spec.tasks {
-                                            for file in &task_spec.files {
-                                                slot.proof_files.insert(
-                                                    file.path.clone(),
-                                                    file.content.clone(),
-                                                );
-                                                slot.task_proof_files.insert(
-                                                    (tid.clone(), file.path.clone()),
-                                                    file.content.clone(),
-                                                );
-                                            }
+                                            slot.add_proof(tid, task_spec);
                                         }
                                         slot.spec_writer_node = Some(full_src);
                                         slot.unstarted_tasks = Some(unstarted);
@@ -1762,16 +2102,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                             .cloned()
                                             .collect();
                                         for (tid, task_spec) in &spec.tasks {
-                                            for file in &task_spec.files {
-                                                slot.proof_files.insert(
-                                                    file.path.clone(),
-                                                    file.content.clone(),
-                                                );
-                                                slot.task_proof_files.insert(
-                                                    (tid.clone(), file.path.clone()),
-                                                    file.content.clone(),
-                                                );
-                                            }
+                                            slot.add_proof(tid, task_spec);
                                         }
                                         slot.unstarted_tasks = Some(unstarted);
                                     }
@@ -1788,6 +2119,18 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         slots
     };
     let shown_slots = resolve_shown_slots_at(target_opened_seq);
+    if sources.is_some() && matches!(kind, DecisionKind::Gate | DecisionKind::Reopen) {
+        let multiple_plans = shown_slots.iter().filter(|s| s.plan.is_some()).count() > 1;
+        let multiple_specs = shown_slots.iter().filter(|s| !s.checks.is_empty()).count() > 1;
+        for (index, slot) in shown_slots.iter().enumerate() {
+            slot.append_proposals(
+                index + 1,
+                multiple_plans,
+                multiple_specs,
+                &mut base_criteria,
+            );
+        }
+    }
 
     let plan: Option<TasksDocument> = latest_plan_digest.as_ref().and_then(|d| {
         blobs
@@ -2316,7 +2659,29 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 option_taken: opt_taken,
                 answer_text: ans_text,
                 notes: prev_notes,
-                part_changes: BTreeMap::new(),
+                part_changes: match (&effective_prev_plan, &plan) {
+                    (Some(before), Some(after)) => {
+                        let impacted = after.impacted_tasks(before);
+                        let mut diffs: BTreeMap<_, _> = before
+                            .tasks
+                            .iter()
+                            .map(|t| (format!("task:{}", t.id), PartDiffState::Gone))
+                            .collect();
+                        for t in &after.tasks {
+                            let key = format!("task:{}", t.id);
+                            let diff = if !diffs.contains_key(&key) {
+                                PartDiffState::New
+                            } else if impacted.contains(&t.id) {
+                                PartDiffState::Changed
+                            } else {
+                                PartDiffState::Stands
+                            };
+                            diffs.insert(key, diff);
+                        }
+                        diffs
+                    }
+                    _ => BTreeMap::new(),
+                },
             }
         });
 
@@ -2326,7 +2691,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         None
     };
 
-    let question = if let Some(request) = request_question {
+    let mut question = if let Some(request) = request_question {
         request
     } else if let Some(qdoc) = &questions {
         if qdoc.questions.len() == 1 {
@@ -2341,6 +2706,17 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         format!("Decision on `{node}`")
     };
 
+    if let Some(round) = &previous_round {
+        for (part, change) in &round.part_changes {
+            let label = match change {
+                PartDiffState::New => "added",
+                PartDiffState::Gone => "removed",
+                PartDiffState::Changed => "requires revalidation",
+                PartDiffState::Stands | PartDiffState::Settled => continue,
+            };
+            question.push_str(&format!(" {part} {label}."));
+        }
+    }
     Ok((
         DecisionView {
             id: decision_id.clone(),
@@ -3413,6 +3789,7 @@ nodes:
         let log_json = serde_json::to_vec(&vec![&call_ev]).unwrap();
         let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json))).unwrap();
         let receipt = Receipt {
+            pending_usage: Default::default(),
             run: run_id.clone(),
             through: Seq::new(1).unwrap(),
             log_digest: log_digest.clone(),

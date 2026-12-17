@@ -4,6 +4,6 @@ version: 1.0.0
 description: Fixes a bug or builds a feature across three depths, with proof and delivery judgment.
 license: Apache-2.0
 contents:
-  workflows: [workflows/fragua.yaml]
+  workflows: [workflows/fragua.yaml, workflows/fragua-guided.yaml]
   prompts: [prompts]
   docs: [README.md]

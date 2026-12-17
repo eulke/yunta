@@ -517,7 +517,14 @@ mod unix_driver_contract {
                 supports_load_session: true,
                 expect_resume_id: None,
                 turns: vec![
-                    vec![TurnAction::WaitForInterrupt],
+                    vec![
+                        TurnAction::Usage {
+                            input: 35,
+                            output: 0,
+                            cached: 0,
+                        },
+                        TurnAction::WaitForInterrupt,
+                    ],
                     vec![TurnAction::Voice {
                         text: "recovered-after-interrupt".to_string(),
                     }],
@@ -546,7 +553,13 @@ mod unix_driver_contract {
             }
             session.control.interrupt().await.unwrap();
 
-            let (_, stop1, _) = collect_until_turn_end(&mut session.events).await;
+            let (ended, stop1, _) = collect_until_turn_end(&mut session.events).await;
+            if kind == ProviderKind::Codex {
+                assert!(
+                    matches!(ended.last(), Some(SessionEvent::TurnEnded {usage: Some(u), ..}) if u.uncached_input == 35 && !u.uncertain),
+                    "{ended:?}"
+                );
+            }
             assert_eq!(
                 stop1,
                 StopReason::Interrupted,

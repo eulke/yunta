@@ -280,11 +280,20 @@ impl Node {
     }
 }
 
-/// `agent` node fields.
+/// Required independence between the declared read-only roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Independence {
+    Session,
+    Provider,
+    Model,
+}
+
+/// Read-only or editing agent configuration.
 #[derive(Debug, Clone)]
 pub struct AgentNode {
     pub runner: Option<RunnerName>,
     pub runners: Vec<RunnerName>,
+    pub independence: Independence,
     pub prompt: Option<(SourceSpan, PromptSource)>,
     pub skills: Vec<SkillRef>,
     pub context: Vec<ReadSpec>,
@@ -303,6 +312,25 @@ pub struct AgentNode {
     pub knowledge_rag: Vec<SourceId>,
     pub max_weighted_tokens: Option<u64>,
     pub allows_protected_proposal: Vec<String>,
+}
+
+impl AgentNode {
+    /// Distinct names are stable roles. Repeated profiles require positional
+    /// seats so both sessions have independent evidence after replay.
+    pub fn review_roles(&self) -> Vec<RunnerName> {
+        if self
+            .runners
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == self.runners.len()
+        {
+            return self.runners.clone();
+        }
+        (1..=self.runners.len())
+            .filter_map(|n| RunnerName::parse(format!("review-{n}")).ok())
+            .collect()
+    }
 }
 
 /// `command` node fields.
@@ -727,6 +755,7 @@ fn parse_agent_node(
             "description",
             "runner",
             "runners",
+            "independence",
             "prompt",
             "skills",
             "context",
@@ -767,6 +796,23 @@ fn parse_agent_node(
     let permissions = match map.get("permissions") {
         Some((_, p)) => parse_permissions_mode(p)?,
         None => PermissionsMode::Read,
+    };
+    let independence = match map.get("independence") {
+        None => Independence::Session,
+        Some((_, val)) => match val.as_str("independence")? {
+            "session" if runners.len() > 1 => Independence::Session,
+            "provider" if runners.len() > 1 => Independence::Provider,
+            "model" if runners.len() > 1 => Independence::Model,
+            _ => {
+                return Err(YamlError::at(
+                    "review-independence",
+                    val.span,
+                    "Choose session, provider or model independence for at least two runners"
+                        .to_string(),
+                    None,
+                ))
+            }
+        },
     };
     if !runners.is_empty() && permissions == PermissionsMode::Edit {
         return Err(YamlError::at(
@@ -865,6 +911,7 @@ fn parse_agent_node(
     Ok(AgentNode {
         runner,
         runners,
+        independence,
         prompt,
         skills,
         context,

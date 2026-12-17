@@ -431,6 +431,13 @@ fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
     }
     lines.push(Line::default());
 
+    let (done, required) = run.review_progress();
+    if required > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("Reviews {done}/{required}"),
+            theme.body(),
+        )));
+    }
     if let Some(graph) = app
         .run_graphs
         .get(&run.id)
@@ -486,9 +493,12 @@ fn render_run_preview_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         )));
     } else {
         let tok_line = format!(
-            "Tokens {} weighted ({:.0}% cache hit)",
+            "Tokens {} weighted, {} live, {} reserved, {} available",
             run.usage.weighted_tokens,
-            run.usage.cache_hit_rate * 100.0
+            run.pending_tokens().0,
+            run.pending_tokens().1,
+            run.available_tokens()
+                .map_or_else(|| "unlimited".into(), |n| n.to_string())
         );
         lines.push(Line::from(Span::styled(
             truncate_to_width(&tok_line, inner_w, theme.ellipsis()),

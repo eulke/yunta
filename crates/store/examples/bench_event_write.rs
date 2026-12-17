@@ -64,6 +64,7 @@ fn main() -> ExitCode {
             at: Timestamp::from_millis(1_767_225_600_000 + i64::try_from(i).unwrap_or(0)),
             actor: Actor::engine(),
             body: EventBody::TurnFinished {
+                metrics: None,
                 session: session.clone(),
                 usage: TokenTotals {
                     uncached_input: 500,

@@ -19,6 +19,13 @@ use crate::id::{
     ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
+/// A pass certifies the obligations present at this sequence and coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeliveryEvidence {
+    pub at: Seq,
+    pub includes_enclosing_invariants: bool,
+}
+
 /// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkerInterruptionBinding {
@@ -81,12 +88,8 @@ pub struct ActiveCallFrame {
     /// Standing gate answers resolved inside this sub-workflow invocation.
     #[serde(default)]
     pub gates: BTreeMap<GateId, OptionId>,
-    /// Commits judged green specifically within this sub-workflow invocation.
-    #[serde(default)]
-    pub delivered_judged_commits: BTreeSet<String>,
-    /// Commits judged green with all enclosing workflows' invariants (required before PR publication).
-    #[serde(default)]
-    pub delivered_pr_judged_commits: BTreeSet<String>,
+    /// Passing checks scoped to this invocation. Publication also requires enclosing invariants.
+    pub delivery_judgments: BTreeMap<String, DeliveryEvidence>,
     /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
     #[serde(default)]
     pub workflow_pack: Option<String>,
@@ -125,15 +128,21 @@ pub struct RunState {
     pub open_decisions: BTreeMap<DecisionId, OpenDecision>,
     pub parked_sessions: BTreeMap<SessionId, DecisionId>,
     pub active_sessions: BTreeMap<SessionId, NodePath>,
+    /// Unsettled allocations survive stops and worker loss until actual usage arrives.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocations: BTreeMap<SessionId, (u64, crate::event::TurnAllocation)>,
+    /// The latest nonempty report for a turn awaiting final settlement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub partial_usage: BTreeMap<SessionId, TokenTotals>,
     pub active_leases: BTreeSet<LeaseId>,
     #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
     pub tokens: TokenTotals,
     pub grants: BTreeMap<String, u64>,
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
-    pub delivered_judged_commits: BTreeSet<String>,
-    /// Commits judged green including all enclosing invariants (equals `delivered_judged_commits` at root).
-    pub delivered_pr_judged_commits: BTreeSet<String>,
+    /// Sequence of the last passing judgment for each candidate. A snapshot
+    /// without that evidence must recheck the commit before delivery.
+    pub delivery_judgments: BTreeMap<String, DeliveryEvidence>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -193,13 +202,14 @@ impl Default for RunState {
             open_decisions: BTreeMap::new(),
             parked_sessions: BTreeMap::new(),
             active_sessions: BTreeMap::new(),
+            allocations: BTreeMap::new(),
+            partial_usage: BTreeMap::new(),
             active_leases: BTreeSet::new(),
             deadlines: BTreeMap::new(),
             tokens: TokenTotals::default(),
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
-            delivered_judged_commits: BTreeSet::new(),
-            delivered_pr_judged_commits: BTreeSet::new(),
+            delivery_judgments: BTreeMap::new(),
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
@@ -220,6 +230,12 @@ impl Default for RunState {
 }
 
 impl RunState {
+    fn invalidate_delivery(&mut self) {
+        self.delivery_judgments.clear();
+        for frame in self.active_calls.values_mut() {
+            frame.delivery_judgments.clear();
+        }
+    }
     /// Whether any commit has advanced `head_commit` beyond `base_sha`.
     pub fn has_changes(&self) -> bool {
         !self.head_commit.is_empty() && self.head_commit != self.base_sha
@@ -228,6 +244,54 @@ impl RunState {
     /// Whether a decision currently has an open parked session holding the tree lock.
     pub fn has_parked_session(&self) -> bool {
         !self.parked_sessions.is_empty()
+    }
+
+    /// A partial counter consumes its reservation first. Excess is real exposure.
+    pub fn committed_and_reserved(&self, live: &BTreeMap<SessionId, u64>) -> u64 {
+        let occupied = self.allocations.iter().fold(
+            self.tokens.weighted_tokens,
+            |n, (id, (_, allocation))| {
+                n.saturating_add(
+                    allocation
+                        .tokens
+                        .max(live.get(id).copied().unwrap_or_default()),
+                )
+            },
+        );
+        live.iter()
+            .filter(|(id, _)| !self.allocations.contains_key(id))
+            .fold(occupied, |n, (_, used)| n.saturating_add(*used))
+    }
+
+    /// Older logs do not identify a start and retain their original interpretation.
+    pub fn owns_charge(
+        &self,
+        session: &SessionId,
+        metrics: Option<&crate::event::TurnMetrics>,
+    ) -> bool {
+        match (self.allocations.get(session), metrics.and_then(|m| m.start)) {
+            (None, None) => true,
+            (Some((expected, _)), Some(start)) => *expected == start,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+
+    /// Captures unresolved starts without counting partial reports as final spend.
+    pub fn pending_usage(&self) -> BTreeMap<String, crate::document::PendingUsage> {
+        let mut outstanding = BTreeMap::new();
+        for (session, (start, allocation)) in &self.allocations {
+            let reported = self.partial_usage.get(session).copied();
+            outstanding.insert(
+                start.to_string(),
+                crate::document::PendingUsage {
+                    reported,
+                    reserved_weighted: allocation
+                        .tokens
+                        .saturating_sub(reported.map_or(0, |u| u.weighted_tokens)),
+                },
+            );
+        }
+        outstanding
     }
 
     /// Computes total token cap including any person-granted extensions.
@@ -306,6 +370,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         }
         EventBody::RunResumed { .. } => {
             state.stop_reason = None;
+            // A restart owns no previous processes. Outstanding charges and
+            // parked questions have their own lifetimes across the restart.
+            state.active_sessions.clear();
             for (path, ns) in &mut state.nodes {
                 ns.in_flight = state.active_calls.contains_key(path);
             }
@@ -377,6 +444,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             entry.consecutive_failures = 0;
             entry.last_visit_was_routed = false;
             for (k, v) in outputs {
+                // Concurrent submitters can finish in a different order from the declared roles.
+                if entry.documents.contains_key(k) {
+                    if let Some(digest) = v
+                        .get("digest")
+                        .and_then(|d| d.as_str())
+                        .or_else(|| v.as_str())
+                        .and_then(|s| Digest::parse(s).ok())
+                    {
+                        entry.documents.insert(k.clone(), digest);
+                    }
+                }
                 entry.outputs.insert(k.clone(), v.clone());
             }
             if state.writer_lease_held_by.as_ref() == Some(node) {
@@ -464,8 +542,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     inputs: inputs.clone(),
                     given_gates: given_gates.clone(),
                     gates: BTreeMap::new(),
-                    delivered_judged_commits: BTreeSet::new(),
-                    delivered_pr_judged_commits: BTreeSet::new(),
+                    delivery_judgments: BTreeMap::new(),
                     workflow_pack: workflow_pack.clone(),
                     workflow_pack_digest: workflow_pack_digest.clone(),
                     input_documents: input_documents.clone(),
@@ -476,11 +553,41 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
         }
-        EventBody::SessionModelResolved { .. } => {}
-        EventBody::TurnStarted { .. } => {}
+        EventBody::SessionModelResolved { .. } | EventBody::ReviewCompleted { .. } => {}
+        EventBody::TurnStarted {
+            session,
+            allocation: Some(allocation),
+            ..
+        } => {
+            state
+                .allocations
+                .entry(session.clone())
+                .or_insert_with(|| (event.seq.get(), allocation.clone()));
+        }
+        EventBody::TurnStarted {
+            allocation: None, ..
+        } => {}
         EventBody::MessageAccepted { .. } => {}
-        EventBody::TurnFinished { usage, .. } => {
-            state.tokens.add_assign(*usage);
+        EventBody::TurnFinished {
+            session,
+            usage,
+            metrics,
+            ..
+        } => {
+            if state.owns_charge(session, metrics.as_ref()) {
+                if metrics.as_ref().is_some_and(|m| m.unsettled) {
+                    if let Some((_, allocation)) = state.allocations.get_mut(session) {
+                        allocation.tokens = allocation.tokens.max(usage.weighted_tokens);
+                        if usage.weighted_tokens > 0 {
+                            state.partial_usage.insert(session.clone(), *usage);
+                        }
+                    }
+                } else {
+                    state.allocations.remove(session);
+                    state.partial_usage.remove(session);
+                    state.tokens.add_assign(*usage);
+                }
+            }
         }
         EventBody::SessionClosed { session, .. } => {
             state.active_sessions.remove(session);
@@ -509,28 +616,37 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             includes_enclosing_invariants,
             ..
         } => {
-            if results.iter().all(|r| {
-                matches!(
-                    r.verdict,
-                    CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                )
-            }) {
-                if let Some((call_prefix, _)) = delivery_point.rsplit_once('/') {
-                    if let Ok(call_path) = NodePath::parse(call_prefix) {
-                        if let Some(frame) = state.active_calls.get_mut(&call_path) {
-                            frame.delivered_judged_commits.insert(commit.clone());
-                            if *includes_enclosing_invariants {
-                                frame.delivered_pr_judged_commits.insert(commit.clone());
-                            }
-                        }
-                    }
+            let judgments = match delivery_point.rsplit_once('/') {
+                Some((prefix, _)) => NodePath::parse(prefix)
+                    .ok()
+                    .and_then(|path| state.active_calls.get_mut(&path))
+                    .map(|frame| &mut frame.delivery_judgments),
+                None => Some(&mut state.delivery_judgments),
+            };
+            if let Some(judgments) = judgments {
+                if results.iter().all(|r| {
+                    matches!(
+                        r.verdict,
+                        CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
+                    )
+                }) {
+                    judgments.insert(
+                        commit.clone(),
+                        DeliveryEvidence {
+                            at: event.seq,
+                            includes_enclosing_invariants: *includes_enclosing_invariants
+                                || !delivery_point.contains('/'),
+                        },
+                    );
                 } else {
-                    state.delivered_judged_commits.insert(commit.clone());
-                    state.delivered_pr_judged_commits.insert(commit.clone());
+                    judgments.remove(commit);
                 }
             }
         }
-        EventBody::TaskClosed { commit, .. } => {
+        EventBody::TaskClosed { commit, passed, .. } => {
+            if *passed {
+                state.invalidate_delivery();
+            }
             if let Some(sha) = commit {
                 state.head_commit = sha.clone();
             }
@@ -539,21 +655,26 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::ContestResolved { .. } => {}
         EventBody::ScopeRequested { .. } => {}
         EventBody::ScopeDecided { .. } => {}
+        // These facts can change walk membership without a new commit or
+        // a new visit to a gate that approves delivery checks.
         EventBody::TreeAudited { changed_paths, .. } => {
-            for p in changed_paths {
-                state.changed_paths.insert(p.clone());
+            let previous = state.changed_paths.len();
+            state.changed_paths.extend(changed_paths.iter().cloned());
+            if state.changed_paths.len() != previous {
+                state.invalidate_delivery();
             }
         }
         EventBody::FindingPosted { id, severity, .. } => {
-            state.open_findings.insert(id.clone(), *severity);
+            if state.open_findings.insert(id.clone(), *severity) != Some(*severity) {
+                state.invalidate_delivery();
+            }
         }
         EventBody::FindingUpdated { .. } => {}
         EventBody::FindingAnswered { .. } => {}
-        EventBody::FindingWithdrawn { id, .. } => {
-            state.open_findings.remove(id);
-        }
-        EventBody::FindingSettled { id, .. } => {
-            state.open_findings.remove(id);
+        EventBody::FindingWithdrawn { id, .. } | EventBody::FindingSettled { id, .. } => {
+            if state.open_findings.remove(id).is_some() {
+                state.invalidate_delivery();
+            }
         }
         EventBody::DecisionOpened {
             decision,
@@ -716,7 +837,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         if closed.kind == DecisionKind::Cap {
                             node_state.last_failed = None;
                             node_state.consecutive_failures = 0;
-                            if option.as_str() == "grant" && node_state.last_visit_was_routed {
+                            if matches!(option.as_str(), "grant" | "retry")
+                                && node_state.last_visit_was_routed
+                            {
                                 node_state.owed_by_route = true;
                             }
                         }
@@ -851,9 +974,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     state
 }
 
-fn cap_key(cap: CapKind) -> &'static str {
+/// Stable configuration and grant key of a budget scope.
+pub fn cap_key(cap: CapKind) -> &'static str {
     match cap {
         CapKind::Tokens => "tokens",
+        CapKind::SessionTokens => "session_tokens",
         CapKind::WallTime => "wall_time",
         CapKind::Visits => "visits",
         CapKind::Depth => "depth",
@@ -1034,8 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn prior_snapshot_missing_delivered_pr_judged_commits_fails_deserialization_for_replay_equivalence(
-    ) {
+    fn prior_snapshot_missing_delivery_judgments_fails_deserialization_for_replay_equivalence() {
         let run = RunId::example();
         let ev = |seq, body| Event {
             run: run.clone(),
@@ -1045,7 +1169,7 @@ mod tests {
             body,
         };
         // A root log where delivery passed on commit `abc1234` populates both
-        // `delivered_judged_commits` and `delivered_pr_judged_commits` on full replay.
+        // the delivery sequence and publication coverage on full replay.
         let mut replayed = RunState::default();
         replayed = fold(
             replayed,
@@ -1060,22 +1184,21 @@ mod tests {
                 },
             ),
         );
-        assert!(replayed.delivered_judged_commits.contains("abc1234"));
-        assert!(replayed.delivered_pr_judged_commits.contains("abc1234"));
+        assert!(replayed.delivery_judgments["abc1234"].includes_enclosing_invariants);
 
-        // Removing `delivered_pr_judged_commits` simulates a snapshot saved before the field
+        // Removing `delivery_judgments` simulates a snapshot saved before the field
         // existed. Deserialization must fail so snapshot loaders fall back to full replay rather
         // than hydrating an empty PR-judgment set that diverges from scheduler decisions.
         let mut json_val = serde_json::to_value(&replayed).unwrap();
         let removed = json_val
             .as_object_mut()
             .unwrap()
-            .remove("delivered_pr_judged_commits");
+            .remove("delivery_judgments");
         assert!(removed.is_some());
         let err = serde_json::from_value::<RunState>(json_val)
-            .expect_err("snapshot omitting delivered_pr_judged_commits must fail deserialization");
+            .expect_err("snapshot omitting delivery_judgments must fail deserialization");
         assert!(
-            err.to_string().contains("delivered_pr_judged_commits"),
+            err.to_string().contains("delivery_judgments"),
             "unexpected deserialization error: {err}"
         );
 

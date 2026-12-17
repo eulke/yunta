@@ -578,6 +578,151 @@ nodes:
     }
 }
 
+async fn reconnect_after_gate_reply() -> (TempDir, Engine, DecisionResolveParams) {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/review.yaml"),
+        r#"version: 1
+nodes:
+  review:
+    kind: gate
+    ask: always
+    options: [{id: accept, label: Accept}, {id: decline, label: Decline}]
+  publish:
+    kind: gate
+    after: [review]
+    ask: always
+    options: [{id: publish, label: Publish}]
+"#,
+    )
+    .unwrap();
+    let git = HermeticGit::new(tmp.path().join("git-init")).unwrap();
+    git.run(&repo, &["init", "-b", "main"]).unwrap();
+    git.run(&repo, &["add", "."]).unwrap();
+    git.run(&repo, &["commit", "-m", "initial"]).unwrap();
+    let open = || {
+        Engine::open(
+            repo.clone(),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap()
+    };
+    let engine = open();
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "review".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    let request = DecisionResolveParams {
+        decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+        run_id: run.id,
+        option: OptionId::parse("accept").unwrap(),
+        text: Some("The tests pass".into()),
+        answers: BTreeMap::new(),
+        delegated_actor: None,
+        expected_revision: Some(run.revision),
+    };
+    // The connection drops after commit, before the client receives its reply.
+    engine
+        .resolve_decision_checked(&request, request.expected_revision, actor)
+        .await
+        .unwrap();
+    drop(engine);
+    let recovered = open();
+    recovered.rebuild_projections().unwrap();
+    (tmp, recovered, request)
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/projection.rs`, `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn checked_gate_reply_replays_on_the_original_revision_after_reconnect() {
+    let (_tmp, engine, request) = reconnect_after_gate_reply().await;
+    let before = engine.events_for_run(&request.run_id).unwrap();
+    let reply = engine
+        .resolve_decision_checked(
+            &request,
+            request.expected_revision,
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .expect("a lost reply can be retrieved with the original request");
+    assert!(reply.decisions.iter().any(|decision| {
+        decision.id == request.decision_id
+            && !decision.open
+            && decision.resolved_option.as_ref() == Some(&request.option)
+    }));
+    assert!(reply
+        .decisions
+        .iter()
+        .any(|d| d.open && d.node.as_str() == "publish"));
+    let after = engine.events_for_run(&request.run_id).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| matches!(&event.body, EventBody::DecisionResolved { decision, .. } if decision == &request.decision_id))
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| matches!(&event.body, EventBody::NodeFinished { node, .. } if node.as_str() == "review"))
+            .count(),
+        1
+    );
+}
+
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn changed_gate_reply_or_revision_conflicts_without_repeating_the_effect() {
+    let (_tmp, engine, original) = reconnect_after_gate_reply().await;
+    let before = engine.events_for_run(&original.run_id).unwrap();
+    for request in [
+        DecisionResolveParams {
+            option: OptionId::parse("decline").unwrap(),
+            ..original.clone()
+        },
+        DecisionResolveParams {
+            expected_revision: Some(original.expected_revision.unwrap() - 1),
+            ..original.clone()
+        },
+        DecisionResolveParams {
+            text: Some("The tests fail".into()),
+            ..original.clone()
+        },
+        DecisionResolveParams {
+            text: Some("The tests fail".into()),
+            expected_revision: None,
+            ..original.clone()
+        },
+    ] {
+        let err = engine
+            .resolve_decision_checked(
+                &request,
+                request.expected_revision,
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .expect_err("only the recorded reply can be replayed");
+        assert_eq!(err.code, ErrorCode::Conflict);
+    }
+    assert_eq!(before, engine.events_for_run(&original.run_id).unwrap());
+}
+
 #[test]
 fn tasks_partial_completion_skips_closed_tasks_and_replan_rebuilds_all() {
     let closed_in_plan_a: BTreeSet<&str> = BTreeSet::from(["t1"]);
