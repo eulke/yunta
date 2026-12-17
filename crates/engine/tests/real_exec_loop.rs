@@ -7331,6 +7331,321 @@ nodes:
 
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
+async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_input_metadata() {
+    use yunta_engine::packs::PackManager;
+    use yunta_protocol::methods::PreflightMode;
+    use yunta_protocol::views::WorkflowInputKind;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        format!(
+            "{}\nworkspace:\n  test_paths: [\"tests/**\"]\n",
+            include_str!("../../domain/tests/fixtures/pack-config.yaml")
+        ),
+    )
+    .unwrap();
+    init_git_repo(&repo, &tmp.path().join("git-init"));
+
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AutoFulfill,
+        TestProviderTrace::new(),
+    ));
+    for slug in PackManager::bundled_pack_slugs() {
+        engine
+            .packs()
+            .install_bundled_pack(slug, false, true, None)
+            .unwrap_or_else(|e| panic!("failed to install bundled pack `{slug}`: {e:?}"));
+    }
+
+    let all_native = [
+        "yunta/fix",
+        "yunta/review",
+        "yunta/fragua",
+        "yunta/fragua-guided",
+        "yunta/bugfix-repro",
+        "yunta/test-coverage",
+        "yunta/merge-repair",
+    ];
+    for wf in all_native {
+        let report = engine
+            .preflight_with_mode(
+                &RunRequest {
+                    workflow: wf.to_string(),
+                    ..RunRequest::default()
+                },
+                PreflightMode::Readiness,
+            )
+            .unwrap_or_else(|e| panic!("readiness preflight failed for `{wf}`: {e:?}"));
+        assert!(
+            report.ok,
+            "readiness preflight must pass on `{wf}`: errors={:?}, issues={:?}",
+            report.errors, report.issues
+        );
+        assert!(
+            report.issues.is_empty(),
+            "readiness preflight on `{wf}` must have no issues: {:?}",
+            report.issues
+        );
+    }
+
+    let fix_report = engine
+        .preflight_with_mode(
+            &RunRequest {
+                workflow: "yunta/fix".into(),
+                ..RunRequest::default()
+            },
+            PreflightMode::Readiness,
+        )
+        .unwrap();
+    assert_eq!(fix_report.inputs.len(), 1);
+    assert_eq!(fix_report.inputs[0].name, "request");
+    assert_eq!(fix_report.inputs[0].kind, WorkflowInputKind::Text);
+    assert!(fix_report.inputs[0].required);
+    assert!(fix_report.inputs[0].is_request);
+    assert_eq!(
+        fix_report.inputs[0].description.as_deref(),
+        Some("What needs to be fixed")
+    );
+
+    let guided_report = engine
+        .preflight_with_mode(
+            &RunRequest {
+                workflow: "yunta/fragua-guided".into(),
+                ..RunRequest::default()
+            },
+            PreflightMode::Readiness,
+        )
+        .unwrap();
+    let guided_names: Vec<&str> = guided_report
+        .inputs
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(guided_names, vec!["request", "consult", "proof", "second"]);
+    assert!(guided_report.inputs[0].required && guided_report.inputs[0].is_request);
+    for bool_inp in &guided_report.inputs[1..] {
+        assert_eq!(bool_inp.kind, WorkflowInputKind::Bool);
+        assert!(!bool_inp.required);
+        assert_eq!(bool_inp.default.as_deref(), Some("true"));
+        assert!(!bool_inp.is_request);
+    }
+
+    let merge_report = engine
+        .preflight_with_mode(
+            &RunRequest {
+                workflow: "yunta/merge-repair".into(),
+                ..RunRequest::default()
+            },
+            PreflightMode::Readiness,
+        )
+        .unwrap();
+    let merge_names: Vec<&str> = merge_report
+        .inputs
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(merge_names, vec!["guard-baseline-sha", "branch-name"]);
+    for req_inp in &merge_report.inputs {
+        assert_eq!(req_inp.kind, WorkflowInputKind::Text);
+        assert!(req_inp.required);
+        assert!(!req_inp.is_request);
+    }
+}
+
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn launch_preflight_classifies_missing_and_supplied_inputs_as_input_invalid_not_workflow_invalid(
+) {
+    use yunta_engine::packs::PackManager;
+    use yunta_protocol::methods::PreflightMode;
+    use yunta_protocol::views::{PreflightIssueKind, RemediationAction};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        format!(
+            "{}\nworkspace:\n  test_paths: [\"tests/**\"]\n",
+            include_str!("../../domain/tests/fixtures/pack-config.yaml")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/bad-defaults.yaml"),
+        r#"version: 1
+inputs:
+  request: { type: text, required: true }
+  mode: { type: enum, values: [hold, publish], default: holdd }
+  blank-req: { type: text, required: true, default: "" }
+nodes:
+  approval:
+    kind: gate
+    options: [{ id: approve, label: Approve }]
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, &tmp.path().join("git-init"));
+
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        ProtocolTestMode::AutoFulfill,
+        TestProviderTrace::new(),
+    ));
+    for slug in PackManager::bundled_pack_slugs() {
+        engine
+            .packs()
+            .install_bundled_pack(slug, false, true, None)
+            .unwrap();
+    }
+
+    // 1. Launch mode on `yunta/fix` with no request -> InputInvalid, remediation: None.
+    let fix_launch = engine
+        .preflight_with_mode(
+            &RunRequest {
+                workflow: "yunta/fix".into(),
+                ..RunRequest::default()
+            },
+            PreflightMode::Launch,
+        )
+        .unwrap();
+    assert!(!fix_launch.ok);
+    assert_eq!(fix_launch.issues.len(), 1);
+    assert_eq!(
+        fix_launch.issues[0].kind,
+        PreflightIssueKind::InputInvalid {
+            input: "request".into(),
+            rule: "missing_required_input".into(),
+        }
+    );
+    assert_eq!(fix_launch.issues[0].remediation, None);
+
+    // 2. Launch mode on `yunta/merge-repair` with empty inputs -> reports BOTH missing inputs.
+    let merge_launch = engine
+        .preflight_with_mode(
+            &RunRequest {
+                workflow: "yunta/merge-repair".into(),
+                ..RunRequest::default()
+            },
+            PreflightMode::Launch,
+        )
+        .unwrap();
+    assert!(!merge_launch.ok);
+    let missing_inputs: Vec<(&str, &str)> = merge_launch
+        .issues
+        .iter()
+        .filter_map(|i| match &i.kind {
+            PreflightIssueKind::InputInvalid { input, rule } => {
+                Some((input.as_str(), rule.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        missing_inputs,
+        vec![
+            ("guard-baseline-sha", "missing_required_input"),
+            ("branch-name", "missing_required_input"),
+        ]
+    );
+    assert!(merge_launch.issues.iter().all(|i| i.remediation.is_none()));
+
+    // 3. Readiness mode with a malformed supplied input -> InputInvalid, remediation: None.
+    let guided_bad = engine
+        .preflight_with_mode(
+            &RunRequest {
+                workflow: "yunta/fragua-guided".into(),
+                inputs: BTreeMap::from([("consult".into(), "maybe".into())]),
+                ..RunRequest::default()
+            },
+            PreflightMode::Readiness,
+        )
+        .unwrap();
+    assert!(!guided_bad.ok);
+    assert!(guided_bad.issues.iter().any(|i| {
+        i.kind
+            == PreflightIssueKind::InputInvalid {
+                input: "consult".into(),
+                rule: "invalid_input".into(),
+            }
+            && i.remediation.is_none()
+    }));
+
+    // 4. Both Readiness and Launch modes catch invalid YAML defaults (enum mismatch AND blank
+    //    default on required text) even when preceded by an unsupplied required `request`.
+    for mode in [PreflightMode::Readiness, PreflightMode::Launch] {
+        let bad_def = engine
+            .preflight_with_mode(
+                &RunRequest {
+                    workflow: "bad-defaults".into(),
+                    ..RunRequest::default()
+                },
+                mode,
+            )
+            .unwrap();
+        assert!(!bad_def.ok);
+        let wf_invalid: Vec<_> = bad_def
+            .issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    &i.kind,
+                    PreflightIssueKind::WorkflowInvalid { rule } if rule == "invalid_input"
+                ) && i.remediation
+                    == Some(RemediationAction::InspectWorkflow {
+                        workflow: "bad-defaults".into(),
+                    })
+            })
+            .collect();
+        assert_eq!(
+            wf_invalid.len(),
+            2,
+            "mode={mode:?} must report both invalid enum default and blank required text default as WorkflowInvalid: {:?}",
+            bad_def.issues
+        );
+        assert!(wf_invalid.iter().any(|i| i.message.contains("`mode`")));
+        assert!(wf_invalid.iter().any(|i| i.message.contains("`blank-req`")));
+    }
+
+    // Blank required text default also fails authoritatively on `start_run` with `invalid_input`.
+    let start_err = engine
+        .start_run(
+            &RunRequest {
+                workflow: "bad-defaults".into(),
+                request: Some("Fix issue".into()),
+                inputs: BTreeMap::from([("mode".into(), "publish".into())]),
+                ..RunRequest::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(start_err.rule.as_deref(), Some("invalid_input"));
+    assert!(start_err.fix.contains("blank-req"), "{start_err:?}");
+}
+
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
 async fn exhausted_gate_menu_stops_without_granting_approval() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");

@@ -1620,6 +1620,7 @@ nodes:
                         remediation: Some(RemediationAction::InitProject),
                     }],
                     project_initialized: false,
+                    inputs: Vec::new(),
                 },
             });
             assert!(pre_follow
@@ -1737,6 +1738,7 @@ nodes:
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: false,
+                    inputs: Vec::new(),
                 },
             });
             assert!(
@@ -1755,6 +1757,7 @@ nodes:
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
+                    inputs: Vec::new(),
                 },
             });
             let ready_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
@@ -1814,6 +1817,7 @@ nodes:
                         remediation: Some(RemediationAction::InitProject),
                     }],
                     project_initialized: false,
+                    inputs: Vec::new(),
                 },
             });
             assert!(
@@ -1989,6 +1993,7 @@ nodes:
                     },
                 ],
                 project_initialized: true,
+                inputs: Vec::new(),
             },
         });
         let redacted_txt = assert_exact_grid_geometry(&mut admin_app, 80, 24, &uni);
@@ -2032,6 +2037,7 @@ nodes:
                     }),
                 }],
                 project_initialized: true,
+                inputs: Vec::new(),
             },
         });
         admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
@@ -2514,6 +2520,7 @@ nodes:
                 workflow: "fragua".into(),
                 base_sha: String::new(),
                 project_initialized: true,
+                inputs: Vec::new(),
                 errors: vec!["person invalid".into(), "project invalid".into()],
                 warnings: Vec::new(),
                 issues: vec![

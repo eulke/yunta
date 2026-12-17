@@ -983,7 +983,8 @@ pub struct SubscribeResult {
     pub topic: String,
 }
 
-/// Shared parameter struct for `run.preflight` and `run.start`.
+/// Parameter struct for `run.start`; `run.preflight` accepts [`RunPreflightParams`],
+/// which flattens `RunRequest` with an optional [`PreflightMode`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunRequest {
     pub workflow: String,
@@ -1005,6 +1006,42 @@ pub struct RunRequest {
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+}
+
+/// Validation scope for `run.preflight`.
+///
+/// `Launch` (default) validates the complete run request including all required
+/// inputs. `Readiness` validates environment, configuration, workflow definition,
+/// static input defaults, and any already-supplied values while deferring
+/// unsupplied required user inputs to interactive launch forms.
+///
+/// Note: `PreflightReport.ok == true` in `Readiness` mode means the environment
+/// and workflow definition are ready, NOT that the caller has supplied every
+/// required input needed by `run.start`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightMode {
+    #[default]
+    Launch,
+    Readiness,
+}
+
+impl PreflightMode {
+    /// Returns `true` when `self` is [`PreflightMode::Launch`].
+    #[must_use]
+    pub const fn is_launch(&self) -> bool {
+        matches!(self, Self::Launch)
+    }
+}
+
+/// Parameter struct for `run.preflight`, extending [`RunRequest`] with an optional
+/// [`PreflightMode`] (defaulting to [`PreflightMode::Launch`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunPreflightParams {
+    #[serde(flatten)]
+    pub run: RunRequest,
+    #[serde(default, skip_serializing_if = "PreflightMode::is_launch")]
+    pub mode: PreflightMode,
 }
 
 /// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
@@ -1528,7 +1565,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<DocumentShapeParams>(),
             schema_val::<serde_json::Value>(),
         ),
-        Method::RunPreflight => (schema_val::<RunRequest>(), schema_val::<PreflightReport>()),
+        Method::RunPreflight => (
+            schema_val::<RunPreflightParams>(),
+            schema_val::<PreflightReport>(),
+        ),
         Method::RunStart => (schema_val::<RunRequest>(), schema_val::<RunView>()),
         Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
         Method::RunStop | Method::RunClose => {
@@ -2637,5 +2677,45 @@ mod tests {
                 assert!(m.mcp_tool.is_some());
             }
         }
+    }
+
+    #[test]
+    fn run_preflight_params_round_trips_modes() {
+        // Omitted `mode` defaults to `Launch`.
+        let omitted: RunPreflightParams =
+            serde_json::from_value(serde_json::json!({ "workflow": "yunta/fix" })).unwrap();
+        assert_eq!(omitted.run.workflow, "yunta/fix");
+        assert_eq!(omitted.mode, PreflightMode::Launch);
+        let serialized_launch = serde_json::to_value(&omitted).unwrap();
+        assert!(
+            serialized_launch.get("mode").is_none(),
+            "default Launch mode must be omitted when serializing: {serialized_launch}"
+        );
+
+        // Explicit `"launch"` deserializes as `Launch`.
+        let explicit_launch: RunPreflightParams = serde_json::from_value(serde_json::json!({
+            "workflow": "yunta/fix",
+            "request": "Fix bug",
+            "mode": "launch",
+        }))
+        .unwrap();
+        assert_eq!(explicit_launch.mode, PreflightMode::Launch);
+        assert_eq!(explicit_launch.run.request.as_deref(), Some("Fix bug"));
+
+        // Explicit `"readiness"` round-trips with `"mode": "readiness"`.
+        let readiness = RunPreflightParams {
+            run: RunRequest {
+                workflow: "yunta/fix".into(),
+                project: Some("demo".into()),
+                ..RunRequest::default()
+            },
+            mode: PreflightMode::Readiness,
+        };
+        let encoded = serde_json::to_value(&readiness).unwrap();
+        assert_eq!(encoded["mode"], "readiness");
+        assert_eq!(encoded["workflow"], "yunta/fix");
+        assert_eq!(encoded["project"], "demo");
+        let decoded: RunPreflightParams = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, readiness);
     }
 }

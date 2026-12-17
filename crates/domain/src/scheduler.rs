@@ -916,9 +916,14 @@ fn node_required_environment(
     }
 }
 
+/// Validates and decodes one raw workflow input string against a declared `kind` and enum `values`.
 /// File inputs can include a trailing newline. Preserve whitespace in text.
-pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'static str> {
-    match input.kind {
+pub fn input_value_for_parts(
+    kind: InputType,
+    values: &[String],
+    raw: &str,
+) -> Result<ExprValue, &'static str> {
+    match kind {
         InputType::Bool => raw
             .trim()
             .parse()
@@ -939,13 +944,18 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
         >(raw)
         .map(|doc| ExprValue::DocumentCount(i64::try_from(doc.findings.len()).unwrap_or(i64::MAX)))
         .map_err(|_| "a findings document in JSON"),
-        InputType::Enum if !input.values.iter().any(|value| value == raw) => {
+        InputType::Enum if !values.iter().any(|value| value == raw) => {
             Err("one of the declared enum values")
         }
         InputType::Text | InputType::Enum | InputType::Document(_) => {
             Ok(ExprValue::Text(raw.to_string()))
         }
     }
+}
+
+/// File inputs can include a trailing newline. Preserve whitespace in text.
+pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'static str> {
+    input_value_for_parts(input.kind, &input.values, raw)
 }
 
 /// The original positions of visible document reads in a gate. Positions

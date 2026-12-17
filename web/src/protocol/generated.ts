@@ -1891,6 +1891,10 @@ export type PreflightIssueKind = {
   code: "workflow_invalid";
   rule: string;
 } | {
+  code: "input_invalid";
+  input: string;
+  rule: string;
+} | {
   code: "policy_denied";
   rule: string;
 } | {
@@ -1903,9 +1907,12 @@ export type PreflightIssueKind = {
   code: "maintenance_required";
 };
 
+export type PreflightMode = "launch" | "readiness";
+
 export type PreflightReport = {
   base_sha: string;
   errors: Array<string>;
+  inputs?: Array<WorkflowInputView> | undefined;
   issues?: Array<PreflightIssue> | undefined;
   ok: boolean;
   project_initialized?: boolean | undefined;
@@ -2149,6 +2156,20 @@ export type RunListParams = {
 };
 
 export type RunOutcome = "delivered" | "no_changes";
+
+export type RunPreflightParams = {
+  ask_always?: boolean | undefined;
+  base?: string | null | undefined;
+  gates?: Record<string, OptionId> | undefined;
+  idempotency_key?: string | null | undefined;
+  inputs?: Record<string, string> | undefined;
+  mode?: PreflightMode | undefined;
+  project?: string | null | undefined;
+  request?: string | null | undefined;
+  runners?: Record<string, RunnerName> | undefined;
+  with_changes?: boolean | undefined;
+  workflow: string;
+};
 
 export type RunPruneParams = {
   dry_run?: boolean | undefined;
@@ -2820,6 +2841,29 @@ export type WorkflowGraphView = {
   workflow: string;
 };
 
+export type WorkflowInputKind = {
+  type: "text";
+} | {
+  type: "bool";
+} | {
+  type: "int";
+} | {
+  type: "enum";
+} | {
+  document: DocumentKind;
+  type: "document";
+};
+
+export type WorkflowInputView = {
+  default?: string | null | undefined;
+  description?: string | null | undefined;
+  is_request?: boolean | undefined;
+  kind: WorkflowInputKind;
+  name: string;
+  required: boolean;
+  values?: Array<string> | undefined;
+};
+
 export type WorkflowListParams = {
   project?: string | null | undefined;
 };
@@ -3112,7 +3156,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "run.preflight": {
-    params: RunRequest;
+    params: RunPreflightParams;
     result: PreflightReport;
     minRole: "runner";
     errors: ProtocolErrorCode;

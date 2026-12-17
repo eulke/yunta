@@ -12,7 +12,7 @@ use surco_core::{
     GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, RichText, TableRow, TextRun,
 };
 use surco_tokens::Tone;
-use yunta_domain::document::Receipt;
+use yunta_domain::document::{DocumentKind, Receipt};
 use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
     StopReason,
@@ -22,12 +22,13 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
     MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
-    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
+    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
-    cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code, note,
-    problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
+    cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code, list_block,
+    note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
 };
 use crate::method_views::workflow_place_label;
 
@@ -790,6 +791,46 @@ pub fn render_workflow_graph(graph: &WorkflowGraphView) -> Document {
         .with(Block::Graph(Box::new(workflow_graph_to_spec(graph))))
 }
 
+fn workflow_input_kind_label(kind: WorkflowInputKind) -> &'static str {
+    match kind {
+        WorkflowInputKind::Text => "text",
+        WorkflowInputKind::Bool => "bool",
+        WorkflowInputKind::Int => "int",
+        WorkflowInputKind::Enum => "enum",
+        WorkflowInputKind::Document { document } => match document {
+            DocumentKind::Tasks => "document(tasks)",
+            DocumentKind::Spec => "document(spec)",
+            DocumentKind::Findings => "document(findings)",
+            DocumentKind::Questions => "document(questions)",
+            DocumentKind::Recommendation => "document(recommendation)",
+            DocumentKind::Text => "document(text)",
+        },
+    }
+}
+
+fn format_workflow_input_line(input: &WorkflowInputView) -> String {
+    let requirement = if input.required {
+        "required"
+    } else {
+        "optional"
+    };
+    let mut meta = vec![
+        workflow_input_kind_label(input.kind).to_string(),
+        requirement.to_string(),
+    ];
+    if let Some(default) = &input.default {
+        meta.push(format!("default={default}"));
+    }
+    if !input.values.is_empty() {
+        meta.push(format!("values={}", input.values.join("|")));
+    }
+    let header = format!("{} ({})", input.name, meta.join(", "));
+    match input.description.as_deref().map(str::trim) {
+        Some(desc) if !desc.is_empty() => format!("{header}: {desc}"),
+        _ => header,
+    }
+}
+
 /// Renders a preflight report.
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
@@ -806,6 +847,27 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
             doc = doc.with(problem_callout(err, None));
         }
     }
+    for warn in &report.warnings {
+        doc = doc.with(note(format!("warning: {warn}")));
+    }
+    if !report.inputs.is_empty() {
+        let items = report
+            .inputs
+            .iter()
+            .map(format_workflow_input_line)
+            .collect();
+        doc = doc.with(section("Inputs", vec![list_block(false, items)]));
+    }
+    doc
+}
+
+/// Renders only preflight status and warnings for advisory stderr output when preflight passes.
+#[must_use]
+pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
+    let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
+        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv_code("base", &report.base_sha),
+    ]));
     for warn in &report.warnings {
         doc = doc.with(note(format!("warning: {warn}")));
     }

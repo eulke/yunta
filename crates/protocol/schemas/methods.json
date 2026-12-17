@@ -1446,13 +1446,21 @@
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
+          "PreflightMode": {
+            "description": "Validation scope for `run.preflight`.\n\n`Launch` (default) validates the complete run request including all required\ninputs. `Readiness` validates environment, configuration, workflow definition,\nstatic input defaults, and any already-supplied values while deferring\nunsupplied required user inputs to interactive launch forms.\n\nNote: `PreflightReport.ok == true` in `Readiness` mode means the environment\nand workflow definition are ready, NOT that the caller has supplied every\nrequired input needed by `run.start`.",
+            "enum": [
+              "launch",
+              "readiness"
+            ],
+            "type": "string"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Shared parameter struct for `run.preflight` and `run.start`.",
+        "description": "Parameter struct for `run.preflight`, extending [`RunRequest`] with an optional\n[`PreflightMode`] (defaulting to [`PreflightMode::Launch`]).",
         "properties": {
           "ask_always": {
             "default": false,
@@ -1486,6 +1494,9 @@
             "default": {},
             "type": "object"
           },
+          "mode": {
+            "$ref": "#/$defs/PreflightMode"
+          },
           "project": {
             "type": [
               "string",
@@ -1517,11 +1528,23 @@
         "required": [
           "workflow"
         ],
-        "title": "RunRequest",
+        "title": "RunPreflightParams",
         "type": "object"
       },
       "result_schema": {
         "$defs": {
+          "DocumentKind": {
+            "description": "Closed set of typed document kinds understood by the engine.",
+            "enum": [
+              "tasks",
+              "spec",
+              "findings",
+              "questions",
+              "recommendation",
+              "text"
+            ],
+            "type": "string"
+          },
           "PreflightIssue": {
             "description": "One structured preflight blocker surfaced by `run.preflight`.",
             "properties": {
@@ -1688,6 +1711,26 @@
               {
                 "properties": {
                   "code": {
+                    "const": "input_invalid",
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "input",
+                  "rule"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
                     "const": "policy_denied",
                     "type": "string"
                   },
@@ -1823,6 +1866,117 @@
                 "type": "object"
               }
             ]
+          },
+          "WorkflowInputKind": {
+            "description": "Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.",
+            "oneOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "text",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "bool",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "int",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "enum",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "document": {
+                    "$ref": "#/$defs/DocumentKind"
+                  },
+                  "type": {
+                    "const": "document",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "document"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "WorkflowInputView": {
+            "description": "Declared workflow input metadata returned by `run.preflight`.",
+            "properties": {
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "is_request": {
+                "description": "True when the top-level `request` field populates this input\n(`name == \"request\"` or workflow declaration `request: true`).",
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/WorkflowInputKind"
+              },
+              "name": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "values": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "required"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1834,6 +1988,12 @@
           "errors": {
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/WorkflowInputView"
             },
             "type": "array"
           },
@@ -1900,7 +2060,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Shared parameter struct for `run.preflight` and `run.start`.",
+        "description": "Parameter struct for `run.start`; `run.preflight` accepts [`RunPreflightParams`],\nwhich flattens `RunRequest` with an optional [`PreflightMode`].",
         "properties": {
           "ask_always": {
             "default": false,

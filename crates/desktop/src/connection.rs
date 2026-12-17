@@ -2963,6 +2963,7 @@ impl DaemonConnection {
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
+                    inputs: Vec::new(),
                 });
                 cx.notify();
             });
@@ -2988,6 +2989,7 @@ impl DaemonConnection {
                         remediation: Some(RemediationAction::RunMigrate),
                     }],
                     project_initialized: false,
+                    inputs: Vec::new(),
                 });
                 cx.notify();
             });
@@ -3234,6 +3236,7 @@ impl DaemonConnection {
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
+                    inputs: Vec::new(),
                 });
                 s.status_notice = Some(StatusNotice {
                     message: "Initialized preview .yunta/config.yaml".to_string(),

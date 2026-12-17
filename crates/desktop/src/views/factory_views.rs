@@ -1039,6 +1039,9 @@ impl FactoryWorkspaceView {
             PreflightIssueKind::WorkflowInvalid { rule } => {
                 format!("Workflow check failed ({rule})")
             }
+            PreflightIssueKind::InputInvalid { input, rule } => {
+                format!("Input `{input}` invalid ({rule})")
+            }
             PreflightIssueKind::PolicyDenied { rule } => {
                 format!("Denied by organization policy ({rule})")
             }

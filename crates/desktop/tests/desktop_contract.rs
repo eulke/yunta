@@ -3769,6 +3769,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                                     },
                                 ],
                                 project_initialized: false,
+                                inputs: Vec::new(),
                             })
                             .unwrap())
                         } else {
@@ -3780,6 +3781,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                                 warnings: Vec::new(),
                                 issues: Vec::new(),
                                 project_initialized: true,
+                                inputs: Vec::new(),
                             })
                             .unwrap())
                         }
@@ -4192,6 +4194,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                                     remediation: Some(RemediationAction::InitProject),
                                 }],
                                 project_initialized: false,
+                                inputs: Vec::new(),
                             })
                             .unwrap());
                         }
@@ -4203,6 +4206,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             warnings: Vec::new(),
                             issues: Vec::new(),
                             project_initialized: true,
+                            inputs: Vec::new(),
                         })
                         .unwrap())
                     }
@@ -5003,6 +5007,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
+                        inputs: Vec::new(),
                     })
                     .unwrap()),
                     Method::RunList | Method::ProjectList => {
@@ -5375,6 +5380,7 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
+                        inputs: Vec::new(),
                     })
                     .unwrap()),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {

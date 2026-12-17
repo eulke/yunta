@@ -15,7 +15,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
 
-use super::{parse_note_address, CliOutput, CommandCtx};
+use super::{parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
 use crate::cli::{AskArg, CapArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
 /// Fallback polling cadence when the active transport does not support push subscriptions.
@@ -94,21 +94,15 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
                     } else {
                         ctx.draw(&yunta_render::views::render_preflight(&preflight), true)
                     };
-                    let code = if preflight.errors.iter().any(|e| {
-                        let lower = e.to_ascii_lowercase();
-                        lower.contains("not found")
-                            || lower.contains("unknown ")
-                            || lower.contains("invalid ")
-                    }) {
-                        2
-                    } else {
-                        1
-                    };
+                    let code = preflight_exit_code(&preflight);
                     return CliOutput::err(rendered, code);
                 }
                 if !preflight.warnings.is_empty() && !ctx.flags.json && !ctx.flags.tsv {
                     // RunStart can block on execution, so show advisories before invoking it.
-                    let report = ctx.draw(&yunta_render::views::render_preflight(&preflight), true);
+                    let report = ctx.draw(
+                        &yunta_render::views::render_preflight_warnings(&preflight),
+                        true,
+                    );
                     // best-effort: a closed diagnostics stream does not prevent startup.
                     let _ = io::stderr().write_all(report.as_bytes());
                 }
