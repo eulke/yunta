@@ -2417,6 +2417,24 @@ pub(crate) fn completed_invariants(
         .collect())
 }
 
+/// The author or exporting call selects its inputs and path conditions at
+/// entry. A later approval selects publications, not a new author invocation.
+fn producer_entry<'a>(events: &'a [Event], producer: &NodePath, seq: u64) -> &'a [Event] {
+    let index = events.partition_point(|event| event.seq.get() < seq);
+    let (prefix, _) = events.split_at(index);
+    let start = prefix
+        .iter()
+        .rposition(|event| {
+            matches!(
+                &event.body,
+                EventBody::NodeStarted { node, .. } | EventBody::CallEntered { node, .. }
+                if node == producer
+            )
+        })
+        .unwrap_or(index);
+    prefix.split_at(start).0
+}
+
 fn current(frame: &Frame<'_>, doc: &BoundDocument, history: &[Event]) -> bool {
     if !frame
         .docs
@@ -2428,7 +2446,8 @@ fn current(frame: &Frame<'_>, doc: &BoundDocument, history: &[Event]) -> bool {
     let PlanSource::NodeOutput(node, _) = &doc.source else {
         return true;
     };
-    retains_checks(&frame.state, &frame.checked, &node.leaf(), history)
+    let entry = producer_entry(history, node, doc.seq);
+    retains_checks(&frame.state, &frame.checked, &node.leaf(), entry)
 }
 
 /// Resolve the plan in the proof writer's original invocation, before any
@@ -2448,12 +2467,7 @@ fn proof_source(
     let Some(frame) = frames.get(&scope).filter(|f| f.on_walk && f.entered <= seq) else {
         return Ok(None);
     };
-    let prefix = events.get(..index).unwrap_or_default();
-    let before = prefix
-        .iter()
-        .rposition(|e| matches!(&e.body,EventBody::NodeStarted{node,..} if node==author))
-        .unwrap_or(index);
-    let history = prefix.get(..before).unwrap_or_default();
+    let history = producer_entry(events, author, seq);
     let entry = super::state_at(history, scope.as_ref())?;
     let source = proof_plan(&entry, &frame.checked, author)?
         .and_then(|r| PlanSource::from_plan_ref(scope.as_ref(), &r))

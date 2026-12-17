@@ -18630,6 +18630,42 @@ nodes:
 
     /// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
     #[tokio::test]
+    async fn routed_approval_after_edit_keeps_the_plan_shown_to_the_person() {
+        let source = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0', outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: "echo seed > README.md"}
+  confirm:
+    kind: gate
+    after: [seed]
+    ask: always
+    options: [{id: check, label: Check, to: approve, max: 1}, {id: ok, label: Continue}]
+  approve: {kind: gate, standby: true, shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  publish: {kind: pull_request, after: [confirm]}
+"#;
+        let (_tmp, engine, first) = open_approval_case(source).await;
+        let review = answer_open(&engine, &first, "check").await;
+        let gate = review
+            .decisions
+            .iter()
+            .find(|d| d.open && d.node.as_str() == "approve")
+            .unwrap();
+        assert!(engine
+            .get_decision(&review.id, &gate.id)
+            .unwrap()
+            .plan
+            .is_some());
+        let approved = answer_open(&engine, &review, "ok").await;
+        let run = answer_open(&engine, &approved, "ok").await;
+        assert!(run.pull_request.is_none(), "{run:?}");
+        assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged{results,..} if results.iter().any(|r|r.name=="task:implement-change:c1" &&
+                matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
     async fn routed_delivery_preserves_approved_checks() {
         let start = r#"version: 1
 defaults: {runner: builder, on_failure: {"*": ask}}
