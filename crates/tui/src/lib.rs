@@ -1620,6 +1620,7 @@ nodes:
                         remediation: Some(RemediationAction::InitProject),
                     }],
                     project_initialized: false,
+                    inputs: Vec::new(),
                 },
             });
             assert!(pre_follow
@@ -1737,6 +1738,7 @@ nodes:
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: false,
+                    inputs: Vec::new(),
                 },
             });
             assert!(
@@ -1755,6 +1757,7 @@ nodes:
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
+                    inputs: Vec::new(),
                 },
             });
             let ready_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
@@ -1814,6 +1817,7 @@ nodes:
                         remediation: Some(RemediationAction::InitProject),
                     }],
                     project_initialized: false,
+                    inputs: Vec::new(),
                 },
             });
             assert!(
@@ -1989,6 +1993,7 @@ nodes:
                     },
                 ],
                 project_initialized: true,
+                inputs: Vec::new(),
             },
         });
         let redacted_txt = assert_exact_grid_geometry(&mut admin_app, 80, 24, &uni);
@@ -2032,6 +2037,7 @@ nodes:
                     }),
                 }],
                 project_initialized: true,
+                inputs: Vec::new(),
             },
         });
         admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
@@ -2514,6 +2520,7 @@ nodes:
                 workflow: "fragua".into(),
                 base_sha: String::new(),
                 project_initialized: true,
+                inputs: Vec::new(),
                 errors: vec!["person invalid".into(), "project invalid".into()],
                 warnings: Vec::new(),
                 issues: vec![
@@ -2703,5 +2710,442 @@ nodes:
         assert!(!apply_follow
             .iter()
             .any(|e| matches!(e, Effect::ListRuns { all: true })));
+    }
+
+    #[test]
+    fn start_form_readiness_typed_inputs_name_focus_and_rendering_contract() {
+        use std::collections::BTreeMap;
+
+        use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams};
+        use yunta_protocol::views::{
+            PreflightIssue, PreflightIssueKind, PreflightReport, RemediationAction,
+            WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSourceView,
+            WorkflowSummaryView,
+        };
+
+        use crate::state::StartField;
+
+        let uni = TuiTheme::plain_unicode();
+
+        // 1. Opening StartForm dispatches `Effect::RunPreflight` with `mode: "readiness"` and omits form request/inputs.
+        let mut app = seeded_app();
+        app.connected_role = Some(Role::Admin);
+        app.workflows = vec![
+            WorkflowSummaryView {
+                name: "yunta/fix".into(),
+                place: WorkflowPlace::Project,
+                description: "Fix bug".into(),
+                node_count: 3,
+            },
+            WorkflowSummaryView {
+                name: "yunta/merge-repair".into(),
+                place: WorkflowPlace::Project,
+                description: "Repair merge".into(),
+                node_count: 3,
+            },
+            WorkflowSummaryView {
+                name: "yunta/fragua-guided".into(),
+                place: WorkflowPlace::Project,
+                description: "Guided change".into(),
+                node_count: 5,
+            },
+        ];
+
+        let open_out = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        let preflight_eff = open_out
+            .effects
+            .iter()
+            .find(|e| matches!(e, Effect::RunPreflight { .. }))
+            .expect("opening StartForm must emit Effect::RunPreflight");
+        let parsed: RunPreflightParams =
+            serde_json::from_value(preflight_eff.to_rpc_params()).unwrap();
+        assert_eq!(parsed.mode, PreflightMode::Readiness);
+        assert_eq!(parsed.run.workflow, "yunta/fix");
+        assert!(parsed.run.request.is_none());
+        assert!(parsed.run.inputs.is_empty());
+
+        // 2. Green readiness report for `yunta/fix` with required `request`:
+        //    - Render shows `Request *` and `(required; press i to type)`.
+        //    - Pressing Enter while empty focuses `StartField::Request` with notice.
+        //    - Typing `"Fix crash"` and pressing Enter immediately emits `Effect::StartRun` without `r`
+        //      (even after pressing `r` with a draft value).
+        let seq_fix = app.start_form.preflight_seq;
+        let _ = app.apply_news(News::PreflightLoaded {
+            request_id: seq_fix,
+            report: PreflightReport {
+                ok: true,
+                workflow: "yunta/fix".into(),
+                base_sha: "abc1234".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: Vec::new(),
+                project_initialized: true,
+                inputs: vec![WorkflowInputView {
+                    name: "request".into(),
+                    kind: WorkflowInputKind::Text,
+                    required: true,
+                    default: None,
+                    description: Some("What needs to be fixed".into()),
+                    values: Vec::new(),
+                    is_request: true,
+                }],
+            },
+        });
+        let fix_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        assert!(
+            fix_txt.contains("Request *")
+                && fix_txt.contains("What needs to be fixed (required; press i to type)"),
+            "required request must render `Request *` and required placeholder:\n{fix_txt}"
+        );
+
+        let empty_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(empty_enter.effects.is_empty());
+        assert_eq!(app.start_form.focus, Some(StartField::Request));
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Required input `request`")));
+
+        // Pressing `r` even while request is empty still runs readiness preflight and never locks `report.ok`.
+        let r_out = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        let r_eff = r_out
+            .effects
+            .iter()
+            .find(|e| matches!(e, Effect::RunPreflight { .. }))
+            .expect("r must emit RunPreflight");
+        let r_parsed: RunPreflightParams = serde_json::from_value(r_eff.to_rpc_params()).unwrap();
+        assert_eq!(r_parsed.mode, PreflightMode::Readiness);
+        assert!(r_parsed.run.request.is_none());
+        let _ = app.apply_news(News::PreflightLoaded {
+            request_id: app.start_form.preflight_seq,
+            report: PreflightReport {
+                ok: true,
+                workflow: "yunta/fix".into(),
+                base_sha: "abc1234".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: Vec::new(),
+                project_initialized: true,
+                inputs: vec![WorkflowInputView {
+                    name: "request".into(),
+                    kind: WorkflowInputKind::Text,
+                    required: true,
+                    default: None,
+                    description: Some("What needs to be fixed".into()),
+                    values: Vec::new(),
+                    is_request: true,
+                }],
+            },
+        });
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "Fix crash".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        let fix_start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(
+            fix_start.effects.iter().any(|e| matches!(
+                e,
+                Effect::StartRun { workflow, request, inputs, .. }
+                    if workflow == "yunta/fix"
+                        && request.as_deref() == Some("Fix crash")
+                        && inputs.is_empty()
+            )),
+            "Enter after typing must immediately dispatch Effect::StartRun without pressing r: {:?}",
+            fix_start.effects
+        );
+
+        // 3. `yunta/merge-repair`: optional request, two required custom inputs.
+        app.start_form.request.clear();
+        app.handle_key(KeyEvent::plain(KeyCode::Tab), false); // back/cycle to Workflow if needed
+        app.start_form.focus = Some(StartField::Workflow);
+        let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        assert_eq!(app.start_form.selected_workflow, 1);
+        let _ = app.apply_news(News::PreflightLoaded {
+            request_id: app.start_form.preflight_seq,
+            report: PreflightReport {
+                ok: true,
+                workflow: "yunta/merge-repair".into(),
+                base_sha: "abc1234".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: Vec::new(),
+                project_initialized: true,
+                inputs: vec![
+                    WorkflowInputView {
+                        name: "guard-baseline-sha".into(),
+                        kind: WorkflowInputKind::Text,
+                        required: true,
+                        default: None,
+                        description: Some("Baseline commit SHA for the integration guard check across multiple wrapped lines".into()),
+                        values: Vec::new(),
+                        is_request: false,
+                    },
+                    WorkflowInputView {
+                        name: "branch-name".into(),
+                        kind: WorkflowInputKind::Text,
+                        required: true,
+                        default: None,
+                        description: None,
+                        values: Vec::new(),
+                        is_request: false,
+                    },
+                ],
+            },
+        });
+        let merge_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(
+            merge_txt.contains("(optional; press i to type)"),
+            "optional request must display optional placeholder:\n{merge_txt}"
+        );
+
+        let blocked_merge = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(blocked_merge.effects.is_empty());
+        assert_eq!(
+            app.start_form.focus,
+            Some(StartField::Input("guard-baseline-sha".into()))
+        );
+        // Rendering while focused on a multi-line input description keeps its description visible.
+        let focused_merge_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+        assert!(
+            focused_merge_txt.contains("guard-baseline-sha *")
+                && focused_merge_txt.contains("Baseline commit SHA"),
+            "focused multi-line input description must stay within focus_range:\n{focused_merge_txt}"
+        );
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "deadbeef".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+
+        let second_blocked = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(second_blocked.effects.is_empty());
+        assert_eq!(
+            app.start_form.focus,
+            Some(StartField::Input("branch-name".into()))
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        for ch in "feat/repair".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+
+        let merge_start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let expected_inputs = BTreeMap::from([
+            ("guard-baseline-sha".to_string(), "deadbeef".to_string()),
+            ("branch-name".to_string(), "feat/repair".to_string()),
+        ]);
+        assert!(
+            merge_start.effects.iter().any(|e| matches!(
+                e,
+                Effect::StartRun { workflow, request, inputs, .. }
+                    if workflow == "yunta/merge-repair"
+                        && request.is_none()
+                        && *inputs == expected_inputs
+            )),
+            "merge-repair StartRun must send request: None and filled inputs: {:?}",
+            merge_start.effects
+        );
+
+        // 4. `yunta/fragua-guided`: Bool defaults seed on PreflightLoaded, Space/Right toggles
+        //    `consult` without trapping j/k navigation, and StartRun sends toggled value.
+        app.start_form.focus = Some(StartField::Workflow);
+        let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        assert_eq!(app.start_form.selected_workflow, 2);
+        let _ = app.apply_news(News::PreflightLoaded {
+            request_id: app.start_form.preflight_seq,
+            report: PreflightReport {
+                ok: true,
+                workflow: "yunta/fragua-guided".into(),
+                base_sha: "abc1234".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: Vec::new(),
+                project_initialized: true,
+                inputs: vec![
+                    WorkflowInputView {
+                        name: "request".into(),
+                        kind: WorkflowInputKind::Text,
+                        required: true,
+                        default: None,
+                        description: None,
+                        values: Vec::new(),
+                        is_request: true,
+                    },
+                    WorkflowInputView {
+                        name: "consult".into(),
+                        kind: WorkflowInputKind::Bool,
+                        required: false,
+                        default: Some("true".into()),
+                        description: Some("Consult before editing".into()),
+                        values: Vec::new(),
+                        is_request: false,
+                    },
+                    WorkflowInputView {
+                        name: "proof".into(),
+                        kind: WorkflowInputKind::Bool,
+                        required: false,
+                        default: Some("true".into()),
+                        description: None,
+                        values: Vec::new(),
+                        is_request: false,
+                    },
+                    WorkflowInputView {
+                        name: "second".into(),
+                        kind: WorkflowInputKind::Bool,
+                        required: false,
+                        default: Some("true".into()),
+                        description: None,
+                        values: Vec::new(),
+                        is_request: false,
+                    },
+                ],
+            },
+        });
+        assert_eq!(
+            app.start_form.inputs.get("consult").map(|b| b.as_str()),
+            Some("true")
+        );
+        app.start_form.request = crate::intent::TextEditBuffer::from_text("Ship guided");
+        app.start_form.focus = Some(StartField::Input("consult".into()));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')), false);
+        assert_eq!(
+            app.start_form.inputs.get("consult").map(|b| b.as_str()),
+            Some("false")
+        );
+        // `j` must navigate to the next input (`proof`), never trapping focus on Bool!
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        assert_eq!(
+            app.start_form.focus,
+            Some(StartField::Input("proof".into()))
+        );
+        let guided_start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(
+            guided_start.effects.iter().any(|e| matches!(
+                e,
+                Effect::StartRun { workflow, request, inputs, .. }
+                    if workflow == "yunta/fragua-guided"
+                        && request.as_deref() == Some("Ship guided")
+                        && inputs.get("consult").map(String::as_str) == Some("false")
+            )),
+            "fragua-guided StartRun must carry toggled consult=false: {:?}",
+            guided_start.effects
+        );
+
+        // 5. Name-anchored focus (`StartField::Input(String)`) does not jump to the wrong input
+        //    when `PreflightLoaded` filters out a `request: true` alias previously listed by
+        //    `WorkflowLoaded`, and an alias buffer typed before `PreflightLoaded` cannot leak
+        //    into `StartRun.inputs`.
+        let mut alias_app = seeded_app();
+        alias_app.connected_role = Some(Role::Admin);
+        alias_app.workflows = vec![WorkflowSummaryView {
+            name: "aliased".into(),
+            place: WorkflowPlace::Project,
+            description: "Aliased request".into(),
+            node_count: 1,
+        }];
+        let _ = alias_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        let _ = alias_app.apply_news(News::WorkflowLoaded(WorkflowSourceView {
+            name: "aliased".into(),
+            place: WorkflowPlace::Project,
+            source: "version: 1\n".into(),
+            revision: "rev1".into(),
+            gates: BTreeMap::new(),
+            inputs: vec!["prompt".into(), "target".into()],
+        }));
+        // Focus `"target"` (and also simulate a stale buffer in `"prompt"` typed before preflight).
+        alias_app.start_form.inputs.insert(
+            "prompt".into(),
+            crate::intent::TextEditBuffer::from_text("stale alias text"),
+        );
+        alias_app.start_form.inputs.insert(
+            "target".into(),
+            crate::intent::TextEditBuffer::from_text("api"),
+        );
+        alias_app.start_form.focus = Some(StartField::Input("target".into()));
+        alias_app.start_form.request = crate::intent::TextEditBuffer::from_text("Fresh request");
+
+        let _ = alias_app.apply_news(News::PreflightLoaded {
+            request_id: alias_app.start_form.preflight_seq,
+            report: PreflightReport {
+                ok: true,
+                workflow: "aliased".into(),
+                base_sha: "abc1234".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: Vec::new(),
+                project_initialized: true,
+                inputs: vec![
+                    WorkflowInputView {
+                        name: "prompt".into(),
+                        kind: WorkflowInputKind::Text,
+                        required: true,
+                        default: None,
+                        description: None,
+                        values: Vec::new(),
+                        is_request: true,
+                    },
+                    WorkflowInputView {
+                        name: "target".into(),
+                        kind: WorkflowInputKind::Text,
+                        required: true,
+                        default: None,
+                        description: None,
+                        values: Vec::new(),
+                        is_request: false,
+                    },
+                ],
+            },
+        });
+        assert_eq!(
+            alias_app.start_form.focus,
+            Some(StartField::Input("target".into())),
+            "name-anchored focus must remain on `target` when `prompt` alias is filtered out"
+        );
+        let alias_start = alias_app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(
+            alias_start.effects.iter().any(|e| matches!(
+                e,
+                Effect::StartRun { request, inputs, .. }
+                    if request.as_deref() == Some("Fresh request")
+                        && !inputs.contains_key("prompt")
+                        && inputs.get("target").map(String::as_str) == Some("api")
+            )),
+            "stale alias buffer `prompt` must be filtered out of StartRun.inputs: {:?}",
+            alias_start.effects
+        );
+
+        // 6. `PreflightIssueKind::InputInvalid` renders without an `Edit .yaml` CTA.
+        let _ = alias_app.apply_news(News::PreflightLoaded {
+            request_id: alias_app.start_form.preflight_seq,
+            report: PreflightReport {
+                ok: false,
+                workflow: "aliased".into(),
+                base_sha: "abc1234".into(),
+                errors: vec!["[invalid_input] input `target` expects an integer".into()],
+                warnings: Vec::new(),
+                issues: vec![PreflightIssue {
+                    kind: PreflightIssueKind::InputInvalid {
+                        input: "target".into(),
+                        rule: "invalid_input".into(),
+                    },
+                    message: "input `target` expects an integer".into(),
+                    fix: "provide a valid value for input `target`".into(),
+                    remediation: Some(RemediationAction::InspectWorkflow {
+                        workflow: "aliased".into(),
+                    }),
+                }],
+                project_initialized: true,
+                inputs: Vec::new(),
+            },
+        });
+        let invalid_txt = assert_exact_grid_geometry(&mut alias_app, 80, 24, &uni);
+        assert!(invalid_txt.contains("input `target` expects an integer"));
+        assert!(
+            !invalid_txt.contains("Edit .yaml"),
+            "InputInvalid must never render an InspectWorkflow Edit .yaml CTA:\n{invalid_txt}"
+        );
     }
 }

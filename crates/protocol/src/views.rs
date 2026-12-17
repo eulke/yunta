@@ -887,6 +887,10 @@ pub enum PreflightIssueKind {
     WorkflowInvalid {
         rule: String,
     },
+    InputInvalid {
+        input: String,
+        rule: String,
+    },
     PolicyDenied {
         rule: String,
     },
@@ -928,6 +932,88 @@ pub struct ProjectInitView {
     pub detail: Option<String>,
 }
 
+/// Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkflowInputKind {
+    Text,
+    Bool,
+    Int,
+    Enum,
+    Document {
+        document: yunta_domain::document::DocumentKind,
+    },
+}
+
+impl WorkflowInputKind {
+    /// Converts this protocol input kind into its domain [`yunta_domain::workflow::InputType`].
+    #[must_use]
+    pub const fn to_domain(self) -> yunta_domain::workflow::InputType {
+        match self {
+            Self::Text => yunta_domain::workflow::InputType::Text,
+            Self::Bool => yunta_domain::workflow::InputType::Bool,
+            Self::Int => yunta_domain::workflow::InputType::Int,
+            Self::Enum => yunta_domain::workflow::InputType::Enum,
+            Self::Document { document } => yunta_domain::workflow::InputType::Document(document),
+        }
+    }
+}
+
+impl From<yunta_domain::workflow::InputType> for WorkflowInputKind {
+    fn from(kind: yunta_domain::workflow::InputType) -> Self {
+        match kind {
+            yunta_domain::workflow::InputType::Text => Self::Text,
+            yunta_domain::workflow::InputType::Bool => Self::Bool,
+            yunta_domain::workflow::InputType::Int => Self::Int,
+            yunta_domain::workflow::InputType::Enum => Self::Enum,
+            yunta_domain::workflow::InputType::Document(document) => Self::Document { document },
+        }
+    }
+}
+
+/// Validation failure for one form input checked against [`WorkflowInputView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputCheckError {
+    MissingRequired,
+    InvalidValue(&'static str),
+}
+
+/// Declared workflow input metadata returned by `run.preflight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowInputView {
+    pub name: String,
+    pub kind: WorkflowInputKind,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// True when the top-level `request` field populates this input
+    /// (`name == "request"` or workflow declaration `request: true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_request: bool,
+}
+
+impl WorkflowInputView {
+    /// Validates a trimmed interactive form input string (matching the trimmed values
+    /// submitted by interactive forms; `None` or whitespace-only is omitted from
+    /// the submitted `run.start` payload) using the canonical domain parser.
+    pub fn check_form_value(&self, raw: Option<&str>) -> Result<(), InputCheckError> {
+        let trimmed = raw.map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            if self.required && self.default.is_none() {
+                return Err(InputCheckError::MissingRequired);
+            }
+            return Ok(());
+        }
+        yunta_domain::scheduler::input_value_for_parts(self.kind.to_domain(), &self.values, trimmed)
+            .map(|_| ())
+            .map_err(InputCheckError::InvalidValue)
+    }
+}
+
 /// Result of `run.preflight` validating workflow, inputs, config, and disk/slot budgets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightReport {
@@ -940,6 +1026,8 @@ pub struct PreflightReport {
     pub issues: Vec<PreflightIssue>,
     #[serde(default)]
     pub project_initialized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<WorkflowInputView>,
 }
 
 /// Result of `run.verify` validating receipt integrity and delivery verdicts.
@@ -1030,5 +1118,146 @@ mod tests {
             SubscriptionEvent::from_notification(&init_notif),
             Some(init)
         );
+    }
+
+    #[test]
+    fn workflow_input_view_check_form_value_covers_all_kinds_and_defaults() {
+        let req_text = WorkflowInputView {
+            name: "request".into(),
+            kind: WorkflowInputKind::Text,
+            required: true,
+            default: None,
+            description: Some("What needs to be fixed".into()),
+            values: Vec::new(),
+            is_request: true,
+        };
+        assert_eq!(
+            req_text.check_form_value(None),
+            Err(InputCheckError::MissingRequired)
+        );
+        assert_eq!(
+            req_text.check_form_value(Some("   \t\n")),
+            Err(InputCheckError::MissingRequired)
+        );
+        assert_eq!(req_text.check_form_value(Some("  Fix crash  ")), Ok(()));
+
+        let opt_text = WorkflowInputView {
+            required: false,
+            ..req_text.clone()
+        };
+        assert_eq!(opt_text.check_form_value(None), Ok(()));
+        assert_eq!(opt_text.check_form_value(Some("   ")), Ok(()));
+
+        let req_with_default = WorkflowInputView {
+            default: Some("fallback".into()),
+            ..req_text
+        };
+        assert_eq!(req_with_default.check_form_value(None), Ok(()));
+        assert_eq!(req_with_default.check_form_value(Some("  ")), Ok(()));
+
+        let bool_inp = WorkflowInputView {
+            name: "proof".into(),
+            kind: WorkflowInputKind::Bool,
+            required: false,
+            default: Some("true".into()),
+            description: None,
+            values: Vec::new(),
+            is_request: false,
+        };
+        assert_eq!(bool_inp.check_form_value(Some(" true ")), Ok(()));
+        assert_eq!(bool_inp.check_form_value(Some("false")), Ok(()));
+        assert_eq!(
+            bool_inp.check_form_value(Some("maybe")),
+            Err(InputCheckError::InvalidValue("true or false"))
+        );
+
+        let int_inp = WorkflowInputView {
+            name: "limit".into(),
+            kind: WorkflowInputKind::Int,
+            required: true,
+            default: None,
+            description: None,
+            values: Vec::new(),
+            is_request: false,
+        };
+        assert_eq!(
+            int_inp.check_form_value(Some("")),
+            Err(InputCheckError::MissingRequired)
+        );
+        assert_eq!(int_inp.check_form_value(Some(" -42 ")), Ok(()));
+        assert_eq!(
+            int_inp.check_form_value(Some("abc")),
+            Err(InputCheckError::InvalidValue("an integer"))
+        );
+
+        let enum_inp = WorkflowInputView {
+            name: "mode".into(),
+            kind: WorkflowInputKind::Enum,
+            required: true,
+            default: None,
+            description: None,
+            values: vec!["hold".into(), "publish".into()],
+            is_request: false,
+        };
+        assert_eq!(enum_inp.check_form_value(Some(" hold ")), Ok(()));
+        assert_eq!(
+            enum_inp.check_form_value(Some("other")),
+            Err(InputCheckError::InvalidValue(
+                "one of the declared enum values"
+            ))
+        );
+
+        let tasks_inp = WorkflowInputView {
+            name: "plan".into(),
+            kind: WorkflowInputKind::Document {
+                document: yunta_domain::document::DocumentKind::Tasks,
+            },
+            required: false,
+            default: None,
+            description: None,
+            values: Vec::new(),
+            is_request: false,
+        };
+        assert_eq!(
+            tasks_inp.check_form_value(Some(r#"{"summary":"ok","tasks":[]}"#)),
+            Ok(())
+        );
+        assert_eq!(
+            tasks_inp.check_form_value(Some("not-json")),
+            Err(InputCheckError::InvalidValue("a tasks document in JSON"))
+        );
+
+        let findings_inp = WorkflowInputView {
+            name: "review".into(),
+            kind: WorkflowInputKind::Document {
+                document: yunta_domain::document::DocumentKind::Findings,
+            },
+            required: false,
+            default: None,
+            description: None,
+            values: Vec::new(),
+            is_request: false,
+        };
+        assert_eq!(
+            findings_inp.check_form_value(Some(r#"{"findings":[]}"#)),
+            Ok(())
+        );
+        assert_eq!(
+            findings_inp.check_form_value(Some("{}")),
+            Err(InputCheckError::InvalidValue("a findings document in JSON"))
+        );
+
+        let spec_inp = WorkflowInputView {
+            name: "spec".into(),
+            kind: WorkflowInputKind::Document {
+                document: yunta_domain::document::DocumentKind::Spec,
+            },
+            required: false,
+            default: None,
+            description: None,
+            values: Vec::new(),
+            is_request: false,
+        };
+        assert_eq!(spec_inp.check_form_value(Some("plain prose spec")), Ok(()));
     }
 }

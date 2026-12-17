@@ -47,13 +47,14 @@ use yunta_protocol::methods::{
     KnowledgeResolveResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams,
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
-    MetricsFlakyResult, RunDeleteParams, RunDeleteResult, RunGrantParams, RunPruneParams,
-    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
+    MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
+    RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams,
+    WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind, PreflightReport,
     ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
-    StatsView, VerifyReport, VoiceMessage,
+    StatsView, VerifyReport, VoiceMessage, WorkflowInputKind, WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::discovery::{
@@ -999,66 +1000,141 @@ fn apply_call_overrides_raw(
     Ok(())
 }
 
-fn validate_and_resolve_workflow_inputs(
+enum InputValidationFaultKind {
+    /// Required input missing or blank text (only emitted in `PreflightMode::Launch`).
+    MissingRequired { is_request: bool },
+    /// Caller-supplied input value failed type, enum, or document validation.
+    InvalidSupplied { expected: &'static str },
+    /// Workflow YAML `default` failed validation (or an explicit required text default is blank).
+    InvalidDefault { expected: &'static str },
+}
+
+struct InputValidationFault {
+    key: String,
+    kind: InputValidationFaultKind,
+}
+
+fn evaluate_workflow_inputs(
     wf: &Workflow,
     raw_inputs: &BTreeMap<String, String>,
     request_opt: Option<&str>,
-) -> Result<BTreeMap<String, String>, ProtocolError> {
+    mode: PreflightMode,
+) -> (BTreeMap<String, String>, Vec<InputValidationFault>) {
     let mut resolved = raw_inputs.clone();
+    let mut faults = Vec::new();
     if let Some(req_text) = request_opt {
-        resolved.insert("request".to_string(), req_text.to_string());
-        for (name, decl) in &wf.inputs {
-            if decl.request == Some(true)
-                && resolved
-                    .get(name.as_str())
-                    .is_none_or(|v| v.trim().is_empty())
-            {
-                resolved.insert(name.as_str().to_string(), req_text.to_string());
+        let should_apply = match mode {
+            PreflightMode::Launch => true,
+            PreflightMode::Readiness => !req_text.trim().is_empty(),
+        };
+        if should_apply {
+            resolved.insert("request".to_string(), req_text.to_string());
+            for (name, decl) in &wf.inputs {
+                if decl.request == Some(true)
+                    && resolved
+                        .get(name.as_str())
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    resolved.insert(name.as_str().to_string(), req_text.to_string());
+                }
             }
         }
     }
     for (name, decl) in &wf.inputs {
         let key = name.as_str();
-        let val = match resolved.get(key).cloned() {
-            Some(v) => v,
-            None => {
-                if let Some(def) = &decl.default {
-                    resolved.insert(key.to_string(), def.clone());
-                    def.clone()
-                } else if decl.required {
-                    return Err(ProtocolError::invalid(
-                        "missing_required_input",
-                        format!("workflow requires input `{key}`"),
-                    ));
-                } else {
+        let is_request = key == "request" || decl.request == Some(true);
+        match resolved.get(key).cloned() {
+            Some(val) => {
+                if decl.required
+                    && val.trim().is_empty()
+                    && matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+                {
+                    if matches!(mode, PreflightMode::Launch) {
+                        faults.push(InputValidationFault {
+                            key: key.to_string(),
+                            kind: InputValidationFaultKind::MissingRequired { is_request },
+                        });
+                    }
                     continue;
                 }
+                match yunta_domain::scheduler::input_value(decl, &val) {
+                    Ok(yunta_domain::expr::ExprValue::Bool(b)) => {
+                        resolved.insert(key.to_string(), b.to_string());
+                    }
+                    Ok(yunta_domain::expr::ExprValue::Int(i)) => {
+                        resolved.insert(key.to_string(), i.to_string());
+                    }
+                    Ok(_) => {}
+                    Err(expected) => {
+                        faults.push(InputValidationFault {
+                            key: key.to_string(),
+                            kind: InputValidationFaultKind::InvalidSupplied { expected },
+                        });
+                    }
+                }
             }
-        };
-        if decl.required
-            && val.trim().is_empty()
-            && matches!(decl.kind, yunta_domain::workflow::InputType::Text)
-        {
-            return Err(ProtocolError::invalid(
+            None => {
+                if let Some(def) = &decl.default {
+                    if decl.required
+                        && def.trim().is_empty()
+                        && matches!(decl.kind, yunta_domain::workflow::InputType::Text)
+                    {
+                        faults.push(InputValidationFault {
+                            key: key.to_string(),
+                            kind: InputValidationFaultKind::InvalidDefault {
+                                expected: "non-empty text",
+                            },
+                        });
+                        continue;
+                    }
+                    match yunta_domain::scheduler::input_value(decl, def) {
+                        Ok(yunta_domain::expr::ExprValue::Bool(b)) => {
+                            resolved.insert(key.to_string(), b.to_string());
+                        }
+                        Ok(yunta_domain::expr::ExprValue::Int(i)) => {
+                            resolved.insert(key.to_string(), i.to_string());
+                        }
+                        Ok(_) => {
+                            resolved.insert(key.to_string(), def.clone());
+                        }
+                        Err(expected) => {
+                            faults.push(InputValidationFault {
+                                key: key.to_string(),
+                                kind: InputValidationFaultKind::InvalidDefault { expected },
+                            });
+                        }
+                    }
+                } else if decl.required && matches!(mode, PreflightMode::Launch) {
+                    faults.push(InputValidationFault {
+                        key: key.to_string(),
+                        kind: InputValidationFaultKind::MissingRequired { is_request },
+                    });
+                }
+            }
+        }
+    }
+    (resolved, faults)
+}
+
+fn validate_and_resolve_workflow_inputs(
+    wf: &Workflow,
+    raw_inputs: &BTreeMap<String, String>,
+    request_opt: Option<&str>,
+) -> Result<BTreeMap<String, String>, ProtocolError> {
+    let (resolved, faults) =
+        evaluate_workflow_inputs(wf, raw_inputs, request_opt, PreflightMode::Launch);
+    if let Some(fault) = faults.into_iter().next() {
+        let key = fault.key;
+        return Err(match fault.kind {
+            InputValidationFaultKind::MissingRequired { .. } => ProtocolError::invalid(
                 "missing_required_input",
                 format!("workflow requires input `{key}`"),
-            ));
-        }
-        match yunta_domain::scheduler::input_value(decl, &val) {
-            Ok(yunta_domain::expr::ExprValue::Bool(b)) => {
-                resolved.insert(key.to_string(), b.to_string());
+            ),
+            InputValidationFaultKind::InvalidSupplied { expected }
+            | InputValidationFaultKind::InvalidDefault { expected } => {
+                ProtocolError::invalid("invalid_input", format!("input `{key}` expects {expected}"))
             }
-            Ok(yunta_domain::expr::ExprValue::Int(i)) => {
-                resolved.insert(key.to_string(), i.to_string());
-            }
-            Ok(_) => {}
-            Err(expected) => {
-                return Err(ProtocolError::invalid(
-                    "invalid_input",
-                    format!("input `{key}` expects {expected}"),
-                ));
-            }
-        }
+        });
     }
     Ok(resolved)
 }
@@ -5568,7 +5644,16 @@ impl Engine {
 
     /// Validates `req` without mutating state or starting any session.
     pub fn preflight(&self, req: &RunRequest) -> Result<PreflightReport, ProtocolError> {
-        self.preflight_for_caller(req, true, false)
+        self.preflight_with_mode(req, PreflightMode::Launch)
+    }
+
+    /// Validates `req` in an explicit [`PreflightMode`] without mutating state or starting any session.
+    pub fn preflight_with_mode(
+        &self,
+        req: &RunRequest,
+        mode: PreflightMode,
+    ) -> Result<PreflightReport, ProtocolError> {
+        self.preflight_for_caller_with_mode(req, mode, true, false)
     }
 
     /// Validates `req` without mutating state or starting any session, excluding host
@@ -5578,20 +5663,34 @@ impl Engine {
         req: &RunRequest,
         allow_person: bool,
     ) -> Result<PreflightReport, ProtocolError> {
-        self.preflight_for_caller(req, allow_person, !allow_person)
+        self.preflight_for_caller_with_mode(req, PreflightMode::Launch, allow_person, !allow_person)
     }
 
-    /// Validates `req` with explicit remote-redaction context, returning both structured
-    /// [`PreflightIssue`] entries and human-readable `errors` lines.
+    /// Validates `req` in [`PreflightMode::Launch`] with explicit remote-redaction context,
+    /// returning both structured [`PreflightIssue`] entries and human-readable `errors` lines.
     pub fn preflight_for_caller(
         &self,
         req: &RunRequest,
         allow_person: bool,
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
+        self.preflight_for_caller_with_mode(req, PreflightMode::Launch, allow_person, is_remote)
+    }
+
+    /// Validates `req` in `mode` with explicit remote-redaction context, returning both structured
+    /// [`PreflightIssue`] entries, declared [`WorkflowInputView`] metadata, and human-readable
+    /// `errors` lines.
+    pub fn preflight_for_caller_with_mode(
+        &self,
+        req: &RunRequest,
+        mode: PreflightMode,
+        allow_person: bool,
+        is_remote: bool,
+    ) -> Result<PreflightReport, ProtocolError> {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let mut issues = Vec::new();
+        let mut declared_inputs = Vec::new();
 
         let cfg_report = self.load_config_report_scoped(allow_person);
         let project_initialized = cfg_report.is_project_initialized();
@@ -5666,6 +5765,20 @@ impl Engine {
             .get_with_path_scoped(&req.workflow, None, allow_person)
         {
             Ok((_src_view, mut wf, wf_path)) => {
+                declared_inputs = wf
+                    .inputs
+                    .iter()
+                    .map(|(name, decl)| WorkflowInputView {
+                        name: name.as_str().to_string(),
+                        kind: WorkflowInputKind::from(decl.kind),
+                        required: decl.required,
+                        default: decl.default.clone(),
+                        description: decl.description.clone(),
+                        values: decl.values.clone(),
+                        is_request: name.as_str() == "request" || decl.request == Some(true),
+                    })
+                    .collect();
+
                 let mut preflight_gates = req.gates.clone();
                 if let Err(err) =
                     apply_run_request_overrides(&mut wf, &mut preflight_gates, req, &cfg).and_then(
@@ -5692,19 +5805,67 @@ impl Engine {
                         }),
                     });
                 }
-                if let Err(err) =
-                    validate_and_resolve_workflow_inputs(&wf, &req.inputs, req.request.as_deref())
-                {
-                    let rule = err.rule.unwrap_or_else(|| "invalid_input".to_string());
-                    errors.push(format!("[{rule}] {}", err.fix));
-                    issues.push(PreflightIssue {
-                        kind: PreflightIssueKind::WorkflowInvalid { rule },
-                        message: err.fix,
-                        fix: "check the supplied input and its workflow default".to_string(),
-                        remediation: Some(RemediationAction::InspectWorkflow {
-                            workflow: req.workflow.clone(),
-                        }),
-                    });
+                let (_resolved_inputs, input_faults) =
+                    evaluate_workflow_inputs(&wf, &req.inputs, req.request.as_deref(), mode);
+                for fault in input_faults {
+                    let key = fault.key;
+                    match fault.kind {
+                        InputValidationFaultKind::InvalidDefault { expected } => {
+                            let rule = "invalid_input";
+                            let message =
+                                format!("workflow default for input `{key}` expects {expected}");
+                            let fix = format!(
+                                "fix the default value for input `{key}` in the workflow YAML"
+                            );
+                            errors.push(format!("[{rule}] {message}"));
+                            issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::WorkflowInvalid {
+                                    rule: rule.to_string(),
+                                },
+                                message,
+                                fix,
+                                remediation: Some(RemediationAction::InspectWorkflow {
+                                    workflow: req.workflow.clone(),
+                                }),
+                            });
+                        }
+                        InputValidationFaultKind::InvalidSupplied { expected } => {
+                            let rule = "invalid_input";
+                            let message = format!("input `{key}` expects {expected}");
+                            let fix = format!("provide a valid value for input `{key}`");
+                            errors.push(format!("[{rule}] {message}"));
+                            issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::InputInvalid {
+                                    input: key,
+                                    rule: rule.to_string(),
+                                },
+                                message,
+                                fix,
+                                remediation: None,
+                            });
+                        }
+                        InputValidationFaultKind::MissingRequired { is_request } => {
+                            let rule = "missing_required_input";
+                            let message = format!("workflow requires input `{key}`");
+                            let fix = if is_request {
+                                format!(
+                                    "provide a request or supply input `{key}` before starting the run"
+                                )
+                            } else {
+                                format!("supply input `{key}` before starting the run")
+                            };
+                            errors.push(format!("[{rule}] {message}"));
+                            issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::InputInvalid {
+                                    input: key,
+                                    rule: rule.to_string(),
+                                },
+                                message,
+                                fix,
+                                remediation: None,
+                            });
+                        }
+                    }
                 }
 
                 // Walk root and all transitively called sub-workflows bounded by `limits.call_depth`,
@@ -6091,6 +6252,7 @@ impl Engine {
             warnings,
             issues,
             project_initialized,
+            inputs: declared_inputs,
         })
     }
 

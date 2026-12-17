@@ -33,9 +33,10 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
     LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams,
     MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams, PolicyStatusView,
-    ProjectInitParams, ProjectParams, Role, RunActionParams, RunDeleteParams, RunDeleteResult,
-    RunIdParams, RunListParams, RunRequest, RunResumeParams, SessionMessageParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
+    PreflightMode, ProjectInitParams, ProjectParams, Role, RunActionParams, RunDeleteParams,
+    RunDeleteResult, RunIdParams, RunListParams, RunPreflightParams, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams,
+    WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -2955,7 +2956,7 @@ impl DaemonConnection {
                 s.start_run_workflow = target_workflow.clone();
                 s.start_run_preflight_loading = false;
                 s.start_run_error = None;
-                s.start_preflight = Some(PreflightReport {
+                s.apply_start_preflight(PreflightReport {
                     ok: true,
                     workflow: target_workflow,
                     base_sha: "4a91c8e".to_string(),
@@ -2963,6 +2964,7 @@ impl DaemonConnection {
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
+                    inputs: Vec::new(),
                 });
                 cx.notify();
             });
@@ -2974,7 +2976,7 @@ impl DaemonConnection {
                 s.start_run_workflow = target_workflow.clone();
                 s.start_run_preflight_loading = false;
                 s.start_run_error = None;
-                s.start_preflight = Some(PreflightReport {
+                s.apply_start_preflight(PreflightReport {
                     ok: false,
                     workflow: target_workflow,
                     base_sha: String::new(),
@@ -2988,6 +2990,7 @@ impl DaemonConnection {
                         remediation: Some(RemediationAction::RunMigrate),
                     }],
                     project_initialized: false,
+                    inputs: Vec::new(),
                 });
                 cx.notify();
             });
@@ -3030,9 +3033,12 @@ impl DaemonConnection {
                     let val = transport
                         .invoke(
                             Method::RunPreflight,
-                            json!(RunRequest {
-                                workflow: target_workflow,
-                                ..RunRequest::default()
+                            json!(RunPreflightParams {
+                                run: RunRequest {
+                                    workflow: target_workflow,
+                                    ..RunRequest::default()
+                                },
+                                mode: PreflightMode::Readiness,
                             }),
                         )
                         .await?;
@@ -3066,7 +3072,7 @@ impl DaemonConnection {
                             if report.ok {
                                 s.start_run_error = None;
                             }
-                            s.start_preflight = Some(report);
+                            s.apply_start_preflight(report);
                         }
                         Ok(Err(err)) => {
                             if err.rule.as_deref() == Some("migration_required") {
@@ -3226,7 +3232,7 @@ impl DaemonConnection {
                         },
                     ),
                 );
-                s.start_preflight = Some(PreflightReport {
+                s.apply_start_preflight(PreflightReport {
                     ok: true,
                     workflow: wf,
                     base_sha: "4a91c8e".to_string(),
@@ -3234,6 +3240,7 @@ impl DaemonConnection {
                     warnings: Vec::new(),
                     issues: Vec::new(),
                     project_initialized: true,
+                    inputs: Vec::new(),
                 });
                 s.status_notice = Some(StatusNotice {
                     message: "Initialized preview .yunta/config.yaml".to_string(),
@@ -3666,7 +3673,13 @@ impl DaemonConnection {
     }
 
     /// Starts a new run via `run.start`, surfacing typed remediation errors on raced failures.
-    pub fn start_run(&self, workflow: String, request: String, cx: &mut Context<Self>) {
+    pub fn start_run(
+        &self,
+        workflow: String,
+        request: String,
+        inputs: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.reject_if_read_only("run.start", cx) {
             return;
         }
@@ -3712,6 +3725,15 @@ impl DaemonConnection {
         let expected_gen = transport.current_generation();
         let store = self.store.clone();
         cx.spawn(async move |entity, cx| {
+            let trimmed_req = request.trim();
+            let request_opt = (!trimmed_req.is_empty()).then(|| trimmed_req.to_string());
+            let cleaned_inputs: BTreeMap<String, String> = inputs
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let t = v.trim();
+                    (!t.is_empty()).then(|| (k, t.to_string()))
+                })
+                .collect();
             let res = runtime
                 .spawn(async move {
                     let val = transport
@@ -3720,7 +3742,8 @@ impl DaemonConnection {
                             Method::RunStart,
                             json!(RunRequest {
                                 workflow,
-                                request: Some(request),
+                                request: request_opt,
+                                inputs: cleaned_inputs,
                                 ..RunRequest::default()
                             }),
                         )
@@ -3745,6 +3768,30 @@ impl DaemonConnection {
                             let id_s = run.id.as_str().to_string();
                             s.start_run_error = None;
                             s.start_run_request.clear();
+                            s.start_run_inputs.clear();
+                            s.start_run_optional_inputs_expanded = false;
+                            if let Some(preflight) = s
+                                .start_preflight
+                                .as_ref()
+                                .filter(|p| p.workflow == wf_for_recheck)
+                            {
+                                let defaults: Vec<(String, String)> = preflight
+                                    .inputs
+                                    .iter()
+                                    .filter_map(|inp| {
+                                        (!inp.is_request)
+                                            .then(|| {
+                                                inp.default
+                                                    .as_ref()
+                                                    .map(|d| (inp.name.clone(), d.clone()))
+                                            })
+                                            .flatten()
+                                    })
+                                    .collect();
+                                for (k, v) in defaults {
+                                    s.start_run_inputs.insert(k, v);
+                                }
+                            }
                             s.apply_run_update(run);
                             s.switch_session(&id_s);
                             started_ok = true;

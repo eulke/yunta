@@ -9,7 +9,7 @@ yunta open <run-id>
 
 ## Find the next decision
 
-**Today** shows waiting decisions. Choose **Start run** to check whether a workflow is ready. When multiple repositories are registered, use the project selector in the header to scope runs, workflows, project settings, adoption status, packs, merge queue entries, knowledge queries and health metrics to one project (workspace-wide operations such as run cleanup and default-workspace config migrations remain available under the default workspace). **Work → Runs** lists active and past work. Open a run to see its map, follow a live session, send a steering message, verify a receipt or inspect the events behind a decision.
+**Today** shows waiting decisions. Choose **Start run** to check workflow readiness and fill declared workflow inputs. Readiness preflight validates repository configuration, providers, and workflow defaults without blocking on unsupplied form fields, then displays required inputs directly and optional inputs under a collapsible **Workflow inputs** section while keeping drafts isolated per project and workflow. When multiple repositories are registered, use the project selector in the header to scope runs, workflows, project settings, adoption status, packs, merge queue entries, knowledge queries and health metrics to one project (workspace-wide operations such as run cleanup and default-workspace config migrations remain available under the default workspace). **Work → Runs** lists active and past work. Open a run to see its map, follow a live session, send a steering message, verify a receipt or inspect the events behind a decision.
 
 ## Leave a note and choose a route
 

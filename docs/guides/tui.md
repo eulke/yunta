@@ -11,7 +11,7 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 | Where you are | What to do |
 | --- | --- |
 | Today | Press `s` to start or `d` to review a waiting decision. |
-| Start | Choose a workflow with `j` and `k`, move between fields with `Tab`, and edit with `i`. Press `r` to check readiness and `Enter` to start. |
+| Start | Choose a workflow with `j` and `k`, move between fields with `Tab` (or `j`/`k` on inputs), edit text with `i`, and cycle `bool` or `enum` inputs with `Space`, `Left`, or `Right`. Readiness preflight validates environment and workflow defaults without blocking on unsupplied form fields; press `r` to recheck readiness and `Enter` to validate form inputs and start. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
 | Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. |
 | Live session | Use `m` to send a message, `!` to interrupt, `G` to follow the tail and `Esc` to return. |

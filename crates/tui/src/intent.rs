@@ -27,10 +27,10 @@ use yunta_protocol::methods::{
     KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
     KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, Role, RunDeleteParams,
-    RunGrantParams, RunListParams, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams,
-    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowSaveParams, WorkflowSaveResult,
+    MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams, Role,
+    RunDeleteParams, RunGrantParams, RunListParams, RunPreflightParams, RunPruneParams,
+    RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -119,9 +119,7 @@ pub enum Effect {
     RunPreflight {
         request_id: u64,
         workflow: String,
-        request: Option<String>,
         gates: BTreeMap<String, String>,
-        inputs: BTreeMap<String, String>,
     },
     PreviewProjectInit,
     InitProject {
@@ -375,12 +373,8 @@ impl Effect {
                 delegated_actor: None,
             }),
             Self::RunPreflight {
-                workflow,
-                request,
-                gates,
-                inputs,
-                ..
-            } => to_run_request_json(workflow, request, gates, inputs),
+                workflow, gates, ..
+            } => to_run_preflight_json(workflow, gates),
             Self::PreviewProjectInit => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
@@ -849,6 +843,21 @@ fn to_json<T: serde::Serialize>(val: T) -> Value {
     serde_json::to_value(val).unwrap_or_else(|_| json!({}))
 }
 
+fn to_run_preflight_json(workflow: &str, gates: &BTreeMap<String, String>) -> Value {
+    let typed_gates = gates
+        .iter()
+        .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
+        .collect();
+    to_json(RunPreflightParams {
+        run: RunRequest {
+            workflow: workflow.to_string(),
+            gates: typed_gates,
+            ..RunRequest::default()
+        },
+        mode: PreflightMode::Readiness,
+    })
+}
+
 fn to_run_request_json(
     workflow: &str,
     request: &Option<String>,
@@ -1306,9 +1315,7 @@ mod tests {
             Effect::RunPreflight {
                 request_id: 1,
                 workflow: "w".into(),
-                request: None,
                 gates: BTreeMap::new(),
-                inputs: BTreeMap::new(),
             },
             Effect::PreviewProjectInit,
             Effect::InitProject { force: false },
@@ -1453,23 +1460,21 @@ mod tests {
     fn run_preflight_serializes_as_typed_run_request_and_decode_errors_map_to_typed_failures() {
         let mut gates = BTreeMap::new();
         gates.insert("plan".to_string(), "approve".to_string());
-        let mut inputs = BTreeMap::new();
-        inputs.insert("target".to_string(), "api".to_string());
         let eff = Effect::RunPreflight {
             request_id: 7,
             workflow: "fragua".into(),
-            request: Some("ship it".into()),
             gates,
-            inputs,
         };
         let encoded = eff.to_rpc_params();
-        let parsed: RunRequest =
-            serde_json::from_value(encoded).expect("RunPreflight params must parse as RunRequest");
-        assert_eq!(parsed.workflow, "fragua");
-        assert_eq!(parsed.request.as_deref(), Some("ship it"));
-        assert_eq!(parsed.inputs.get("target").map(String::as_str), Some("api"));
+        let parsed: RunPreflightParams = serde_json::from_value(encoded)
+            .expect("RunPreflight params must parse as RunPreflightParams");
+        assert_eq!(parsed.mode, PreflightMode::Readiness);
+        assert_eq!(parsed.run.workflow, "fragua");
+        assert!(parsed.run.request.is_none());
+        assert!(parsed.run.inputs.is_empty());
         assert_eq!(
             parsed
+                .run
                 .gates
                 .get(&GateId::parse("plan").expect("gate"))
                 .map(OptionId::as_str),

@@ -1866,7 +1866,7 @@ async fn gpui_daemon_connection_routes_all_mutations_exclusively_via_protocol_me
 
     cx.update(|cx| {
         connection.update(cx, |conn, cx| {
-            conn.start_run("parity".into(), "Ship parity".into(), cx);
+            conn.start_run("parity".into(), "Ship parity".into(), BTreeMap::new(), cx);
             conn.add_decision_note(
                 DecisionNoteParams {
                     run_id: run_id.clone(),
@@ -3742,6 +3742,11 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                     })
                     .unwrap()),
                     Method::RunPreflight => {
+                        assert_eq!(
+                            params.get("mode"),
+                            Some(&json!("readiness")),
+                            "Desktop Start Run must invoke run.preflight in readiness mode: {params}"
+                        );
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
@@ -3769,6 +3774,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                                     },
                                 ],
                                 project_initialized: false,
+                                inputs: Vec::new(),
                             })
                             .unwrap())
                         } else {
@@ -3780,6 +3786,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                                 warnings: Vec::new(),
                                 issues: Vec::new(),
                                 project_initialized: true,
+                                inputs: Vec::new(),
                             })
                             .unwrap())
                         }
@@ -4174,6 +4181,11 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         "next_cursor": null
                     })),
                     Method::RunPreflight => {
+                        assert_eq!(
+                            params.get("mode"),
+                            Some(&json!("readiness")),
+                            "Desktop Start Run must invoke run.preflight in readiness mode: {params}"
+                        );
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if wf == "slow-wf" {
                             slow_gate.notified().await;
@@ -4192,6 +4204,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                                     remediation: Some(RemediationAction::InitProject),
                                 }],
                                 project_initialized: false,
+                                inputs: Vec::new(),
                             })
                             .unwrap());
                         }
@@ -4203,6 +4216,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             warnings: Vec::new(),
                             issues: Vec::new(),
                             project_initialized: true,
+                            inputs: Vec::new(),
                         })
                         .unwrap())
                     }
@@ -4464,7 +4478,12 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
     //    records typed `start_run_error`, and triggers a fresh preflight check!
     fail_not_init.store(true, Ordering::Release);
     connection.update(&mut main_cx, |c, cx| {
-        c.start_run("fragua".to_string(), "second request".to_string(), cx);
+        c.start_run(
+            "fragua".to_string(),
+            "second request".to_string(),
+            std::collections::BTreeMap::new(),
+            cx,
+        );
     });
     let deadline_race = Instant::now() + Duration::from_secs(5);
     loop {
@@ -5003,6 +5022,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
+                        inputs: Vec::new(),
                     })
                     .unwrap()),
                     Method::RunList | Method::ProjectList => {
@@ -5375,6 +5395,7 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
+                        inputs: Vec::new(),
                     })
                     .unwrap()),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
@@ -7130,4 +7151,662 @@ fn gpui_non_terminal_keybindings_dispatch_in_workspace_and_yield_in_terminal(
             "Ctrl+` must still dispatch ToggleTerminal from inside Terminal context"
         );
     });
+}
+
+#[gpui::test]
+fn start_run_readiness_and_typed_inputs_contract(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use gpui::{Focusable, VisualTestContext};
+    use yunta_desktop::connection::DesktopTransport;
+    use yunta_desktop::workspace::FactorySection;
+    use yunta_protocol::error::ProtocolError;
+    use yunta_protocol::methods::{Role, RunPreflightParams};
+    use yunta_protocol::views::{
+        DaemonStatusView, InputCheckError, MigrationPlanView, PreflightIssue, PreflightIssueKind,
+        PreflightReport, RemediationAction, WorkflowInputKind, WorkflowInputView,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let recorded: Arc<Mutex<Vec<(Method, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let run_counter = Arc::new(AtomicUsize::new(0));
+    let send_empty_inputs_error = Arc::new(AtomicBool::new(false));
+    let send_input_invalid_report = Arc::new(AtomicBool::new(false));
+
+    struct InputsMockTransport {
+        recorded: Arc<Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+        run_counter: Arc<AtomicUsize>,
+        send_empty_inputs_error: Arc<AtomicBool>,
+        send_input_invalid_report: Arc<AtomicBool>,
+    }
+
+    impl DesktopTransport for InputsMockTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let recorded = Arc::clone(&self.recorded);
+            let notify = Arc::clone(&self.notify);
+            let run_counter = Arc::clone(&self.run_counter);
+            let send_empty_inputs_error = Arc::clone(&self.send_empty_inputs_error);
+            let send_input_invalid_report = Arc::clone(&self.send_input_invalid_report);
+            Box::pin(async move {
+                recorded.lock().unwrap().push((method, params.clone()));
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".into(),
+                        uptime_secs: 10,
+                        sandbox_backend: "seatbelt".into(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/yunta.sock".into(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList => Ok(json!({
+                        "items": [
+                            {
+                                "name": "yunta/fix",
+                                "place": { "kind": "project" },
+                                "description": "Fix a bug",
+                                "node_count": 4
+                            },
+                            {
+                                "name": "yunta/merge-repair",
+                                "place": { "kind": "project" },
+                                "description": "Repair merge",
+                                "node_count": 3
+                            },
+                            {
+                                "name": "yunta/fragua-guided",
+                                "place": { "kind": "project" },
+                                "description": "Guided plan",
+                                "node_count": 5
+                            }
+                        ],
+                        "next_cursor": null
+                    })),
+                    Method::RunPreflight => {
+                        let parsed: RunPreflightParams =
+                            serde_json::from_value(params.clone()).unwrap();
+                        assert_eq!(
+                            parsed.mode,
+                            yunta_protocol::methods::PreflightMode::Readiness,
+                            "Desktop run.preflight must send mode=readiness"
+                        );
+                        let wf = parsed.run.workflow;
+                        if send_input_invalid_report.load(Ordering::Acquire) {
+                            return Ok(serde_json::to_value(PreflightReport {
+                                ok: false,
+                                workflow: wf,
+                                base_sha: "abc1234".into(),
+                                errors: vec![
+                                    "[invalid_input] input `proof` expects true or false".into()
+                                ],
+                                warnings: Vec::new(),
+                                issues: vec![PreflightIssue {
+                                    kind: PreflightIssueKind::InputInvalid {
+                                        input: "proof".into(),
+                                        rule: "invalid_input".into(),
+                                    },
+                                    message: "input `proof` expects true or false".into(),
+                                    fix: "provide a valid value for input `proof`".into(),
+                                    remediation: Some(RemediationAction::InspectWorkflow {
+                                        workflow: "yunta/fragua-guided".into(),
+                                    }),
+                                }],
+                                project_initialized: true,
+                                inputs: Vec::new(),
+                            })
+                            .unwrap());
+                        }
+                        if send_empty_inputs_error.load(Ordering::Acquire) {
+                            return Ok(serde_json::to_value(PreflightReport {
+                                ok: false,
+                                workflow: wf,
+                                base_sha: String::new(),
+                                errors: vec!["temporary parse error".into()],
+                                warnings: Vec::new(),
+                                issues: vec![PreflightIssue {
+                                    kind: PreflightIssueKind::MaintenanceRequired,
+                                    message: "maintenance blip".into(),
+                                    fix: "apply migrations".into(),
+                                    remediation: Some(RemediationAction::RunMigrate),
+                                }],
+                                project_initialized: true,
+                                inputs: Vec::new(),
+                            })
+                            .unwrap());
+                        }
+                        let inputs = match wf.as_str() {
+                            "yunta/fix" => vec![WorkflowInputView {
+                                name: "request".into(),
+                                kind: WorkflowInputKind::Text,
+                                required: true,
+                                default: None,
+                                description: Some("What needs to be fixed".into()),
+                                values: Vec::new(),
+                                is_request: true,
+                            }],
+                            "yunta/merge-repair" => vec![
+                                WorkflowInputView {
+                                    name: "guard-baseline-sha".into(),
+                                    kind: WorkflowInputKind::Text,
+                                    required: true,
+                                    default: None,
+                                    description: None,
+                                    values: Vec::new(),
+                                    is_request: false,
+                                },
+                                WorkflowInputView {
+                                    name: "branch-name".into(),
+                                    kind: WorkflowInputKind::Text,
+                                    required: true,
+                                    default: None,
+                                    description: None,
+                                    values: Vec::new(),
+                                    is_request: false,
+                                },
+                            ],
+                            "yunta/fragua-guided" => vec![
+                                WorkflowInputView {
+                                    name: "request".into(),
+                                    kind: WorkflowInputKind::Text,
+                                    required: true,
+                                    default: None,
+                                    description: None,
+                                    values: Vec::new(),
+                                    is_request: true,
+                                },
+                                WorkflowInputView {
+                                    name: "consult".into(),
+                                    kind: WorkflowInputKind::Bool,
+                                    required: false,
+                                    default: Some("true".into()),
+                                    description: Some("Consult before editing".into()),
+                                    values: Vec::new(),
+                                    is_request: false,
+                                },
+                                WorkflowInputView {
+                                    name: "proof".into(),
+                                    kind: WorkflowInputKind::Bool,
+                                    required: false,
+                                    default: Some("true".into()),
+                                    description: Some("Separate proof".into()),
+                                    values: Vec::new(),
+                                    is_request: false,
+                                },
+                                WorkflowInputView {
+                                    name: "second".into(),
+                                    kind: WorkflowInputKind::Bool,
+                                    required: false,
+                                    default: Some("true".into()),
+                                    description: Some("Additional review".into()),
+                                    values: Vec::new(),
+                                    is_request: false,
+                                },
+                            ],
+                            _ => Vec::new(),
+                        };
+                        Ok(serde_json::to_value(PreflightReport {
+                            ok: true,
+                            workflow: wf,
+                            base_sha: "abc1234".into(),
+                            errors: Vec::new(),
+                            warnings: Vec::new(),
+                            issues: Vec::new(),
+                            project_initialized: true,
+                            inputs,
+                        })
+                        .unwrap())
+                    }
+                    Method::RunStart => {
+                        let idx = run_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let wf = params["workflow"].as_str().unwrap_or("yunta/fix");
+                        let req = params["request"].as_str().map(ToString::to_string);
+                        let mut rv = yunta_desktop::preview::build_preview_dataset()
+                            .runs
+                            .into_iter()
+                            .next()
+                            .expect("sample run");
+                        rv.workflow = wf.to_string();
+                        rv.request = req;
+                        rv.revision = idx as u64;
+                        Ok(serde_json::to_value(rv).unwrap())
+                    }
+                    Method::RunList | Method::ProjectList | Method::DecisionList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let transport = Arc::new(InputsMockTransport {
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+        run_counter: Arc::clone(&run_counter),
+        send_empty_inputs_error: Arc::clone(&send_empty_inputs_error),
+        send_input_invalid_report: Arc::clone(&send_input_invalid_report),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local:/tmp/yunta.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let wait_until =
+        |main_cx: &mut VisualTestContext, cond: &dyn Fn(&DesktopStore) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                main_cx.run_until_parked();
+                if store.read_with(main_cx, |s, _| cond(s)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                let n = Arc::clone(&notify);
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+                });
+            }
+        };
+
+    wait_until(
+        &mut main_cx,
+        &|s| s.connected_role == Some(Role::Admin) && s.workflows.len() == 3,
+        "initial workflows",
+    );
+
+    // 1. `yunta/fix`: readiness preflight passes on open, blank request blocks launch, typing
+    //    enables launch with zero extra `run.preflight` calls, and launch sends `request` + `{}`.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::StartRun, cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "yunta/fix")
+        },
+        "yunta/fix readiness preflight",
+    );
+
+    let (factory_view, req_input) = main_handle
+        .read_with(&main_cx, |win, cx| {
+            (
+                win.factory_view.clone(),
+                win.factory_view.read(cx).start_request_input().clone(),
+            )
+        })
+        .unwrap();
+
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.start_run_input_errors(),
+            vec![("request".to_string(), InputCheckError::MissingRequired)]
+        );
+    });
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    main_cx.run_until_parked();
+    assert_eq!(run_counter.load(Ordering::SeqCst), 0);
+
+    let preflight_calls_before_typing = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| *m == Method::RunPreflight)
+        .count();
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| {
+            let fh = req_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        })
+        .unwrap();
+    main_cx.simulate_input("Fix startup panic");
+    main_cx.run_until_parked();
+
+    let preflight_calls_after_typing = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| *m == Method::RunPreflight)
+        .count();
+    assert_eq!(
+        preflight_calls_after_typing, preflight_calls_before_typing,
+        "typing into Request must trigger zero extra run.preflight RPCs"
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.start_run_input_errors().is_empty());
+    });
+
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) == 1,
+        "yunta/fix run.start",
+    );
+    let fix_start = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, _)| *m == Method::RunStart)
+        .map(|(_, p)| p.clone())
+        .unwrap();
+    assert_eq!(fix_start["workflow"], json!("yunta/fix"));
+    assert_eq!(fix_start["request"], json!("Fix startup panic"));
+    assert_eq!(fix_start["inputs"], json!({}));
+
+    // 2. `yunta/merge-repair`: reopen Start Run tab, required custom inputs block launch until both
+    //    filled via managed TextInput entities, then submit `request: null` + trimmed custom `inputs`.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("yunta/merge-repair".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "yunta/merge-repair")
+        },
+        "merge-repair preflight",
+    );
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.start_run_input_errors(),
+            vec![
+                (
+                    "guard-baseline-sha".to_string(),
+                    InputCheckError::MissingRequired
+                ),
+                ("branch-name".to_string(), InputCheckError::MissingRequired),
+            ]
+        );
+    });
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    main_cx.run_until_parked();
+    assert_eq!(run_counter.load(Ordering::SeqCst), 1);
+
+    let (sha_entity, branch_entity) = factory_view.read_with(&main_cx, |fv, _| {
+        (
+            fv.start_input_entity("yunta/merge-repair", "guard-baseline-sha")
+                .expect("guard-baseline-sha TextInput entity must be synced")
+                .clone(),
+            fv.start_input_entity("yunta/merge-repair", "branch-name")
+                .expect("branch-name TextInput entity must be synced")
+                .clone(),
+        )
+    });
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| {
+            window.focus(&sha_entity.read(cx).focus_handle(cx), cx);
+        })
+        .unwrap();
+    main_cx.simulate_input("  deadbeef  ");
+    main_cx.run_until_parked();
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| {
+            window.focus(&branch_entity.read(cx).focus_handle(cx), cx);
+        })
+        .unwrap();
+    main_cx.simulate_input("feat/repair");
+    main_cx.run_until_parked();
+
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) == 2,
+        "merge-repair run.start",
+    );
+    let merge_start = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, _)| *m == Method::RunStart)
+        .map(|(_, p)| p.clone())
+        .unwrap();
+    assert_eq!(merge_start["workflow"], json!("yunta/merge-repair"));
+    assert_eq!(merge_start["request"], Value::Null);
+    assert_eq!(
+        merge_start["inputs"],
+        json!({
+            "guard-baseline-sha": "deadbeef",
+            "branch-name": "feat/repair"
+        })
+    );
+
+    // 3. `yunta/fragua-guided`: reopen Start Run tab, defaults seed via `apply_start_preflight`,
+    //    editing `proof` survives a same-workflow empty-inputs maintenance blip, submits overridden
+    //    value, and post-launch clear re-seeds declared defaults immediately.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("yunta/fragua-guided".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "yunta/fragua-guided")
+        },
+        "fragua-guided preflight",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.start_run_inputs.get("consult").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            s.start_run_inputs.get("proof").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            s.start_run_inputs.get("second").map(String::as_str),
+            Some("true")
+        );
+    });
+
+    store.update(&mut main_cx, |s, cx| {
+        s.start_run_request = "Implement readiness".into();
+        s.start_run_inputs.insert("proof".into(), "false".into());
+        cx.notify();
+    });
+
+    // Same-workflow maintenance report with empty `inputs` MUST NOT wipe `start_run_inputs` drafts.
+    send_empty_inputs_error.store(true, Ordering::Release);
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("yunta/fragua-guided".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| s.start_preflight.as_ref().is_some_and(|p| !p.ok),
+        "maintenance blip preflight",
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.start_run_inputs.get("proof").map(String::as_str),
+            Some("false"),
+            "same-workflow empty-inputs report must preserve existing start_run_inputs drafts"
+        );
+    });
+
+    // Recover green preflight -> draft edit still intact -> submit -> post-launch defaults re-seeded!
+    send_empty_inputs_error.store(false, Ordering::Release);
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("yunta/fragua-guided".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| s.start_preflight.as_ref().is_some_and(|p| p.ok),
+        "recovered fragua-guided preflight",
+    );
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    wait_until(
+        &mut main_cx,
+        &|s| !s.start_run_submitting && run_counter.load(Ordering::SeqCst) == 3,
+        "fragua-guided run.start",
+    );
+    let guided_start = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, _)| *m == Method::RunStart)
+        .map(|(_, p)| p.clone())
+        .unwrap();
+    assert_eq!(guided_start["inputs"]["proof"], json!("false"));
+    store.read_with(&main_cx, |s, _| {
+        let proof_decl = s
+            .start_preflight
+            .as_ref()
+            .unwrap()
+            .inputs
+            .iter()
+            .find(|i| i.name == "proof")
+            .unwrap();
+        assert_eq!(
+            s.effective_start_input_value(proof_decl),
+            Some("true"),
+            "post-launch clear must immediately restore declared workflow defaults"
+        );
+    });
+
+    // 4. Switching workflows preserves `start_run_request` and resets workflow-specific inputs;
+    //    `apply_daemon_switched` clears both store inputs and `FactoryWorkspaceView` entities.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        s.start_run_request = "Keep this request across workflows".into();
+        s.start_run_inputs.insert("proof".into(), "false".into());
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("yunta/merge-repair".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.workflow == "yunta/merge-repair")
+        },
+        "switch back to merge-repair",
+    );
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.start_run_request, "Keep this request across workflows");
+        assert!(
+            !s.start_run_inputs.contains_key("proof"),
+            "switching workflows must clear prior workflow inputs"
+        );
+    });
+    assert_eq!(
+        factory_view.read_with(&main_cx, |fv, _| fv.start_input_entity_count()),
+        2
+    );
+
+    // 5. `InputInvalid` preflight issue renders cleanly without panicking or routing to workflow editor.
+    send_input_invalid_report.store(true, Ordering::Release);
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("yunta/fragua-guided".into(), cx);
+    });
+    wait_until(
+        &mut main_cx,
+        &|s| {
+            s.start_preflight.as_ref().is_some_and(|p| {
+                !p.ok
+                    && p.issues
+                        .iter()
+                        .any(|i| matches!(i.kind, PreflightIssueKind::InputInvalid { .. }))
+            })
+        },
+        "input_invalid preflight report",
+    );
+    main_cx.run_until_parked();
+
+    // Daemon switch clears store inputs + workflow + managed TextInput entities.
+    let next_daemon = DaemonOption {
+        id: "local:/tmp/yunta-other.sock".to_string(),
+        label: "other".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    store.update(&mut main_cx, |s, cx| {
+        let _ = s.apply_daemon_switched(next_daemon);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.start_run_inputs.is_empty());
+        assert!(s.start_run_inputs_workflow.is_empty());
+        assert!(!s.start_run_optional_inputs_expanded);
+    });
+    assert_eq!(
+        factory_view.read_with(&main_cx, |fv, _| fv.start_input_entity_count()),
+        0,
+        "daemon switch must clear managed custom Start Run TextInput entities"
+    );
 }

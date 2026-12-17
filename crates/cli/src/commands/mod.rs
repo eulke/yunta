@@ -24,7 +24,7 @@ use tokio::sync::broadcast;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
-use yunta_protocol::views::WorkflowGraphView;
+use yunta_protocol::views::{PreflightIssueKind, PreflightReport, WorkflowGraphView};
 
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
@@ -846,6 +846,49 @@ pub async fn execute_parsed(
     }
 }
 
+/// Maps a `run.preflight` report to the CLI process exit code (`0` ready, `2` caller argument
+/// or input error, `1` environment, configuration, policy, or workflow definition blocker).
+pub(crate) fn preflight_exit_code(report: &PreflightReport) -> u8 {
+    if report.ok {
+        return 0;
+    }
+    if !report.issues.is_empty() {
+        let is_caller_usage = report.issues.iter().any(|issue| match &issue.kind {
+            PreflightIssueKind::InputInvalid { .. }
+            | PreflightIssueKind::WorkflowNotFound { .. } => true,
+            PreflightIssueKind::WorkflowInvalid { rule } => matches!(
+                rule.as_str(),
+                "unknown_gate"
+                    | "unknown_gate_option"
+                    | "unknown_node"
+                    | "unknown_runner"
+                    | "invalid_runner_override"
+                    | "invalid_override"
+                    | "review_roles_required"
+                    | "call_depth_exceeded"
+            ),
+            PreflightIssueKind::ProjectNotInitialized
+            | PreflightIssueKind::ConfigInvalid { .. }
+            | PreflightIssueKind::MissingRunners { .. }
+            | PreflightIssueKind::MissingCommands { .. }
+            | PreflightIssueKind::NoProvidersAvailable
+            | PreflightIssueKind::PolicyDenied { .. }
+            | PreflightIssueKind::ParallelRunsCap { .. }
+            | PreflightIssueKind::BaseRefInvalid
+            | PreflightIssueKind::MaintenanceRequired => false,
+        });
+        return if is_caller_usage { 2 } else { 1 };
+    }
+    if report.errors.iter().any(|e| {
+        let lower = e.to_ascii_lowercase();
+        lower.contains("not found") || lower.contains("unknown ") || lower.contains("invalid ")
+    }) {
+        2
+    } else {
+        1
+    }
+}
+
 /// Formats a successful RPC response via `yunta-render` + `surco-cli`, or raw JSON
 /// when `--json` is set.
 pub fn format_method_output(
@@ -857,13 +900,18 @@ pub fn format_method_output(
 ) -> CliOutput {
     let validation_failed = matches!(method, Method::WorkflowCheck | Method::ConfigCheck)
         && val.get("ok").and_then(Value::as_bool) == Some(false);
+    let preflight_exit_code = if method == Method::RunPreflight {
+        match serde_json::from_value::<PreflightReport>(val.clone()) {
+            Ok(report) => Some(preflight_exit_code(&report)),
+            Err(_) if val.get("ok").and_then(Value::as_bool) == Some(false) => Some(1),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let check_failed = matches!(
         method,
-        Method::RunPreflight
-            | Method::RunVerify
-            | Method::MergeQueueVerify
-            | Method::InitiativeCheck
-            | Method::PackAudit
+        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
     let box_exit_code = if method == Method::BoxRun {
         match val.get("exit_code").and_then(Value::as_i64) {
@@ -876,6 +924,8 @@ pub fn format_method_output(
         None
     };
     let exit_code = if let Some(code) = box_exit_code {
+        code
+    } else if let Some(code) = preflight_exit_code {
         code
     } else if validation_failed {
         2

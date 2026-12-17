@@ -1981,3 +1981,116 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
         "expected positive-control codex spawn entry in spy log, got: {logged:?}"
     );
 }
+
+#[tokio::test]
+async fn run_preflight_rpc_supports_readiness_and_launch_modes_with_remote_redaction() {
+    use yunta_protocol::views::WorkflowInputKind;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "repo");
+    let person = tmp.path().join("person-secret-dir");
+    let data = tmp.path().join("data-secret-dir");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/fix.yaml"),
+        r#"version: 1
+inputs:
+  request: { type: text, required: true, description: What needs to be fixed }
+  dry: { type: bool, default: false, description: Skip writes }
+nodes:
+  approve:
+    kind: gate
+    options: [{ id: go, label: Go }]
+"#,
+    )
+    .unwrap();
+
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Dispatcher::new(
+        Arc::clone(&engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+
+    // 1. Omitted `mode` defaults to `Launch` -> blocks with `InputInvalid` for missing `request`.
+    let omitted_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.preflight",
+        json!({ "workflow": "fix" }),
+    )
+    .await
+    .unwrap();
+    let omitted: PreflightReport = serde_json::from_value(omitted_val).unwrap();
+    assert!(!omitted.ok);
+    assert!(omitted.issues.iter().any(|i| {
+        i.kind
+            == PreflightIssueKind::InputInvalid {
+                input: "request".into(),
+                rule: "missing_required_input".into(),
+            }
+            && i.remediation.is_none()
+    }));
+    assert_eq!(omitted.inputs.len(), 2);
+
+    // 2. Explicit `"mode": "launch"` behaves identically to omitted mode.
+    let launch_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.preflight",
+        json!({ "workflow": "fix", "mode": "launch" }),
+    )
+    .await
+    .unwrap();
+    let launch: PreflightReport = serde_json::from_value(launch_val).unwrap();
+    assert_eq!(launch, omitted);
+
+    // 3. Explicit `"mode": "readiness"` passes with declared `inputs` metadata and zero host leaks
+    //    even for a remote Runner caller.
+    let readiness_val = call_rpc(
+        &disp,
+        &remote_runner(),
+        "run.preflight",
+        json!({ "workflow": "fix", "mode": "readiness" }),
+    )
+    .await
+    .unwrap();
+    let raw_readiness = serde_json::to_string(&readiness_val).unwrap();
+    for secret in [
+        tmp.path().to_string_lossy().as_ref(),
+        person.to_string_lossy().as_ref(),
+        data.to_string_lossy().as_ref(),
+    ] {
+        assert!(
+            !raw_readiness.contains(secret),
+            "remote run.preflight leaked host path `{secret}`: {raw_readiness}"
+        );
+    }
+    let readiness: PreflightReport = serde_json::from_value(readiness_val).unwrap();
+    assert!(readiness.ok, "expected readiness ok: {readiness:?}");
+    assert!(readiness.issues.is_empty());
+    assert_eq!(readiness.inputs.len(), 2);
+    assert_eq!(readiness.inputs[0].name, "request");
+    assert_eq!(readiness.inputs[0].kind, WorkflowInputKind::Text);
+    assert!(readiness.inputs[0].required);
+    assert!(readiness.inputs[0].is_request);
+    assert_eq!(readiness.inputs[1].name, "dry");
+    assert_eq!(readiness.inputs[1].kind, WorkflowInputKind::Bool);
+    assert!(!readiness.inputs[1].required);
+    assert_eq!(readiness.inputs[1].default.as_deref(), Some("false"));
+    assert!(!readiness.inputs[1].is_request);
+}

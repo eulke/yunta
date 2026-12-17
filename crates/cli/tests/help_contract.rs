@@ -226,6 +226,10 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         "\"PreflightIssue\"",
         "\"PreflightIssueKind\"",
         "\"RemediationAction\"",
+        "\"RunPreflightParams\"",
+        "\"PreflightMode\"",
+        "\"WorkflowInputView\"",
+        "\"WorkflowInputKind\"",
     ] {
         assert!(
             methods_raw.contains(token),
@@ -371,6 +375,7 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
             remediation: Some(RemediationAction::InitProject),
         }],
         project_initialized: false,
+        inputs: Vec::new(),
     })
     .unwrap();
 
@@ -403,6 +408,10 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
     for ts_token in [
         "export type PreflightIssue =",
         "export type PreflightIssueKind =",
+        "export type RunPreflightParams =",
+        "export type PreflightMode =",
+        "export type WorkflowInputView =",
+        "export type WorkflowInputKind =",
         "export type ProjectInitParams =",
         "export type ProjectInitView =",
         "export type ProviderModelCatalogView =",

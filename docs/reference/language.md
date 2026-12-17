@@ -19,7 +19,7 @@ A workflow declares `version: 1` and a map of named nodes. A project file lives 
 
 Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed expressions over validated workflow inputs (`text`, `bool`, `int`, `enum`, `document`, with `required`, `default`, and `values` enforced at preflight and run start) and built-in expression roots (`run.changed`, `run.base`, `run.short_id`, `project.slug`, `workflow.name`, `work_item.*`, `vars.*`, and `attributes.*`). For example, `gates.depth == "quick"` selects the short route in [Fragua](../gallery.md). A reviewer can require `open("major") == 0` before leaving a review step.
 
-For an `enum` input, the supplied value or its default must match one of the declared `values` exactly. Preflight and run start reject an unknown value.
+For an `enum` input, the supplied value or its default must match one of the declared `values` exactly. `run.preflight` validates workflow defaults and any supplied values in both `readiness` and `launch` modes, while `launch` mode and `run.start` also require every required input. A `required: true` `text` input with a blank `default` fails validation with `invalid_input` at preflight, `run.start`, and `kind: call`.
 
 `${...}` template spans in inline prompts, prompt files, and pull request titles are validated statically by `yunta check` and fail closed on parse or unresolved-reference errors at runtime while permitting optional `?` expressions (such as `${work_item.title?}`) to render empty when absent. If neither the workflow nor the forge configuration supplies a title, Yunta uses the request text literally.
 

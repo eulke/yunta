@@ -51,14 +51,14 @@ use yunta_protocol::methods::{
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
     MetricsSummaryParams, PackParams, PolicySaveParams, ProjectInitParams, ProjectParams,
     RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams, RunListParams,
-    RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
-    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
-    ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
-    TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
-    WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams,
-    WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
-    WorkspacePreviewParams, PROTOCOL_VERSION,
+    RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
+    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
+    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -2496,16 +2496,20 @@ impl Dispatcher {
                 }
             }
             "run.preflight" => {
-                let p: RunRequest = parse_params(params)?;
+                let p: RunPreflightParams = parse_params(params)?;
                 let (project_id, target_engine) = self.resolve_project_override_engine(
                     auth,
                     local_ctx,
-                    p.project.as_deref(),
+                    p.run.project.as_deref(),
                     false,
                     "preflight run in project",
                 )?;
-                let mut report =
-                    target_engine.preflight_for_caller(&p, !auth.remote, auth.remote)?;
+                let mut report = target_engine.preflight_for_caller_with_mode(
+                    &p.run,
+                    p.mode,
+                    !auth.remote,
+                    auth.remote,
+                )?;
                 let has_config_blocker = report.issues.iter().any(|i| {
                     matches!(
                         i.kind,
@@ -2520,9 +2524,9 @@ impl Dispatcher {
                         .clone();
                     let runners = self.referenced_runners_for_workflow_with_overrides(
                         &target_engine,
-                        &p.workflow,
+                        &p.run.workflow,
                         &cfg,
-                        &p.runners,
+                        &p.run.runners,
                         !auth.remote,
                     );
                     if let Err(err) = self.policy.check_run_start_for_project_with_runners(
