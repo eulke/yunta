@@ -641,11 +641,283 @@ impl WorkflowStore {
         profile: yunta_domain::check::CheckProfile,
         allow_person: bool,
     ) -> CheckContext {
+        self.build_check_context_for_workflow(
+            wf,
+            None,
+            workflow_path,
+            profile,
+            allow_person,
+            yunta_domain::config::LimitsConfig::default().call_depth,
+        )
+    }
+
+    /// Variant of [`Self::build_check_context_scoped`] that records `workflow_name` (or infers it
+    /// from `workflow_path`) and preloads transitively called sub-workflows up to `max_call_depth`.
+    pub fn build_check_context_for_workflow(
+        &self,
+        wf: &Workflow,
+        workflow_name: Option<&str>,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+        max_call_depth: u32,
+    ) -> CheckContext {
+        self.build_check_context_for_workflow_at_depth(
+            wf,
+            workflow_name,
+            workflow_path,
+            profile,
+            allow_person,
+            0,
+            max_call_depth,
+        )
+    }
+
+    /// Variant of [`Self::build_check_context_for_workflow`] starting at `start_depth` for nested
+    /// call rehydration or execution, bounding transitive discovery by `max_call_depth`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_check_context_for_workflow_at_depth(
+        &self,
+        wf: &Workflow,
+        workflow_name: Option<&str>,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+        start_depth: u32,
+        max_call_depth: u32,
+    ) -> CheckContext {
         let mut has_call = false;
+        for node in wf.nodes.values() {
+            if matches!(&node.kind, NodeKind::Call(_)) {
+                has_call = true;
+                break;
+            }
+        }
+
+        let current_workflow = workflow_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                workflow_path.and_then(|p| self.infer_workflow_name_from_path(p, allow_person))
+            });
+
+        let mut known_workflows = BTreeSet::new();
+        if has_call {
+            self.collect_known_workflows_into(allow_person, &mut known_workflows);
+        }
+
+        let (known_prompt_files, prompt_file_contents) =
+            self.collect_prompt_files_for_workflow(wf, workflow_path, allow_person);
+
+        let mut ctx = CheckContext {
+            profile,
+            known_workflows,
+            known_workflows_authoritative: has_call,
+            known_prompt_files,
+            prompt_file_contents,
+            call_depth: start_depth,
+            current_workflow,
+            call_stack: Vec::new(),
+            called_workflows: BTreeMap::new(),
+            called_workflow_prompts: BTreeMap::new(),
+            called_workflow_errors: BTreeMap::new(),
+            call_path_prefix: None,
+            runner_overrides: BTreeMap::new(),
+            called_workflows_by_path: BTreeMap::new(),
+            called_workflow_prompts_by_path: BTreeMap::new(),
+        };
+        if has_call {
+            self.discover_called_workflows_into(
+                &[(wf, start_depth)],
+                max_call_depth,
+                allow_person,
+                &mut ctx,
+            );
+        }
+        ctx
+    }
+
+    fn collect_known_workflows_into(
+        &self,
+        allow_person: bool,
+        known_workflows: &mut BTreeSet<String>,
+    ) {
+        let mut dirs = Vec::new();
+        if let Ok(proj_wf_dir) =
+            ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])
+        {
+            dirs.push((proj_wf_dir, true));
+        }
+        if allow_person {
+            dirs.push((self.person_root.join("workflows"), false));
+        }
+        for (dir, is_project) in dirs {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_project
+                        && std::fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        continue;
+                    }
+                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            known_workflows.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+            let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                continue;
+            };
+            if let Ok(entries) = std::fs::read_dir(&wf_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        continue;
+                    }
+                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            known_workflows.insert(format!("{publisher}/{stem}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Breadth-first discovers unentered transitive `kind: call` targets from `seed_wfs` into
+    /// `ctx` up to `max_call_depth`, skipping workflows already populated or exceeding the depth cap.
+    pub(crate) fn discover_called_workflows_into(
+        &self,
+        seed_wfs: &[(&Workflow, u32)],
+        max_call_depth: u32,
+        allow_person: bool,
+        ctx: &mut CheckContext,
+    ) {
+        if !ctx.known_workflows_authoritative {
+            self.collect_known_workflows_into(allow_person, &mut ctx.known_workflows);
+            ctx.known_workflows_authoritative = true;
+        }
+        let mut queue: std::collections::VecDeque<(String, u32)> =
+            std::collections::VecDeque::new();
+        let mut best_depth: BTreeMap<String, u32> = BTreeMap::new();
+        let enqueue = |target: String,
+                       next_depth: u32,
+                       queue: &mut std::collections::VecDeque<(String, u32)>,
+                       best_depth: &mut BTreeMap<String, u32>| {
+            if next_depth > max_call_depth {
+                return;
+            }
+            if best_depth
+                .get(&target)
+                .is_some_and(|&seen_depth| seen_depth <= next_depth)
+            {
+                return;
+            }
+            best_depth.insert(target.clone(), next_depth);
+            queue.push_back((target, next_depth));
+        };
+        for &(wf, seed_depth) in seed_wfs {
+            let next_depth = seed_depth.saturating_add(1);
+            if next_depth > max_call_depth {
+                continue;
+            }
+            for node in wf.nodes.values() {
+                if let NodeKind::Call(c) = &node.kind {
+                    enqueue(
+                        c.workflow.as_str().to_string(),
+                        next_depth,
+                        &mut queue,
+                        &mut best_depth,
+                    );
+                }
+            }
+        }
+        while let Some((target, depth)) = queue.pop_front() {
+            if best_depth
+                .get(&target)
+                .is_some_and(|&seen_depth| seen_depth < depth)
+            {
+                continue;
+            }
+            if !ctx.known_workflows.contains(&target) {
+                continue;
+            }
+            let next_depth = depth.saturating_add(1);
+            if let Some(existing) = ctx.called_workflows.get(&target) {
+                if next_depth <= max_call_depth {
+                    for node in existing.nodes.values() {
+                        if let NodeKind::Call(c) = &node.kind {
+                            enqueue(
+                                c.workflow.as_str().to_string(),
+                                next_depth,
+                                &mut queue,
+                                &mut best_depth,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            if ctx.called_workflow_errors.contains_key(&target) {
+                continue;
+            }
+            match self.get_with_path_scoped(&target, None, allow_person) {
+                Ok((_, sub_wf, sub_path)) => {
+                    if next_depth <= max_call_depth {
+                        for node in sub_wf.nodes.values() {
+                            if let NodeKind::Call(c) = &node.kind {
+                                enqueue(
+                                    c.workflow.as_str().to_string(),
+                                    next_depth,
+                                    &mut queue,
+                                    &mut best_depth,
+                                );
+                            }
+                        }
+                    }
+                    let sub_prompts = self.collect_prompt_files_for_workflow(
+                        &sub_wf,
+                        Some(&sub_path),
+                        allow_person,
+                    );
+                    ctx.called_workflow_prompts
+                        .insert(target.clone(), sub_prompts);
+                    ctx.called_workflows.insert(target, sub_wf);
+                }
+                Err(err) => {
+                    ctx.called_workflow_errors.insert(target, err.fix);
+                }
+            }
+        }
+    }
+
+    fn infer_workflow_name_from_path(&self, wf_path: &Path, allow_person: bool) -> Option<String> {
+        let stem = wf_path.file_stem()?.to_str()?;
+        for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+            if let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) {
+                if wf_path.parent() == Some(wf_dir.as_path()) {
+                    return Some(format!("{publisher}/{stem}"));
+                }
+            }
+        }
+        Some(stem.to_string())
+    }
+
+    fn collect_prompt_files_for_workflow(
+        &self,
+        wf: &Workflow,
+        workflow_path: Option<&Path>,
+        allow_person: bool,
+    ) -> (Option<BTreeSet<String>>, BTreeMap<String, String>) {
         let mut referenced_prompts: Vec<&str> = Vec::new();
         for node in wf.nodes.values() {
             match &node.kind {
-                NodeKind::Call(_) => has_call = true,
                 NodeKind::Agent(a) => {
                     if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &a.prompt {
                         referenced_prompts.push(p.as_str());
@@ -660,64 +932,9 @@ impl WorkflowStore {
             }
         }
 
-        let mut known_workflows = BTreeSet::new();
-        if has_call {
-            let mut dirs = Vec::new();
-            if let Ok(proj_wf_dir) =
-                ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])
-            {
-                dirs.push((proj_wf_dir, true));
-            }
-            if allow_person {
-                dirs.push((self.person_root.join("workflows"), false));
-            }
-            for (dir, is_project) in dirs {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if is_project
-                            && std::fs::symlink_metadata(&path)
-                                .is_ok_and(|m| m.file_type().is_symlink())
-                        {
-                            continue;
-                        }
-                        if path.is_file()
-                            && path.extension().and_then(|e| e.to_str()) == Some("yaml")
-                        {
-                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                                known_workflows.insert(stem.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            for (_place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-                let Ok(wf_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
-                    continue;
-                };
-                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if std::fs::symlink_metadata(&path)
-                            .is_ok_and(|m| m.file_type().is_symlink())
-                        {
-                            continue;
-                        }
-                        if path.is_file()
-                            && path.extension().and_then(|e| e.to_str()) == Some("yaml")
-                        {
-                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                                known_workflows.insert(format!("{publisher}/{stem}"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         /// Maximum prompt file size read during static `${...}` template validation (1 MiB).
         const MAX_CHECK_PROMPT_BYTES: u64 = 1024 * 1024;
-        let mut prompt_file_contents = std::collections::BTreeMap::new();
+        let mut prompt_file_contents = BTreeMap::new();
         let known_prompt_files = if referenced_prompts.is_empty() {
             None
         } else {
@@ -766,14 +983,7 @@ impl WorkflowStore {
                 found
             })
         };
-
-        CheckContext {
-            profile,
-            known_workflows,
-            known_prompt_files,
-            prompt_file_contents,
-            call_depth: 0,
-        }
+        (known_prompt_files, prompt_file_contents)
     }
 
     /// Reads workflow `name` from `place` (or project-first, then person layer, then bundled packs),
@@ -1000,6 +1210,27 @@ impl WorkflowStore {
         profile: yunta_domain::check::CheckProfile,
         allow_person: bool,
     ) -> WorkflowCheckView {
+        self.check_source_with_name_and_context_scoped(
+            source,
+            config,
+            None,
+            workflow_path,
+            profile,
+            allow_person,
+        )
+    }
+
+    /// Variant of [`Self::check_source_with_context_scoped`] that carries an explicit workflow
+    /// name for static `call` cycle detection.
+    pub fn check_source_with_name_and_context_scoped(
+        &self,
+        source: &str,
+        config: &Config,
+        workflow_name: Option<&str>,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+    ) -> WorkflowCheckView {
         let wf = match parse_workflow(source) {
             Ok(w) => w,
             Err(err) => {
@@ -1017,7 +1248,14 @@ impl WorkflowStore {
                 };
             }
         };
-        let ctx = self.build_check_context_scoped(&wf, workflow_path, profile, allow_person);
+        let ctx = self.build_check_context_for_workflow(
+            &wf,
+            workflow_name,
+            workflow_path,
+            profile,
+            allow_person,
+            config.limits.call_depth,
+        );
         match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {
                 ok: true,
@@ -1807,5 +2045,47 @@ mod tests {
         let prefix = read_confined_text_file_prefix(dir.path(), "big.txt", 32)
             .expect("prefix reader must return bounded prefix without failing");
         assert_eq!(prefix.len(), 32);
+    }
+
+    #[test]
+    fn build_check_context_for_workflow_bounds_discovery_at_max_call_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let person = dir.path().join("person");
+        let wf_dir = project.join(".yunta/workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+
+        let mk_hop = |next: &str| {
+            format!(
+                "version: 1\ndescription: hop\ndefaults:\n  on_failure: {{ \"*\": ask }}\nnodes:\n  c:\n    kind: call\n    workflow: {next}\n"
+            )
+        };
+        std::fs::write(wf_dir.join("root.yaml"), mk_hop("h1")).unwrap();
+        std::fs::write(wf_dir.join("h1.yaml"), mk_hop("h2")).unwrap();
+        std::fs::write(wf_dir.join("h2.yaml"), mk_hop("h3")).unwrap();
+        std::fs::write(
+            wf_dir.join("h3.yaml"),
+            "version: [\n:::invalid-yaml-beyond-depth:::\n",
+        )
+        .unwrap();
+
+        let store = WorkflowStore::new(project, person);
+        let (_, root_wf, root_path) = store.get_with_path("root", None).unwrap();
+        let ctx = store.build_check_context_for_workflow(
+            &root_wf,
+            Some("root"),
+            Some(&root_path),
+            yunta_domain::check::CheckProfile::Standard,
+            true,
+            2,
+        );
+        assert!(ctx.called_workflows.contains_key("h1"));
+        assert!(ctx.called_workflows.contains_key("h2"));
+        assert!(
+            !ctx.called_workflows.contains_key("h3")
+                && !ctx.called_workflow_errors.contains_key("h3"),
+            "discovery with max_call_depth=2 must never load or parse depth-3 workflow `h3`"
+        );
     }
 }

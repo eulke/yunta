@@ -122,7 +122,7 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 
 /// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/projection.rs`
 #[test]
-fn a_decision_cannot_hide_a_second_plan_or_proof_document() {
+fn gate_selection_preserves_conditional_document_positions() {
     let config = fixture_config();
     let source = r#"version: 1
 defaults: {runner: builder, on_failure: {"*": ask}}
@@ -138,18 +138,12 @@ nodes:
 "#;
     for kind in ["tasks", "spec"] {
         let source = source.replace("doc: tasks", &format!("doc: {kind}"));
-        let errors = check_workflow(
+        check_workflow(
             parse_workflow(&source).unwrap(),
             &config,
             &Default::default(),
         )
-        .unwrap_err();
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.rule == CheckRule::ReadsResolve && e.message.contains(kind)),
-            "{errors:?}"
-        );
+        .unwrap();
         let conditional = source.replace(
             ", nodes.b.doc]",
             ", {read: nodes.b.doc, when: 'inputs.also'}]",
@@ -180,17 +174,19 @@ nodes:
                 );
             }
             let steps = next(&state, &plan);
-            if also {
-                assert!(
-                    matches!(steps.as_slice(), [Step::OpenFailureDecision { .. }]),
-                    "{steps:?}"
-                );
-            } else {
-                assert!(
-                    matches!(steps.as_slice(), [Step::OpenGate { .. }]),
-                    "{steps:?}"
-                );
-            }
+            assert!(
+                matches!(steps.as_slice(), [Step::OpenGate { .. }]),
+                "{steps:?}"
+            );
+            let env = yunta_domain::scheduler::value_env_from_state(&state, &plan);
+            let yunta_domain::workflow::NodeKind::Gate(gate) =
+                &plan.workflow.nodes[&NodeId::parse("agree").unwrap()].kind
+            else {
+                unreachable!()
+            };
+            let slots = yunta_domain::scheduler::gate_outputs(gate, Some(&env)).unwrap();
+            assert!(slots.includes(0));
+            assert_eq!(slots.includes(1), also);
             let preview = simulate_walk(
                 &plan,
                 &WalkOptions {
@@ -198,10 +194,7 @@ nodes:
                     ..Default::default()
                 },
             );
-            assert_eq!(
-                preview.blocked.as_ref().map(NodeId::as_str),
-                also.then_some("agree")
-            );
+            assert_eq!(preview.blocked.as_ref().map(NodeId::as_str), None);
         }
     }
 }
@@ -724,6 +717,7 @@ mod fragua_guided {
                     };
                     let judged = Event {
                         body: EventBody::DeliveryJudged {
+                            includes_enclosing_invariants: true,
                             step: step.clone(),
                             commit: sha.into(),
                             delivery_point: delivery_point.clone(),

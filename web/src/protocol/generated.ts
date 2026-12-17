@@ -186,6 +186,13 @@ export type BranchNamingConfig = {
 
 export type ByteSize = number;
 
+export type CallInputDocument = {
+  digest: Digest;
+  doc_kind: DocumentKind;
+  origin_seq?: number | null | undefined;
+  source_session?: SessionId | null | undefined;
+};
+
 export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "processes" | "disk" | "session_tokens";
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
@@ -600,6 +607,19 @@ export type EventBody = {
   rule: string;
   to: NodePath;
 } | {
+  call_depth?: number | undefined;
+  given_gates?: Record<string, OptionId> | undefined;
+  input_documents?: Record<string, CallInputDocument> | undefined;
+  inputs?: Record<string, string> | undefined;
+  kind: "call_entered";
+  node: NodePath;
+  prompt_files?: Record<string, Digest> | undefined;
+  visit: number;
+  workflow: WorkflowName;
+  workflow_digest: Digest;
+  workflow_pack?: string | null | undefined;
+  workflow_pack_digest?: Digest | null | undefined;
+} | {
   kind: "session_opened";
   model: string;
   node: NodePath;
@@ -666,12 +686,14 @@ export type EventBody = {
   doc_kind: DocumentKind;
   kind: "document_accepted";
   node: NodePath;
+  origin_seq?: number | null | undefined;
   output: OutputName;
   session?: SessionId | null | undefined;
   visit: number;
 } | {
   attempt: number;
   base_commit: string;
+  binding_seq?: number | null | undefined;
   isolated?: boolean | undefined;
   kind: "task_started";
   node: NodePath;
@@ -692,6 +714,7 @@ export type EventBody = {
 } | {
   commit: string;
   delivery_point: string;
+  includes_enclosing_invariants?: boolean | undefined;
   kind: "delivery_judged";
   results: Array<CriterionJudgment>;
   step: StepId;
@@ -700,13 +723,23 @@ export type EventBody = {
   kind: "task_closed";
   node: NodePath;
   passed: boolean;
+  plan_digest?: Digest | null | undefined;
+  plan_origin?: number | null | undefined;
+  spec_digest?: Digest | null | undefined;
+  spec_origin?: number | null | undefined;
   task: TaskId;
 } | {
   criterion: string;
   decision?: DecisionId | null | undefined;
   kind: "criterion_contested";
   node: NodePath;
+  plan_digest?: Digest | null | undefined;
+  plan_origin?: number | null | undefined;
+  plan_session?: SessionId | null | undefined;
   reason: string;
+  spec_digest?: Digest | null | undefined;
+  spec_origin?: number | null | undefined;
+  spec_session?: SessionId | null | undefined;
   task?: TaskId | null | undefined;
 } | {
   accepted_criterion?: string | null | undefined;

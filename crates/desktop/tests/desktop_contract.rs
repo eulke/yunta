@@ -6719,8 +6719,8 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
         "local edit must preserve prior server check failure until re-checked by daemon"
     );
 
-    // Adding a `call` node parses cleanly into NodeKind::Call in the graph and triggers the
-    // expected fail-closed domain check diagnostic.
+    // Adding a `call` node parses cleanly into NodeKind::Call in the graph and fails closed
+    // when an authoritative known-workflow set does not contain the target.
     let with_call = yunta_domain::edit::apply_edit(
         base_yaml,
         &yunta_domain::edit::WorkflowEdit::AddNode {
@@ -6739,14 +6739,18 @@ fn multi_window_isolation_opened_places_canvas_server_check_and_project_grouping
         "workflow graph must render call nodes"
     );
     let parsed_call = yunta_domain::workflow::parse_workflow(&with_call).expect("parse call wf");
+    let auth_ctx = yunta_domain::check::CheckContext {
+        known_workflows_authoritative: true,
+        ..Default::default()
+    };
     let check_res = yunta_domain::check::check_workflow(
         parsed_call,
         &yunta_domain::config::Config::default(),
-        &yunta_domain::check::CheckContext::default(),
+        &auth_ctx,
     );
     assert!(
         check_res.is_err(),
-        "fail-closed check_workflow must flag call node until runtime call execution lands"
+        "check_workflow must reject unknown called workflow when known_workflows is authoritative"
     );
 
     // 4. Left Dock project grouping matches run.project and isolates unmatched runs.

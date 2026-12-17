@@ -963,13 +963,16 @@ fn validate_note_anchor_on_view(
             Some(t.criteria.len())
         }
         Part::ProofFile { path, .. } => {
-            let content = dec.proof_files.get(path).ok_or_else(|| {
-                ProtocolError::invalid(
+            if !dec.proof_files.contains_key(path) {
+                return Err(ProtocolError::invalid(
                     "unknown_part",
                     format!("proof file `{path}` does not exist on this decision"),
-                )
-            })?;
-            Some(split_lines(content).len())
+                ));
+            }
+            // Defer exact `(TaskId, path)` ownership and line bounds to the server's
+            // atomic `decision.note` validator so duplicate proof paths across tasks
+            // are validated against their owning task's file rather than the flat map.
+            None
         }
         Part::ChangedFile { path } => {
             let lines = dec.diff_files.get(path).ok_or_else(|| {
@@ -1017,8 +1020,17 @@ fn validate_note_anchor_on_view(
             }
             None
         }
-        Part::QualifiedShown { inner, .. } => {
-            return validate_note_anchor_on_view(dec, inner, passage);
+        Part::QualifiedShown { index, .. } => {
+            if *index == 0 {
+                return Err(ProtocolError::invalid(
+                    "unknown_part",
+                    "qualified `shown:` index must be 1 or greater",
+                ));
+            }
+            // Multi-document `shown:<index>#...` anchors resolve against per-slot
+            // documents on the server; `decision.note` validates the slot document,
+            // `(TaskId, path)` ownership, and passage bounds atomically before resolve.
+            return Ok(());
         }
     };
     if let (Some(pass), Some(total)) = (passage, line_count) {
@@ -1228,4 +1240,121 @@ pub fn open_in_system_browser(url: &str) {
     }
     // best-effort: launching the system browser is advisory; the URL is always printed.
     let _ = open::that_detached(parsed.as_str());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use yunta_domain::document::{Part, Passage, TaskItem, TasksDocument};
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, RunId, TaskId};
+
+    fn sample_decision_view() -> DecisionView {
+        let mut proof_files = BTreeMap::new();
+        proof_files.insert("tests/beta.txt".to_string(), "only-one-line".to_string());
+        DecisionView {
+            id: DecisionId::from_parts(100, 1),
+            run: RunId::from_parts(100, 2),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("review").unwrap(),
+            open: true,
+            question: "Review documents".into(),
+            menu: vec![],
+            recommendation: None,
+            plan: Some(TasksDocument {
+                summary: "beta plan".into(),
+                description: None,
+                design: None,
+                tasks: vec![TaskItem {
+                    id: TaskId::parse("beta").unwrap(),
+                    title: "Beta".into(),
+                    scope: vec!["src/**".into()],
+                    criteria: vec![],
+                    changes: vec![],
+                    uses: vec![],
+                    depends_on: vec![],
+                    invariants: vec![],
+                    notes: None,
+                    unproven: None,
+                }],
+                shapes: vec![],
+                choices: vec![],
+                risks: vec![],
+                out_of_scope: vec![],
+            }),
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: vec![],
+            proof_files,
+            diff_files: BTreeMap::new(),
+            findings: vec![],
+            notes: vec![],
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+        }
+    }
+
+    #[test]
+    fn cli_preflight_allows_qualified_shown_anchors_for_non_default_slot_and_rejects_invalid_index()
+    {
+        let view = sample_decision_view();
+        // Qualified slot 1 anchors referencing task `alpha` and `tests/alpha.txt` (absent from
+        // the flattened default `view.plan` / `view.proof_files` which hold `beta`) must pass
+        // CLI preflight so the server's atomic `decision.note` batch validates them per-slot.
+        let notes = vec![
+            (
+                Part::QualifiedShown {
+                    index: 1,
+                    inner: Box::new(Part::ProofFile {
+                        task: TaskId::parse("alpha").unwrap(),
+                        path: "tests/alpha.txt".into(),
+                    }),
+                },
+                Some(Passage { start: 1, end: 2 }),
+                "revise alpha proof".into(),
+            ),
+            (
+                Part::QualifiedShown {
+                    index: 1,
+                    inner: Box::new(Part::Task {
+                        task: TaskId::parse("alpha").unwrap(),
+                    }),
+                },
+                None,
+                "revise alpha task".into(),
+            ),
+        ];
+        validate_decide_batch_against_view(&view, &notes, None, &BTreeMap::new())
+            .expect("qualified shown anchors must pass CLI preflight");
+
+        // Index 0 must still fail immediately.
+        let bad_index = vec![(
+            Part::QualifiedShown {
+                index: 0,
+                inner: Box::new(Part::Plan),
+            },
+            None,
+            "bad".into(),
+        )];
+        let err = validate_decide_batch_against_view(&view, &bad_index, None, &BTreeMap::new())
+            .expect_err("index 0 must be rejected");
+        assert_eq!(err.rule.as_deref(), Some("unknown_part"));
+
+        // Passages on non-passage qualified parts must still fail immediately.
+        let bad_passage = vec![(
+            Part::QualifiedShown {
+                index: 1,
+                inner: Box::new(Part::Task {
+                    task: TaskId::parse("alpha").unwrap(),
+                }),
+            },
+            Some(Passage { start: 1, end: 1 }),
+            "bad passage".into(),
+        )];
+        let err = validate_decide_batch_against_view(&view, &bad_passage, None, &BTreeMap::new())
+            .expect_err("passage on qualified task part must be rejected");
+        assert_eq!(err.rule.as_deref(), Some("passage_not_accepted"));
+    }
 }

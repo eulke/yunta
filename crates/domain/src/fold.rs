@@ -19,6 +19,13 @@ use crate::id::{
     ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
+/// A pass certifies the obligations present at this sequence and coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeliveryEvidence {
+    pub at: Seq,
+    pub includes_enclosing_invariants: bool,
+}
+
 /// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkerInterruptionBinding {
@@ -66,6 +73,37 @@ pub struct OpenDecision {
     pub allowed_approvers: Option<Vec<String>>,
 }
 
+/// Active `kind: call` sub-workflow frame tracked in folded state until the call finishes or fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallFrame {
+    pub workflow: WorkflowName,
+    pub workflow_digest: Digest,
+    pub visit: u32,
+    pub call_depth: u32,
+    pub entered_seq: u64,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub given_gates: BTreeMap<GateId, OptionId>,
+    /// Standing gate answers resolved inside this sub-workflow invocation.
+    #[serde(default)]
+    pub gates: BTreeMap<GateId, OptionId>,
+    /// Passing checks scoped to this invocation. Publication also requires enclosing invariants.
+    pub delivery_judgments: BTreeMap<String, DeliveryEvidence>,
+    /// Originating pack scope and slug recorded when the called workflow resolved from a pack.
+    #[serde(default)]
+    pub workflow_pack: Option<String>,
+    /// Content digest of the originating pack directory captured at call entry.
+    #[serde(default)]
+    pub workflow_pack_digest: Option<Digest>,
+    /// Verified accepted documents forwarded into this invocation's document-typed inputs.
+    #[serde(default)]
+    pub input_documents: BTreeMap<String, crate::event::CallInputDocument>,
+    /// Immutable `prompt_file` digests captured when entering this sub-workflow invocation.
+    #[serde(default)]
+    pub prompt_files: BTreeMap<String, Digest>,
+}
+
 /// Complete deterministic run state derived purely by folding recorded events.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,8 +142,7 @@ pub struct RunState {
     pub open_findings: BTreeMap<FindingId, FindingSeverity>,
     /// Sequence of the last passing judgment for each candidate. A snapshot
     /// without that evidence must recheck the commit before delivery.
-    #[serde(default)]
-    pub delivery_judgments: BTreeMap<String, Seq>,
+    pub delivery_judgments: BTreeMap<String, DeliveryEvidence>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -137,6 +174,9 @@ pub struct RunState {
     /// Explicit Control-Plane worker interruption bindings keyed by opened decision ID.
     #[serde(default)]
     pub worker_interruptions: BTreeMap<DecisionId, WorkerInterruptionBinding>,
+    /// Active `kind: call` sub-workflow frames keyed by the call node's [`NodePath`].
+    #[serde(default)]
+    pub active_calls: BTreeMap<NodePath, ActiveCallFrame>,
 }
 
 impl Default for RunState {
@@ -184,11 +224,18 @@ impl Default for RunState {
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
+            active_calls: BTreeMap::new(),
         }
     }
 }
 
 impl RunState {
+    fn invalidate_delivery(&mut self) {
+        self.delivery_judgments.clear();
+        for frame in self.active_calls.values_mut() {
+            frame.delivery_judgments.clear();
+        }
+    }
     /// Whether any commit has advanced `head_commit` beyond `base_sha`.
     pub fn has_changes(&self) -> bool {
         !self.head_commit.is_empty() && self.head_commit != self.base_sha
@@ -326,8 +373,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             // A restart owns no previous processes. Outstanding charges and
             // parked questions have their own lifetimes across the restart.
             state.active_sessions.clear();
-            for ns in state.nodes.values_mut() {
-                ns.in_flight = false;
+            for (path, ns) in &mut state.nodes {
+                ns.in_flight = state.active_calls.contains_key(path);
             }
             state.status = if state.open_decisions.is_empty() {
                 RunStatus::Running
@@ -347,6 +394,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_sessions.clear();
             state.parked_sessions.clear();
             state.active_environments.clear();
+            state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::RunClosed => {
@@ -360,6 +408,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_sessions.clear();
             state.parked_sessions.clear();
             state.active_environments.clear();
+            state.active_calls.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::GrantRecorded { cap, amount } => {
@@ -411,6 +460,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
         }
         EventBody::NodeFailed {
             node,
@@ -430,6 +482,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
         }
         EventBody::NodeRouted {
             from, to, round, ..
@@ -442,6 +497,58 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             sender.owed_by_route = true;
             sender.last_failed = None;
             sender.consecutive_failures = 0;
+        }
+        EventBody::CallEntered {
+            node,
+            visit,
+            workflow,
+            workflow_digest,
+            inputs,
+            given_gates,
+            call_depth,
+            workflow_pack,
+            workflow_pack_digest,
+            input_documents,
+            prompt_files,
+        } => {
+            // Reset per-invocation state of every descendant node under `node` while preserving
+            // its monotonic `visits` counter so `StepId` and scratch/session identities remain
+            // unique across repeated call invocations.
+            for (p, ns) in &mut state.nodes {
+                if p.strip_prefix(node).is_some() {
+                    let prev_visits = ns.visits;
+                    *ns = NodeVisitState {
+                        visits: prev_visits,
+                        ..NodeVisitState::default()
+                    };
+                }
+            }
+            state
+                .active_calls
+                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.visits = (*visit).max(entry.visits);
+            entry.in_flight = true;
+            entry.outputs.clear();
+            entry.documents.clear();
+            state.active_calls.insert(
+                node.clone(),
+                ActiveCallFrame {
+                    workflow: workflow.clone(),
+                    workflow_digest: workflow_digest.clone(),
+                    visit: *visit,
+                    call_depth: *call_depth,
+                    entered_seq: event.seq.get(),
+                    inputs: inputs.clone(),
+                    given_gates: given_gates.clone(),
+                    gates: BTreeMap::new(),
+                    delivery_judgments: BTreeMap::new(),
+                    workflow_pack: workflow_pack.clone(),
+                    workflow_pack_digest: workflow_pack_digest.clone(),
+                    input_documents: input_documents.clone(),
+                    prompt_files: prompt_files.clone(),
+                },
+            );
         }
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
@@ -503,22 +610,42 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::JudgmentStarted { .. } => {}
         EventBody::CriteriaJudged { .. } => {}
         EventBody::DeliveryJudged {
-            commit, results, ..
+            commit,
+            delivery_point,
+            results,
+            includes_enclosing_invariants,
+            ..
         } => {
-            if results.iter().all(|r| {
-                matches!(
-                    r.verdict,
-                    CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                )
-            }) {
-                state.delivery_judgments.insert(commit.clone(), event.seq);
-            } else {
-                state.delivery_judgments.remove(commit);
+            let judgments = match delivery_point.rsplit_once('/') {
+                Some((prefix, _)) => NodePath::parse(prefix)
+                    .ok()
+                    .and_then(|path| state.active_calls.get_mut(&path))
+                    .map(|frame| &mut frame.delivery_judgments),
+                None => Some(&mut state.delivery_judgments),
+            };
+            if let Some(judgments) = judgments {
+                if results.iter().all(|r| {
+                    matches!(
+                        r.verdict,
+                        CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
+                    )
+                }) {
+                    judgments.insert(
+                        commit.clone(),
+                        DeliveryEvidence {
+                            at: event.seq,
+                            includes_enclosing_invariants: *includes_enclosing_invariants
+                                || !delivery_point.contains('/'),
+                        },
+                    );
+                } else {
+                    judgments.remove(commit);
+                }
             }
         }
         EventBody::TaskClosed { commit, passed, .. } => {
             if *passed {
-                state.delivery_judgments.clear();
+                state.invalidate_delivery();
             }
             if let Some(sha) = commit {
                 state.head_commit = sha.clone();
@@ -534,19 +661,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let previous = state.changed_paths.len();
             state.changed_paths.extend(changed_paths.iter().cloned());
             if state.changed_paths.len() != previous {
-                state.delivery_judgments.clear();
+                state.invalidate_delivery();
             }
         }
         EventBody::FindingPosted { id, severity, .. } => {
             if state.open_findings.insert(id.clone(), *severity) != Some(*severity) {
-                state.delivery_judgments.clear();
+                state.invalidate_delivery();
             }
         }
         EventBody::FindingUpdated { .. } => {}
         EventBody::FindingAnswered { .. } => {}
         EventBody::FindingWithdrawn { id, .. } | EventBody::FindingSettled { id, .. } => {
             if state.open_findings.remove(id).is_some() {
-                state.delivery_judgments.clear();
+                state.invalidate_delivery();
             }
         }
         EventBody::DecisionOpened {
@@ -631,12 +758,18 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 }
                 match closed.kind {
                     DecisionKind::Gate => {
-                        if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                            let chosen_is_route = closed
-                                .menu
-                                .iter()
-                                .any(|m| m.id == *option && m.to.is_some());
-                            if !chosen_is_route {
+                        let chosen_is_route = closed
+                            .menu
+                            .iter()
+                            .any(|m| m.id == *option && m.to.is_some());
+                        if !chosen_is_route {
+                            if let Some(call_path) = closed.node.parent() {
+                                if let Ok(gid) = GateId::parse(closed.node.leaf().as_str()) {
+                                    if let Some(frame) = state.active_calls.get_mut(&call_path) {
+                                        frame.gates.insert(gid, option.clone());
+                                    }
+                                }
+                            } else if let Ok(gid) = GateId::parse(closed.node.as_str()) {
                                 state.gates.insert(gid, option.clone());
                             }
                         }
@@ -647,12 +780,19 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     }
                     DecisionKind::Reopen => {
                         if option.as_str() != "keep" {
-                            if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                                let chosen_is_route = closed
-                                    .menu
-                                    .iter()
-                                    .any(|m| m.id == *option && m.to.is_some());
-                                if !chosen_is_route {
+                            let chosen_is_route = closed
+                                .menu
+                                .iter()
+                                .any(|m| m.id == *option && m.to.is_some());
+                            if !chosen_is_route {
+                                if let Some(call_path) = closed.node.parent() {
+                                    if let Ok(gid) = GateId::parse(closed.node.leaf().as_str()) {
+                                        if let Some(frame) = state.active_calls.get_mut(&call_path)
+                                        {
+                                            frame.gates.insert(gid, option.clone());
+                                        }
+                                    }
+                                } else if let Ok(gid) = GateId::parse(closed.node.as_str()) {
                                     state.gates.insert(gid, option.clone());
                                 }
                             }
@@ -664,18 +804,22 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         // If a live session parked to request gate reopening, release its
                         // in-flight marker so the scheduler can re-enter or recompute the walk.
                         if had_parked {
-                            for ns in state.nodes.values_mut() {
-                                ns.in_flight = false;
+                            for (path, ns) in &mut state.nodes {
+                                ns.in_flight = state.active_calls.contains_key(path);
                             }
                             state.writer_lease_held_by = None;
                         }
                     }
                     DecisionKind::Failure => {
+                        let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                        node_state.in_flight = false;
+                        node_state.in_flight = is_active_call;
                         node_state.last_failed = None;
                         node_state.consecutive_failures = 0;
-                        if option.as_str() == "retry" && node_state.last_visit_was_routed {
+                        if !is_active_call
+                            && option.as_str() == "retry"
+                            && node_state.last_visit_was_routed
+                        {
                             node_state.owed_by_route = true;
                         }
                         if state.writer_lease_held_by.as_ref() == Some(&closed.node) {
@@ -703,8 +847,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                             state.writer_lease_held_by = None;
                         }
                         if had_parked {
-                            for ns in state.nodes.values_mut() {
-                                ns.in_flight = false;
+                            for (path, ns) in &mut state.nodes {
+                                ns.in_flight = state.active_calls.contains_key(path);
                             }
                             state.writer_lease_held_by = None;
                         }
@@ -720,8 +864,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         } => {
             state.active_leases.insert(lease_id.clone());
             if *writable {
-                // Track active writer node if one is in flight.
-                if let Some((path, _)) = state.nodes.iter().find(|(_, ns)| ns.in_flight) {
+                // Track active leaf writer node if one is in flight (never an enclosing call frame).
+                if let Some((path, _)) = state
+                    .nodes
+                    .iter()
+                    .find(|(p, ns)| ns.in_flight && !state.active_calls.contains_key(*p))
+                {
                     state.writer_lease_held_by = Some(path.clone());
                 }
             }
@@ -915,5 +1063,168 @@ mod tests {
         assert_eq!(closed.status, RunStatus::Closed);
         assert!(!closed.nodes[&node].in_flight);
         assert!(closed.parked_sessions.is_empty());
+    }
+
+    #[test]
+    fn reentering_call_preserves_monotonic_descendant_visits_while_clearing_state() {
+        let run = RunId::example();
+        let call_node = NodePath::parse("sub").unwrap();
+        let child_node = NodePath::parse("sub/work").unwrap();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        let mut s = RunState::default();
+        s = fold(
+            s,
+            &ev(
+                1,
+                EventBody::CallEntered {
+                    node: call_node.clone(),
+                    visit: 1,
+                    workflow: WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+        );
+        s = fold(
+            s,
+            &ev(
+                2,
+                EventBody::NodeStarted {
+                    node: child_node.clone(),
+                    visit: 1,
+                    base_commit: "abc1234".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+        );
+        let mut outs = BTreeMap::new();
+        outs.insert(OutputName::parse("result").unwrap(), serde_json::json!("a"));
+        s = fold(
+            s,
+            &ev(
+                3,
+                EventBody::NodeFinished {
+                    node: child_node.clone(),
+                    visit: 1,
+                    outputs: outs,
+                },
+            ),
+        );
+        assert_eq!(s.nodes[&child_node].visits, 1);
+        assert_eq!(s.nodes[&child_node].last_finished_visit, Some(1));
+        assert!(!s.nodes[&child_node].outputs.is_empty());
+
+        // Re-entering `sub` resets per-invocation state (`outputs`, `last_finished_seq`) while
+        // keeping `visits == 1` so visit 2 schedules `sub/work@2:...` without colliding StepIds.
+        s = fold(
+            s,
+            &ev(
+                4,
+                EventBody::CallEntered {
+                    node: call_node,
+                    visit: 2,
+                    workflow: WorkflowName::parse("child").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"child"),
+                    call_depth: 1,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
+                    input_documents: BTreeMap::new(),
+                    prompt_files: BTreeMap::new(),
+                },
+            ),
+        );
+        let reset = &s.nodes[&child_node];
+        assert_eq!(reset.visits, 1);
+        assert!(!reset.in_flight);
+        assert_eq!(reset.last_finished_seq, None);
+        assert_eq!(reset.last_finished_visit, None);
+        assert!(reset.outputs.is_empty());
+        assert!(reset.documents.is_empty());
+    }
+
+    #[test]
+    fn prior_snapshot_missing_delivery_judgments_fails_deserialization_for_replay_equivalence() {
+        let run = RunId::example();
+        let ev = |seq, body| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(i64::try_from(seq).unwrap_or(1)),
+            actor: Actor::engine(),
+            body,
+        };
+        // A root log where delivery passed on commit `abc1234` populates both
+        // the delivery sequence and publication coverage on full replay.
+        let mut replayed = RunState::default();
+        replayed = fold(
+            replayed,
+            &ev(
+                1,
+                EventBody::DeliveryJudged {
+                    step: StepId::example(),
+                    commit: "abc1234".into(),
+                    delivery_point: "publish".into(),
+                    results: Vec::new(),
+                    includes_enclosing_invariants: false,
+                },
+            ),
+        );
+        assert!(replayed.delivery_judgments["abc1234"].includes_enclosing_invariants);
+
+        // Removing `delivery_judgments` simulates a snapshot saved before the field
+        // existed. Deserialization must fail so snapshot loaders fall back to full replay rather
+        // than hydrating an empty PR-judgment set that diverges from scheduler decisions.
+        let mut json_val = serde_json::to_value(&replayed).unwrap();
+        let removed = json_val
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery_judgments");
+        assert!(removed.is_some());
+        let err = serde_json::from_value::<RunState>(json_val)
+            .expect_err("snapshot omitting delivery_judgments must fail deserialization");
+        assert!(
+            err.to_string().contains("delivery_judgments"),
+            "unexpected deserialization error: {err}"
+        );
+
+        // Fresh snapshots round-trip with exact state equivalence to full replay, including
+        // scheduler decisions for a workflow with a PR delivery point.
+        let round_tripped: RunState =
+            serde_json::from_str(&serde_json::to_string(&replayed).unwrap()).unwrap();
+        assert_eq!(round_tripped, replayed);
+        let wf = crate::workflow::parse_workflow(
+            "version: 1\ndescription: pr\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  publish:\n    kind: pull_request\n    title: t\n",
+        )
+        .unwrap();
+        let checked = crate::check::check_workflow(
+            wf,
+            &Config::default(),
+            &crate::check::CheckContext::default(),
+        )
+        .unwrap();
+        let mut st_replayed = replayed;
+        st_replayed.head_commit = "abc1234".into();
+        let mut st_round_tripped = round_tripped;
+        st_round_tripped.head_commit = "abc1234".into();
+        assert_eq!(
+            crate::scheduler::next(&st_replayed, &checked),
+            crate::scheduler::next(&st_round_tripped, &checked),
+            "replayed state and fresh snapshot must schedule identical steps"
+        );
     }
 }

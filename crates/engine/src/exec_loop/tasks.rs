@@ -14,7 +14,7 @@ use yunta_domain::event::{
     StopReason as RunStopReason,
 };
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodeId, NodePath, OutputName, RunId, StepId, StepKind, TaskId};
+use yunta_domain::id::{NodePath, OutputName, RunId, StepId, StepKind, TaskId};
 use yunta_domain::workflow::{Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource};
 use yunta_exec::judge::{CheckSpec, CheckStatus, JudgmentPhase};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -27,8 +27,8 @@ use crate::exec_loop::closing::{
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
     collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
-    ResolvedRunner,
+    frame_documents, load_and_render_prompt, load_node_skills, resolve_context_reads,
+    resolve_runner_chain, BoundDocument, PlanSource, ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
@@ -55,9 +55,10 @@ pub async fn execute_run_tasks(
     node: NodePath,
     visit: u32,
 ) -> Result<bool, ProtocolError> {
-    let wf_node = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let wf_node = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .ok_or_else(|| ProtocolError::not_found("node", node.as_str()))?;
     let NodeKind::Tasks(tasks_node) = &wf_node.kind else {
         return Err(ProtocolError::invalid(
@@ -65,6 +66,26 @@ pub async fn execute_run_tasks(
             format!("node `{node}` is not a tasks node"),
         ));
     };
+
+    let point = if matches!(&tasks_node.plan, TaskPlanSource::SelfPlan) {
+        if state.effective_level == Some(0) && state.config.workspace.test_paths.is_empty() {
+            return Err(ProtocolError::refused(
+                "adoption_level_0_test_paths_required",
+                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+            ));
+        }
+        Checkpoint::Edit
+    } else {
+        Checkpoint::Other(&node)
+    };
+    let mut closed_tasks =
+        ClosedTasks::at(engine, state, events, checked, point).map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("evidence_error"),
+                format!("cannot reconstruct closed-task guards for `{node}`: {err}"),
+            )
+        })?;
 
     let base_commit = state.head_commit.clone();
     if !engine.claim_visit(run_id, state, &node, visit)? {
@@ -136,7 +157,9 @@ pub async fn execute_run_tasks(
                     return Ok(false);
                 }
             };
-            let carried_notes = collect_carried_notes(engine, events, &node, None);
+            let carried_notes = collect_carried_notes(
+                engine, run_id, events, state, checked, &node, None, None, None,
+            );
             let context_sections = resolve_context_reads(
                 engine,
                 run_id,
@@ -154,17 +177,11 @@ pub async fn execute_run_tasks(
                 declared.insert(out_name, OutputType::Document(DocumentKind::Tasks));
             }
             let scope_patterns = if state.effective_level == Some(0) {
-                if state.config.workspace.test_paths.is_empty() {
-                    return Err(ProtocolError::refused(
-                        "adoption_level_0_test_paths_required",
-                        "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
-                    ));
-                }
                 state.config.workspace.test_paths.clone()
             } else {
                 vec!["**".to_string()]
             };
-            let outcome = run_confined_session(
+            let outcome = Box::pin(run_confined_session(
                 engine,
                 SessionInvocation {
                     run_id: run_id.clone(),
@@ -187,7 +204,13 @@ pub async fn execute_run_tasks(
                     plan_self: true,
                     current_task: None,
                     accepted_plan: None,
+                    accepted_plan_digest: None,
+                    accepted_plan_origin: None,
+                    accepted_plan_session: None,
                     accepted_spec: None,
+                    accepted_spec_digest: None,
+                    accepted_spec_origin: None,
+                    accepted_spec_session: None,
                     recommended_gate_menus: BTreeMap::new(),
                     node_criteria: Vec::new(),
                     carried_notes,
@@ -199,7 +222,7 @@ pub async fn execute_run_tasks(
                     load_person_config,
                     max_weighted_tokens: tasks_node.max_weighted_tokens,
                     spec_protected_files: Vec::new(),
-                    closed_task_guards: ClosedTasks::Siblings(Vec::new()),
+                    closed_task_guards: closed_tasks,
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
@@ -220,7 +243,7 @@ pub async fn execute_run_tasks(
                     node_attributes: BTreeMap::new(),
                     allows_protected_proposal: Vec::new(),
                 },
-            )
+            ))
             .await?;
 
             match outcome {
@@ -245,38 +268,69 @@ pub async fn execute_run_tasks(
                             },
                         )?;
                     }
-                    // Emit `TaskClosed` for every task in the completed `plan: self` document
-                    // so downstream writer nodes enforce their criteria as guards and delivery
-                    // judgment verifies every closed task.
-                    if let Ok(fresh_events) = engine.events_for_run(run_id) {
-                        let accepted_self_plan =
-                            fresh_events.iter().rev().find_map(|ev| match &ev.body {
-                                EventBody::DocumentAccepted {
-                                    node: ev_node,
-                                    doc_kind: DocumentKind::Tasks,
-                                    digest,
-                                    ..
-                                } if ev_node == &node => {
-                                    engine.blobs().get(digest).ok().and_then(|bytes| {
-                                        serde_json::from_slice::<TasksDocument>(&bytes).ok()
-                                    })
-                                }
-                                _ => None,
-                            });
-                        if let Some(plan) = accepted_self_plan {
-                            for t in &plan.tasks {
-                                engine.append_next_event(
-                                    run_id,
-                                    Actor::engine(),
-                                    EventBody::TaskClosed {
-                                        node: node.clone(),
-                                        task: t.id.clone(),
-                                        passed: true,
-                                        commit: commit_for_close.clone(),
-                                    },
-                                )?;
+                    // Emit `TaskClosed` for every task in the current accepted `plan: self`
+                    // document before `NodeFinished` so downstream writer guards and delivery
+                    // judgment always enforce every self-planned task (failing closed on missing
+                    // or corrupt evidence rather than falling back to an older plan).
+                    let fresh_events = engine.events_for_run(run_id)?;
+                    let Some((self_plan_digest, self_plan_origin)) =
+                        fresh_events.iter().rev().find_map(|ev| match &ev.body {
+                            EventBody::DocumentAccepted {
+                                node: ev_node,
+                                doc_kind: DocumentKind::Tasks,
+                                digest,
+                                origin_seq,
+                                ..
+                            } if ev_node == &node => {
+                                Some((digest.clone(), origin_seq.unwrap_or(ev.seq.get())))
                             }
-                        }
+                            _ => None,
+                        })
+                    else {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("evidence_error"),
+                            format!(
+                                "completed `plan: self` node `{node}` lacks an accepted `tasks` document"
+                            ),
+                        ));
+                    };
+                    let plan_bytes = engine.blobs().get(&self_plan_digest).map_err(|err| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("evidence_error"),
+                            format!(
+                                "missing accepted `tasks` blob `{}` for `plan: self` node `{node}`: {err}",
+                                self_plan_digest.as_str()
+                            ),
+                        )
+                    })?;
+                    let plan: TasksDocument =
+                        serde_json::from_slice(&plan_bytes).map_err(|err| {
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("evidence_error"),
+                                format!(
+                                    "corrupt accepted `tasks` blob `{}` for `plan: self` node `{node}`: {err}",
+                                    self_plan_digest.as_str()
+                                ),
+                            )
+                        })?;
+                    for t in &plan.tasks {
+                        engine.append_next_event(
+                            run_id,
+                            Actor::engine(),
+                            EventBody::TaskClosed {
+                                node: node.clone(),
+                                task: t.id.clone(),
+                                passed: true,
+                                commit: commit_for_close.clone(),
+                                plan_digest: Some(self_plan_digest.clone()),
+                                plan_origin: Some(self_plan_origin),
+                                spec_digest: None,
+                                spec_origin: None,
+                            },
+                        )?;
                     }
                     engine.append_next_event(
                         run_id,
@@ -331,26 +385,24 @@ pub async fn execute_run_tasks(
                 }
             };
             let source = plan_ref.trim().trim_end_matches('?');
-            let contract_sequence = contract.sequence();
+            let contract_sequence = contract.sequence;
+            let mut closed_ids: BTreeSet<String> = contract
+                .closed(engine, &node)
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect();
+            let plan_digest = contract.source.digest;
+            let plan_session = contract.source.session;
+            let plan_origin = contract.source.origin;
+            let resolved_plan_source = Some(contract.source.source);
+            let spec_digest = contract.proof.as_ref().map(|p| p.digest.clone());
+            let spec_session = contract.proof.as_ref().and_then(|p| p.session.clone());
+            let spec_origin = contract.proof.as_ref().and_then(|p| p.origin);
+            let spec_sequence = contract.proof.as_ref().map_or(0, |p| p.seq);
+            let resolved_spec_source = contract.proof.map(|p| p.source);
             let plan = contract.plan;
             let accepted_spec = contract.spec;
-            let mut closed_ids: BTreeSet<String> = BTreeSet::new();
-            for ev in events {
-                if ev.seq.get() > contract_sequence {
-                    if let EventBody::TaskClosed {
-                        node: tnode,
-                        task,
-                        passed: true,
-                        ..
-                    } = &ev.body
-                    {
-                        if tnode == &node {
-                            closed_ids.insert(task.to_string());
-                        }
-                    }
-                }
-            }
-            if closed_ids.is_empty() && contract_sequence > contract.spec_sequence {
+            if closed_ids.is_empty() && contract_sequence > spec_sequence {
                 let eligible = unchanged_assignments(
                     engine,
                     events,
@@ -358,7 +410,7 @@ pub async fn execute_run_tasks(
                     source,
                     contract_sequence,
                     &plan,
-                    contract.spec_sequence,
+                    spec_sequence,
                     &base_commit,
                 );
                 if !eligible.is_empty()
@@ -376,7 +428,7 @@ pub async fn execute_run_tasks(
                         run_id,
                         state,
                         &run_tree,
-                        &eligible,
+                        &closed_tasks.with_siblings(eligible.clone()),
                         accepted_spec.as_ref(),
                         &BTreeSet::new(),
                     )
@@ -412,6 +464,10 @@ pub async fn execute_run_tasks(
                                         task: task.id,
                                         passed: true,
                                         commit: Some(base_commit.clone()),
+                                        plan_digest: Some(plan_digest.clone()),
+                                        plan_origin,
+                                        spec_digest: spec_digest.clone(),
+                                        spec_origin,
                                     },
                                 ));
                             }
@@ -421,7 +477,7 @@ pub async fn execute_run_tasks(
                     }
                 }
             }
-            let mut closed_tasks: Vec<TaskItem> = plan
+            closed_tasks.siblings = plan
                 .tasks
                 .iter()
                 .filter(|t| closed_ids.contains(t.id.as_str()))
@@ -448,9 +504,8 @@ pub async fn execute_run_tasks(
             // Validate it against the recorded base just like a parked task.
             let mut saved = BTreeMap::new();
             let mut shared = BTreeSet::new();
-            let mut tree_plan = 0;
+            let tree_plan = contract_sequence;
             for (origin, event) in task_tree_history(events) {
-                tree_plan = origin;
                 if event.seq.get() <= contract_sequence {
                     continue;
                 }
@@ -539,7 +594,7 @@ pub async fn execute_run_tasks(
                     remaining = rest;
                     if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
-                            let res = run_single_plan_task(
+                            let res = Box::pin(run_single_plan_task(
                                 engine,
                                 run_id,
                                 state,
@@ -548,12 +603,21 @@ pub async fn execute_run_tasks(
                                 visit,
                                 task,
                                 &plan,
+                                &plan_digest,
+                                plan_origin,
+                                resolved_plan_source.as_ref(),
+                                plan_session.as_ref(),
                                 accepted_spec.as_ref(),
+                                spec_digest.as_ref(),
+                                spec_origin,
+                                resolved_spec_source.as_ref(),
+                                spec_session.as_ref(),
                                 &run_tree,
                                 &current_head,
                                 &current_head,
                                 false,
                                 shared.contains(&task.id),
+                                Some(contract_sequence),
                                 &runners,
                                 load_person_config,
                                 tasks_node,
@@ -561,7 +625,7 @@ pub async fn execute_run_tasks(
                                 &mcp_hosts,
                                 plan_events,
                                 &closed_tasks,
-                            )
+                            ))
                             .await?;
                             match res {
                                 TaskRunResult::Closed {
@@ -575,7 +639,7 @@ pub async fn execute_run_tasks(
                                         current_head = head;
                                     }
                                     closed_ids.insert(task.id.to_string());
-                                    closed_tasks.push(task.clone());
+                                    closed_tasks.siblings.push(task.clone());
                                 }
                                 TaskRunResult::Parked => return Ok(true),
                                 TaskRunResult::Stopped(reason) => {
@@ -646,7 +710,7 @@ pub async fn execute_run_tasks(
                         let futs: Vec<_> = prepared_trees
                             .iter()
                             .map(|(task, task_tree)| {
-                                run_single_plan_task(
+                                Box::pin(run_single_plan_task(
                                     engine,
                                     run_id,
                                     state,
@@ -655,12 +719,25 @@ pub async fn execute_run_tasks(
                                     visit,
                                     task,
                                     &plan,
+                                    &plan_digest,
+                                    plan_origin,
+                                    resolved_plan_source.as_ref(),
+                                    plan_session.as_ref(),
                                     accepted_spec.as_ref(),
+                                    spec_digest.as_ref(),
+                                    spec_origin,
+                                    resolved_spec_source.as_ref(),
+                                    spec_session.as_ref(),
                                     task_tree,
                                     saved_base(task).unwrap_or(&current_head),
                                     &current_head,
                                     true,
                                     saved_base(task).is_some(),
+                                    Some(
+                                        saved
+                                            .get(&task.id)
+                                            .map_or(contract_sequence, |(_, _, s)| *s),
+                                    ),
                                     &runners,
                                     load_person_config,
                                     tasks_node,
@@ -668,7 +745,7 @@ pub async fn execute_run_tasks(
                                     &mcp_hosts,
                                     plan_events,
                                     &closed_tasks,
-                                )
+                                ))
                             })
                             .collect();
                         let results = futures_util::future::join_all(futs).await;
@@ -759,7 +836,7 @@ pub async fn execute_run_tasks(
                                                 criterion_evidence(&fresh_events, checked, &node)
                                                     .waived;
                                             let mut tasks_to_verify = closed_tasks.clone();
-                                            tasks_to_verify.push(task.clone());
+                                            tasks_to_verify.siblings.push(task.clone());
                                             match verify_integrated_tasks_hold(
                                                 engine,
                                                 run_id,
@@ -865,9 +942,18 @@ pub async fn execute_run_tasks(
                                                     )
                                                     .unwrap_or_default();
                                                 // A repair can itself pause for approval. Record the
-                                                // new base before the next turn can open a decision.
+                                                // new base and worktree binding before the next turn
+                                                // can open a decision.
+                                                let repair_tree_seq = saved
+                                                    .get(&task.id)
+                                                    .map_or(contract_sequence, |(_, _, s)| *s);
                                                 if let Err(err) = restart_for_repair(
-                                                    engine, &sess.inv, task, &commit, &prev_head,
+                                                    engine,
+                                                    &sess.inv,
+                                                    task,
+                                                    &commit,
+                                                    &prev_head,
+                                                    Some(repair_tree_seq),
                                                 ) {
                                                     if let Some(open) = live_session.take() {
                                                         // best-effort: close after a failed checkout.
@@ -889,10 +975,10 @@ pub async fn execute_run_tasks(
                                                     early_return = Some(Err(err));
                                                     break;
                                                 }
-                                                sess.inv.base_commit = prev_head.clone();
-                                                sess.inv.repairing_integration = true;
-                                                sess.inv.closed_task_guards =
-                                                    ClosedTasks::Siblings(closed_tasks.clone());
+                                                sess.update_for_repair(
+                                                    prev_head.clone(),
+                                                    closed_tasks.clone(),
+                                                );
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
                                                     repair_prompt.push_str(&format!(
@@ -1030,6 +1116,10 @@ pub async fn execute_run_tasks(
                                             task: task.id.clone(),
                                             passed: true,
                                             commit: Some(integrated.clone()),
+                                            plan_digest: Some(plan_digest.clone()),
+                                            plan_origin,
+                                            spec_digest: spec_digest.clone(),
+                                            spec_origin,
                                         },
                                     ) {
                                         early_return = Some(rollback_integration(
@@ -1043,7 +1133,7 @@ pub async fn execute_run_tasks(
                                     }
                                     current_head = integrated;
                                     closed_ids.insert(task.id.to_string());
-                                    closed_tasks.push(task.clone());
+                                    closed_tasks.siblings.push(task.clone());
                                 }
                                 // Other completed tasks can still be integrated in plan order.
                                 TaskRunResult::Parked => continue,
@@ -1133,7 +1223,14 @@ pub(crate) fn task_tree_history(events: &[Event]) -> impl Iterator<Item = (u64, 
         ) {
             plan = event.seq.get();
         }
-        (plan, event)
+        let binding = match &event.body {
+            EventBody::TaskStarted {
+                binding_seq: Some(seq),
+                ..
+            } => *seq,
+            _ => plan,
+        };
+        (binding, event)
     })
 }
 
@@ -1256,6 +1353,7 @@ fn restart_for_repair(
     task: &TaskItem,
     commit: &str,
     base: &str,
+    tree_binding_seq: Option<u64>,
 ) -> Result<(), ProtocolError> {
     if base != session.base_commit {
         engine.append_next_event(
@@ -1263,6 +1361,7 @@ fn restart_for_repair(
             Actor::engine(),
             EventBody::TaskStarted {
                 isolated: true,
+                binding_seq: tree_binding_seq,
                 repair: Some(yunta_domain::event::TaskRepair {
                     previous_base: session.base_commit.clone(),
                     task_commit: commit.to_owned(),
@@ -1331,25 +1430,35 @@ async fn run_single_plan_task(
     visit: u32,
     task: &TaskItem,
     plan: &TasksDocument,
+    plan_digest: &yunta_domain::id::Digest,
+    plan_origin: Option<u64>,
+    plan_source: Option<&crate::exec_loop::prompt::PlanSource>,
+    plan_session: Option<&yunta_domain::id::SessionId>,
     accepted_spec: Option<&SpecDocument>,
+    spec_digest: Option<&yunta_domain::id::Digest>,
+    spec_origin: Option<u64>,
+    spec_source: Option<&crate::exec_loop::prompt::PlanSource>,
+    spec_session: Option<&yunta_domain::id::SessionId>,
     tree: &Path,
     base_commit: &str,
     integration_head: &str,
     isolated_tree: bool,
     restored_tree: bool,
+    tree_binding_seq: Option<u64>,
     runners: &[ResolvedRunner],
     load_person_config: bool,
     tasks_node: &yunta_domain::workflow::TasksNode,
     node_secrets: &[yunta_domain::id::SecretName],
     mcp_hosts: &[String],
     plan_events: &[Event],
-    closed_tasks: &[TaskItem],
+    closed_tasks: &ClosedTasks,
 ) -> Result<TaskRunResult, ProtocolError> {
     engine.append_next_event(
         run_id,
         Actor::engine(),
         EventBody::TaskStarted {
             isolated: isolated_tree,
+            binding_seq: tree_binding_seq,
             repair: None,
             node: node.clone(),
             task: task.id.clone(),
@@ -1366,7 +1475,7 @@ async fn run_single_plan_task(
     let fresh_events = engine.events_for_run(run_id)?;
     // A sibling can integrate while this tree waits. Its checks apply at integration,
     // not against a detached base that predates the sibling's changes.
-    let mut local_guards = closed_tasks.to_vec();
+    let mut local_guards = closed_tasks.clone();
     if isolated_tree && base_commit != integration_head {
         let visible: BTreeSet<_> = plan_events
             .iter()
@@ -1379,7 +1488,9 @@ async fn run_single_plan_task(
                 _ => None,
             })
             .collect();
-        local_guards.retain(|task| visible.contains(&task.id));
+        local_guards
+            .siblings
+            .retain(|task| visible.contains(&task.id));
     }
     // A prior assignment can already satisfy part of a revised contract
     // on the integrated head. Judge that baseline against its original base.
@@ -1450,6 +1561,12 @@ async fn run_single_plan_task(
                                 task: Some(task.id.clone()),
                                 criterion: crit_id.clone(),
                                 reason: reason.clone(),
+                                plan_digest: Some(plan_digest.clone()),
+                                plan_origin,
+                                plan_session: plan_session.cloned(),
+                                spec_digest: spec_digest.cloned(),
+                                spec_origin,
+                                spec_session: spec_session.cloned(),
                             },
                         )?;
                         return Ok(TaskRunResult::Failed(Failure::Contested {
@@ -1515,12 +1632,56 @@ async fn run_single_plan_task(
             }));
         }
     };
-    let node_timeout = NodeId::parse(node.as_str())
-        .ok()
-        .and_then(|nid| checked.workflow.nodes.get(&nid))
+    let node_timeout = checked
+        .workflow
+        .nodes
+        .get(&node.leaf())
         .and_then(|n| n.common.timeout)
         .map(|d| Duration::from_secs(d.0.max(1)));
-    let carried_notes = collect_carried_notes(engine, &fresh_events, node, Some(&task.id));
+    let bound_plan_source = plan_source.cloned().or_else(|| match &tasks_node.plan {
+        TaskPlanSource::Ref(plan_ref) => {
+            crate::exec_loop::prompt::PlanSource::from_plan_ref(node.parent().as_ref(), plan_ref)
+        }
+        TaskPlanSource::SelfPlan => None,
+    });
+    let bound_spec_source = spec_source.cloned().or_else(|| {
+        tasks_node
+            .spec
+            .as_ref()
+            .and_then(|(_, read_kind)| match read_kind {
+                yunta_domain::workflow::ReadKind::Input { name, .. } => Some(
+                    crate::exec_loop::prompt::PlanSource::CallInput(name.as_str().to_string()),
+                ),
+                yunta_domain::workflow::ReadKind::NodeOutput {
+                    node: src_node,
+                    output,
+                    ..
+                } => {
+                    let full_node = match node.parent() {
+                        Some(cp) => cp.join(src_node),
+                        None => NodePath::from_node(src_node),
+                    };
+                    Some(crate::exec_loop::prompt::PlanSource::NodeOutput(
+                        full_node,
+                        output.clone(),
+                    ))
+                }
+                _ => None,
+            })
+    });
+    let carried_notes = collect_carried_notes(
+        engine,
+        run_id,
+        &fresh_events,
+        state,
+        checked,
+        node,
+        Some(&task.id),
+        Some((plan_digest, plan_origin, bound_plan_source.as_ref(), plan)),
+        spec_digest
+            .zip(accepted_spec)
+            .map(|(sd, s)| (sd, spec_origin, bound_spec_source.as_ref(), s)),
+    );
     let context_sections = resolve_context_reads(
         engine,
         run_id,
@@ -1573,6 +1734,12 @@ async fn run_single_plan_task(
         plan_self: false,
         current_task: Some(task.clone()),
         accepted_plan: Some(plan.clone()),
+        accepted_plan_digest: Some(plan_digest.clone()),
+        accepted_plan_origin: plan_origin,
+        accepted_plan_session: plan_session.cloned(),
+        accepted_spec_digest: spec_digest.cloned(),
+        accepted_spec_origin: spec_origin,
+        accepted_spec_session: spec_session.cloned(),
         accepted_spec: accepted_spec.cloned(),
         recommended_gate_menus: BTreeMap::new(),
         node_criteria: Vec::new(),
@@ -1585,7 +1752,7 @@ async fn run_single_plan_task(
         load_person_config,
         max_weighted_tokens: tasks_node.max_weighted_tokens,
         spec_protected_files,
-        closed_task_guards: ClosedTasks::Siblings(local_guards),
+        closed_task_guards: local_guards,
         approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
         run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
         keep_open_for_integration: isolated_tree,
@@ -1605,9 +1772,15 @@ async fn run_single_plan_task(
         node_attributes: BTreeMap::new(),
         allows_protected_proposal: Vec::new(),
     };
-    let outcome = match super::session::check_recovered_task(engine, &mut inv, plan_events).await? {
+    let outcome = match Box::pin(super::session::check_recovered_task(
+        engine,
+        &mut inv,
+        plan_events,
+    ))
+    .await?
+    {
         Some(outcome) => outcome,
-        None => run_confined_session(engine, inv).await?,
+        None => Box::pin(run_confined_session(engine, inv)).await?,
     };
 
     match outcome {
@@ -1629,6 +1802,10 @@ async fn run_single_plan_task(
                         task: task.id.clone(),
                         passed: true,
                         commit: Some(final_sha.clone()),
+                        plan_digest: Some(plan_digest.clone()),
+                        plan_origin,
+                        spec_digest: spec_digest.cloned(),
+                        spec_origin,
                     },
                 )?;
                 return Ok(TaskRunResult::Closed {
@@ -1662,27 +1839,114 @@ struct TaskContract<'a> {
     history: &'a [Event],
     plan: TasksDocument,
     spec: Option<SpecDocument>,
-    plan_sequence: u64,
-    spec_sequence: u64,
+    source: BoundDocument,
+    proof: Option<BoundDocument>,
+    sequence: u64,
 }
 
-impl TaskContract<'_> {
-    fn sequence(&self) -> u64 {
-        self.plan_sequence.max(self.spec_sequence)
+impl super::judge::ActivePlansSummary {
+    fn recognizes(
+        &self,
+        source: &BoundDocument,
+        proof: Option<&BoundDocument>,
+        task: &TaskId,
+    ) -> bool {
+        let matches =
+            |doc: &BoundDocument, digest: &yunta_domain::id::Digest, lineage: super::DocLineage| {
+                if digest != &doc.digest || lineage == super::DocLineage::Ambiguous {
+                    return false;
+                }
+                if let (Some(expected), Some(actual)) = (doc.origin, lineage.origin_seq()) {
+                    return expected == actual;
+                }
+                let origins = match doc.kind {
+                    DocumentKind::Tasks => &self.plan_origins,
+                    DocumentKind::Spec => &self.proof_origins,
+                    _ => return false,
+                };
+                origins.get(digest) == Some(&1)
+            };
+        self.evidence_errors.is_empty()
+            && self.plans.iter().any(|plan| {
+                if !matches(source, &plan.plan_digest, plan.plan_lineage) {
+                    return false;
+                }
+                plan.closed_task_bindings
+                    .get(task.as_str())
+                    .is_some_and(|bindings| {
+                        bindings
+                            .iter()
+                            .any(|super::judge::ClosedTaskSpecBinding::Exact(spec)| {
+                                match (spec, proof) {
+                                    (None, None) => true,
+                                    (Some((digest, origin)), Some(doc)) => {
+                                        self.spec_docs.contains_key(digest)
+                                            && matches(doc, digest, *origin)
+                                    }
+                                    _ => false,
+                                }
+                            })
+                    })
+            })
     }
 }
 
-fn task_document<T: serde::de::DeserializeOwned>(
-    engine: &Engine,
-    digest: &yunta_domain::id::Digest,
-) -> Result<T, String> {
-    let bytes = engine
-        .blobs()
-        .get(digest)
-        .ok()
-        .filter(|b| yunta_domain::id::Digest::of_bytes(b) == *digest)
-        .ok_or_else(|| format!("Missing or corrupt task document {digest}"))?;
-    serde_json::from_slice(&bytes).map_err(|_| format!("Invalid task document {digest}"))
+impl TaskContract<'_> {
+    fn closed(&self, engine: &Engine, path: &NodePath) -> BTreeSet<TaskId> {
+        let mut historical = None;
+        self.history
+            .iter()
+            .filter(|e| e.seq.get() > self.sequence)
+            .filter_map(|ev| {
+                let EventBody::TaskClosed {
+                    node,
+                    task,
+                    passed: true,
+                    plan_digest,
+                    plan_origin,
+                    spec_digest,
+                    spec_origin,
+                    ..
+                } = &ev.body
+                else {
+                    return None;
+                };
+                if node != path {
+                    return None;
+                }
+                // Older closures can omit a forwarded origin. Keep a closure
+                // only if replay identifies a unique source and proof binding.
+                if (plan_digest.is_some() && plan_origin.is_none())
+                    || (spec_digest.is_some() && spec_origin.is_none())
+                {
+                    let bindings = historical.get_or_insert_with(|| {
+                        super::judge::collect_active_plans_and_closed_tasks(engine, self.history)
+                    });
+                    if !bindings.recognizes(&self.source, self.proof.as_ref(), task) {
+                        return None;
+                    }
+                }
+                let matches = |doc: &BoundDocument,
+                               digest: &yunta_domain::id::Digest,
+                               origin: Option<u64>| {
+                    digest == &doc.digest && origin.zip(doc.origin).is_none_or(|(a, b)| a == b)
+                };
+                if plan_digest
+                    .as_ref()
+                    .is_some_and(|d| !matches(&self.source, d, *plan_origin))
+                {
+                    return None;
+                }
+                match (&self.proof, spec_digest) {
+                    (Some(doc), Some(d)) if matches(doc, d, *spec_origin) => {}
+                    (None, None) => {}
+                    (Some(_), None) if plan_digest.is_none() => {}
+                    _ => return None,
+                }
+                Some(task.clone())
+            })
+            .collect()
+    }
 }
 
 /// Only a replacement from the bound source can invalidate a task's evidence.
@@ -1697,11 +1961,15 @@ pub(super) fn uses_document(
     let NodeKind::Tasks(tasks) = &definition.kind else {
         return false;
     };
+    if producer.parent() != owner.parent() {
+        return false;
+    }
+    let local = producer.leaf();
     match kind {
         DocumentKind::Tasks => match &tasks.plan {
             TaskPlanSource::SelfPlan => owner == producer,
             TaskPlanSource::Ref(source) => {
-                source.trim().trim_end_matches('?') == format!("nodes.{producer}.{output}")
+                source.trim().trim_end_matches('?') == format!("nodes.{local}.{output}")
             }
         },
         // A self-planned task executes without a spec. Its ordering
@@ -1712,12 +1980,8 @@ pub(super) fn uses_document(
                 ReadKind::NodeOutput {
                     node, output: name, ..
                 },
-            )) => node.as_str() == producer.as_str() && name == output,
-            None => definition
-                .common
-                .after
-                .iter()
-                .any(|(_, id)| id.as_str() == producer.as_str()),
+            )) => node == &local && name == output,
+            None => definition.common.after.iter().any(|(_, id)| id == &local),
             _ => false,
         },
         _ => false,
@@ -1730,81 +1994,75 @@ pub(super) fn proof_plan(
     state: &RunState,
     checked: &CheckedWorkflow,
     author: &NodePath,
-) -> Result<Option<(NodePath, OutputName)>, String> {
+) -> Result<Option<String>, String> {
     use yunta_domain::expr::{eval_expr, ExprValue};
-    use yunta_domain::workflow::ReadKind;
-    let source = NodeId::parse(author.as_str())
-        .ok()
-        .and_then(|id| checked.workflow.nodes.get(&id));
-    let reads = match source.map(|node| &node.kind) {
+    use yunta_domain::workflow::{InputType, ReadKind};
+    let reads = match checked.workflow.nodes.get(&author.leaf()).map(|n| &n.kind) {
         Some(NodeKind::Agent(a)) => &a.context,
         Some(NodeKind::Command(c)) => &c.context,
         _ => return Ok(None),
     };
+    let is_plan = |kind: &OutputType| matches!(kind, OutputType::Document(DocumentKind::Tasks));
     let mut declared = false;
     let mut choices = BTreeSet::new();
     let env = yunta_domain::scheduler::value_env_from_state(state, checked);
-    let available = |node: &NodeId, output: &OutputName| {
-        state
-            .nodes
-            .get(&NodePath::from_node(node))
-            .is_some_and(|visit| visit.outputs.contains_key(output))
-            && !matches!(
-                env.values.get(&format!("nodes.{node}.{output}")),
-                Some(ExprValue::Absent)
-            )
-    };
-    let is_plan = |kind: &OutputType| matches!(kind, OutputType::Document(DocumentKind::Tasks));
+    let available = |key: &str| !matches!(env.values.get(key), Some(ExprValue::Absent));
+    let mut candidates = BTreeMap::new();
+    for id in checked.workflow.nodes.keys() {
+        for (key, kind) in checked.declared_outputs_for(id) {
+            if is_plan(&kind) {
+                let name = format!("nodes.{id}.{key}");
+                let present = available(&name)
+                    && state
+                        .nodes
+                        .get(&NodePath::from_node(id))
+                        .is_some_and(|n| n.outputs.contains_key(&key));
+                candidates.insert(name, present);
+            }
+        }
+    }
+    for (name, input) in &checked.workflow.inputs {
+        if input.kind == InputType::Document(DocumentKind::Tasks) {
+            candidates.insert(
+                format!("inputs.{name}"),
+                state.inputs.contains_key(name.as_str()),
+            );
+        }
+    }
     for read in reads {
-        let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
+        let key = match &read.kind {
+            ReadKind::NodeOutput { node, output, .. } => format!("nodes.{node}.{output}"),
+            ReadKind::Input { name, .. } => format!("inputs.{name}"),
+            _ => continue,
+        };
+        let Some(present) = candidates.get(&key) else {
             continue;
         };
-        if !checked
-            .workflow
-            .nodes
-            .get(node)
-            .is_some_and(|n| n.declared_outputs().get(output).is_some_and(is_plan))
-        {
-            continue;
-        }
         declared = true;
-        if available(node, output)
+        if *present
             && read.when.as_ref().is_none_or(|condition| {
                 matches!(eval_expr(condition, &env), Ok(Some(ExprValue::Bool(true))))
             })
         {
-            choices.insert((NodePath::from_node(node), output.clone()));
+            choices.insert(key);
         }
     }
     if !declared {
-        for (id, n) in &checked.workflow.nodes {
-            for (output, kind) in n.declared_outputs() {
-                if is_plan(&kind) && available(id, &output) {
-                    choices.insert((NodePath::from_node(id), output));
-                }
-            }
-        }
+        choices.extend(
+            candidates
+                .into_iter()
+                .filter_map(|(key, present)| present.then_some(key)),
+        );
     }
     if choices.len() > 1 {
         return Err(format!(
             "Multiple plans can supply the proof at {author}. Select one plan in context."
         ));
     }
+    if declared && choices.is_empty() {
+        return Err(format!("Missing plan for the proof at {author}"));
+    }
     Ok(choices.pop_first())
-}
-
-fn current_document(
-    state: &RunState,
-    owner: &NodePath,
-    output: &OutputName,
-    digest: &yunta_domain::id::Digest,
-) -> bool {
-    state
-        .nodes
-        .get(owner)
-        .and_then(|n| n.outputs.get(output))
-        .and_then(|v| v.as_str().or_else(|| v.get("digest")?.as_str()))
-        == Some(digest.as_str())
 }
 
 fn task_contract<'a>(
@@ -1815,199 +2073,358 @@ fn task_contract<'a>(
     path: &NodePath,
 ) -> Result<TaskContract<'a>, String> {
     use yunta_domain::workflow::ReadKind;
-    let wf_node = NodeId::parse(path.as_str())
-        .ok()
-        .and_then(|id| checked.workflow.nodes.get(&id))
+    let wf_node = checked
+        .workflow
+        .nodes
+        .get(&path.leaf())
         .ok_or_else(|| format!("Missing workflow node {path}"))?;
     let NodeKind::Tasks(tasks) = &wf_node.kind else {
         return Err(format!("Missing task contract for {path}"));
     };
-    let selected_documents = super::published_documents(events);
-    let (plan_seq, plan_digest, published_at) = events
+    let scope = path.parent();
+    let docs = frame_documents(events, scope.as_ref());
+    let source = docs
         .iter()
         .rev()
-        .find_map(|event| {
-            let EventBody::DocumentAccepted {
-                node,
-                output,
-                doc_kind: DocumentKind::Tasks,
-                digest,
-                ..
-            } = &event.body
-            else {
-                return None;
-            };
-            let index = selected_documents.get(&event.seq.get())?;
-            (uses_document(wf_node, path, node, output, DocumentKind::Tasks)
-                && current_document(state, node, output, digest))
-            .then_some((event.seq.get(), digest, *index))
+        .find(|d| {
+            d.kind == DocumentKind::Tasks
+                && match &tasks.plan {
+                    TaskPlanSource::Ref(name) => {
+                        PlanSource::from_plan_ref(scope.as_ref(), name).as_ref() == Some(&d.source)
+                    }
+                    TaskPlanSource::SelfPlan => {
+                        matches!(&d.source,PlanSource::NodeOutput(n,_) if n==path)
+                    }
+                }
         })
+        .cloned()
         .ok_or_else(|| format!("Missing published plan for {path}"))?;
-    let plan = task_document(engine, plan_digest)?;
-
+    let plan: TasksDocument = source.load(engine)?;
+    let level = state
+        .effective_level
+        .map(yunta_domain::ingestion::AdoptionLevel::from_u8);
+    if let Some(level) = level {
+        crate::tools::validate::validate_adoption_level_0_tasks(level, &plan, &state.config)
+            .map_err(|r| r.why)?;
+        yunta_domain::ingestion::validate_adoption_level_2_tasks(
+            level,
+            &plan,
+            state.merge_repair_item_id.is_some(),
+        )
+        .map_err(|errs| errs.join(". "))?;
+    }
+    let mut sequence = source.seq;
     if matches!(tasks.plan, TaskPlanSource::SelfPlan) {
+        let published = super::published_documents(events);
+        let history = published
+            .get(&sequence)
+            .and_then(|idx| events.get(..=*idx))
+            .ok_or_else(|| format!("Missing publication for {path}"))?;
         return Ok(TaskContract {
-            history: events
-                .get(..=published_at)
-                .ok_or_else(|| format!("Missing publication for {path}"))?,
+            history,
             plan,
             spec: None,
-            plan_sequence: plan_seq,
-            spec_sequence: 0,
+            source,
+            proof: None,
+            sequence,
         });
     }
-
-    // The input is frozen with the run. A missing optional value cannot
-    // select an unrelated output or acquire its publication sequence.
-    if let Some((_, ReadKind::Input { name, optional })) = &tasks.spec {
-        let declaration = checked
-            .workflow
-            .inputs
-            .get(name)
-            .ok_or_else(|| format!("Missing proof input declaration for {name}"))?;
-        let value = state
-            .inputs
-            .get(name.as_str())
-            .or(declaration.default.as_ref());
-        let spec = match value {
-            None if *optional && !declaration.required => None,
-            None => return Err(format!("Missing proof input {name} for {path}")),
-            Some(raw) => {
-                let document: SpecDocument = serde_json::from_str(raw)
-                    .map_err(|_| format!("Invalid proof input {name} for {path}"))?;
-                let document = crate::tools::validate::validate_spec_for_run(
-                    document,
-                    &plan,
-                    &state.config,
-                    &collect_approved_judge_paths(events),
-                )
-                .map_err(|error| format!("Invalid proof input {name} for {path}: {}", error.why))?;
-                Some(document)
-            }
-        };
-        return Ok(TaskContract {
-            history: events,
-            plan,
-            spec,
-            plan_sequence: plan_seq,
-            spec_sequence: 0,
-        });
-    }
-
-    // Optional proofs bind at entry to the assignment. Its own edits can
-    // change run.changed before a retry, delivery, or queue judgment.
-    let starts_here =
-        |event: &Event| matches!(&event.body, EventBody::NodeStarted { node, .. } if node == path);
-    let entry = events
-        .iter()
-        .position(|e| e.seq.get() > plan_seq && starts_here(e));
-    let at_entry = entry.and_then(|index| events.get(..index)).map(|prefix| {
-        prefix
-            .iter()
-            .fold(RunState::default(), yunta_domain::fold::fold)
+    // Freeze optional reads at the first visit. Work on the candidate can
+    // change a predicate without replacing a single document.
+    let entry = events.iter().position(|e| {
+        e.seq.get() > sequence && matches!(&e.body, EventBody::NodeStarted{node,..} if node==path)
     });
+    let at_entry = entry
+        .and_then(|i| events.get(..i))
+        .map(|prefix| super::state_at(prefix, scope.as_ref()))
+        .transpose()?;
     let excluded =
         yunta_domain::scheduler::excluded_reasons(at_entry.as_ref().unwrap_or(state), checked);
-    let mut spec = None;
-    let mut spec_seq = 0;
-    let mut spec_selected = false;
-    let required_spec = match &tasks.spec {
-        Some((_, ReadKind::NodeOutput { node, optional, .. })) => {
-            !*optional || !excluded.contains_key(&NodePath::from_node(node))
+    let proof;
+    let spec = match &tasks.spec {
+        Some((_, ReadKind::Input { name, optional })) => {
+            let decl = checked
+                .workflow
+                .inputs
+                .get(name)
+                .ok_or_else(|| format!("Missing proof input declaration for {name}"))?;
+            let value = state.inputs.get(name.as_str()).or(decl.default.as_ref());
+            proof = docs
+                .iter()
+                .find(|d| {
+                    d.kind == DocumentKind::Spec
+                        && matches!(&d.source, PlanSource::CallInput(key) if key==name.as_str())
+                })
+                .cloned();
+            match (&proof, value) {
+                (Some(d), _) => Some(d.load(engine)?),
+                (None, None) if *optional && !decl.required => None,
+                (None, None) => return Err(format!("Missing proof input {name} for {path}")),
+                (None, Some(_)) if scope.is_some() => {
+                    return Err(format!("Unaccepted proof input {name} for {path}"))
+                }
+                (None, Some(raw)) => Some(
+                    serde_json::from_str(raw)
+                        .map_err(|_| format!("Invalid proof input {name} for {path}"))?,
+                ),
+            }
         }
-        Some(_) => return Err(format!("Unsupported proof source for {path}")),
-        None => false,
+        Some((_, ReadKind::NodeOutput { .. })) | None => {
+            let required = match &tasks.spec {
+                Some((_, ReadKind::NodeOutput { node, optional, .. })) => {
+                    let producer = scope
+                        .as_ref()
+                        .map_or_else(|| NodePath::from_node(node), |p| p.join(node));
+                    if let Some(event) = events.iter().rev().find(
+                        |e| matches!(&e.body,EventBody::CallEntered{node,..} if node==&producer),
+                    ) {
+                        sequence = sequence.max(event.seq.get());
+                    }
+                    !*optional || !excluded.contains_key(&NodePath::from_node(node))
+                }
+                _ => false,
+            };
+            proof = docs
+                .iter()
+                .rev()
+                .find(|d| {
+                    let PlanSource::NodeOutput(n, out) = &d.source else {
+                        return false;
+                    };
+                    d.kind == DocumentKind::Spec
+                        && uses_document(wf_node, path, n, out, DocumentKind::Spec)
+                        && (required
+                            || !excluded.contains_key(&NodePath::from_node(&n.leaf()))
+                            || at_entry.as_ref().is_some_and(|a| d.seq > a.last_seq))
+                })
+                .cloned();
+            if required && proof.is_none() {
+                return Err(format!("Missing proof document for {path}"));
+            }
+            proof.as_ref().map(|d| d.load(engine)).transpose()?
+        }
+        _ => return Err(format!("Unsupported proof source for {path}")),
     };
-    for event in events.iter().rev() {
-        let EventBody::DocumentAccepted {
-            node,
-            output,
-            doc_kind,
-            digest,
-            ..
-        } = &event.body
-        else {
-            continue;
-        };
-        if *doc_kind == DocumentKind::Spec && selected_documents.contains_key(&event.seq.get()) {
-            // The work can activate a previously excluded producer. A new
-            // publication supersedes evidence from before it became active.
-            let published_later = at_entry
-                .as_ref()
-                .is_some_and(|s| event.seq.get() > s.last_seq);
-            let selected = uses_document(wf_node, path, node, output, DocumentKind::Spec)
-                && (published_later
-                    || if tasks.spec.is_some() {
-                        required_spec
-                    } else {
-                        !excluded.contains_key(node)
-                    });
-            if !selected {
-                continue;
-            }
-            spec_selected = true;
-            if !current_document(state, node, output, digest) {
-                continue;
-            }
-            spec = Some(task_document(engine, digest)?);
-            spec_seq = event.seq.get();
-            break;
-        }
-    }
-    if (required_spec || spec_selected) && spec.is_none() {
-        return Err(format!("Missing proof document for {path}"));
-    }
     let spec = spec
-        .map(|document| {
-            crate::tools::validate::validate_spec_for_run(
-                document,
+        .map(|doc| {
+            let spec = crate::tools::validate::validate_spec_for_run(
+                doc,
                 &plan,
                 &state.config,
                 &collect_approved_judge_paths(events),
             )
-            .map_err(|error| format!("Invalid proof document for {path}: {}", error.why))
+            .map_err(|e| format!("Invalid proof document for {path}: {}", e.why))?;
+            if let Some(level) = level {
+                crate::tools::validate::validate_adoption_level_0_spec(level, &spec, &state.config)
+                    .map_err(|r| r.why)?;
+            }
+            Ok::<_, String>(spec)
         })
         .transpose()?;
+    sequence = sequence.max(proof.as_ref().map_or(0, |p| p.seq));
     Ok(TaskContract {
         history: events,
         plan,
         spec,
-        plan_sequence: plan_seq,
-        spec_sequence: spec_seq,
+        source,
+        proof,
+        sequence,
     })
 }
 
 /// An editor guards completed work. Delivery also requires every assignment
 /// of each applied plan to close against its current proof document.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Checkpoint {
+pub(super) enum Checkpoint<'a> {
     Edit,
+    /// A referenced task plan tracks its own siblings at their actual integration base.
+    Other(&'a NodePath),
     Delivery,
 }
 
-/// A gate can approve a plan that a command implements. Bind the published
-/// outputs visible when that decision opened. A routed answer requests more
-/// work and cannot approve a replacement. Task executors already supply their
-/// own evidence and scoped exceptions for the same submission.
+/// A completed child retains local gate answers and inputs after returning.
+/// Recheck the recorded workflow, never a namesake from the caller.
+struct Frame<'a> {
+    state: std::borrow::Cow<'a, RunState>,
+    checked: std::borrow::Cow<'a, CheckedWorkflow>,
+    entered: u64,
+    docs: Vec<BoundDocument>,
+}
+
+type Frames<'a> = BTreeMap<Option<NodePath>, Frame<'a>>;
+type Applied<'a> = (NodePath, TaskContract<'a>, super::CriterionEvidence);
+
+fn contract_frames<'a>(
+    engine: &Engine,
+    state: &'a RunState,
+    events: &[Event],
+    checked: &'a CheckedWorkflow,
+) -> Result<Frames<'a>, String> {
+    use std::borrow::Cow;
+    let mut frames = Frames::new();
+    let docs = frame_documents(events, None);
+    if !events
+        .iter()
+        .any(|e| matches!(e.body, EventBody::CallEntered { .. }))
+    {
+        frames.insert(
+            None,
+            Frame {
+                state: Cow::Borrowed(state),
+                checked: Cow::Borrowed(checked),
+                entered: 0,
+                docs,
+            },
+        );
+        return Ok(frames);
+    }
+    let (root, calls) = crate::engine::recorded_calls(events);
+    let id = root
+        .run_id
+        .as_ref()
+        .ok_or("Missing run for task verification")?;
+    let root_checked = if root.workflow_digest == state.workflow_digest {
+        Cow::Borrowed(checked)
+    } else {
+        Cow::Owned(
+            engine
+                .checked_workflow_for_run(id)
+                .ok_or("Cannot load enclosing workflow for task verification")?,
+        )
+    };
+    let mut excluded = BTreeSet::<NodePath>::new();
+    for (path, rec) in &calls {
+        let parent = path.parent();
+        let local = path.leaf();
+        let (s, wf) = if let Some(p) = &parent {
+            if excluded.contains(p) {
+                excluded.insert(path.clone());
+                continue;
+            }
+            let frame = frames
+                .get(&parent)
+                .ok_or_else(|| format!("Missing enclosing call {p}"))?;
+            (frame.state.as_ref(), frame.checked.as_ref())
+        } else {
+            (&root, root_checked.as_ref())
+        };
+        let node = wf
+            .workflow
+            .nodes
+            .get(&local)
+            .ok_or_else(|| format!("Unknown call {path}"))?;
+        if (!rec.completed && !root.active_calls.contains_key(path))
+            || (!node.common.standby
+                && yunta_domain::scheduler::excluded_reasons(s, wf)
+                    .contains_key(&NodePath::from_node(&local)))
+        {
+            excluded.insert(path.clone());
+            continue;
+        }
+        let frame = rec
+            .frame
+            .as_ref()
+            .ok_or_else(|| format!("Missing call frame for {path}"))?;
+        let mut ancestors = Vec::new();
+        let mut cursor = parent;
+        while let Some(prefix) = cursor {
+            if let Some(owner) = calls.get(&prefix).and_then(|r| r.frame.as_ref()) {
+                ancestors.push(owner.workflow.clone());
+            }
+            cursor = prefix.parent();
+        }
+        ancestors.reverse();
+        let child = engine
+            .checked_workflow_for_recorded_call(id, events, &root, path, frame, &ancestors)
+            .ok_or_else(|| format!("Cannot load recorded workflow at {path}"))?;
+        frames.insert(
+            Some(path.clone()),
+            Frame {
+                state: Cow::Owned(yunta_domain::scheduler::project_call_state(
+                    &root, path, frame,
+                )),
+                checked: Cow::Owned(child),
+                entered: frame.entered_seq,
+                docs: frame_documents(events, Some(path)),
+            },
+        );
+    }
+    frames.insert(
+        None,
+        Frame {
+            state: Cow::Owned(root),
+            checked: root_checked,
+            entered: 0,
+            docs,
+        },
+    );
+    Ok(frames)
+}
+
+fn current(frame: &Frame<'_>, doc: &BoundDocument) -> bool {
+    if !frame
+        .docs
+        .iter()
+        .any(|d| d.source == doc.source && d.seq == doc.seq)
+    {
+        return false;
+    }
+    let PlanSource::NodeOutput(node, _) = &doc.source else {
+        return true;
+    };
+    let local = NodePath::from_node(&node.leaf());
+    !yunta_domain::scheduler::excluded_reasons(&frame.state, &frame.checked).contains_key(&local)
+}
+
+/// Resolve the plan in the proof writer's original invocation, before any
+/// forwarding or re-export. A later publication cannot inherit its proof.
+fn proof_source(
+    proof: &BoundDocument,
+    events: &[Event],
+    frames: &Frames<'_>,
+) -> Result<Option<BoundDocument>, String> {
+    let seq = proof.origin.unwrap_or(proof.seq);
+    let index = events.partition_point(|e| e.seq.get() < seq);
+    let Some(EventBody::DocumentAccepted { node: author, .. }) = events.get(index).map(|e| &e.body)
+    else {
+        return Err(format!("Missing proof publication at {seq}"));
+    };
+    let scope = author.parent();
+    let Some(frame) = frames.get(&scope).filter(|f| f.entered <= seq) else {
+        return Ok(None);
+    };
+    let prefix = events.get(..index).unwrap_or_default();
+    let before = prefix
+        .iter()
+        .rposition(|e| matches!(&e.body,EventBody::NodeStarted{node,..} if node==author))
+        .unwrap_or(index);
+    let history = prefix.get(..before).unwrap_or_default();
+    let entry = super::state_at(history, scope.as_ref())?;
+    let source = proof_plan(&entry, &frame.checked, author)?
+        .and_then(|r| PlanSource::from_plan_ref(scope.as_ref(), &r))
+        .ok_or_else(|| format!("Missing source plan for the proof at {author}"))?;
+    let plan = frame_documents(history, scope.as_ref())
+        .into_iter()
+        .find(|d| d.source == source && d.kind == DocumentKind::Tasks)
+        .ok_or_else(|| format!("Missing published plan for the proof at {author}"))?;
+    Ok(current(frame, &plan).then_some(plan))
+}
+
+/// Bind every visible plan and proof to its publication at decision open.
+/// Task execution already supplies checks for the same origin, including
+/// exports and forwarded inputs.
 fn include_approved_plans<'a>(
     engine: &Engine,
-    state: &RunState,
     events: &'a [Event],
-    checked: &CheckedWorkflow,
-    published: &BTreeMap<u64, usize>,
-    contracts: &mut Vec<(NodePath, TaskContract<'a>)>,
+    frames: &Frames<'_>,
+    contracts: &mut Vec<Applied<'a>>,
 ) -> Result<(), String> {
     use yunta_domain::event::DecisionKind;
+    use yunta_domain::workflow::ReadKind;
     let mut pending = BTreeMap::new();
     let mut approvals = BTreeMap::new();
-    let mut publications = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         match &event.body {
-            EventBody::DocumentAccepted { node, output, .. }
-                if published.contains_key(&event.seq.get()) =>
-            {
-                publications.insert((node, output), event.seq.get());
-            }
             EventBody::DecisionOpened {
                 decision,
                 node,
@@ -2038,150 +2455,128 @@ fn include_approved_plans<'a>(
             _ => {}
         }
     }
-    if approvals.is_empty() {
-        return Ok(());
-    }
-    let excluded = yunta_domain::scheduler::excluded_reasons(state, checked);
-    let mut plans: BTreeSet<_> = contracts.iter().map(|(_, c)| c.plan_sequence).collect();
-    let mut proofs: BTreeSet<_> = contracts.iter().map(|(_, c)| c.spec_sequence).collect();
-    let current = |node, output, digest, seq| {
-        !excluded.contains_key(node)
-            && publications.get(&(node, output)) == Some(&seq)
-            && current_document(state, node, output, digest)
-    };
+    let mut plans: BTreeSet<_> = contracts
+        .iter()
+        .map(|(_, c, _)| c.source.identity())
+        .collect();
+    let mut proofs: BTreeSet<_> = contracts
+        .iter()
+        .filter_map(|(_, c, _)| c.proof.as_ref().map(BoundDocument::identity))
+        .collect();
+    let mut additions = Vec::new();
     for (gate, opened) in approvals {
-        // Standby limits scheduling. A resolved forward answer still binds
-        // the documents it approves after the route returns to its sender.
-        let standby = NodeId::parse(gate.as_str())
-            .ok()
-            .and_then(|id| checked.workflow.nodes.get(&id))
-            .is_some_and(|node| node.common.standby);
-        if !standby && excluded.contains_key(gate) {
+        let scope = gate.parent();
+        let Some(frame) = frames.get(&scope) else {
+            continue;
+        };
+        if events
+            .get(opened)
+            .is_none_or(|e| e.seq.get() <= frame.entered)
+        {
+            continue;
+        }
+        let Some(def) = frame.checked.workflow.nodes.get(&gate.leaf()) else {
+            continue;
+        };
+        let NodeKind::Gate(g) = &def.kind else {
+            continue;
+        };
+        let local = NodePath::from_node(&gate.leaf());
+        if !def.common.standby
+            && yunta_domain::scheduler::excluded_reasons(&frame.state, &frame.checked)
+                .contains_key(&local)
+        {
             continue;
         }
         let history = events.get(..opened).unwrap_or_default();
-        let Some(sources) = super::gate_outputs(&checked.workflow, gate, history, Some(checked))?
+        let Some(selection) = super::gate_outputs(
+            engine.blobs().as_ref(),
+            &frame.checked.workflow,
+            gate,
+            history,
+            Some(&frame.checked),
+        )?
         else {
             continue;
         };
-        let mut plan = None;
-        let mut proof = None;
-        for event in history {
-            let EventBody::DocumentAccepted {
-                node,
-                output,
-                digest,
-                doc_kind,
-                ..
-            } = &event.body
-            else {
+        let docs = frame_documents(history, scope.as_ref());
+        for (slot, read) in g
+            .shows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| selection.includes(*i))
+        {
+            let source = match &read.kind {
+                ReadKind::NodeOutput { node, output, .. } => PlanSource::NodeOutput(
+                    scope
+                        .as_ref()
+                        .map_or_else(|| NodePath::from_node(node), |p| p.join(node)),
+                    output.clone(),
+                ),
+                ReadKind::Input { name, .. } => PlanSource::CallInput(name.to_string()),
+                _ => continue,
+            };
+            let Some(doc) = docs.iter().find(|d| d.source == source) else {
                 continue;
             };
-            let seq = event.seq.get();
-            if !sources.contains(&(node.as_str(), output.as_str()))
-                || published.get(&seq).is_none_or(|index| *index >= opened)
-            {
+            if !current(frame, doc) {
                 continue;
             }
-            match doc_kind {
-                DocumentKind::Tasks => plan = Some((seq, digest, node, output)),
-                DocumentKind::Spec => proof = Some((seq, digest, node, output)),
-                _ => {}
-            }
-        }
-        // A replacement needs its own decision. Never transfer the old
-        // approval or attach its proofs to a different plan.
-        if plan.is_some_and(|(seq, digest, node, output)| !current(node, output, digest, seq)) {
-            continue;
-        }
-        let mut plan = plan.map(|(seq, digest, ..)| (seq, digest));
-        let include_plan = plan.is_some_and(|(seq, _)| plans.insert(seq));
-        let proof = proof.filter(|(seq, digest, node, output)| {
-            current(node, output, digest, *seq) && !proofs.contains(seq)
-        });
-        if !include_plan && proof.is_none() {
-            continue;
-        }
-        // Resolve a standalone proof against the publication available at
-        // the start of its producer's visit. Do not move it to a newer plan.
-        if let (None, Some((proof_seq, _, author, _))) = (plan, proof) {
-            let before = history
-                .iter()
-                .rposition(|event| {
-                    event.seq.get() < proof_seq
-                        && matches!(&event.body, EventBody::NodeStarted {node,..} if node==author)
-                })
-                .unwrap_or_else(|| history.partition_point(|event| event.seq.get() < proof_seq));
-            let at_start = history
-                .get(..before)
-                .unwrap_or_default()
-                .iter()
-                .fold(RunState::default(), yunta_domain::fold::fold);
-            let binding = proof_plan(&at_start, checked, author)?;
-            let source = history.iter().rev().find_map(|event| {
-                let EventBody::DocumentAccepted {
-                    doc_kind: DocumentKind::Tasks,
-                    digest,
-                    node,
-                    output,
-                    ..
-                } = &event.body
-                else {
-                    return None;
-                };
-                let seq = event.seq.get();
-                (*published.get(&seq)? < before
-                    && binding
-                        .as_ref()
-                        .is_some_and(|(n, o)| n == node && o == output))
-                .then_some((seq, digest, node, output))
-            });
-            if let Some((seq, digest, node, output)) = source {
-                if !current(node, output, digest, seq) {
-                    continue;
+            let (source, proof) = match doc.kind {
+                DocumentKind::Tasks => (doc.clone(), None),
+                DocumentKind::Spec if proofs.insert(doc.identity()) => {
+                    let Some(source) = proof_source(doc, history, frames)? else {
+                        continue;
+                    };
+                    (source, Some(doc.clone()))
                 }
-                plan = Some((seq, digest));
+                _ => continue,
+            };
+            let include = proof.is_none() && plans.insert(source.identity());
+            if !include && proof.is_none() {
+                continue;
             }
-        }
-        let proof = proof.map(|(seq, digest, ..)| {
-            proofs.insert(seq);
-            (seq, digest)
-        });
-        let (plan_sequence, digest) =
-            plan.ok_or_else(|| format!("Missing plan for the proof shown at {gate}"))?;
-        let mut plan = task_document(engine, digest)?;
-        let spec = if let Some((_, digest)) = proof {
-            let document = task_document(engine, digest)?;
-            Some(
-                crate::tools::validate::validate_spec_for_run(
-                    document,
-                    &plan,
-                    &state.config,
-                    &collect_approved_judge_paths(history),
-                )
-                .map_err(|error| format!("Invalid proof document for {gate}: {}", error.why))?,
-            )
-        } else {
-            None
-        };
-        if !include_plan {
-            // This gate adds only proof obligations. Keep assignment identities
-            // for their tests without reinstating waived task criteria.
-            for task in &mut plan.tasks {
-                task.criteria.clear();
+            let mut plan: TasksDocument = source.load(engine)?;
+            let spec = proof
+                .as_ref()
+                .map(|d| {
+                    let doc: SpecDocument = d.load(engine)?;
+                    crate::tools::validate::validate_spec_for_run(
+                        doc,
+                        &plan,
+                        &frame.state.config,
+                        &collect_approved_judge_paths(history),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Invalid proof document for {gate} at position {}: {}",
+                            slot + 1,
+                            e.why
+                        )
+                    })
+                })
+                .transpose()?;
+            if !include {
+                for task in &mut plan.tasks {
+                    task.criteria.clear();
+                }
             }
+            let sequence = source.seq.max(proof.as_ref().map_or(0, |p| p.seq));
+            additions.push((
+                gate.clone(),
+                TaskContract {
+                    history,
+                    plan,
+                    spec,
+                    source,
+                    proof,
+                    sequence,
+                },
+                super::CriterionEvidence::default(),
+            ));
         }
-        contracts.push((
-            gate.clone(),
-            TaskContract {
-                history,
-                plan,
-                spec,
-                plan_sequence,
-                spec_sequence: proof.map_or(0, |(seq, _)| seq),
-            },
-        ));
     }
+    contracts.extend(additions);
     Ok(())
 }
 
@@ -2190,8 +2585,9 @@ fn applied_contracts<'a>(
     state: &RunState,
     events: &'a [Event],
     checked: &CheckedWorkflow,
-    point: Checkpoint,
-) -> Result<Vec<(NodePath, TaskContract<'a>)>, String> {
+    point: Checkpoint<'_>,
+) -> Result<Vec<Applied<'a>>, String> {
+    let frames = contract_frames(engine, state, events, checked)?;
     let published = super::published_documents(events);
     let mut owners = BTreeMap::new();
     for event in events {
@@ -2204,13 +2600,25 @@ fn applied_contracts<'a>(
     }
     let mut contracts = Vec::new();
     for (path, last_close) in owners {
-        if point == Checkpoint::Edit {
+        if point == Checkpoint::Other(path) {
+            continue;
+        }
+        let Some(frame) = frames
+            .get(&path.parent())
+            .filter(|f| f.entered < last_close.get())
+        else {
+            continue;
+        };
+        let state = frame.state.as_ref();
+        let checked = frame.checked.as_ref();
+        if point != Checkpoint::Delivery {
             // A later plan can require a new proof author after this gate.
             // Establish that the applied version has a closure before
             // loading either document and validating the pair.
-            let definition = NodeId::parse(path.as_str())
-                .ok()
-                .and_then(|id| checked.workflow.nodes.get(&id))
+            let definition = checked
+                .workflow
+                .nodes
+                .get(&path.leaf())
                 .ok_or_else(|| format!("Missing workflow node {path}"))?;
             if events
                 .iter()
@@ -2226,21 +2634,8 @@ fn applied_contracts<'a>(
             }
         }
         let mut contract = task_contract(engine, state, events, checked, path)?;
-        let closed: BTreeSet<_> = contract
-            .history
-            .iter()
-            .filter(|e| e.seq.get() > contract.sequence())
-            .filter_map(|e| match &e.body {
-                EventBody::TaskClosed {
-                    node,
-                    task,
-                    passed: true,
-                    ..
-                } if node == path => Some(task),
-                _ => None,
-            })
-            .collect();
-        if point == Checkpoint::Edit {
+        let closed = contract.closed(engine, path);
+        if point != Checkpoint::Delivery {
             contract.plan.tasks.retain(|task| closed.contains(&task.id));
         } else if let Some(task) = contract
             .plan
@@ -2253,7 +2648,8 @@ fn applied_contracts<'a>(
                 task.id
             ));
         }
-        contracts.push((path.clone(), contract));
+        let evidence = criterion_evidence(contract.history, checked, path);
+        contracts.push((path.clone(), contract, evidence));
     }
     if point == Checkpoint::Delivery {
         for event in events
@@ -2275,7 +2671,7 @@ fn applied_contracts<'a>(
                 }
             }
         }
-        include_approved_plans(engine, state, events, checked, &published, &mut contracts)?;
+        include_approved_plans(engine, events, &frames, &mut contracts)?;
     }
     Ok(contracts)
 }
@@ -2307,12 +2703,12 @@ pub(super) fn applied_checks(
     events: &[Event],
     checked: &CheckedWorkflow,
     config: &yunta_domain::config::Config,
-    point: Checkpoint,
+    point: Checkpoint<'_>,
 ) -> Result<TaskChecks, String> {
     let contracts = applied_contracts(engine, state, events, checked, point)?;
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
-    for (_, contract) in &contracts {
+    for (_, contract, _) in &contracts {
         for task in &contract.plan.tasks {
             if !seen.insert(&task.id) {
                 shared.insert(&task.id);
@@ -2320,8 +2716,16 @@ pub(super) fn applied_checks(
         }
     }
     let mut checks = TaskChecks::default();
-    for (owner, contract) in &contracts {
-        let evidence = criterion_evidence(contract.history, checked, owner);
+    let mut repeated = BTreeSet::new();
+    let mut local = BTreeSet::new();
+    for (owner, contract, _) in &contracts {
+        for task in &contract.plan.tasks {
+            if !local.insert((owner, &task.id)) {
+                repeated.insert((owner, &task.id));
+            }
+        }
+    }
+    for (index_in_run, (owner, contract, evidence)) in contracts.iter().enumerate() {
         for task in &contract.plan.tasks {
             if let Some(spec) = contract
                 .spec
@@ -2343,7 +2747,9 @@ pub(super) fn applied_checks(
                 }
             }
             let mut bind = |id: String, guard: bool| {
-                let name = if shared.contains(&task.id) {
+                let name = if repeated.contains(&(owner, &task.id)) {
+                    format!("{owner}/{index_in_run}/{id}")
+                } else if shared.contains(&task.id) || matches!(point, Checkpoint::Other(_)) {
                     format!("{owner}/{id}")
                 } else {
                     id.clone()
@@ -2370,10 +2776,10 @@ pub(super) fn applied_checks(
 
 /// Siblings share the executing node's proof and decisions. A subsequent
 /// editor inherits checks already bound to each originating node.
-#[derive(Clone)]
-pub(crate) enum ClosedTasks {
-    Siblings(Vec<TaskItem>),
-    Upstream(std::sync::Arc<TaskChecks>),
+#[derive(Clone, Default)]
+pub(crate) struct ClosedTasks {
+    siblings: Vec<TaskItem>,
+    upstream: std::sync::Arc<TaskChecks>,
 }
 
 impl ClosedTasks {
@@ -2383,22 +2789,40 @@ impl ClosedTasks {
         events: &[Event],
         checked: &CheckedWorkflow,
     ) -> Result<Self, String> {
-        applied_checks(
-            engine,
-            state,
-            events,
-            checked,
-            &state.config,
-            Checkpoint::Edit,
-        )
-        .map(|checks| Self::Upstream(std::sync::Arc::new(checks)))
+        Self::at(engine, state, events, checked, Checkpoint::Edit)
+    }
+
+    fn at(
+        engine: &Engine,
+        state: &RunState,
+        events: &[Event],
+        checked: &CheckedWorkflow,
+        point: Checkpoint<'_>,
+    ) -> Result<Self, String> {
+        if !events.iter().any(|e| matches!(&e.body, EventBody::TaskClosed {node,passed:true,..} if point != Checkpoint::Other(node))) {
+            return Ok(Self::default());
+        }
+        let checks = applied_checks(engine, state, events, checked, &state.config, point)?;
+        Ok(Self {
+            upstream: std::sync::Arc::new(checks),
+            siblings: Vec::new(),
+        })
+    }
+
+    fn with_siblings(&self, siblings: Vec<TaskItem>) -> Self {
+        Self {
+            siblings,
+            upstream: self.upstream.clone(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.siblings.is_empty() && self.upstream.specs.is_empty() && self.upstream.gone.is_empty()
     }
 
     pub(super) fn changed_proof(&self, tree: &Path, spec: Option<&SpecDocument>) -> Option<String> {
-        match self {
-            Self::Siblings(tasks) => changed_assignment_proof(tree, tasks, spec),
-            Self::Upstream(checks) => checks.proofs.changed(tree),
-        }
+        changed_assignment_proof(tree, &self.siblings, spec)
+            .or_else(|| self.upstream.proofs.changed(tree))
     }
 
     pub(super) fn append_guards(
@@ -2409,27 +2833,34 @@ impl ClosedTasks {
         commands: &mut Vec<CheckSpec>,
         gone: &mut Vec<(String, String, String, String)>,
     ) {
-        let (specs, removals, waived) = match self {
-            Self::Siblings(tasks) => (
-                tasks
-                    .iter()
-                    .flat_map(|t| task_check_specs(t, config, spec))
-                    .collect(),
-                tasks.iter().flat_map(task_gone_specs).collect(),
-                waived,
-            ),
-            Self::Upstream(checks) => (checks.specs.clone(), checks.gone.clone(), &checks.waived),
-        };
-        for mut check in specs {
-            if !is_non_contestable_criterion(&check.id, check.is_guard)
-                && waived.contains(&check.id)
+        let mut append = |mut check: CheckSpec, exceptions: &BTreeSet<String>| {
+            if is_non_contestable_criterion(&check.id, check.is_guard)
+                || !exceptions.contains(&check.id)
             {
-                continue;
+                check.is_guard = true;
+                commands.push(check);
             }
-            check.is_guard = true;
-            commands.push(check);
+        };
+        for task in &self.siblings {
+            for check in task_check_specs(task, config, spec) {
+                append(check, waived);
+            }
+            gone.extend(
+                task_gone_specs(task)
+                    .into_iter()
+                    .filter(|(id, ..)| !waived.contains(id)),
+            );
         }
-        gone.extend(removals.into_iter().filter(|(id, ..)| !waived.contains(id)));
+        for check in &self.upstream.specs {
+            append(check.clone(), &self.upstream.waived);
+        }
+        gone.extend(
+            self.upstream
+                .gone
+                .iter()
+                .filter(|(id, ..)| !self.upstream.waived.contains(id))
+                .cloned(),
+        );
     }
 }
 
@@ -2457,13 +2888,19 @@ fn unchanged_assignments(
             continue;
         }
         match &event.body {
+            EventBody::CallEntered { node: prefix, .. } if node.strip_prefix(prefix).is_some() => {
+                return Vec::new()
+            }
             EventBody::DocumentAccepted {
                 node: owner,
                 output,
                 doc_kind: DocumentKind::Tasks,
                 digest,
                 ..
-            } if event.seq.get() < seq && source == format!("nodes.{owner}.{output}") => {
+            } if event.seq.get() < seq
+                && node.parent() == owner.parent()
+                && source == format!("nodes.{}.{output}", owner.leaf()) =>
+            {
                 if !integrated {
                     return Vec::new();
                 }
@@ -2491,6 +2928,7 @@ fn unchanged_assignments(
                 task,
                 passed: true,
                 commit: Some(commit),
+                ..
             } if owner == node && event.seq.get() < seq && event.seq.get() > spec_sequence => {
                 if closed.is_empty() {
                     integrated = commit == head;
@@ -2528,11 +2966,11 @@ async fn verify_integrated_tasks_hold(
     run_id: &RunId,
     state: &RunState,
     run_tree: &Path,
-    tasks_to_verify: &[TaskItem],
+    tasks_to_verify: &ClosedTasks,
     accepted_spec: Option<&SpecDocument>,
     accepted_contested: &BTreeSet<String>,
 ) -> Result<IntegrationJudgment, ProtocolError> {
-    if let Some(path) = changed_assignment_proof(run_tree, tasks_to_verify, accepted_spec) {
+    if let Some(path) = tasks_to_verify.changed_proof(run_tree, accepted_spec) {
         return Ok(IntegrationJudgment::Checked(vec![format!(
             "Proof file differs from the accepted specification: {}",
             path.escape_debug()
@@ -2540,20 +2978,13 @@ async fn verify_integrated_tasks_hold(
     }
     let mut specs = Vec::new();
     let mut gone_checks = Vec::new();
-    for task in tasks_to_verify {
-        for spec in task_check_specs(task, &state.config, accepted_spec) {
-            if is_non_contestable_criterion(&spec.id, spec.is_guard)
-                || !accepted_contested.contains(&spec.id)
-            {
-                specs.push(spec);
-            }
-        }
-        for g in task_gone_specs(task) {
-            if !accepted_contested.contains(&g.0) {
-                gone_checks.push(g);
-            }
-        }
-    }
+    tasks_to_verify.append_guards(
+        &state.config,
+        accepted_spec,
+        accepted_contested,
+        &mut specs,
+        &mut gone_checks,
+    );
     for g in &state.config.guards {
         let gid = format!("guard:{g}");
         if let Some(def) = state.config.commands.get(g) {
@@ -2675,6 +3106,7 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::id::NodeId;
 
     fn publish_plan_and_proofs(
         engine: &Engine,
@@ -2700,6 +3132,7 @@ mod tests {
             let node = NodePath::parse(name).unwrap();
             let output = OutputName::parse(out).unwrap();
             append(EventBody::DocumentAccepted {
+                origin_seq: None,
                 node: node.clone(),
                 visit: 1,
                 output: output.clone(),
@@ -2796,6 +3229,7 @@ nodes:
             });
             let output = OutputName::parse("tasks").unwrap();
             append(EventBody::DocumentAccepted {
+                origin_seq: None,
                 node: node.clone(),
                 visit: 1,
                 output: output.clone(),
@@ -2844,6 +3278,10 @@ nodes:
                 });
             }
             append(EventBody::TaskClosed {
+                plan_digest: None,
+                plan_origin: None,
+                spec_digest: None,
+                spec_origin: None,
                 node: node.clone(),
                 task: task.clone(),
                 passed: true,
@@ -2880,6 +3318,7 @@ nodes:
                 run_changed_digest: None,
             });
             append(EventBody::DocumentAccepted {
+                origin_seq: None,
                 node: node.clone(),
                 visit: 2,
                 output: OutputName::parse("tasks").unwrap(),
@@ -2948,6 +3387,31 @@ nodes:
                 .collect::<Vec<_>>()
         };
         assert_eq!(editor_checks(&events), ["test -s second"]);
+        // A revisit of the first task guards the second one, even when
+        // their local names coincide and the first has a waiver.
+        let inherited = ClosedTasks::at(
+            &engine,
+            &state,
+            &events,
+            &checked,
+            Checkpoint::Other(&first),
+        )
+        .unwrap();
+        let mut inherited_specs = Vec::new();
+        inherited.append_guards(
+            &cfg,
+            None,
+            &BTreeSet::from(["task:edit:c1".into()]),
+            &mut inherited_specs,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            inherited_specs
+                .iter()
+                .map(|c| (c.id.as_str(), c.command.as_str(), c.is_guard))
+                .collect::<Vec<_>>(),
+            [("second/task:edit:c1", "test -s second", true)]
+        );
         let mut base_only = events.clone();
         for event in &mut base_only {
             if let EventBody::DecisionResolved { option, .. } = &mut event.body {
@@ -3068,6 +3532,7 @@ nodes:
         let node = NodePath::parse("plan").unwrap();
         let output = OutputName::parse("tasks").unwrap();
         append(EventBody::DocumentAccepted {
+            origin_seq: None,
             node: node.clone(),
             visit: 2,
             output: output.clone(),
@@ -3141,6 +3606,10 @@ nodes:
         );
         let mut revised = TasksDocument::example();
         append(EventBody::TaskClosed {
+            plan_digest: None,
+            plan_origin: None,
+            spec_digest: None,
+            spec_origin: None,
             node: NodePath::parse("implement").unwrap(),
             task: revised.tasks[0].id.clone(),
             passed: true,
@@ -3154,6 +3623,7 @@ nodes:
         let node = NodePath::parse("plan").unwrap();
         let output = OutputName::parse("tasks").unwrap();
         append(EventBody::DocumentAccepted {
+            origin_seq: None,
             node: node.clone(),
             visit: 2,
             output: output.clone(),
@@ -3432,6 +3902,7 @@ nodes:
         });
         for task in &plan.tasks {
             append(EventBody::TaskStarted {
+                binding_seq: None,
                 node: worker.clone(),
                 task: task.id.clone(),
                 attempt: 1,
@@ -3440,6 +3911,10 @@ nodes:
                 repair: None,
             });
             append(EventBody::TaskClosed {
+                plan_digest: None,
+                plan_origin: None,
+                spec_digest: None,
+                spec_origin: None,
                 node: worker.clone(),
                 task: task.id.clone(),
                 passed: true,

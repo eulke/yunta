@@ -54,6 +54,11 @@ pub enum Step {
         node: NodePath,
         visit: u32,
     },
+    RunCall {
+        step: StepId,
+        node: NodePath,
+        visit: u32,
+    },
     RunTasks {
         step: StepId,
         node: NodePath,
@@ -118,7 +123,7 @@ pub fn expiry_option<'a>(
     if !open.notes.is_empty() || open.kind != DecisionKind::Gate {
         return None;
     }
-    let id = NodeId::parse(open.node.as_str()).ok()?;
+    let id = open.node.leaf();
     let NodeKind::Gate(gate) = &plan.workflow.nodes.get(&id)?.kind else {
         return None;
     };
@@ -143,13 +148,16 @@ pub fn precedes_edits(gate: &NodeId, plan: &CheckedWorkflow, state: &RunState) -
 /// Publishing a document or approving it can add checks to an unchanged tree.
 /// A final gate showing only the diff can reuse its preceding judgment.
 /// A check before a new implementation cannot certify the finished work.
-fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
+fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow, publishing: bool) -> bool {
     if !state.has_changes() {
         return false;
     }
     let Some(at) = state.delivery_judgments.get(&state.head_commit) else {
         return true;
     };
+    if publishing && !at.includes_enclosing_invariants {
+        return true;
+    }
     let obligation = |kind: &OutputType| {
         matches!(
             kind,
@@ -161,21 +169,16 @@ fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
             .nodes
             .get(&NodePath::from_node(id))
             .and_then(|visit| visit.last_finished_seq)
-            .is_some_and(|seq| seq > at.get())
+            .is_some_and(|seq| seq > at.at.get())
     };
     plan.workflow.nodes.iter().any(|(id, node)| {
         match &node.kind {
             NodeKind::Gate(gate) => {
                 let approves = gate.shows.iter().any(|read| {
                     let ReadKind::NodeOutput { node, output, .. } = &read.kind else {
-                        return false;
+                        return matches!(read.kind, ReadKind::Input { .. });
                     };
-                    plan.workflow.nodes.get(node).is_some_and(|source| {
-                        source
-                            .declared_outputs()
-                            .get(output)
-                            .is_some_and(obligation)
-                    })
+                    plan.declared_outputs_for(node).get(output).is_some_and(obligation)
                 });
                 // A predicate producer can put an earlier approval back
                 // in the walk without a new answer at the gate itself.
@@ -189,7 +192,7 @@ fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow) -> bool {
                         }))
             }
             NodeKind::Agent(agent) => newer(id) && agent.outputs.values().any(obligation),
-            NodeKind::Tasks(_) => newer(id),
+            NodeKind::Tasks(_) | NodeKind::Call(_) => newer(id),
             _ => false,
         }
     })
@@ -205,7 +208,8 @@ fn judgment_before(
 ) -> Option<Step> {
     let delivery = matches!(kind, NodeKind::PullRequest(_))
         || matches!(kind, NodeKind::Gate(g) if g.shows.iter().any(|r| r.kind == ReadKind::Changes));
-    if !delivery || !needs_delivery_judgment(state, plan) {
+    if !delivery || !needs_delivery_judgment(state, plan, matches!(kind, NodeKind::PullRequest(_)))
+    {
         return None;
     }
     let path = NodePath::from_node(id);
@@ -224,6 +228,299 @@ fn judgment_before(
 
 /// Pure scheduler computing the exact next [`Step`]s from `state` and `plan`.
 pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
+    next_inner(state, plan, false)
+}
+
+/// Pure scheduler for an active `kind: call` sub-workflow frame.
+///
+/// Defers releasing run-wide ephemeral environments to the enclosing root workflow and runs
+/// end-of-call delivery judgment only when the called workflow declares its own invariants.
+pub fn next_for_call(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
+    next_inner(state, plan, true)
+}
+
+/// Projects a parent [`RunState`] into the child-relative view for an active `call` frame
+/// at `call_path` so the same deterministic scheduler can drive nested sub-workflows.
+pub fn project_call_state(
+    root_state: &RunState,
+    call_path: &NodePath,
+    frame: &crate::fold::ActiveCallFrame,
+) -> RunState {
+    let mut nodes = BTreeMap::new();
+    for (path, ns) in &root_state.nodes {
+        if let Some(rel) = path.strip_prefix(call_path) {
+            if rel.depth() == 1 {
+                nodes.insert(rel, ns.clone());
+            }
+        }
+    }
+
+    let mut open_decisions = BTreeMap::new();
+    let mut expired_decisions = BTreeSet::new();
+    for (did, od) in &root_state.open_decisions {
+        if let Some(rel) = od.node.strip_prefix(call_path) {
+            if rel.depth() == 1 {
+                let mut child_od = od.clone();
+                child_od.node = rel;
+                open_decisions.insert(did.clone(), child_od);
+                if root_state.expired_decisions.contains(did) {
+                    expired_decisions.insert(did.clone());
+                }
+                continue;
+            }
+        }
+        // Keep non-local open decisions visible so the child scheduler waits instead of advancing.
+        open_decisions.insert(did.clone(), od.clone());
+    }
+
+    let mut active_sessions = BTreeMap::new();
+    for (sid, path) in &root_state.active_sessions {
+        if let Some(rel) = path.strip_prefix(call_path) {
+            active_sessions.insert(sid.clone(), rel);
+        }
+    }
+
+    let writer_lease_held_by = root_state
+        .writer_lease_held_by
+        .as_ref()
+        .and_then(|p| p.strip_prefix(call_path));
+
+    RunState {
+        run_id: root_state.run_id.clone(),
+        project: root_state.project.clone(),
+        workflow: Some(frame.workflow.clone()),
+        workflow_digest: Some(frame.workflow_digest.clone()),
+        config: root_state.config.clone(),
+        status: root_state.status,
+        stop_reason: root_state.stop_reason.clone(),
+        outcome: root_state.outcome,
+        receipt: root_state.receipt.clone(),
+        base_sha: root_state.base_sha.clone(),
+        head_commit: root_state.head_commit.clone(),
+        last_seq: root_state.last_seq,
+        has_unknown_event: root_state.has_unknown_event,
+        inputs: frame.inputs.clone(),
+        given_gates: frame.given_gates.clone(),
+        gates: frame.gates.clone(),
+        nodes,
+        open_decisions,
+        parked_sessions: root_state.parked_sessions.clone(),
+        active_sessions,
+        active_leases: root_state.active_leases.clone(),
+        deadlines: root_state.deadlines.clone(),
+        tokens: root_state.tokens,
+        grants: root_state.grants.clone(),
+        open_findings: root_state.open_findings.clone(),
+        delivery_judgments: frame.delivery_judgments.clone(),
+        allocations: root_state.allocations.clone(),
+        partial_usage: root_state.partial_usage.clone(),
+        expired_decisions,
+        total_node_visits: root_state.total_node_visits,
+        writer_lease_held_by,
+        bound_branch: root_state.bound_branch.clone(),
+        knowledge_pins: root_state.knowledge_pins.clone(),
+        work_item_fingerprint: root_state.work_item_fingerprint.clone(),
+        effective_level: root_state.effective_level,
+        active_environments: root_state.active_environments.clone(),
+        spend_project: root_state.spend_project.clone(),
+        changed_paths: root_state.changed_paths.clone(),
+        ask_always: root_state.ask_always,
+        runner_overrides: root_state.runner_overrides.clone(),
+        merge_repair_item_id: root_state.merge_repair_item_id.clone(),
+        worker_interruptions: root_state.worker_interruptions.clone(),
+        active_calls: BTreeMap::new(),
+    }
+}
+
+/// Qualifies every child-relative [`NodePath`] and [`StepId`] inside `step` beneath `call_path`,
+/// preserving monotonically increasing visit numbers across repeated call invocations.
+pub fn prefix_step(call_path: &NodePath, call_visit: u32, step: Step) -> Step {
+    let prefix_menu = |menu: Vec<DecisionOption>| -> Vec<DecisionOption> {
+        menu.into_iter()
+            .map(|mut opt| {
+                if let Some(target) = opt.to {
+                    opt.to = Some(call_path.join_path(&target));
+                }
+                opt
+            })
+            .collect()
+    };
+    match step {
+        Step::LeaseTree {
+            step,
+            node,
+            writable,
+        } => {
+            let full = call_path.join_path(&node);
+            Step::LeaseTree {
+                step: step.with_call_prefix(call_path),
+                node: full,
+                writable,
+            }
+        }
+        Step::ReleaseTree { step } => Step::ReleaseTree { step },
+        Step::ProvisionEnv {
+            step,
+            node,
+            env_name,
+        } => {
+            let full = call_path.join_path(&node);
+            Step::ProvisionEnv {
+                step: step.with_call_prefix(call_path),
+                node: full,
+                env_name,
+            }
+        }
+        Step::ReleaseEnv { step, env_name } => Step::ReleaseEnv { step, env_name },
+        Step::CheckpointToBlob { step, node } => {
+            let full = call_path.join_path(&node);
+            Step::CheckpointToBlob {
+                step: step.with_call_prefix(call_path),
+                node: full,
+            }
+        }
+        Step::RunAgent { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunAgent {
+                step: StepId::derive(&full, visit, None, StepKind::Turn, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::RunCommand { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunCommand {
+                step: StepId::derive(&full, visit, None, StepKind::Command, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::RunCall { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunCall {
+                step: StepId::derive(&full, visit, None, StepKind::Call, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::RunTasks { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::RunTasks {
+                step: StepId::derive(&full, visit, None, StepKind::Turn, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::OpenGate {
+            node,
+            visit,
+            menu,
+            auto_answer,
+            discarded_auto,
+            ..
+        } => {
+            let full = call_path.join_path(&node);
+            Step::OpenGate {
+                step: StepId::derive(&full, visit, None, StepKind::Decision, 1),
+                node: full,
+                visit,
+                menu: prefix_menu(menu),
+                auto_answer,
+                discarded_auto,
+            }
+        }
+        Step::ReopenGate {
+            step,
+            gate,
+            from,
+            to,
+            menu,
+            auto_by_fit,
+        } => Step::ReopenGate {
+            step,
+            gate,
+            from,
+            to,
+            menu: prefix_menu(menu),
+            auto_by_fit,
+        },
+        Step::RouteFailure {
+            step,
+            from,
+            to,
+            round,
+            rule,
+        } => {
+            let full_from = call_path.join_path(&from);
+            let full_to = call_path.join_path(&to);
+            Step::RouteFailure {
+                step: step.with_call_prefix(call_path),
+                from: full_from,
+                to: full_to,
+                round,
+                rule,
+            }
+        }
+        Step::OpenFailureDecision {
+            step,
+            node,
+            failure,
+            menu,
+        } => {
+            let full = call_path.join_path(&node);
+            Step::OpenFailureDecision {
+                step: step.with_call_prefix(call_path),
+                node: full,
+                failure,
+                menu: prefix_menu(menu),
+            }
+        }
+        Step::ResolveExpiredDecision {
+            step,
+            decision,
+            option,
+        } => Step::ResolveExpiredDecision {
+            step,
+            decision,
+            option,
+        },
+        Step::DeliveryJudge {
+            step,
+            commit,
+            delivery_point,
+        } => {
+            let dp = format!("{}/{delivery_point}", call_path.as_str());
+            let dp_node = NodePath::parse(&dp).unwrap_or_else(|_| call_path.clone());
+            let prefixed_step = if step.as_str().starts_with("run:") {
+                StepId::derive(
+                    &dp_node,
+                    call_visit.max(1),
+                    None,
+                    StepKind::DeliveryJudge,
+                    1,
+                )
+            } else {
+                step.with_call_prefix(call_path)
+            };
+            Step::DeliveryJudge {
+                step: prefixed_step,
+                commit,
+                delivery_point: dp,
+            }
+        }
+        Step::OpenPullRequest { node, visit, .. } => {
+            let full = call_path.join_path(&node);
+            Step::OpenPullRequest {
+                step: StepId::derive(&full, visit, None, StepKind::PullRequest, 1),
+                node: full,
+                visit,
+            }
+        }
+        Step::Finish { step, outcome } => Step::Finish { step, outcome },
+    }
+}
+
+fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) -> Vec<Step> {
     if state.status.is_final() || state.status == RunStatus::Stopped || state.has_unknown_event {
         return Vec::new();
     }
@@ -394,16 +691,6 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                                             .map(|(_, t)| NodePath::from_node(t)),
                                     });
                                 }
-                                if let Err(detail) = gate_outputs(&plan.workflow, g, Some(&env)) {
-                                    return vec![guard_failure(
-                                        NodePath::from_node(&nid),
-                                        state
-                                            .nodes
-                                            .get(&NodePath::from_node(&nid))
-                                            .map_or(1, |ns| ns.visits + 1),
-                                        detail,
-                                    )];
-                                }
                                 return vec![Step::ReopenGate {
                                     step: StepId::derive(
                                         &NodePath::from_node(&nid),
@@ -504,7 +791,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             return vec![step];
         }
 
-        if node.writes_tree() {
+        if node.writes_tree() || matches!(node.kind, NodeKind::Call(_)) {
             if writer_scheduled || !ready_steps.is_empty() {
                 continue;
             }
@@ -572,7 +859,9 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 8. Final delivery judgment at `end` when changes exist and have not been judged.
-    if needs_delivery_judgment(state, plan) {
+    if (!is_subworkflow || !plan.invariants.is_empty())
+        && needs_delivery_judgment(state, plan, false)
+    {
         return vec![Step::DeliveryJudge {
             step: StepId::run_level(StepKind::DeliveryJudge, 1),
             commit: state.head_commit.clone(),
@@ -580,8 +869,8 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         }];
     }
 
-    // 8b. Release any provisioned ephemeral environments before finishing the run.
-    if !state.active_environments.is_empty() {
+    // 8b. Release any provisioned ephemeral environments before finishing the root run.
+    if !is_subworkflow && !state.active_environments.is_empty() {
         return state
             .active_environments
             .keys()
@@ -659,77 +948,56 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
     }
 }
 
-/// A gate can address one plan and its proof set. A missing selection
-/// uses the implicit display. An empty selection excludes all explicit reads.
+/// The original positions of visible document reads in a gate. Positions
+/// stay stable when a conditional read disappears, including across calls.
 #[derive(Default)]
-pub struct GateOutputs<'a> {
-    plan: Option<(&'a str, &'a str)>,
-    proof: Option<(&'a str, &'a str)>,
-}
+pub struct GateOutputs(BTreeSet<usize>);
 
-impl GateOutputs<'_> {
-    /// Whether this output is part of the displayed agreement.
-    pub fn contains(&self, source: &(&str, &str)) -> bool {
-        self.plan.as_ref() == Some(source) || self.proof.as_ref() == Some(source)
+impl GateOutputs {
+    /// Whether a read at this zero-based position belongs to the decision.
+    pub fn includes(&self, slot: usize) -> bool {
+        self.0.contains(&slot)
     }
 }
 
-/// One decision addresses a single plan and a single proof set. Task IDs
-/// and notes are local to that pair. Detect unconditional conflicts during
-/// checking and resolve conditional alternatives against the opening facts.
-pub fn gate_outputs<'a>(
-    workflow: &crate::workflow::Workflow,
-    gate: &'a crate::workflow::GateNode,
+/// No explicit sources permits the implicit display. An empty selection
+/// excludes every explicit document without falling back to another one.
+pub fn gate_outputs(
+    gate: &crate::workflow::GateNode,
     env: Option<&MapValueEnv>,
-) -> Result<Option<GateOutputs<'a>>, String> {
+) -> Option<GateOutputs> {
     let mut sources = None;
-    for read in &gate.shows {
-        let ReadKind::NodeOutput {
-            node,
-            output,
-            optional,
-        } = &read.kind
-        else {
-            continue;
+    for (slot, read) in gate.shows.iter().enumerate() {
+        let key = match &read.kind {
+            ReadKind::NodeOutput {
+                node,
+                output,
+                optional,
+            } => optional.then(|| format!("nodes.{node}.{output}")),
+            ReadKind::Input { name, optional } => optional.then(|| format!("inputs.{name}")),
+            _ => continue,
         };
         let selected = sources.get_or_insert_with(GateOutputs::default);
-        if *optional
-            && matches!(
-                env.and_then(|values| values.values.get(&format!("nodes.{node}.{output}"))),
+        if key.is_some_and(|key| {
+            matches!(
+                env.and_then(|values| values.values.get(&key)),
                 None | Some(ExprValue::Absent)
             )
-        {
+        }) {
             continue;
         }
-        if let Some(condition) = &read.when {
-            if !env.is_some_and(|values| {
+        if read.when.as_ref().is_none_or(|condition| {
+            env.is_some_and(|values| {
                 matches!(
                     eval_expr(condition, values),
                     Ok(Some(ExprValue::Bool(true)))
                 )
-            }) {
-                continue;
-            }
-        }
-        let source = (node.as_str(), output.as_str());
-        let kind = workflow
-            .nodes
-            .get(node)
-            .and_then(|producer| producer.declared_outputs().get(output).copied());
-        let (slot, name) = match kind {
-            Some(OutputType::Document(DocumentKind::Tasks)) => (&mut selected.plan, "tasks"),
-            Some(OutputType::Document(DocumentKind::Spec)) => (&mut selected.proof, "spec"),
-            _ => continue,
-        };
-        if let Some((previous, key)) = slot.replace(source) {
-            if (previous, key) != source {
-                return Err(format!(
-                    "A decision cannot show both {name} documents nodes.{previous}.{key} and nodes.{node}.{output}. Use separate gates or select one document."
-                ));
-            }
+            })
+        }) {
+            selected.0.insert(slot);
         }
     }
-    Ok(sources)
+    sources
 }
 
 /// Builds a [`MapValueEnv`] containing typed run inputs, built-in run/project/workflow/work_item/vars
@@ -775,6 +1043,12 @@ pub fn excluded_reasons(
             Some((path, reason))
         })
         .collect()
+}
+
+/// Returns the set of node IDs active on the current walk of `plan` under `state`.
+/// Excluded branch nodes are omitted so stale outputs from prior branches cannot be exported.
+pub fn active_walk_nodes(state: &RunState, plan: &CheckedWorkflow) -> BTreeSet<NodeId> {
+    resolve_walk(state, plan).active
 }
 
 pub(crate) struct Walk {
@@ -898,13 +1172,21 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
         );
     }
     for (path, ns) in &state.nodes {
-        if ns.outputs.is_empty() {
-            continue;
-        }
         let declared = NodeId::parse(path.as_str())
             .ok()
-            .and_then(|id| plan.workflow.nodes.get(&id))
-            .map(|node| node.declared_outputs());
+            .map(|id| plan.declared_outputs_for(&id));
+        // A completed producer that omits an optional export supplies absence.
+        // A preview without simulated facts must still wait for the producer.
+        if NodeId::parse(path.as_str()).is_ok_and(|id| plan.call_outputs.contains_key(&id))
+            && ns.last_finished_seq.is_some()
+            && !ns.in_flight
+            && ns.last_failed.is_none()
+        {
+            for name in declared.iter().flat_map(|d| d.keys()) {
+                env.values
+                    .insert(format!("nodes.{path}.{name}"), ExprValue::Absent);
+            }
+        }
         for (out_name, val) in &ns.outputs {
             let key = format!("nodes.{}.{}", path.as_str(), out_name.as_str());
             let kind = declared
@@ -965,7 +1247,7 @@ pub(crate) fn resolve_conditions(
         }
         // Previous visits stay in the log, but cannot authorize a different branch.
         let gate = matches!(node.kind, NodeKind::Gate(_)).then(|| format!("gates.{nid}"));
-        let outputs = node.declared_outputs();
+        let outputs = plan.declared_outputs_for(nid);
         for key in gate
             .into_iter()
             .chain(outputs.keys().map(|out| format!("nodes.{nid}.{out}")))
@@ -1223,7 +1505,6 @@ pub fn may_request_reopen(
             env.values.get(&format!("gates.{gid}")),
             Some(ExprValue::Text(_))
         )
-        && gate_outputs(&plan.workflow, gate, Some(&env)).is_ok()
         && target.as_str() != "keep"
         && gate
             .options
@@ -1405,9 +1686,6 @@ fn step_for_node(
             visit,
         },
         NodeKind::Gate(g) => {
-            if let Err(detail) = gate_outputs(&plan.workflow, g, Some(env)) {
-                return guard_failure(path, visit, detail);
-            }
             let mut menu = Vec::new();
             for opt in &g.options {
                 let mut offered = true;
@@ -1521,8 +1799,8 @@ fn step_for_node(
                 discarded_auto,
             }
         }
-        NodeKind::Call(_) => Step::RunCommand {
-            step: StepId::derive(&path, visit, None, StepKind::Command, 1),
+        NodeKind::Call(_) => Step::RunCall {
+            step: StepId::derive(&path, visit, None, StepKind::Call, 1),
             node: path,
             visit,
         },
@@ -1628,6 +1906,7 @@ pub fn run_pure_driver(
         match step {
             Step::RunAgent { node, visit, .. }
             | Step::RunCommand { node, visit, .. }
+            | Step::RunCall { node, visit, .. }
             | Step::RunTasks { node, visit, .. }
             | Step::OpenPullRequest { node, visit, .. } => {
                 push(
@@ -1833,6 +2112,7 @@ pub fn run_pure_driver(
                         commit,
                         delivery_point,
                         results: Vec::new(),
+                        includes_enclosing_invariants: true,
                     },
                     &mut state,
                     &mut events,
@@ -1992,11 +2272,12 @@ nodes:
                     step: StepId::run_level(StepKind::DeliveryJudge, 1),
                     commit: "candidate".into(),
                     delivery_point: "settle".into(),
+                    includes_enclosing_invariants: true,
                     results: vec![],
                 },
             ),
         );
-        assert!(!needs_delivery_judgment(&state, &plan));
+        assert!(!needs_delivery_judgment(&state, &plan, false));
         state = fold(
             state,
             &mk_ev(
@@ -2008,7 +2289,7 @@ nodes:
             ),
         );
         assert!(!excluded_reasons(&state, &plan).contains_key(&gate));
-        assert!(needs_delivery_judgment(&state, &plan));
+        assert!(needs_delivery_judgment(&state, &plan, false));
     }
 
     fn test_cfg() -> Config {

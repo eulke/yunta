@@ -396,20 +396,16 @@ nodes:
         Arc::new(Dispatcher::new(engine, tmp.path().join("daemon.sock"), "alice".into()).unwrap());
     let admin = AuthContext::local_admin("alice".into());
 
-    // 2. `kind: call` fails closed in both `workflow.check` and `run.start`.
+    // 2. Valid `kind: call` passes `workflow.check` and runs end-to-end, while unknown call targets still fail closed.
     let call_check: yunta_protocol::views::WorkflowCheckView =
         rpc_ok(&disp, &admin, "workflow.check", json!({ "name": "caller" })).await;
-    assert!(!call_check.ok);
     assert!(
-        call_check
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("kind: call") && d.message.contains("fail-closed")),
-        "expected fail-closed kind: call diagnostic, got {:?}",
+        call_check.ok,
+        "valid kind: call must pass workflow.check, got {:?}",
         call_check.diagnostics
     );
 
-    let call_start_err = rpc_call(
+    let call_run: yunta_protocol::views::RunView = rpc_ok(
         &disp,
         &admin,
         "run.start",
@@ -418,9 +414,27 @@ nodes:
             ..Default::default()
         }),
     )
-    .await
-    .expect_err("run.start on kind: call must fail closed");
-    assert_eq!(call_start_err.code, ErrorCode::Invalid);
+    .await;
+    assert_eq!(call_run.workflow.as_str(), "caller");
+
+    let missing_call_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({
+            "source": "version: 1\ndescription: Bad caller\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  c:\n    kind: call\n    workflow: nonexistent-sub\n"
+        }),
+    )
+    .await;
+    assert!(!missing_call_check.ok);
+    assert!(
+        missing_call_check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unknown called workflow")),
+        "expected unknown called workflow diagnostic, got {:?}",
+        missing_call_check.diagnostics
+    );
 
     // 3. Prompt file `${...}`, DAG ordering, and PR title `${...}` templates are checked statically.
     let bad_file_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(

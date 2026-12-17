@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasm_bindgen::prelude::wasm_bindgen;
-use yunta_domain::check::{check_workflow, CheckContext, CheckDiagnostic, CheckProfile};
+use yunta_domain::check::{check_local_workflow, CheckDiagnostic, CheckProfile};
 use yunta_domain::config::{
     AskPolicy, CommandReportFormat, CommandSpec, Config, HookFailPolicy, HookStep, KnownCli,
     McpServerConfig, ProviderConfig, RunnerConfig, SecretSource,
@@ -453,11 +453,7 @@ pub fn parse_and_check_workflow_with_config_impl(
         },
         None => Config::default(),
     };
-    let ctx = CheckContext {
-        profile: CheckProfile::Standard,
-        ..CheckContext::default()
-    };
-    match check_workflow(wf, &cfg, &ctx) {
+    match check_local_workflow(wf, &cfg, CheckProfile::Standard) {
         Ok(_) => WasmWorkflowCheckResult {
             ok: true,
             diagnostics: Vec::new(),
@@ -1165,5 +1161,28 @@ nodes:
             "declared inherited command.environment must pass check: {:?}",
             with_env.diagnostics
         );
+    }
+
+    #[test]
+    fn apply_workflow_edit_rejects_duplicate_json_fields() {
+        let dup_single = apply_workflow_edit_impl(
+            VALID_WF,
+            r#"{"op":"remove_node","id":"plan","id":"finish"}"#,
+        );
+        assert!(!dup_single.ok);
+        assert!(dup_single
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid WorkflowEdit JSON payload:")));
+
+        let dup_batch = apply_workflow_edit_impl(
+            VALID_WF,
+            r#"[{"op":"remove_node","id":"plan","id":"finish"}]"#,
+        );
+        assert!(!dup_batch.ok);
+        assert!(dup_batch
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid WorkflowEdit batch JSON payload:")));
     }
 }

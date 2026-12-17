@@ -19,7 +19,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{CommandName, NodeId, NodePath, RunId, SessionId, StepId, StepKind};
+use yunta_domain::id::{CommandName, NodePath, RunId, SessionId, StepId, StepKind};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
 use yunta_exec::command::{run_confined_command, ExecError};
@@ -279,14 +279,15 @@ fn dir_size_bytes_bounded(root: &Path, limit: u64) -> u64 {
 }
 
 /// Computes the effective write scope for closing judgment and live `check`, preserving
-/// prior `ScopeDecided` grants and mid-session `request_scope` grants even when `plan: self`
-/// narrows its initial `["**"]` wildcard to the accepted plan's task scopes.
+/// prior `ScopeDecided` grants and mid-session `request_scope` grants while clamping every
+/// pattern under Adoption Level 0 (`repro_only`) to `workspace.test_paths`.
 pub(crate) fn effective_session_scope(
     plan_self: bool,
     scope_patterns: &[String],
     granted_scope: &[String],
     accepted_plan_self: Option<&TasksDocument>,
     extra_scope: &[String],
+    level0_test_paths: Option<&[String]>,
 ) -> Vec<String> {
     let mut effective_scope = if plan_self {
         if let Some(plan) = accepted_plan_self {
@@ -299,6 +300,10 @@ pub(crate) fn effective_session_scope(
     };
     effective_scope.extend(granted_scope.iter().cloned());
     effective_scope.extend(extra_scope.iter().cloned());
+    if let Some(test_paths) = level0_test_paths {
+        effective_scope
+            .retain(|pat| crate::tools::validate::scope_pattern_contained_in(pat, test_paths));
+    }
     effective_scope
 }
 
@@ -370,12 +375,15 @@ pub(crate) async fn evaluate_closing_judgment(
             .lock()
             .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
             .unwrap_or_default();
+        let level0_test_paths = (inv.state.effective_level == Some(0))
+            .then_some(inv.state.config.workspace.test_paths.as_slice());
         let effective_scope = effective_session_scope(
             inv.plan_self,
             &inv.scope_patterns,
             &inv.granted_scope,
             accepted_plan_self.as_ref(),
             &extra_scope,
+            level0_test_paths,
         );
 
         if let Some(audited) = audit_tree_against_policy(
@@ -384,6 +392,7 @@ pub(crate) async fn evaluate_closing_judgment(
             &inv.base_commit,
             &inv.state.config,
             &effective_scope,
+            level0_test_paths,
             inv.current_task.as_ref(),
             inv.accepted_spec.as_ref(),
             &inv.spec_protected_files,
@@ -1071,14 +1080,24 @@ pub(crate) async fn evaluate_closing_judgment(
     for ev in &fresh_events {
         fresh_state = fold(fresh_state, ev);
     }
-    let node_id = NodeId::parse(inv.node.as_str()).ok();
-    let env = value_env_for_node(&fresh_state, &inv.checked, node_id.as_ref());
+    let scoped_state = inv
+        .node
+        .parent()
+        .and_then(|cp| {
+            fresh_state
+                .active_calls
+                .get(&cp)
+                .map(|f| yunta_domain::scheduler::project_call_state(&fresh_state, &cp, f))
+        })
+        .unwrap_or(fresh_state);
+    let node_id = Some(inv.node.leaf());
+    let env = value_env_for_node(&scoped_state, &inv.checked, node_id.as_ref());
     for nc in &inv.node_criteria {
         if let NodeCriterion::Expect { expr, raw, .. } = nc {
             let passed = matches!(eval_expr(expr, &env), Ok(Some(ExprValue::Bool(true))));
             if !passed {
                 if expr_calls_open(expr) {
-                    let sev = if fresh_state
+                    let sev = if scoped_state
                         .open_findings
                         .values()
                         .any(|s| *s == FindingSeverity::Blocking)
@@ -1087,7 +1106,7 @@ pub(crate) async fn evaluate_closing_judgment(
                     } else {
                         FindingSeverity::Major
                     };
-                    let open_count = u32::try_from(fresh_state.open_findings.len()).unwrap_or(1);
+                    let open_count = u32::try_from(scoped_state.open_findings.len()).unwrap_or(1);
                     return Ok(ClosingVerdict::Terminal(Failure::Findings {
                         severity: sev,
                         open_count,
@@ -1334,6 +1353,7 @@ async fn audit_tree_against_policy(
     base_commit: &str,
     config: &Config,
     scope: &[String],
+    level0_test_paths: Option<&[String]>,
     current_task: Option<&TaskItem>,
     accepted_spec: Option<&SpecDocument>,
     spec_protected_files: &[PathBuf],
@@ -1397,7 +1417,14 @@ async fn audit_tree_against_policy(
         .collect();
     let out_of_scope: Vec<String> = changed
         .iter()
-        .filter(|p| !unchanged_spec_files.contains(p.as_str()) && !path_in_scope_list(p, scope))
+        .filter(|p| {
+            if unchanged_spec_files.contains(p.as_str()) {
+                return false;
+            }
+            let in_session_scope = path_in_scope_list(p, scope);
+            let in_level0_ceiling = level0_test_paths.is_none_or(|tp| path_in_scope_list(p, tp));
+            !in_session_scope || !in_level0_ceiling
+        })
         .cloned()
         .collect();
 
@@ -1450,6 +1477,7 @@ pub(crate) async fn run_live_check(
     tree: &Path,
     base_commit: &str,
     scope: &[String],
+    level0_test_paths: Option<&[String]>,
     writes_tree: bool,
     current_task: Option<&TaskItem>,
     plan_self_tasks: Option<&TasksDocument>,
@@ -1568,6 +1596,7 @@ pub(crate) async fn run_live_check(
             base_commit,
             config,
             scope,
+            level0_test_paths,
             current_task,
             accepted_spec,
             spec_protected_files,
@@ -1646,8 +1675,17 @@ pub(crate) async fn run_live_check(
         for ev in &run_events {
             fresh_state = fold(fresh_state, ev);
         }
-        let node_id = NodeId::parse(node.as_str()).ok();
-        let env = value_env_for_node(&fresh_state, checked, node_id.as_ref());
+        let scoped_state = node
+            .parent()
+            .and_then(|cp| {
+                fresh_state
+                    .active_calls
+                    .get(&cp)
+                    .map(|f| yunta_domain::scheduler::project_call_state(&fresh_state, &cp, f))
+            })
+            .unwrap_or(fresh_state);
+        let node_id = Some(node.leaf());
+        let env = value_env_for_node(&scoped_state, checked, node_id.as_ref());
         for (id, expr, raw, proves) in expect_checks {
             let ok = matches!(eval_expr(&expr, &env), Ok(Some(ExprValue::Bool(true))));
             if ok {
@@ -1947,4 +1985,60 @@ pub(crate) fn collect_findings_json(
     map.into_values()
         .filter(|v| include_closed || v.get("status").and_then(Value::as_str) == Some("open"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn audit_tree_enforces_level0_nonrecursive_test_paths_ceiling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let trees = tmp.path().join("trees");
+        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
+        std::fs::write(repo.join("tests/repro.rs"), "// base\n").unwrap();
+        std::fs::write(repo.join("tests/sub/deep.rs"), "// base\n").unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        git.commit_all(&repo, "init").unwrap();
+        let base_commit = git.run(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let base_commit = base_commit.stdout.trim().to_string();
+
+        // Agent edits both `tests/repro.rs` (allowed by `tests/*`) and `tests/sub/deep.rs`
+        // (matched by literal directory prefix `tests/sub`, but OUTSIDE non-recursive `tests/*`).
+        std::fs::write(repo.join("tests/repro.rs"), "// updated\n").unwrap();
+        std::fs::write(repo.join("tests/sub/deep.rs"), "// escaped\n").unwrap();
+
+        let ws = yunta_workspace::manager::WorkspaceManager::new(repo.clone(), trees).unwrap();
+        let cfg = Config::default();
+        let session_scope = vec!["tests/repro.rs".to_string(), "tests/sub".to_string()];
+        let level0_test_paths = vec!["tests/*".to_string()];
+
+        let audited = audit_tree_against_policy(
+            &ws,
+            &repo,
+            &base_commit,
+            &cfg,
+            &session_scope,
+            Some(&level0_test_paths),
+            None,
+            None,
+            &[],
+            &Default::default(),
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("audit should succeed");
+        assert!(
+            audited.out_of_scope.iter().any(|p| p == "tests/sub/deep.rs"),
+            "non-recursive Level 0 test_paths `tests/*` must reject `tests/sub/deep.rs` even when session scope includes literal `tests/sub`: {:?}",
+            audited.out_of_scope
+        );
+        assert!(
+            !audited.out_of_scope.iter().any(|p| p == "tests/repro.rs"),
+            "`tests/repro.rs` must remain permitted under `tests/*`: {:?}",
+            audited.out_of_scope
+        );
+    }
 }

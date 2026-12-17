@@ -344,6 +344,10 @@ nodes:
         push(
             &mut events,
             EventBody::TaskClosed {
+                plan_digest: None,
+                plan_origin: None,
+                spec_digest: None,
+                spec_origin: None,
                 node: NodePath::parse("build").unwrap(),
                 task: TaskId::parse(id).unwrap(),
                 passed: true,

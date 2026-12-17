@@ -186,6 +186,12 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
     let mut menu = vec![];
     if kind == DecisionKind::Contest {
         bodies.push(EventBody::CriterionContested {
+            plan_digest: None,
+            plan_origin: None,
+            plan_session: None,
+            spec_digest: None,
+            spec_origin: None,
+            spec_session: None,
             decision: Some(decision.clone()),
             node: node.clone(),
             task: None,
