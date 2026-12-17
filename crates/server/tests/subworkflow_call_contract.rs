@@ -3145,7 +3145,7 @@ nodes:
                 vec![(
                     yunta_domain::event::Actor::engine(),
                     EventBody::DecisionResolved {
-  checked_revision: None,
+                        checked_revision: None,
                         decision: open_dec_id,
                         option: OptionId::parse("go").unwrap(),
                         text: None,
@@ -3427,9 +3427,18 @@ nodes:
         .id
         .clone();
 
-    let shown = disp.engine().get_decision(&paused.id, &dec_id).expect("conditional reads use recorded call outputs");
+    let shown = disp
+        .engine()
+        .get_decision(&paused.id, &dec_id)
+        .expect("conditional reads use recorded call outputs");
     for position in [1, 2] {
-        assert!(shown.base_criteria.iter().any(|item| item.criterion_id.starts_with(&format!("shown:{position}/task:"))), "{:?}",shown.base_criteria);
+        assert!(
+            shown.base_criteria.iter().any(|item| item
+                .criterion_id
+                .starts_with(&format!("shown:{position}/task:"))),
+            "{:?}",
+            shown.base_criteria
+        );
     }
     let note_a = "QUALIFIED_SLOT_1_ONLY_MARKER";
     let note_b = "QUALIFIED_SLOT_2_ONLY_MARKER";
