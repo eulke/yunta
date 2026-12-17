@@ -139,7 +139,7 @@ pub fn expiry_option<'a>(
 pub fn precedes_edits(gate: &NodeId, plan: &CheckedWorkflow, state: &RunState) -> bool {
     let walk = resolve_walk(state, plan);
     plan.workflow.nodes.iter().any(|(id, node)| {
-        node.writes_tree()
+        plan.can_edit(id, node)
             && (walk.active.contains(id) || walk.unresolved.contains(id))
             && plan.ancestors(id).contains(gate)
     })
@@ -188,7 +188,7 @@ fn needs_delivery_judgment(state: &RunState, plan: &CheckedWorkflow, publishing:
                         // The answer can exclude a previously possible writer.
                         // Invalidate every possible preview, including that case.
                         && plan.workflow.nodes.iter().any(|(writer, node)| {
-                            node.writes_tree() && !node.common.standby && plan.ancestors(writer).contains(id)
+                            plan.can_edit(writer, node) && !node.common.standby && plan.ancestors(writer).contains(id)
                         }))
             }
             NodeKind::Agent(agent) => newer(id) && agent.outputs.values().any(obligation),

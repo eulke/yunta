@@ -910,6 +910,7 @@ pub async fn execute_delivery_judge(
         &step,
         &delivery_point,
         call_path,
+        includes_enclosing_invariants,
         extra_invariant_plans,
     );
     let dp_token = sanitize_dir_token(&delivery_point);
@@ -2612,6 +2613,7 @@ fn collect_delivery_checks(
     step: &StepId,
     delivery_point: &str,
     call_path: Option<&NodePath>,
+    includes_enclosing_invariants: bool,
     extra_invariant_plans: &[(String, yunta_domain::workflow::Workflow)],
 ) -> DeliveryChecks {
     let active_scope = call_path.map(NodePath::as_str);
@@ -2714,6 +2716,8 @@ fn collect_delivery_checks(
         });
     let point = if preview {
         super::tasks::Checkpoint::Edit
+    } else if let Some(scope) = call_path.filter(|_| !includes_enclosing_invariants) {
+        super::tasks::Checkpoint::Call(scope)
     } else {
         super::tasks::Checkpoint::Delivery
     };

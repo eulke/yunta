@@ -966,9 +966,8 @@ pub(crate) fn gate_outputs(
     });
     let env = if conditional {
         let state = state_at(history, path.parent().as_ref())?;
-        let reconstructed;
-        let plan = if let Some(plan) = checked {
-            plan
+        Some(if let Some(plan) = checked {
+            yunta_domain::scheduler::value_env_from_state(&state, plan)
         } else {
             let mut ctx = yunta_domain::check::CheckContext {
                 call_path_prefix: path.parent(),
@@ -976,12 +975,9 @@ pub(crate) fn gate_outputs(
                 ..Default::default()
             };
             crate::engine::Engine::restore_call_definitions(blobs, history, &mut ctx)?;
-            reconstructed =
-                yunta_domain::check::check_workflow(workflow.clone(), &state.config, &ctx)
-                    .map_err(|_| format!("Cannot reconstruct gate inputs for {path}"))?;
-            &reconstructed
-        };
-        Some(yunta_domain::scheduler::value_env_from_state(&state, plan))
+            yunta_domain::check::recorded_values(workflow, &state, &ctx)
+                .map_err(|_| format!("Cannot reconstruct gate inputs for {path}"))?
+        })
     } else {
         None
     };

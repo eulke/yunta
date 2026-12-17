@@ -2138,8 +2138,14 @@ fn task_contract<'a>(
         .and_then(|i| events.get(..i))
         .map(|prefix| super::state_at(prefix, scope.as_ref()))
         .transpose()?;
-    let excluded =
-        yunta_domain::scheduler::excluded_reasons(at_entry.as_ref().unwrap_or(state), checked);
+    let env =
+        yunta_domain::scheduler::value_env_from_state(at_entry.as_ref().unwrap_or(state), checked);
+    let available = |node: &yunta_domain::id::NodeId, output: &OutputName| {
+        !matches!(
+            env.values.get(&format!("nodes.{node}.{output}")),
+            Some(yunta_domain::expr::ExprValue::Absent)
+        )
+    };
     let proof;
     let spec = match &tasks.spec {
         Some((_, ReadKind::Input { name, optional })) => {
@@ -2171,7 +2177,14 @@ fn task_contract<'a>(
         }
         Some((_, ReadKind::NodeOutput { .. })) | None => {
             let required = match &tasks.spec {
-                Some((_, ReadKind::NodeOutput { node, optional, .. })) => {
+                Some((
+                    _,
+                    ReadKind::NodeOutput {
+                        node,
+                        output,
+                        optional,
+                    },
+                )) => {
                     let producer = scope
                         .as_ref()
                         .map_or_else(|| NodePath::from_node(node), |p| p.join(node));
@@ -2180,7 +2193,7 @@ fn task_contract<'a>(
                     ) {
                         sequence = sequence.max(event.seq.get());
                     }
-                    !*optional || !excluded.contains_key(&NodePath::from_node(node))
+                    !*optional || available(node, output)
                 }
                 _ => false,
             };
@@ -2194,7 +2207,7 @@ fn task_contract<'a>(
                     d.kind == DocumentKind::Spec
                         && uses_document(wf_node, path, n, out, DocumentKind::Spec)
                         && (required
-                            || !excluded.contains_key(&NodePath::from_node(&n.leaf()))
+                            || available(&n.leaf(), out)
                             || at_entry.as_ref().is_some_and(|a| d.seq > a.last_seq))
                 })
                 .cloned();
@@ -2239,6 +2252,9 @@ pub(super) enum Checkpoint<'a> {
     Edit,
     /// A referenced task plan tracks its own siblings at their actual integration base.
     Other(&'a NodePath),
+    /// A child gate or invariant checks the child's proposals. Publication
+    /// anywhere in the call stack requires all enclosing proposals too.
+    Call(&'a NodePath),
     Delivery,
 }
 
@@ -2248,6 +2264,9 @@ struct Frame<'a> {
     state: std::borrow::Cow<'a, RunState>,
     checked: std::borrow::Cow<'a, CheckedWorkflow>,
     entered: u64,
+    /// Membership controls gate proposals. A task already integrated into the
+    /// tree keeps its checks even if later edits change the entry condition.
+    on_walk: bool,
     docs: Vec<BoundDocument>,
 }
 
@@ -2273,6 +2292,7 @@ fn contract_frames<'a>(
                 state: Cow::Borrowed(state),
                 checked: Cow::Borrowed(checked),
                 entered: 0,
+                on_walk: true,
                 docs,
             },
         );
@@ -2296,7 +2316,7 @@ fn contract_frames<'a>(
     for (path, rec) in &calls {
         let parent = path.parent();
         let local = path.leaf();
-        let (s, wf) = if let Some(p) = &parent {
+        let (s, wf, enclosing_on_walk) = if let Some(p) = &parent {
             if excluded.contains(p) {
                 excluded.insert(path.clone());
                 continue;
@@ -2304,23 +2324,27 @@ fn contract_frames<'a>(
             let frame = frames
                 .get(&parent)
                 .ok_or_else(|| format!("Missing enclosing call {p}"))?;
-            (frame.state.as_ref(), frame.checked.as_ref())
+            (frame.state.as_ref(), frame.checked.as_ref(), frame.on_walk)
         } else {
-            (&root, root_checked.as_ref())
+            (&root, root_checked.as_ref(), true)
         };
         let node = wf
             .workflow
             .nodes
             .get(&local)
             .ok_or_else(|| format!("Unknown call {path}"))?;
-        if (!rec.completed && !root.active_calls.contains_key(path))
-            || (!node.common.standby
-                && yunta_domain::scheduler::excluded_reasons(s, wf)
-                    .contains_key(&NodePath::from_node(&local)))
-        {
+        // Entry conditions can change as the child edits. A live invocation
+        // owns its checks until it returns, just as it owns scheduler control.
+        let live = root.active_calls.contains_key(path);
+        if !live && !rec.completed {
             excluded.insert(path.clone());
             continue;
         }
+        let on_walk = live
+            || (enclosing_on_walk
+                && (node.common.standby
+                    || !yunta_domain::scheduler::excluded_reasons(s, wf)
+                        .contains_key(&NodePath::from_node(&local))));
         let frame = rec
             .frame
             .as_ref()
@@ -2345,6 +2369,7 @@ fn contract_frames<'a>(
                 )),
                 checked: Cow::Owned(child),
                 entered: frame.entered_seq,
+                on_walk,
                 docs: frame_documents(events, Some(path)),
             },
         );
@@ -2355,6 +2380,7 @@ fn contract_frames<'a>(
             state: Cow::Owned(root),
             checked: root_checked,
             entered: 0,
+            on_walk: true,
             docs,
         },
     );
@@ -2390,7 +2416,7 @@ fn proof_source(
         return Err(format!("Missing proof publication at {seq}"));
     };
     let scope = author.parent();
-    let Some(frame) = frames.get(&scope).filter(|f| f.entered <= seq) else {
+    let Some(frame) = frames.get(&scope).filter(|f| f.on_walk && f.entered <= seq) else {
         return Ok(None);
     };
     let prefix = events.get(..index).unwrap_or_default();
@@ -2417,6 +2443,7 @@ fn include_approved_plans<'a>(
     engine: &Engine,
     events: &'a [Event],
     frames: &Frames<'_>,
+    scope: Option<&NodePath>,
     contracts: &mut Vec<Applied<'a>>,
 ) -> Result<(), String> {
     use yunta_domain::event::DecisionKind;
@@ -2465,8 +2492,11 @@ fn include_approved_plans<'a>(
         .collect();
     let mut additions = Vec::new();
     for (gate, opened) in approvals {
+        if scope.is_some_and(|prefix| gate.strip_prefix(prefix).is_none()) {
+            continue;
+        }
         let scope = gate.parent();
-        let Some(frame) = frames.get(&scope) else {
+        let Some(frame) = frames.get(&scope).filter(|f| f.on_walk) else {
             continue;
         };
         if events
@@ -2611,7 +2641,9 @@ fn applied_contracts<'a>(
         };
         let state = frame.state.as_ref();
         let checked = frame.checked.as_ref();
-        if point != Checkpoint::Delivery {
+        let require_complete = point == Checkpoint::Delivery
+            || matches!(point, Checkpoint::Call(prefix) if path.strip_prefix(prefix).is_some());
+        if !require_complete {
             // A later plan can require a new proof author after this gate.
             // Establish that the applied version has a closure before
             // loading either document and validating the pair.
@@ -2635,7 +2667,7 @@ fn applied_contracts<'a>(
         }
         let mut contract = task_contract(engine, state, events, checked, path)?;
         let closed = contract.closed(engine, path);
-        if point != Checkpoint::Delivery {
+        if !require_complete {
             contract.plan.tasks.retain(|task| closed.contains(&task.id));
         } else if let Some(task) = contract
             .plan
@@ -2671,7 +2703,15 @@ fn applied_contracts<'a>(
                 }
             }
         }
-        include_approved_plans(engine, events, &frames, &mut contracts)?;
+    }
+    match point {
+        Checkpoint::Call(scope) => {
+            include_approved_plans(engine, events, &frames, Some(scope), &mut contracts)?
+        }
+        Checkpoint::Delivery => {
+            include_approved_plans(engine, events, &frames, None, &mut contracts)?
+        }
+        Checkpoint::Edit | Checkpoint::Other(_) => {}
     }
     Ok(contracts)
 }

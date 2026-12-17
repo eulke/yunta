@@ -15745,7 +15745,7 @@ impl Engine {
                         break;
                     }
                     let is_standby = parent_wf.nodes.get(&nid).is_some_and(|n| n.common.standby);
-                    if !is_standby {
+                    if !is_standby && !replay_state.active_calls.contains_key(&prefix.join(&nid)) {
                         if !active_by_prefix.contains_key(prefix) {
                             let mut ancestor_wfs: Vec<WorkflowName> = Vec::new();
                             let mut anc_cursor = prefix.parent();
@@ -15796,7 +15796,12 @@ impl Engine {
                         .nodes
                         .get(&nid)
                         .is_some_and(|n| n.common.standby);
-                    if !is_standby && !root_active.contains(&nid) {
+                    if !is_standby
+                        && !root_active.contains(&nid)
+                        && !replay_state
+                            .active_calls
+                            .contains_key(&NodePath::from_node(&nid))
+                    {
                         included = false;
                         break;
                     }
@@ -18205,6 +18210,13 @@ nodes:
     }
 
     async fn open_approval_case(source: &str) -> (TempDir, Engine, yunta_protocol::views::RunView) {
+        open_approval_workflows(source, &[]).await
+    }
+
+    async fn open_approval_workflows(
+        source: &str,
+        calls: &[(&str, &str)],
+    ) -> (TempDir, Engine, yunta_protocol::views::RunView) {
         use yunta_testkit::agent_double::{
             ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
         };
@@ -18220,6 +18232,17 @@ nodes:
             },
             TestProviderTrace::new(),
         ));
+        for (name, body) in calls {
+            engine
+                .workflows()
+                .save(
+                    name,
+                    &WorkflowPlace::Project,
+                    body,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+        }
         engine
             .workflows()
             .save(
@@ -18263,6 +18286,193 @@ nodes:
             )
             .await
             .unwrap()
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn a_call_cannot_drop_its_checks_by_changing_its_entry_condition() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        assert!(
+            run.decisions
+                .iter()
+                .any(|d| d.open && d.kind == DecisionKind::Gate),
+            "{run:?}"
+        );
+        let run = answer_open(&engine, &run, "ok").await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+              r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{events:#?}");
+        assert!(!events.iter().any(|e| matches!(&e.body, EventBody::NodeStarted {node,..} if node.as_str() == "sub/publish")));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_completed_assignment_is_still_checked_after_its_call_returns() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+  edit: {kind: command, after: [sub], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  work: {kind: tasks, plan: nodes.plan.tasks, prompt: Implement}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::TaskClosed {node,passed:true,..} if node.as_str() == "sub/work")), "{events:#?}");
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+              r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{events:#?}");
+        assert!(run.pull_request.is_none());
+    }
+
+    /// Reached by: `crates/domain/src/check.rs`, `crates/domain/src/scheduler.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_preview_before_a_nested_edit_cannot_certify_the_final_candidate() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  seed: {kind: command, after: [plan], permissions: edit, scope: tree, script: 'echo seed > README.md'}
+  approve: {kind: gate, after: [seed], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  confirm: {kind: gate, after: [approve], shows: [changes], ask: always, options: [{id: ok, label: Continue}]}
+  apply: {kind: call, after: [confirm], workflow: inner}
+  publish: {kind: pull_request, after: [apply], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  work: {kind: call, workflow: leaf}
+"#;
+        let leaf = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  adjust: {kind: command, permissions: edit, scope: tree, script: 'true'}
+"#;
+        let (_tmp, engine, run) =
+            open_approval_workflows(root, &[("leaf", leaf), ("inner", child)]).await;
+        let preview = answer_open(&engine, &run, "ok").await;
+        assert!(
+            preview
+                .decisions
+                .iter()
+                .any(|d| d.open && d.kind == DecisionKind::Gate && d.node.as_str() == "confirm"),
+            "{:?}",
+            preview.decisions
+        );
+        let run = answer_open(&engine, &preview, "ok").await;
+        assert!(run.pull_request.is_none());
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::NodeFinished{node,..} if node.as_str() == "apply/work/adjust")));
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+            r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
+    async fn an_omitted_optional_proof_export_does_not_block_the_parent_plan() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  child: {kind: call, workflow: inner, after: [plan]}
+  work:
+    kind: tasks
+    after: [child]
+    plan: nodes.plan.tasks
+    spec: nodes.child.checks?
+    prompt: Implement
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+outputs: {checks: 'nodes.prove.checks?'}
+nodes:
+  prepare: {kind: command, script: 'true'}
+  prove: {kind: agent, after: [prepare], prompt: Prove, when: 'false', outputs: {checks: spec}}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::TaskClosed{node, passed:true,..} if node.as_str()=="work")), "{events:#?}");
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_child_diff_and_invariant_leave_the_enclosing_plan_for_its_writer() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  prep: {kind: call, workflow: inner, after: [approve]}
+  apply: {kind: command, after: [prep], permissions: edit, scope: tree, script: 'echo base > README.md'}
+"#;
+        let child = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  seed: {kind: command, permissions: edit, scope: tree, script: 'echo seed > README.md'}
+  inspect: {kind: gate, after: [seed], shows: [changes], ask: always, options: [{id: ok, label: Continue}]}
+  exists: {kind: command, invariant: true, script: 'test -s README.md'}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let preview = answer_open(&engine, &run, "ok").await;
+        assert!(
+            preview.decisions.iter().any(|d| d.open
+                && d.kind == DecisionKind::Gate
+                && d.node.as_str() == "prep/inspect"),
+            "{:?}",
+            preview.decisions
+        );
+        let run = answer_open(&engine, &preview, "ok").await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.body, EventBody::NodeFinished{node,..} if node.as_str()=="apply")
+            ),
+            "{events:#?}"
+        );
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::DeliveryJudged{results,..} if results.iter().any(|r| r.name.contains("implement-change:c1")))));
+    }
+
+    /// Reached by: `crates/engine/src/projection.rs`, `crates/engine/src/exec_loop/mod.rs`
+    #[tokio::test]
+    async fn a_gate_before_a_call_can_show_its_conditional_proposal() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+inputs: {consult: {type: bool, default: true}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [{read: nodes.plan.tasks, when: 'inputs.consult'}], ask: always, options: [{id: ok, label: Approve}]}
+  sub: {kind: call, workflow: inner, after: [approve]}
+  apply: {kind: tasks, plan: nodes.sub.tasks, prompt: Apply}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+outputs: {tasks: nodes.author.tasks}
+nodes:
+  author: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let gate = run.decisions.iter().find(|d| d.open).unwrap();
+        let decision = engine.get_decision(&run.id, &gate.id).unwrap();
+        assert!(decision.plan.is_some());
     }
 
     /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/projection.rs`

@@ -147,6 +147,8 @@ pub struct CheckedWorkflow {
     pub ignore_given_gates: bool,
     /// Resolved outputs for `NodeKind::Call` nodes inferred from their target workflows.
     pub call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>>,
+    /// Calls whose forward walk can edit, including through a nested call.
+    writing_calls: BTreeSet<NodeId>,
 }
 
 /// Traverse either the structural graph or the graph including predicate producers.
@@ -162,6 +164,11 @@ fn graph_ancestors(deps: &IndexMap<NodeId, BTreeSet<NodeId>>, node: &NodeId) -> 
 }
 
 impl CheckedWorkflow {
+    /// Calls contribute the capabilities of their checked workflows to delivery ordering.
+    pub(crate) fn can_edit(&self, id: &NodeId, node: &Node) -> bool {
+        node.writes_tree() || self.writing_calls.contains(id)
+    }
+
     /// Returns declared outputs for `node`, including resolved outputs of `NodeKind::Call` nodes.
     pub fn declared_outputs_for(&self, id: &NodeId) -> IndexMap<OutputName, OutputType> {
         if let Some(call_outs) = self.call_outputs.get(id) {
@@ -256,14 +263,7 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
 ) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
     let checked_memo = std::cell::RefCell::new(MemoTable::default());
-    let frame = CallFrame {
-        call_depth: ctx.call_depth,
-        current_workflow: ctx.current_workflow.as_deref(),
-        call_stack: &ctx.call_stack,
-        call_path_prefix: ctx.call_path_prefix.as_ref(),
-        known_prompt_files: ctx.known_prompt_files.as_ref(),
-        prompt_file_contents: &ctx.prompt_file_contents,
-    };
+    let frame = CallFrame::from(ctx);
     let (res, _reachable, _cycle_targets) = check_workflow_inner::<WITH_CALLEES>(
         &workflow,
         config,
@@ -272,18 +272,11 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
         &output_memo,
         &checked_memo,
     );
-    res.map(|analysis| CheckedWorkflow {
-        workflow,
-        forward_deps: analysis.forward_deps,
-        topo_order: analysis.topo_order,
-        invariants: analysis.invariants,
-        required_reads: analysis.required_reads,
-        ignore_given_gates: false,
-        call_outputs: analysis.call_outputs,
-    })
+    res.map(|analysis| analysis.bind(workflow))
 }
 
 struct WorkflowAnalysis {
+    writing_calls: BTreeSet<NodeId>,
     forward_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
     topo_order: Vec<NodeId>,
     invariants: Vec<NodeId>,
@@ -292,6 +285,19 @@ struct WorkflowAnalysis {
 }
 
 impl WorkflowAnalysis {
+    fn bind(self, workflow: Workflow) -> CheckedWorkflow {
+        CheckedWorkflow {
+            workflow,
+            forward_deps: self.forward_deps,
+            topo_order: self.topo_order,
+            invariants: self.invariants,
+            required_reads: self.required_reads,
+            ignore_given_gates: false,
+            call_outputs: self.call_outputs,
+            writing_calls: self.writing_calls,
+        }
+    }
+
     fn declared_outputs_for(
         &self,
         workflow: &Workflow,
@@ -366,6 +372,7 @@ fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
 
 #[derive(Clone)]
 struct CachedCallCheck {
+    can_edit: bool,
     reachable: BTreeSet<String>,
     required_ancestors: BTreeSet<String>,
 }
@@ -405,22 +412,60 @@ fn has_path_specific_call_context(child_path: &NodePath, ctx: &CheckContext) -> 
     })
 }
 
-fn check_workflow_inner<const WITH_CALLEES: bool>(
+impl<'a> From<&'a CheckContext> for CallFrame<'a> {
+    fn from(ctx: &'a CheckContext) -> Self {
+        CallFrame {
+            call_depth: ctx.call_depth,
+            current_workflow: ctx.current_workflow.as_deref(),
+            call_stack: &ctx.call_stack,
+            call_path_prefix: ctx.call_path_prefix.as_ref(),
+            known_prompt_files: ctx.known_prompt_files.as_ref(),
+            prompt_file_contents: &ctx.prompt_file_contents,
+        }
+    }
+}
+
+/// Recover the facts visible at a recorded decision. The workflow passes
+/// validation at run start. Later calls have no recorded definition yet,
+/// so replay only derives dependencies and the types of available outputs.
+pub fn recorded_values(
     workflow: &Workflow,
-    config: &Config,
+    state: &crate::fold::RunState,
     ctx: &CheckContext,
-    frame: &CallFrame<'_>,
-    output_memo: &std::cell::RefCell<OutputInferenceMemo>,
-    checked_memo: &std::cell::RefCell<CheckedCallMemo>,
-) -> (
-    Result<WorkflowAnalysis, Vec<CheckDiagnostic>>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-) {
+) -> Result<MapValueEnv, Vec<CheckDiagnostic>> {
+    let output_memo = std::cell::RefCell::new(MemoTable::default());
+    let graph = workflow_graph::<true>(
+        workflow,
+        &state.config,
+        ctx,
+        &CallFrame::from(ctx),
+        &output_memo,
+    );
+    if !graph.diags.is_empty() {
+        return Err(graph.diags);
+    }
+    Ok(crate::scheduler::value_env_from_state(
+        state,
+        &graph.analysis.bind(workflow.clone()),
+    ))
+}
+
+struct WorkflowGraph<'a, const WITH_CALLEES: bool> {
+    analysis: WorkflowAnalysis,
+    structural_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
+    type_env: WorkflowTypeEnv<'a, WITH_CALLEES>,
+    diags: Vec<CheckDiagnostic>,
+}
+
+fn workflow_graph<'a, const WITH_CALLEES: bool>(
+    workflow: &'a Workflow,
+    config: &Config,
+    ctx: &'a CheckContext,
+    frame: &CallFrame<'a>,
+    output_memo: &'a std::cell::RefCell<OutputInferenceMemo>,
+) -> WorkflowGraph<'a, WITH_CALLEES> {
     let mut diags = Vec::new();
     let mut invariants = Vec::new();
-    let mut subtree_reachable = BTreeSet::new();
-    let mut cycle_targets = BTreeSet::new();
 
     // 1. Validate invariants and build forward edges.
     for (id, node) in &workflow.nodes {
@@ -572,7 +617,8 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
         }
     }
 
-    let checked_stub = WorkflowAnalysis {
+    let analysis = WorkflowAnalysis {
+        writing_calls: BTreeSet::new(),
         forward_deps,
         topo_order,
         invariants,
@@ -580,7 +626,6 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
         call_outputs,
     };
 
-    // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
     let type_env = WorkflowTypeEnv::<WITH_CALLEES>::new(
         workflow,
         &ctx.called_workflows,
@@ -590,6 +635,35 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
         remaining_depth,
         output_memo,
     );
+    WorkflowGraph {
+        analysis,
+        structural_deps,
+        type_env,
+        diags,
+    }
+}
+
+fn check_workflow_inner<const WITH_CALLEES: bool>(
+    workflow: &Workflow,
+    config: &Config,
+    ctx: &CheckContext,
+    frame: &CallFrame<'_>,
+    output_memo: &std::cell::RefCell<OutputInferenceMemo>,
+    checked_memo: &std::cell::RefCell<CheckedCallMemo>,
+) -> (
+    Result<WorkflowAnalysis, Vec<CheckDiagnostic>>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+) {
+    let mut subtree_reachable = BTreeSet::new();
+    let mut cycle_targets = BTreeSet::new();
+    let WorkflowGraph {
+        analysis: mut checked_stub,
+        structural_deps,
+        type_env,
+        mut diags,
+    } = workflow_graph::<WITH_CALLEES>(workflow, config, ctx, frame, output_memo);
+    // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
     for (id, node) in &workflow.nodes {
         check_node_expressions(id, node, &type_env, &checked_stub, frame, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
@@ -597,7 +671,7 @@ fn check_workflow_inner<const WITH_CALLEES: bool>(
             id,
             node,
             workflow,
-            &checked_stub,
+            &mut checked_stub,
             config,
             ctx,
             frame,
@@ -1538,7 +1612,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
     id: &NodeId,
     node: &Node,
     workflow: &Workflow,
-    checked: &WorkflowAnalysis,
+    checked: &mut WorkflowAnalysis,
     config: &Config,
     ctx: &CheckContext,
     frame: &CallFrame<'_>,
@@ -2239,6 +2313,9 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     // already emitted on its first (uncached) visit and propagated up to the
                     // top-level check result; skip re-wrapping on duplicate diamond arms to avoid
                     // O(W^D) diagnostic multiplication.
+                    if cached.can_edit {
+                        checked.writing_calls.insert(id.clone());
+                    }
                     subtree_reachable.extend(cached.reachable);
                     cycle_targets.extend(cached.required_ancestors);
                     return;
@@ -2271,6 +2348,20 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     );
                 child_reachable.insert(target.to_string());
                 subtree_reachable.extend(child_reachable.iter().cloned());
+                let can_edit = child_res.as_ref().is_ok_and(|child| {
+                    callee.nodes.iter().any(|(name, step)| {
+                        !step.common.standby
+                            && !step.is_invariant()
+                            && !matches!(
+                                step.common.when.as_ref().map(|(_, e, _)| e),
+                                Some(Expr::Lit(crate::expr::Literal::Bool(false)))
+                            )
+                            && (step.writes_tree() || child.writing_calls.contains(name))
+                    })
+                });
+                if can_edit {
+                    checked.writing_calls.insert(id.clone());
+                }
                 let child_diags = match child_res {
                     Ok(_) => Vec::new(),
                     Err(ds) => ds,
@@ -2289,6 +2380,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                         e.required_ancestors == required_ancestors && e.reachable == child_reachable
                     }) {
                         entries.push(CachedCallCheck {
+                            can_edit,
                             reachable: child_reachable,
                             required_ancestors,
                         });
