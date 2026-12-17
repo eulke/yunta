@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_protocol::views::{PreflightIssueKind, RemediationAction, WorkflowPlace};
+use yunta_protocol::views::{
+    PreflightIssueKind, RemediationAction, WorkflowInputKind, WorkflowPlace,
+};
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{StartField, TuiApp};
@@ -213,11 +215,18 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
         }
     }
 
+    let active_wf_name = app
+        .workflows
+        .get(app.start_form.selected_workflow)
+        .map(|wf| wf.name.as_str())
+        .unwrap_or("");
+    let req_required = app.start_form.is_request_required(active_wf_name);
+    let req_desc = app.start_form.request_description(active_wf_name);
     lines.push(Line::default());
     let req_start = lines.len();
     let req_focused = active == StartField::Request;
     lines.push(Line::from(Span::styled(
-        "Request",
+        if req_required { "Request *" } else { "Request" },
         if req_focused {
             theme.tone(Tone::Accent)
         } else {
@@ -228,7 +237,14 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
         let (before, after) = app.start_form.request.split_at_cursor();
         format!("> {before}|{after}")
     } else if app.start_form.request.is_empty() {
-        "(optional; press i to type)".to_string()
+        if req_required {
+            match req_desc {
+                Some(desc) => format!("{desc} (required; press i to type)"),
+                None => "(required; press i to type)".to_string(),
+            }
+        } else {
+            "(optional; press i to type)".to_string()
+        }
     } else {
         app.start_form.request.as_str().to_string()
     };
@@ -278,12 +294,21 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
     if !input_names.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled("Inputs", theme.primary())));
-        for (idx, name) in input_names.iter().enumerate() {
-            let focused = active == StartField::Input(idx);
-            if focused {
-                focus_range = (lines.len(), lines.len());
-            }
-            let val = app.start_form.inputs.get(name).map_or("", |b| b.as_str());
+        let declared = app.start_form.declared_inputs(active_wf_name);
+        for name in &input_names {
+            let input_start = lines.len();
+            let focused = active == StartField::Input(name.clone());
+            let decl = declared.iter().find(|i| !i.is_request && i.name == *name);
+            let is_req = decl.is_some_and(|d| d.required && d.default.is_none());
+            let req_mark = if is_req { " *" } else { "" };
+            let val = app
+                .start_form
+                .inputs
+                .get(name)
+                .map(|b| b.as_str())
+                .filter(|v| !v.is_empty())
+                .or_else(|| decl.and_then(|d| d.default.as_deref()))
+                .unwrap_or("");
             let cursor = if focused { theme.cursor_glyph() } else { " " };
             let shown = if focused && app.start_form.typing {
                 if let Some(buf) = app.start_form.inputs.get(name) {
@@ -293,11 +318,27 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
                     "|".to_string()
                 }
             } else if val.is_empty() {
-                "(empty)".to_string()
+                if is_req {
+                    "(required)".to_string()
+                } else {
+                    "(empty)".to_string()
+                }
             } else {
                 val.to_string()
             };
-            let row = format!("{cursor} {name}: {shown}");
+            let hint = match decl.map(|d| d.kind) {
+                Some(WorkflowInputKind::Bool) => " [Space/Left/Right: true|false]".to_string(),
+                Some(WorkflowInputKind::Enum) => {
+                    let vals = decl.map(|d| d.values.join("|")).unwrap_or_default();
+                    if vals.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [Space/Left/Right: {vals}]")
+                    }
+                }
+                _ => String::new(),
+            };
+            let row = format!("{cursor} {name}{req_mark}: {shown}{hint}");
             lines.push(Line::from(Span::styled(
                 pad_to_width(&row, inner_w, theme.ellipsis()),
                 if focused {
@@ -306,6 +347,18 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme
                     theme.body()
                 },
             )));
+            if let Some(desc) = decl
+                .and_then(|d| d.description.as_deref())
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                for chunk in hard_wrap_tokens(&format!(" {desc}"), inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                }
+            }
+            if focused {
+                focus_range = (input_start, lines.len().saturating_sub(1));
+            }
         }
     }
 
@@ -495,6 +548,19 @@ fn append_preflight_lines(
                                 truncate_to_width("[P] Check Providers", inner_w, theme.ellipsis()),
                                 theme.tone(Tone::Accent),
                             )));
+                        }
+                        PreflightIssueKind::InputInvalid { .. } => {
+                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                                lines.push(Line::from(Span::styled(
+                                    chunk,
+                                    theme.tone(Tone::Warning),
+                                )));
+                            }
+                            if !issue.fix.is_empty() {
+                                for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
+                                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                                }
+                            }
                         }
                         _ => {
                             for chunk in hard_wrap_tokens(&issue.message, inner_w) {

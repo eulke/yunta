@@ -14,10 +14,11 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{MergeQueueStatusView, Method, Role, RunPruneResult};
 use yunta_protocol::views::{
-    DaemonStatusView, MigrationDomain, MigrationSeverity, PackSummary, PendingMigrationView,
-    PreflightIssueKind, PreflightReport, ProjectInitView, ProviderModelCatalogView,
-    ProviderStatusView, RemediationAction, RunView, VoiceMessage, WorkflowGraphView,
-    WorkflowSourceView, WorkflowSummaryView,
+    DaemonStatusView, InputCheckError, MigrationDomain, MigrationSeverity, PackSummary,
+    PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
+    ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView, VoiceMessage,
+    WorkflowGraphView, WorkflowInputKind, WorkflowInputView, WorkflowSourceView,
+    WorkflowSummaryView,
 };
 use yunta_render::plan::{format_plan_review_message, PlanReviewMessage};
 use yunta_render::views::ordered_runs;
@@ -149,12 +150,12 @@ pub struct LifecycleConfirm {
 }
 
 /// Focused field inside [`StartFormState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartField {
     Workflow,
     Request,
     Gate(usize),
-    Input(usize),
+    Input(String),
 }
 
 /// State of the interactive Start Run form.
@@ -181,7 +182,44 @@ impl StartFormState {
     /// Returns the currently focused field (defaulting to `Workflow`).
     #[must_use]
     pub fn active_field(&self) -> StartField {
-        self.focus.unwrap_or(StartField::Workflow)
+        self.focus.clone().unwrap_or(StartField::Workflow)
+    }
+
+    /// Returns declared workflow inputs from the loaded preflight report matching `active_workflow`.
+    #[must_use]
+    pub fn declared_inputs(&self, active_workflow: &str) -> &[WorkflowInputView] {
+        self.preflight
+            .as_ref()
+            .filter(|report| report.workflow == active_workflow)
+            .map(|report| report.inputs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when any declared request-bound input is required without a default.
+    #[must_use]
+    pub fn is_request_required(&self, active_workflow: &str) -> bool {
+        self.declared_inputs(active_workflow)
+            .iter()
+            .any(|inp| inp.is_request && inp.required && inp.default.is_none())
+    }
+
+    /// Returns the first non-empty description declared on a request-bound input.
+    #[must_use]
+    pub fn request_description(&self, active_workflow: &str) -> Option<&str> {
+        self.declared_inputs(active_workflow)
+            .iter()
+            .filter(|inp| inp.is_request)
+            .filter_map(|inp| inp.description.as_deref().map(str::trim))
+            .find(|desc| !desc.is_empty())
+    }
+
+    /// Returns declared non-request workflow inputs for `active_workflow`.
+    #[must_use]
+    pub fn custom_inputs(&self, active_workflow: &str) -> Vec<&WorkflowInputView> {
+        self.declared_inputs(active_workflow)
+            .iter()
+            .filter(|inp| !inp.is_request)
+            .collect()
     }
 
     /// Returns gate names in deterministic sorted order.
@@ -193,9 +231,20 @@ impl StartFormState {
             .unwrap_or_default()
     }
 
-    /// Returns custom input names excluding `"request"`.
+    /// Returns custom input names excluding request-bound inputs, preferring loaded preflight
+    /// metadata and falling back to `workflow_detail.inputs` before preflight arrives.
     #[must_use]
     pub fn custom_input_names(&self) -> Vec<String> {
+        if let Some(report) = &self.preflight {
+            if !report.inputs.is_empty() {
+                return report
+                    .inputs
+                    .iter()
+                    .filter(|inp| !inp.is_request)
+                    .map(|inp| inp.name.clone())
+                    .collect();
+            }
+        }
         self.workflow_detail
             .as_ref()
             .map(|wf| {
@@ -206,6 +255,53 @@ impl StartFormState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Validates `request` and every declared custom input against [`WorkflowInputView::check_form_value`],
+    /// returning the first failing field and an actionable notice message.
+    #[must_use]
+    pub fn validate_form_inputs(&self, active_workflow: &str) -> Option<(StartField, String)> {
+        for inp in self.declared_inputs(active_workflow) {
+            if inp.is_request {
+                match inp.check_form_value(Some(self.request.as_str())) {
+                    Ok(()) => {}
+                    Err(InputCheckError::MissingRequired) => {
+                        return Some((
+                            StartField::Request,
+                            format!("Required input `{}` is empty. Press i to type.", inp.name),
+                        ));
+                    }
+                    Err(InputCheckError::InvalidValue(expected)) => {
+                        return Some((
+                            StartField::Request,
+                            format!("Input `{}` expects {expected}. Press i to edit.", inp.name),
+                        ));
+                    }
+                }
+            } else {
+                let raw = self
+                    .inputs
+                    .get(&inp.name)
+                    .map(TextEditBuffer::as_str)
+                    .or(inp.default.as_deref());
+                match inp.check_form_value(raw) {
+                    Ok(()) => {}
+                    Err(InputCheckError::MissingRequired) => {
+                        return Some((
+                            StartField::Input(inp.name.clone()),
+                            format!("Required input `{}` is empty. Press i to type.", inp.name),
+                        ));
+                    }
+                    Err(InputCheckError::InvalidValue(expected)) => {
+                        return Some((
+                            StartField::Input(inp.name.clone()),
+                            format!("Input `{}` expects {expected}. Press i to edit.", inp.name),
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Cycles the gate at `gate_idx` through `None ("ask") -> opt[0] -> ... -> None`.
@@ -807,14 +903,12 @@ impl TuiApp {
         if self.screen == ScreenId::StartForm && self.start_form.typing {
             match self.start_form.active_field() {
                 StartField::Request => self.start_form.request.insert_paste(raw),
-                StartField::Input(i) => {
-                    if let Some(name) = self.start_form.custom_input_names().get(i) {
-                        self.start_form
-                            .inputs
-                            .entry(name.clone())
-                            .or_default()
-                            .insert_paste(raw);
-                    }
+                StartField::Input(name) => {
+                    self.start_form
+                        .inputs
+                        .entry(name)
+                        .or_default()
+                        .insert_paste(raw);
                 }
                 _ => {}
             }
@@ -1531,14 +1625,8 @@ impl TuiApp {
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.clear(),
-                        StartField::Input(i) => {
-                            if let Some(name) = self.start_form.custom_input_names().get(i) {
-                                self.start_form
-                                    .inputs
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .clear();
-                            }
+                        StartField::Input(name) => {
+                            self.start_form.inputs.entry(name).or_default().clear();
                         }
                         _ => {}
                     }
@@ -1547,14 +1635,8 @@ impl TuiApp {
                 KeyCode::Backspace => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.backspace(),
-                        StartField::Input(i) => {
-                            if let Some(name) = self.start_form.custom_input_names().get(i) {
-                                self.start_form
-                                    .inputs
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .backspace();
-                            }
+                        StartField::Input(name) => {
+                            self.start_form.inputs.entry(name).or_default().backspace();
                         }
                         _ => {}
                     }
@@ -1563,14 +1645,8 @@ impl TuiApp {
                 KeyCode::Left => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.move_left(),
-                        StartField::Input(i) => {
-                            if let Some(name) = self.start_form.custom_input_names().get(i) {
-                                self.start_form
-                                    .inputs
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .move_left();
-                            }
+                        StartField::Input(name) => {
+                            self.start_form.inputs.entry(name).or_default().move_left();
                         }
                         _ => {}
                     }
@@ -1579,14 +1655,8 @@ impl TuiApp {
                 KeyCode::Right => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.move_right(),
-                        StartField::Input(i) => {
-                            if let Some(name) = self.start_form.custom_input_names().get(i) {
-                                self.start_form
-                                    .inputs
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .move_right();
-                            }
+                        StartField::Input(name) => {
+                            self.start_form.inputs.entry(name).or_default().move_right();
                         }
                         _ => {}
                     }
@@ -1595,14 +1665,12 @@ impl TuiApp {
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     match self.start_form.active_field() {
                         StartField::Request => self.start_form.request.insert_char(c),
-                        StartField::Input(i) => {
-                            if let Some(name) = self.start_form.custom_input_names().get(i) {
-                                self.start_form
-                                    .inputs
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .insert_char(c);
-                            }
+                        StartField::Input(name) => {
+                            self.start_form
+                                .inputs
+                                .entry(name)
+                                .or_default()
+                                .insert_char(c);
                         }
                         _ => {}
                     }
@@ -1629,7 +1697,7 @@ impl TuiApp {
             KeyCode::Tab => {
                 if !fields.is_empty() {
                     let next = (cur_idx + 1) % fields.len();
-                    self.start_form.focus = fields.get(next).copied();
+                    self.start_form.focus = fields.get(next).cloned();
                     self.start_form.follow_focus = true;
                 }
                 UpdateOutcome::handled(Vec::new())
@@ -1641,7 +1709,7 @@ impl TuiApp {
                     } else {
                         cur_idx - 1
                     };
-                    self.start_form.focus = fields.get(prev).copied();
+                    self.start_form.focus = fields.get(prev).cloned();
                     self.start_form.follow_focus = true;
                 }
                 UpdateOutcome::handled(Vec::new())
@@ -1747,46 +1815,86 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('e') => self.request_edit_active_workflow(),
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Right | KeyCode::Char(' ') => {
-                match self.start_form.active_field() {
-                    StartField::Workflow => self.step_start_workflow(1),
-                    StartField::Gate(i) => {
-                        self.start_form.cycle_gate(i, true);
-                        self.start_form.follow_focus = true;
-                        UpdateOutcome::handled(Vec::new())
-                    }
-                    _ => {
-                        if !fields.is_empty() {
-                            let next = (cur_idx + 1) % fields.len();
-                            self.start_form.focus = fields.get(next).copied();
-                            self.start_form.follow_focus = true;
-                        }
-                        UpdateOutcome::handled(Vec::new())
-                    }
+            KeyCode::Char('j') | KeyCode::Down => match self.start_form.active_field() {
+                StartField::Workflow => self.step_start_workflow(1),
+                StartField::Gate(i) => {
+                    self.start_form.cycle_gate(i, true);
+                    self.start_form.follow_focus = true;
+                    UpdateOutcome::handled(Vec::new())
                 }
-            }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::Left => {
-                match self.start_form.active_field() {
-                    StartField::Workflow => self.step_start_workflow(-1),
-                    StartField::Gate(i) => {
-                        self.start_form.cycle_gate(i, false);
+                _ => {
+                    if !fields.is_empty() {
+                        let next = (cur_idx + 1) % fields.len();
+                        self.start_form.focus = fields.get(next).cloned();
                         self.start_form.follow_focus = true;
-                        UpdateOutcome::handled(Vec::new())
                     }
-                    _ => {
-                        if !fields.is_empty() {
-                            let prev = if cur_idx == 0 {
-                                fields.len() - 1
-                            } else {
-                                cur_idx - 1
-                            };
-                            self.start_form.focus = fields.get(prev).copied();
-                            self.start_form.follow_focus = true;
-                        }
-                        UpdateOutcome::handled(Vec::new())
-                    }
+                    UpdateOutcome::handled(Vec::new())
                 }
-            }
+            },
+            KeyCode::Right | KeyCode::Char(' ') => match self.start_form.active_field() {
+                StartField::Workflow => self.step_start_workflow(1),
+                StartField::Gate(i) => {
+                    self.start_form.cycle_gate(i, true);
+                    self.start_form.follow_focus = true;
+                    UpdateOutcome::handled(Vec::new())
+                }
+                StartField::Input(name) if self.cycle_start_input(&name, true) => {
+                    self.start_form.follow_focus = true;
+                    UpdateOutcome::handled(Vec::new())
+                }
+                _ => {
+                    if !fields.is_empty() {
+                        let next = (cur_idx + 1) % fields.len();
+                        self.start_form.focus = fields.get(next).cloned();
+                        self.start_form.follow_focus = true;
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+            },
+            KeyCode::Char('k') | KeyCode::Up => match self.start_form.active_field() {
+                StartField::Workflow => self.step_start_workflow(-1),
+                StartField::Gate(i) => {
+                    self.start_form.cycle_gate(i, false);
+                    self.start_form.follow_focus = true;
+                    UpdateOutcome::handled(Vec::new())
+                }
+                _ => {
+                    if !fields.is_empty() {
+                        let prev = if cur_idx == 0 {
+                            fields.len() - 1
+                        } else {
+                            cur_idx - 1
+                        };
+                        self.start_form.focus = fields.get(prev).cloned();
+                        self.start_form.follow_focus = true;
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+            },
+            KeyCode::Left => match self.start_form.active_field() {
+                StartField::Workflow => self.step_start_workflow(-1),
+                StartField::Gate(i) => {
+                    self.start_form.cycle_gate(i, false);
+                    self.start_form.follow_focus = true;
+                    UpdateOutcome::handled(Vec::new())
+                }
+                StartField::Input(name) if self.cycle_start_input(&name, false) => {
+                    self.start_form.follow_focus = true;
+                    UpdateOutcome::handled(Vec::new())
+                }
+                _ => {
+                    if !fields.is_empty() {
+                        let prev = if cur_idx == 0 {
+                            fields.len() - 1
+                        } else {
+                            cur_idx - 1
+                        };
+                        self.start_form.focus = fields.get(prev).cloned();
+                        self.start_form.follow_focus = true;
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+            },
             KeyCode::Enter => {
                 if self.is_in_maintenance() {
                     self.notice = Some(
@@ -1823,6 +1931,13 @@ impl TuiApp {
                     self.notice = Some("No workflow available to start.".to_string());
                     return UpdateOutcome::handled(Vec::new());
                 };
+                let wf_name = wf.name.clone();
+                if let Some((field, msg)) = self.start_form.validate_form_inputs(&wf_name) {
+                    self.start_form.focus = Some(field);
+                    self.start_form.follow_focus = true;
+                    self.notice = Some(msg);
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let req_text = self.start_form.request.as_str().trim().to_string();
                 let request = (!req_text.is_empty()).then_some(req_text);
                 let mut gates = BTreeMap::new();
@@ -1831,8 +1946,26 @@ impl TuiApp {
                         gates.insert(k.clone(), opt.clone());
                     }
                 }
+                let allowed_custom: Option<BTreeSet<&str>> = self
+                    .start_form
+                    .preflight
+                    .as_ref()
+                    .filter(|p| p.workflow == wf_name && !p.inputs.is_empty())
+                    .map(|p| {
+                        p.inputs
+                            .iter()
+                            .filter(|inp| !inp.is_request)
+                            .map(|inp| inp.name.as_str())
+                            .collect()
+                    });
                 let mut inputs = BTreeMap::new();
                 for (k, buf) in &self.start_form.inputs {
+                    if allowed_custom
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(k.as_str()))
+                    {
+                        continue;
+                    }
                     let v = buf.as_str().trim();
                     if !v.is_empty() {
                         inputs.insert(k.clone(), v.to_string());
@@ -1840,7 +1973,7 @@ impl TuiApp {
                 }
                 self.start_form.start_error = None;
                 UpdateOutcome::handled(vec![Effect::StartRun {
-                    workflow: wf.name.clone(),
+                    workflow: wf_name,
                     request,
                     gates,
                     inputs,
@@ -3039,7 +3172,33 @@ impl TuiApp {
                     self.start_form.scroll = 0;
                     self.start_form.follow_focus = false;
                 }
+                for inp in &report.inputs {
+                    if !inp.is_request {
+                        if let Some(def) = &inp.default {
+                            self.start_form
+                                .inputs
+                                .entry(inp.name.clone())
+                                .or_insert_with(|| TextEditBuffer::from_text(def.as_str()));
+                        }
+                    }
+                }
                 self.start_form.preflight = Some(report);
+                if let Some(StartField::Input(focused_name)) = self.start_form.focus.clone() {
+                    if !self.start_form.custom_input_names().contains(&focused_name) {
+                        self.start_form.typing = false;
+                        let moved_to_request =
+                            self.start_form.preflight.as_ref().is_some_and(|p| {
+                                p.inputs
+                                    .iter()
+                                    .any(|inp| inp.name == focused_name && inp.is_request)
+                            });
+                        self.start_form.focus = Some(if moved_to_request {
+                            StartField::Request
+                        } else {
+                            StartField::Workflow
+                        });
+                    }
+                }
                 if needs_init
                     && self.is_admin()
                     && self.init_preview.is_none()
@@ -4754,19 +4913,10 @@ impl TuiApp {
             .get(self.start_form.selected_workflow)
             .map(|wf| wf.name.clone())
             .unwrap_or_default();
-        let req_text = self.start_form.request.as_str().trim().to_string();
-        let request = (!req_text.is_empty()).then_some(req_text);
         let mut gates = BTreeMap::new();
         for (k, v) in &self.start_form.selected_gates {
             if let Some(opt) = v {
                 gates.insert(k.clone(), opt.clone());
-            }
-        }
-        let mut inputs = BTreeMap::new();
-        for (k, buf) in &self.start_form.inputs {
-            let trimmed = buf.as_str().trim();
-            if !trimmed.is_empty() {
-                inputs.insert(k.clone(), trimmed.to_string());
             }
         }
         self.start_form.preflight_seq = self.start_form.preflight_seq.wrapping_add(1);
@@ -4776,10 +4926,50 @@ impl TuiApp {
         Effect::RunPreflight {
             request_id,
             workflow,
-            request,
             gates,
-            inputs,
         }
+    }
+
+    fn cycle_start_input(&mut self, name: &str, forward: bool) -> bool {
+        let active_wf = self
+            .workflows
+            .get(self.start_form.selected_workflow)
+            .map(|wf| wf.name.as_str())
+            .unwrap_or("");
+        let Some(inp) = self
+            .start_form
+            .declared_inputs(active_wf)
+            .iter()
+            .find(|i| !i.is_request && i.name == name)
+        else {
+            return false;
+        };
+        let options: Vec<String> = match inp.kind {
+            WorkflowInputKind::Bool => vec!["true".to_string(), "false".to_string()],
+            WorkflowInputKind::Enum if !inp.values.is_empty() => inp.values.clone(),
+            _ => return false,
+        };
+        let current = self
+            .start_form
+            .inputs
+            .get(name)
+            .map(|b| b.as_str().trim())
+            .filter(|v| !v.is_empty())
+            .or(inp.default.as_deref());
+        let next = match current.and_then(|c| options.iter().position(|o| o == c)) {
+            Some(pos) if forward => options.get((pos + 1) % options.len()),
+            Some(0) => options.last(),
+            Some(pos) => options.get(pos.saturating_sub(1)),
+            None if forward => options.first(),
+            None => options.last(),
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        self.start_form
+            .inputs
+            .insert(name.to_string(), TextEditBuffer::from_text(next.as_str()));
+        true
     }
 
     fn start_form_blocked_hint(&self, report: &PreflightReport) -> String {
@@ -4952,8 +5142,8 @@ impl TuiApp {
         for i in 0..self.start_form.gate_names().len() {
             fields.push(StartField::Gate(i));
         }
-        for i in 0..self.start_form.custom_input_names().len() {
-            fields.push(StartField::Input(i));
+        for name in self.start_form.custom_input_names() {
+            fields.push(StartField::Input(name));
         }
         fields
     }
