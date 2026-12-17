@@ -723,44 +723,10 @@ impl WorkspaceManager {
         warm_paths: &[String],
     ) -> Result<JudgmentTree, WorkspaceError> {
         let jt = self.prepare_judgment_tree_with_warm(label, base_sha, warm_paths, warm_origin)?;
-        if let Some(src_root) = proof_source_tree {
-            for rel in proof_files {
-                let trimmed = rel.trim().trim_start_matches("./");
-                if trimmed.is_empty()
-                    || trimmed.starts_with('/')
-                    || trimmed.contains('\\')
-                    || Path::new(trimmed)
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    continue;
-                }
-                let src = src_root.join(trimmed);
-                let dst = jt.path.join(trimmed);
-                if src.is_file() {
-                    if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::copy(&src, &dst)?;
-                }
-            }
-        }
-        for (rel, content) in inline_files {
-            let trimmed = rel.trim().trim_start_matches("./");
-            if trimmed.is_empty()
-                || trimmed.starts_with('/')
-                || trimmed.contains('\\')
-                || Path::new(trimmed)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                continue;
-            }
-            let dst = jt.path.join(trimmed);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&dst, content)?;
+        if let Err(err) = overlay_proofs(&jt.path, proof_source_tree, proof_files, inline_files) {
+            // best-effort: preserve the overlay error if checkout removal also fails.
+            let _ = self.remove_tree(&jt.path);
+            return Err(err);
         }
         Ok(jt)
     }
@@ -1317,6 +1283,64 @@ fn read_fast_git_head_cached(
     read_fast_git_head_from_store(&store)
 }
 
+/// An omitted proof can turn a missing file into a false negative on the base.
+/// Only copy regular files between the two private checkouts.
+fn overlay_proofs(
+    tree: &Path,
+    source: Option<&Path>,
+    files: &[String],
+    inline: &[(String, String)],
+) -> Result<(), WorkspaceError> {
+    let canonical = std::fs::canonicalize(tree)?;
+    let invalid = |path: &str| {
+        WorkspaceError::InvalidInput(format!(
+            "Proof file must be a regular file inside the checkout: {}",
+            path.escape_debug()
+        ))
+    };
+    let destination = |path: &str| -> Result<PathBuf, WorkspaceError> {
+        let mut target = tree.to_path_buf();
+        for part in Path::new(path).components() {
+            match part {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(name)
+                    if !name.eq_ignore_ascii_case(std::ffi::OsStr::new(".git")) =>
+                {
+                    target.push(name)
+                }
+                _ => return Err(invalid(path)),
+            }
+        }
+        if target == tree
+            || path.contains('\\')
+            || !existing_ancestors_confined_and_symlink_free(tree, &canonical, &target)
+        {
+            return Err(invalid(path));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => std::fs::remove_file(&target)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(invalid(path)),
+        }
+        Ok(target)
+    };
+    for path in files {
+        let root = source.ok_or_else(|| invalid(path))?;
+        let src = root.join(path);
+        if !path_ancestors_symlink_free(root, &src) || !src.is_file() {
+            return Err(invalid(path));
+        }
+        std::fs::copy(src, destination(path)?)?;
+    }
+    for (path, contents) in inline {
+        std::fs::write(destination(path)?, contents)?;
+    }
+    Ok(())
+}
+
 fn path_ancestors_symlink_free(root: &Path, target: &Path) -> bool {
     let Ok(rel) = target.strip_prefix(root) else {
         return false;
@@ -1658,6 +1682,41 @@ mod tests {
         assert!(!dirty_tree.exists());
         assert_eq!(report2.removed_trees.len(), 1);
         let _ = (stale_id, dirty_id);
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/closing.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[cfg(unix)]
+    #[test]
+    fn proof_overlays_require_regular_files_inside_both_trees() {
+        let (dir, repo) = init_temp_repo();
+        let manager = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let outside = dir.path().join("outside");
+        let candidate = dir.path().join("candidate");
+        std::fs::create_dir_all(&candidate).unwrap();
+        std::fs::write(&outside, "original").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("destination")).unwrap();
+        std::os::unix::fs::symlink(&outside, candidate.join("source")).unwrap();
+        std::fs::write(candidate.join("destination"), "replacement").unwrap();
+        manager.git().commit_all(&repo, "Prepare check").unwrap();
+        let base = manager.resolve_base(None).unwrap();
+        for name in ["missing", "source", "destination", "../outside", ".git"] {
+            assert!(
+                manager
+                    .prepare_proof_tree(
+                        "check",
+                        &base,
+                        None,
+                        Some(&candidate),
+                        &[name.into()],
+                        &[],
+                        &[]
+                    )
+                    .is_err(),
+                "{name}"
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
+            assert!(!manager.worktrees_root().join("judge-check").exists());
+        }
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub enum ProtocolTestMode {
     AutoFulfill,
     /// Supply a guard whose verdict can change with the candidate checkout.
     AutoFulfillWithPlanGuard { command: String },
+    /// Submit the supplied assignment through the same validation as a planner.
+    AutoFulfillWithPlan { plan: Box<TasksDocument> },
     /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
     /// concrete resolved model when an auto-model session opens (`spec.model.is_none()`).
     AutoFulfillWithResolvedModel { model: String },
@@ -357,11 +359,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                     } else {
                         &initial_prompt
                     };
-                    let guard = match &mode {
-                        ProtocolTestMode::AutoFulfillWithPlanGuard { command } => command.as_str(),
-                        _ => "true",
-                    };
-                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt, guard).await {
+                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt, &mode).await {
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx
                             .send(SessionEvent::Notice {
@@ -433,7 +431,12 @@ async fn ask_questions_via_socket(spec: &SessionSpec) -> Result<(), String> {
         .await
         .map_err(|e| format!("flush initialized notification: {e}"))?;
 
-    let payload = build_output_value("questions", &spec.tree, &BTreeMap::new(), "true");
+    let payload = build_output_value(
+        "questions",
+        &spec.tree,
+        &BTreeMap::new(),
+        &ProtocolTestMode::AutoFulfill,
+    );
     let _resp = rpc_roundtrip(
         &mut reader,
         &mut wr,
@@ -454,7 +457,11 @@ async fn ask_questions_via_socket(_spec: &SessionSpec) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str, guard: &str) -> Result<(), String> {
+async fn fulfill_via_socket(
+    spec: &SessionSpec,
+    prompt: &str,
+    mode: &ProtocolTestMode,
+) -> Result<(), String> {
     let Some(sock) = &spec.mcp_socket else {
         return Ok(());
     };
@@ -524,7 +531,7 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str, guard: &str) -> Re
         let outputs = parse_declared_outputs(prompt);
         let gate_menus = parse_gate_menus(prompt);
         for (name, ty) in outputs {
-            let value = build_output_value(&ty, &spec.tree, &gate_menus, guard);
+            let value = build_output_value(&ty, &spec.tree, &gate_menus, mode);
             let _resp = rpc_roundtrip(
                 &mut reader,
                 &mut wr,
@@ -550,7 +557,7 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str, guard: &str) -> Re
 async fn fulfill_via_socket(
     _spec: &SessionSpec,
     _prompt: &str,
-    _guard: &str,
+    _mode: &ProtocolTestMode,
 ) -> Result<(), String> {
     Ok(())
 }
@@ -659,10 +666,15 @@ fn build_output_value(
     ty: &str,
     tree: &Path,
     gate_menus: &BTreeMap<String, Vec<String>>,
-    guard: &str,
+    mode: &ProtocolTestMode,
 ) -> Value {
     match ty {
         "tasks" => {
+            let guard = match mode {
+                ProtocolTestMode::AutoFulfillWithPlan { plan } => return json!(plan),
+                ProtocolTestMode::AutoFulfillWithPlanGuard { command } => command.as_str(),
+                _ => "true",
+            };
             let task_id = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
             let doc = TasksDocument {
                 summary: "Implement requested change cleanly.".to_string(),

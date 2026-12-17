@@ -593,9 +593,14 @@ pub(crate) async fn evaluate_closing_judgment(
         let mut proof_results = Vec::new();
         let mut proof_failures = Vec::new();
         let mut proof_feedback = Vec::new();
-        let short_run = short_run_id(&inv.run_id);
         let proof_base = inv.prior_proof_base.as_deref().unwrap_or(&inv.base_commit);
         let has_git = inv.tree.join(".git").exists() && !proof_base.is_empty();
+        let base = ProofBase {
+            run_id: &inv.run_id,
+            config: &inv.state.config,
+            commit: proof_base,
+            candidate: &inv.tree,
+        };
 
         for (spec, proof_files) in proof_checks {
             if inconclusive.is_some() {
@@ -649,46 +654,8 @@ pub(crate) async fn evaluate_closing_judgment(
                 continue;
             }
 
-            let nonce = next_temp_nonce();
-            let jt = engine
-                .workspace()
-                .prepare_proof_tree(
-                    &format!("proof-{short_run}-{nonce}"),
-                    proof_base,
-                    None,
-                    Some(&inv.tree),
-                    &proof_files,
-                    &[],
-                    &inv.state.config.workspace.warm,
-                )
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
-                })?;
-
-            let sess_dir = engine
-                .data_dir()
-                .join("r")
-                .join(short_run)
-                .join(format!("proof-judge-{}-{nonce}", inv.visit));
-            let env_bindings = engine.active_run_env_bindings(&inv.run_id);
-            let judge_res = judge_specs_with_command_specs(
-                engine,
-                JudgmentPhase::Proof,
-                std::slice::from_ref(&spec),
-                &jt.path,
-                &sess_dir,
-                &format!("pf-{short_run}-{nonce}"),
-                Some(proof_step.as_str()),
-                &inv.state.config,
-                Some(&env_bindings),
-                inv.state.config.limits.judgment_timeout(),
-                u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-            )
-            .await;
-
-            // best-effort: always remove temporary proof judgment tree.
-            let _ = engine.workspace().remove_tree(&jt.path);
-            let report = judge_res?;
+            let report =
+                Box::pin(base.check(engine, &spec, &proof_files, Some(&proof_step))).await?;
 
             for v in report.verdicts {
                 let out_digest = if v.full_output.is_empty() {
@@ -1734,6 +1701,117 @@ pub(crate) async fn run_live_check(
     }))
 }
 
+/// A proof runs against its base with only the declared files from the candidate.
+/// Task sessions use their assigned environment. Delivery and queue checks get
+/// fresh environments independent of both the writer and candidate judgment.
+pub(crate) struct ProofBase<'a> {
+    pub run_id: &'a RunId,
+    pub config: &'a Config,
+    pub commit: &'a str,
+    pub candidate: &'a Path,
+}
+
+impl ProofBase<'_> {
+    async fn check(
+        &self,
+        engine: &Engine,
+        spec: &CheckSpec,
+        files: &[String],
+        task_step: Option<&StepId>,
+    ) -> Result<JudgmentReport, ProtocolError> {
+        let nonce = next_temp_nonce();
+        let short = short_run_id(self.run_id);
+        let jt = engine
+            .workspace()
+            .prepare_proof_tree(
+                &format!("proof-{short}-{nonce}"),
+                self.commit,
+                None,
+                Some(self.candidate),
+                files,
+                &[],
+                &self.config.workspace.warm,
+            )
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+            })?;
+        let result = async {
+            let lease = match (task_step, spec.environment.as_deref()) {
+                (None, Some(name)) => {
+                    let name = yunta_domain::id::EnvName::parse(name)
+                        .map_err(|e| ProtocolError::invalid("environment", e.to_string()))?;
+                    Some(
+                        crate::environments::provision_virgin_envs_for_delivery(
+                            engine,
+                            self.run_id,
+                            self.config,
+                            &[name],
+                            &jt.path,
+                            nonce,
+                        )
+                        .await?,
+                    )
+                }
+                _ => None,
+            };
+            let bindings = match &lease {
+                Some(l) => Some((l.sandbox_endpoints.clone(), l.env_vars.clone())),
+                None => task_step.map(|_| engine.active_run_env_bindings(self.run_id)),
+            };
+            let sess_dir = engine
+                .data_dir()
+                .join("r")
+                .join(short)
+                .join(format!("proof-judge-{nonce}"));
+            let report = judge_specs_with_command_specs(
+                engine,
+                JudgmentPhase::Proof,
+                std::slice::from_ref(spec),
+                &jt.path,
+                &sess_dir,
+                &format!("pf-{short}-{nonce}"),
+                task_step.map(StepId::as_str),
+                self.config,
+                bindings.as_ref(),
+                self.config.limits.judgment_timeout(),
+                u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
+            )
+            .await;
+            if let Some(lease) = lease {
+                crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
+            }
+            report
+        }
+        .await;
+        // best-effort: preserve the verdict or setup error on checkout cleanup failure.
+        let _ = engine.workspace().remove_tree(&jt.path);
+        result
+    }
+
+    /// An approved proposal implemented outside a task session has no closing
+    /// judgment. Only a conclusive failure on the overlaid base supplies proof.
+    pub(crate) async fn verify_pending(
+        &self,
+        engine: &Engine,
+        pending: &[(CheckSpec, Vec<String>)],
+    ) -> Result<(), String> {
+        for (spec, files) in pending {
+            let report = self
+                .check(engine, spec, files, None)
+                .await
+                .map_err(|err| format!("Cannot check {} on the base: {}", spec.id, err.fix))?;
+            match report.verdicts.as_slice() {
+                [v] if v.status == CheckStatus::Red => {}
+                [v] if v.status == CheckStatus::Green => return Err(format!(
+                    "{} passes on the base with its proof files. The proof must distinguish the change.",spec.id)),
+                [v] => return Err(format!("{} has no base verdict: {}",spec.id, v.cause.as_deref().unwrap_or(&v.distilled_output))),
+                _ => return Err(format!("Missing base verdict for {}",spec.id)),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The review and both judgments address the same command by the same ID.
 pub(crate) fn proof_checks<'a>(
     task: &'a yunta_domain::id::TaskId,
@@ -1759,7 +1837,29 @@ pub(crate) fn task_check_specs(
     config: &Config,
     accepted_spec: Option<&SpecDocument>,
 ) -> Vec<CheckSpec> {
-    let mut specs = Vec::new();
+    task_checks_with_files(task, config, accepted_spec)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect()
+}
+
+fn task_proof_specs(
+    task: &TaskItem,
+    config: &Config,
+    accepted_spec: Option<&SpecDocument>,
+) -> Vec<(CheckSpec, Vec<String>)> {
+    task_checks_with_files(task, config, accepted_spec)
+        .into_iter()
+        .filter(|(s, _)| !s.is_guard)
+        .collect()
+}
+
+pub(super) fn task_checks_with_files(
+    task: &TaskItem,
+    config: &Config,
+    accepted_spec: Option<&SpecDocument>,
+) -> Vec<(CheckSpec, Vec<String>)> {
+    let mut out = Vec::new();
     for (idx, c) in task.criteria.iter().enumerate() {
         match c {
             TaskCriterion::Cmd {
@@ -1768,15 +1868,18 @@ pub(crate) fn task_check_specs(
                 proof,
                 guard,
                 ..
-            } => specs.push(CheckSpec {
-                id: format!("task:{}:c{}", task.id, idx + 1),
-                proves: proves.clone(),
-                command: cmd.clone(),
-                is_guard: *guard,
-                is_compile_fast_fail: false,
-                requires_base_proof: !proof.is_empty(),
-                ..CheckSpec::default()
-            }),
+            } => out.push((
+                CheckSpec {
+                    id: format!("task:{}:c{}", task.id, idx + 1),
+                    proves: proves.clone(),
+                    command: cmd.clone(),
+                    is_guard: *guard,
+                    is_compile_fast_fail: false,
+                    requires_base_proof: !proof.is_empty(),
+                    ..CheckSpec::default()
+                },
+                proof.clone(),
+            )),
             TaskCriterion::Run {
                 run,
                 proves,
@@ -1785,31 +1888,35 @@ pub(crate) fn task_check_specs(
                 ..
             } => {
                 if let Some(def) = config.commands.get(run) {
-                    specs.push(CheckSpec {
-                        id: format!("task:{}:c{}", task.id, idx + 1),
-                        proves: proves.clone(),
-                        command: def.cmd.clone(),
-                        is_guard: *guard,
-                        is_compile_fast_fail: false,
-                        requires_base_proof: !proof.is_empty(),
-                        report_junit: def.report
-                            == yunta_domain::config::CommandReportFormat::JunitXml,
-                        flake_sensitive: def.flake_sensitive,
-                        repeatable: def.repeatable,
-                        environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
-                        command_name: Some(run.as_str().to_string()),
-                    });
+                    out.push((
+                        CheckSpec {
+                            id: format!("task:{}:c{}", task.id, idx + 1),
+                            proves: proves.clone(),
+                            command: def.cmd.clone(),
+                            is_guard: *guard,
+                            is_compile_fast_fail: false,
+                            requires_base_proof: !proof.is_empty(),
+                            report_junit: def.report
+                                == yunta_domain::config::CommandReportFormat::JunitXml,
+                            flake_sensitive: def.flake_sensitive,
+                            repeatable: def.repeatable,
+                            environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                            command_name: Some(run.as_str().to_string()),
+                        },
+                        proof.clone(),
+                    ));
                 }
             }
-            TaskCriterion::Gone { .. } => {}
+            _ => {}
         }
     }
     if let Some(spec) = accepted_spec {
         if let Some(tspec) = spec.tasks.get(&task.id) {
-            specs.extend(proof_checks(&task.id, tspec));
+            let files: Vec<String> = tspec.files.iter().map(|f| f.path.clone()).collect();
+            out.extend(proof_checks(&task.id, tspec).map(|check| (check, files.clone())));
         }
     }
-    specs
+    out
 }
 
 /// Classifies engine-materialized `spec` proof files for `current_task` into unchanged files
@@ -1844,71 +1951,6 @@ async fn classify_spec_files(
         }
     }
     (unchanged, tampered)
-}
-
-fn task_proof_specs(
-    task: &TaskItem,
-    config: &Config,
-    accepted_spec: Option<&SpecDocument>,
-) -> Vec<(CheckSpec, Vec<String>)> {
-    let mut out = Vec::new();
-    for (idx, c) in task.criteria.iter().enumerate() {
-        match c {
-            TaskCriterion::Cmd {
-                cmd,
-                proves,
-                proof,
-                guard,
-                ..
-            } if !*guard => out.push((
-                CheckSpec {
-                    id: format!("task:{}:c{}", task.id, idx + 1),
-                    proves: proves.clone(),
-                    command: cmd.clone(),
-                    is_guard: false,
-                    is_compile_fast_fail: false,
-                    requires_base_proof: !proof.is_empty(),
-                    ..CheckSpec::default()
-                },
-                proof.clone(),
-            )),
-            TaskCriterion::Run {
-                run,
-                proves,
-                proof,
-                guard,
-                ..
-            } if !*guard => {
-                if let Some(def) = config.commands.get(run) {
-                    out.push((
-                        CheckSpec {
-                            id: format!("task:{}:c{}", task.id, idx + 1),
-                            proves: proves.clone(),
-                            command: def.cmd.clone(),
-                            is_guard: false,
-                            is_compile_fast_fail: false,
-                            requires_base_proof: !proof.is_empty(),
-                            report_junit: def.report
-                                == yunta_domain::config::CommandReportFormat::JunitXml,
-                            flake_sensitive: def.flake_sensitive,
-                            repeatable: def.repeatable,
-                            environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
-                            command_name: Some(run.as_str().to_string()),
-                        },
-                        proof.clone(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(spec) = accepted_spec {
-        if let Some(tspec) = spec.tasks.get(&task.id) {
-            let files: Vec<String> = tspec.files.iter().map(|f| f.path.clone()).collect();
-            out.extend(proof_checks(&task.id, tspec).map(|check| (check, files.clone())));
-        }
-    }
-    out
 }
 
 pub(crate) fn task_gone_specs(task: &TaskItem) -> Vec<(String, String, String, String)> {

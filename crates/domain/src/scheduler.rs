@@ -1051,6 +1051,42 @@ pub fn active_walk_nodes(state: &RunState, plan: &CheckedWorkflow) -> BTreeSet<N
     resolve_walk(state, plan).active
 }
 
+/// Edits cannot cancel the checks that authorize them. Re-evaluate membership
+/// with the paths known at entry or approval, retaining current routing,
+/// published outputs and open findings so later decisions still take effect.
+pub fn retains_checks(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    node: &NodeId,
+    history: &[Event],
+) -> bool {
+    if plan
+        .workflow
+        .nodes
+        .get(node)
+        .is_some_and(|n| n.common.standby)
+        || resolve_walk(state, plan).active.contains(node)
+    {
+        return true;
+    }
+    if state.changed_paths.is_empty() {
+        return false;
+    }
+    let paths = history
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::TreeAudited { changed_paths, .. } => Some(changed_paths),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    paths != state.changed_paths
+        && resolve_walk_with_paths(state, plan, &paths)
+            .active
+            .contains(node)
+}
+
 pub(crate) struct Walk {
     pub(crate) env: MapValueEnv,
     pub(crate) active: BTreeSet<NodeId>,
@@ -1082,10 +1118,18 @@ pub(crate) fn input_env(inputs: &BTreeMap<String, String>, plan: &CheckedWorkflo
 }
 
 fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
+    resolve_walk_with_paths(state, plan, &state.changed_paths)
+}
+
+fn resolve_walk_with_paths(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    paths: &BTreeSet<String>,
+) -> Walk {
     let mut env = input_env(&state.inputs, plan);
     env.values.insert(
         "run.changed".to_string(),
-        ExprValue::Paths(state.changed_paths.iter().cloned().collect()),
+        ExprValue::Paths(paths.iter().cloned().collect()),
     );
     env.values.insert(
         "run.base".to_string(),
@@ -1238,6 +1282,7 @@ pub(crate) fn resolve_conditions(
             || required.clone().any(|dep| excluded.contains(dep))
             || skip_advice(nid, node);
         if absent {
+            env.absent_nodes.insert(nid.to_string());
             excluded.insert(nid.clone());
         } else if condition.is_none() || required.any(|dep| unresolved.contains(dep)) {
             unresolved.insert(nid.clone());

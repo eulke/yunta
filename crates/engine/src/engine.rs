@@ -87,6 +87,7 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// A complete check set and the validated configuration used to resolve it.
 struct QueueChecks {
+    pending_proofs: Vec<(yunta_exec::judge::CheckSpec, Vec<String>)>,
     proofs: crate::tools::validate::ProofFiles,
     target_commit: String,
     cfg: Config,
@@ -1339,8 +1340,6 @@ pub struct Engine {
 }
 
 pub(crate) struct RecordedCall {
-    workflow: WorkflowName,
-    workflow_digest: Digest,
     pub(crate) frame: Option<ActiveCallFrame>,
     pub(crate) completed: bool,
 }
@@ -1360,19 +1359,12 @@ pub(crate) fn recorded_calls(events: &[Event]) -> (RunState, BTreeMap<NodePath, 
         }
         replay_state = yunta_domain::fold::fold(replay_state, ev);
         match &ev.body {
-            EventBody::CallEntered {
-                node: cp,
-                workflow,
-                workflow_digest,
-                ..
-            } => {
+            EventBody::CallEntered { node: cp, .. } => {
                 records.retain(|p, _| p.strip_prefix(cp).is_none());
                 let live_frame = replay_state.active_calls.get(cp).cloned();
                 records.insert(
                     cp.clone(),
                     RecordedCall {
-                        workflow: workflow.clone(),
-                        workflow_digest: workflow_digest.clone(),
                         frame: live_frame,
                         completed: false,
                     },
@@ -7225,27 +7217,24 @@ impl Engine {
                         // invariants from every completed, non-evicted, active-walk (or standby)
                         // sub-workflow across all nesting depths (matching merge-queue rejudgment).
                         if includes_enclosing_invariants {
-                            let active_cp = active_call_frame.as_ref().map(|(p, _)| p);
-                            let (call_invs, inv_errors) = self
-                                .collect_completed_call_invariant_workflows(
-                                    run_id, &events, &state, &checked, active_cp,
-                                );
-                            if let Some(first_err) = inv_errors.into_iter().next() {
-                                crate::exec_loop::judge::emit_run_stopped(
-                                    self,
-                                    run_id,
-                                    StopReason::EngineFault {
-                                        fault_id: "call_rehydration".into(),
-                                    },
-                                )?;
-                                return Err(ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("call_rehydration"),
-                                    first_err,
-                                ));
-                            }
-                            for (scope_label, sub_wf, _) in call_invs {
-                                extra_invariant_plans.push((scope_label, sub_wf));
+                            match crate::exec_loop::tasks::completed_invariants(
+                                self, &state, &events, &checked,
+                            ) {
+                                Ok(invariants) => extra_invariant_plans.extend(invariants),
+                                Err(error) => {
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault {
+                                            fault_id: "call_rehydration".into(),
+                                        },
+                                    )?;
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Internal,
+                                        Some("call_rehydration"),
+                                        error,
+                                    ));
+                                }
                             }
                         }
                         if crate::exec_loop::judge::execute_delivery_judge(
@@ -12426,6 +12415,7 @@ impl Engine {
     ) -> Result<QueueChecks, String> {
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
         let mut proofs = crate::tools::validate::ProofFiles::default();
+        let mut pending_proofs = Vec::new();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
         let mut evidence_errors: Vec<String> = Vec::new();
         let allow_person = !self.is_remote_mode();
@@ -12605,27 +12595,19 @@ impl Engine {
                             let parent_state = events
                                 .iter()
                                 .fold(RunState::default(), yunta_domain::fold::fold);
-                            let (call_invs, inv_errors) = self
-                                .collect_completed_call_invariant_workflows(
-                                    &parent_id,
-                                    &events,
-                                    &parent_state,
-                                    root_checked,
-                                    None,
-                                );
-                            evidence_errors.extend(inv_errors);
-                            let mut seen_call_invariants: BTreeSet<(String, NodeId, Digest)> =
-                                BTreeSet::new();
-                            for (call_path_str, sub_wf, sub_digest) in call_invs {
+                            let call_invs = crate::exec_loop::tasks::completed_invariants(
+                                self,
+                                &parent_state,
+                                &events,
+                                root_checked,
+                            )
+                            .unwrap_or_else(|error| {
+                                evidence_errors.push(error);
+                                Vec::new()
+                            });
+                            for (call_path_str, sub_wf) in call_invs {
                                 for (inv_id, node) in &sub_wf.nodes {
                                     if !node.is_invariant() {
-                                        continue;
-                                    }
-                                    if !seen_call_invariants.insert((
-                                        call_path_str.clone(),
-                                        inv_id.clone(),
-                                        sub_digest.clone(),
-                                    )) {
                                         continue;
                                     }
                                     let check_id = format!("invariant:{call_path_str}/{inv_id}");
@@ -12689,6 +12671,7 @@ impl Engine {
                             ) {
                                 Ok(tasks) => {
                                     proofs = tasks.proofs;
+                                    pending_proofs = tasks.pending_proofs;
                                     specs.extend(
                                         tasks
                                             .specs
@@ -12718,6 +12701,7 @@ impl Engine {
             ));
         }
         Ok(QueueChecks {
+            pending_proofs,
             cfg,
             proofs,
             specs,
@@ -12732,6 +12716,7 @@ impl Engine {
         synced_sha: &str,
     ) -> QueueJudgment {
         let QueueChecks {
+            pending_proofs,
             cfg,
             proofs,
             specs,
@@ -12806,6 +12791,17 @@ impl Engine {
             .into_iter()
             .collect();
         let synth_run_id = RunId::parse(&item.run_id).unwrap_or_else(|_| RunId::example());
+        let base = crate::exec_loop::closing::ProofBase {
+            run_id: &synth_run_id,
+            config: &cfg,
+            commit: &target_commit,
+            candidate: &wt_path,
+        };
+        if let Err(cause) = Box::pin(base.verify_pending(self, &pending_proofs)).await {
+            // best-effort: preserve the proof failure on checkout cleanup errors.
+            let _ = git.remove_worktree(&self.project_root, &wt_path);
+            return QueueJudgment::Unavailable(cause);
+        }
         let nonce = u64::try_from(self.bump_counter()).unwrap_or(1);
         let virgin_lease = if !needed_envs.is_empty() {
             match crate::environments::provision_virgin_envs_for_delivery(
@@ -15649,176 +15645,6 @@ impl Engine {
         String::from_utf8(bytes).ok()
     }
 
-    /// Replays `events` to collect every completed, non-evicted, active-walk (or standby)
-    /// sub-workflow that declares at least one `invariant: true` command across all nesting depths.
-    /// Shared by root/PR delivery judgment and merge-queue rejudgment so both enforce identical
-    /// invariants while ignoring failed or gate-excluded calls and preserving completed standby calls.
-    fn collect_completed_call_invariant_workflows(
-        &self,
-        run_id: &RunId,
-        events: &[Event],
-        root_state: &RunState,
-        root_checked: &CheckedWorkflow,
-        exclude_path: Option<&NodePath>,
-    ) -> (Vec<(String, Workflow, Digest)>, Vec<String>) {
-        let (replay_state, records) = recorded_calls(events);
-        let mut errors = Vec::new();
-        let mut parsed_wfs: BTreeMap<NodePath, Workflow> = BTreeMap::new();
-        for (cp, rec) in &records {
-            match self.blobs.get(&rec.workflow_digest) {
-                Err(err) => {
-                    if rec.completed && exclude_path != Some(cp) {
-                        errors.push(format!(
-                            "missing called workflow blob `{}` for `{}` at `{cp}`: {err}",
-                            rec.workflow_digest.as_str(),
-                            rec.workflow
-                        ));
-                    }
-                }
-                Ok(bytes) => {
-                    if Digest::of_bytes(&bytes) != rec.workflow_digest {
-                        if rec.completed && exclude_path != Some(cp) {
-                            errors.push(format!(
-                                "called workflow blob digest mismatch for `{}` at `{cp}`",
-                                rec.workflow
-                            ));
-                        }
-                        continue;
-                    }
-                    let Ok(src) = String::from_utf8(bytes) else {
-                        if rec.completed && exclude_path != Some(cp) {
-                            errors.push(format!(
-                                "called workflow blob `{}` at `{cp}` is not valid UTF-8",
-                                rec.workflow
-                            ));
-                        }
-                        continue;
-                    };
-                    let Ok(wf) = parse_workflow(&src) else {
-                        if rec.completed && exclude_path != Some(cp) {
-                            errors.push(format!(
-                                "called workflow blob `{}` at `{cp}` failed to parse",
-                                rec.workflow
-                            ));
-                        }
-                        continue;
-                    };
-                    parsed_wfs.insert(cp.clone(), wf);
-                }
-            }
-        }
-
-        let root_active = yunta_domain::scheduler::active_walk_nodes(root_state, root_checked);
-        let mut active_by_prefix: BTreeMap<NodePath, Option<BTreeSet<NodeId>>> = BTreeMap::new();
-        let mut out = Vec::new();
-        for (cp, rec) in &records {
-            if !rec.completed || exclude_path == Some(cp) {
-                continue;
-            }
-            let Some(sub_wf) = parsed_wfs.get(cp) else {
-                continue;
-            };
-            if !sub_wf.nodes.values().any(|n| n.is_invariant()) {
-                continue;
-            }
-            // Verify walk membership at every enclosing workflow boundary (`seg_0`, `seg_0/seg_1`, ...),
-            // allowing completed `standby: true` repair calls while skipping gate-excluded calls.
-            let segments: Vec<&str> = cp.as_str().split('/').collect();
-            let mut included = true;
-            let mut prefix_opt: Option<NodePath> = None;
-            for seg in segments {
-                let Ok(nid) = NodeId::parse(seg) else {
-                    included = false;
-                    break;
-                };
-                if let Some(ref prefix) = prefix_opt {
-                    let Some(parent_wf) = parsed_wfs.get(prefix) else {
-                        included = false;
-                        break;
-                    };
-                    let Some(parent_rec) = records.get(prefix) else {
-                        included = false;
-                        break;
-                    };
-                    if !parent_rec.completed && !replay_state.active_calls.contains_key(prefix) {
-                        included = false;
-                        break;
-                    }
-                    let is_standby = parent_wf.nodes.get(&nid).is_some_and(|n| n.common.standby);
-                    if !is_standby && !replay_state.active_calls.contains_key(&prefix.join(&nid)) {
-                        if !active_by_prefix.contains_key(prefix) {
-                            let mut ancestor_wfs: Vec<WorkflowName> = Vec::new();
-                            let mut anc_cursor = prefix.parent();
-                            let mut anc_rev = Vec::new();
-                            while let Some(anc) = anc_cursor {
-                                if let Some(ar) = records.get(&anc) {
-                                    anc_rev.push(ar.workflow.clone());
-                                }
-                                anc_cursor = anc.parent();
-                            }
-                            anc_rev.reverse();
-                            ancestor_wfs.extend(anc_rev);
-                            let computed = parent_rec.frame.as_ref().and_then(|frame| {
-                                let checked = self.checked_workflow_for_recorded_call(
-                                    run_id,
-                                    events,
-                                    root_state,
-                                    prefix,
-                                    frame,
-                                    &ancestor_wfs,
-                                )?;
-                                let projected = project_call_state(root_state, prefix, frame);
-                                Some(yunta_domain::scheduler::active_walk_nodes(
-                                    &projected, &checked,
-                                ))
-                            });
-                            if computed.is_none() {
-                                errors.push(format!(
-                                    "failed to reconstruct enclosing call workflow `{}` at `{prefix}` for invariant verification",
-                                    parent_rec.workflow
-                                ));
-                            }
-                            active_by_prefix.insert(prefix.clone(), computed);
-                        }
-                        let Some(Some(parent_active)) = active_by_prefix.get(prefix) else {
-                            included = false;
-                            break;
-                        };
-                        if !parent_active.contains(&nid) {
-                            included = false;
-                            break;
-                        }
-                    }
-                    prefix_opt = Some(prefix.join(&nid));
-                } else {
-                    let is_standby = root_checked
-                        .workflow
-                        .nodes
-                        .get(&nid)
-                        .is_some_and(|n| n.common.standby);
-                    if !is_standby
-                        && !root_active.contains(&nid)
-                        && !replay_state
-                            .active_calls
-                            .contains_key(&NodePath::from_node(&nid))
-                    {
-                        included = false;
-                        break;
-                    }
-                    prefix_opt = Some(NodePath::from_node(&nid));
-                }
-            }
-            if included {
-                out.push((
-                    cp.as_str().to_string(),
-                    sub_wf.clone(),
-                    rec.workflow_digest.clone(),
-                ));
-            }
-        }
-        (out, errors)
-    }
-
     /// Overlays recorded `CallEntered` blobs and prompt files onto `ctx` (keyed by exact call
     /// path as well as workflow name) with strict precedence over mutable on-disk files so
     /// replay preserves per-invocation definitions and prompt-derived dependencies.
@@ -15977,7 +15803,7 @@ impl Engine {
     }
 
     /// Canonical call-frame reconstruction helper shared by live execution (`checked_workflow_for_call`)
-    /// and replay-based invariant verification (`collect_completed_call_invariant_workflows`).
+    /// and replay-based invariant verification (`completed_invariants`).
     pub(crate) fn checked_workflow_for_recorded_call(
         &self,
         run_id: &RunId,
@@ -18217,9 +18043,22 @@ nodes:
         source: &str,
         calls: &[(&str, &str)],
     ) -> (TempDir, Engine, yunta_protocol::views::RunView) {
-        use yunta_testkit::agent_double::{
-            ProtocolTestMode, ProtocolTestProvider, TestProviderTrace,
-        };
+        open_approval_with_provider(
+            source,
+            calls,
+            yunta_testkit::agent_double::ProtocolTestMode::AutoFulfillWithPlanGuard {
+                command: "grep -q base README.md".into(),
+            },
+        )
+        .await
+    }
+
+    async fn open_approval_with_provider(
+        source: &str,
+        calls: &[(&str, &str)],
+        mode: yunta_testkit::agent_double::ProtocolTestMode,
+    ) -> (TempDir, Engine, yunta_protocol::views::RunView) {
+        use yunta_testkit::agent_double::{ProtocolTestProvider, TestProviderTrace};
         let (temp, engine, _) = open_test_engine();
         std::fs::write(
             engine.project_root.join(".yunta/config.yaml"),
@@ -18227,9 +18066,7 @@ nodes:
         )
         .unwrap();
         engine.set_provider_factory(ProtocolTestProvider::factory(
-            ProtocolTestMode::AutoFulfillWithPlanGuard {
-                command: "grep -q base README.md".into(),
-            },
+            mode,
             TestProviderTrace::new(),
         ));
         for (name, body) in calls {
@@ -18290,6 +18127,51 @@ nodes:
 
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
     #[tokio::test]
+    async fn returned_calls_and_local_plans_retain_approval_after_their_edits() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+  publish: {kind: pull_request, after: [sub], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+"#;
+        let local =
+            format!("{child}  publish: {{kind: pull_request, after: [edit], title: Publish}}\n");
+        for (source, calls) in [
+            (root.to_owned(), vec![("inner", child)]),
+            (
+                local.replace(
+                    "prompt: Plan",
+                    "prompt: Plan, when: 'count(run.changed) == 0'",
+                ),
+                vec![],
+            ),
+            (
+                local.replace(
+                    "ask: always",
+                    "ask: always, when: 'count(run.changed) == 0'",
+                ),
+                vec![],
+            ),
+        ] {
+            let (_tmp, engine, run) = open_approval_workflows(&source, &calls).await;
+            let run = answer_open(&engine, &run, "ok").await;
+            let events = engine.events_for_run(&run.id).unwrap();
+            assert!(events.iter().any(|e| matches!(&e.body,
+                EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+                  r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{source}");
+            assert!(run.pull_request.is_none());
+        }
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/scheduler.rs`
+    #[tokio::test]
     async fn a_call_cannot_drop_its_checks_by_changing_its_entry_condition() {
         let root = r#"version: 1
 defaults: {on_failure: {"*": ask}}
@@ -18317,6 +18199,33 @@ nodes:
             EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
               r.name.contains("implement-change:c1") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{events:#?}");
         assert!(!events.iter().any(|e| matches!(&e.body, EventBody::NodeStarted {node,..} if node.as_str() == "sub/publish")));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
+    #[tokio::test]
+    async fn a_completed_call_keeps_its_invariant_after_the_parent_edits() {
+        let root = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'count(run.changed) == 0'}
+  edit: {kind: command, after: [sub], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        let child = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  prepare: {kind: command, script: 'test -s README.md'}
+  intact: {kind: command, invariant: true, script: 'grep -q base README.md'}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let events = engine.events_for_run(&run.id).unwrap();
+        assert!(events.iter().any(
+            |e| matches!(&e.body,EventBody::NodeFinished { node, .. } if node.as_str()=="sub")
+        ));
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::DeliveryJudged { results, .. } if results.iter().any(|r|
+              r.name.contains("invariant:sub/intact") && matches!(r.verdict,yunta_domain::event::CriterionVerdict::Red{..})))), "{run:?}");
+        assert!(run.pull_request.is_none());
     }
 
     /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -18473,6 +18382,124 @@ nodes:
         let gate = run.decisions.iter().find(|d| d.open).unwrap();
         let decision = engine.get_decision(&run.id, &gate.id).unwrap();
         assert!(decision.plan.is_some());
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/mod.rs`, `crates/engine/src/projection.rs`, `crates/domain/src/expr.rs`
+    #[tokio::test]
+    async fn a_skipped_call_has_absent_outputs_when_replaying_an_approval() {
+        let root = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  sub: {kind: call, workflow: inner, when: 'false'}
+  plan: {kind: agent, after: [sub], prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [{read: nodes.plan.tasks, when: '!present(nodes.sub.tasks?)'}], ask: always, options: [{id: ok, label: Approve}]}
+  edit: {kind: command, after: [approve], permissions: edit, scope: tree, script: 'echo broken > README.md'}
+"#;
+        let child = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+outputs: {tasks: nodes.author.tasks}
+nodes:
+  author: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+"#;
+        let (_tmp, engine, run) = open_approval_workflows(root, &[("inner", child)]).await;
+        let gate = run.decisions.iter().find(|d| d.open).unwrap();
+        let decision = engine.get_decision(&run.id, &gate.id).unwrap();
+        assert!(decision.plan.is_some());
+        let after = answer_open(&engine, &run, "ok").await;
+        assert!(after
+            .decisions
+            .iter()
+            .any(|d| d.open && d.kind == DecisionKind::Failure));
+    }
+
+    /// Reached by: `crates/engine/src/exec_loop/tasks.rs`, `crates/engine/src/exec_loop/judge.rs`, `crates/engine/src/exec_loop/closing.rs`
+    #[tokio::test]
+    async fn an_approved_command_must_demonstrate_its_proof_on_the_base() {
+        use yunta_domain::document::{TaskCriterion, TasksDocument};
+        use yunta_testkit::agent_double::ProtocolTestMode;
+        let workflow = r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve: {kind: gate, after: [plan], shows: [nodes.plan.tasks], ask: always, options: [{id: ok, label: Approve}]}
+  edit:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: |
+      mkdir -p src tests
+      echo correct > src/parse.rs
+      echo 'SCRIPT' > tests/parse.rs
+  publish: {kind: pull_request, after: [edit], title: Publish}
+"#;
+        for (script, allowed) in [("exit 0", false), ("grep -q correct src/parse.rs", true)] {
+            let mut plan = TasksDocument::example();
+            let TaskCriterion::Cmd { cmd, .. } = &mut plan.tasks[0].criteria[0] else {
+                panic!("expected shell command")
+            };
+            *cmd = "test -f tests/parse.rs && sh tests/parse.rs".into();
+            let (_tmp, engine, run) = open_approval_with_provider(
+                &workflow.replace("SCRIPT", script),
+                &[],
+                ProtocolTestMode::AutoFulfillWithPlan {
+                    plan: Box::new(plan),
+                },
+            )
+            .await;
+            assert!(
+                run.decisions
+                    .iter()
+                    .any(|d| d.open && d.kind == DecisionKind::Gate),
+                "{:?}",
+                run.decisions
+            );
+            let after = answer_open(&engine, &run, "ok").await;
+            assert_eq!(
+                after.pull_request.is_some(),
+                allowed,
+                "{script}: {:?}",
+                after.decisions
+            );
+            if !allowed {
+                assert!(engine.events_for_run(&run.id).unwrap().iter().any(|e| matches!(&e.body,
+                    EventBody::DeliveryJudged{results,..} if results.iter().any(|v|matches!(&v.verdict,
+                        yunta_domain::event::CriterionVerdict::NoResult{cause} if cause.contains("passes on the base"))))));
+                continue;
+            }
+            let sha = engine.fold_run_state(&run.id).unwrap().head_commit;
+            let item = engine
+                .merge_queue_enqueue(&yunta_protocol::methods::MergeQueueEnqueueParams {
+                    project_id: None,
+                    pr_number: 1,
+                    run_id: run.id.clone(),
+                    branch_name: engine.forge.get_pull_request(1).unwrap().head_branch,
+                    target_branch: "main".into(),
+                    pr_head_sha: sha.clone(),
+                })
+                .unwrap();
+            let check = engine.evaluate_merge_queue_rejudgment(&item, &sha).await;
+            match check {
+                QueueJudgment::Passed => {}
+                QueueJudgment::Unavailable(msg) | QueueJudgment::Failed(msg) => panic!("{msg}"),
+            }
+            let repo = engine.project_root();
+            let git = engine.workspace().git();
+            git.run(repo, &["checkout", "-b", "sync-proof", &sha])
+                .unwrap();
+            std::fs::write(repo.join("tests/parse.rs"), "exit 0\n").unwrap();
+            git.run(repo, &["commit", "-am", "Change the proof"])
+                .unwrap();
+            let sync = git.rev_parse(repo, "HEAD").unwrap();
+            let result = engine.evaluate_merge_queue_rejudgment(&item, &sync).await;
+            match result {
+                QueueJudgment::Unavailable(detail) => {
+                    assert!(detail.contains("passes on the base"), "{detail}")
+                }
+                QueueJudgment::Failed(msg) => panic!("{msg}"),
+                QueueJudgment::Passed => panic!("sync replaced the proof"),
+            }
+        }
     }
 
     /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/projection.rs`

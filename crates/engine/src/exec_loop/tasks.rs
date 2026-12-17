@@ -1,5 +1,8 @@
 //! `Step::RunTasks` executor: `plan: self` and multi-task topological dependency waves,
 //! isolated per-task worktrees, read-only `spec` materialization, and judged integration.
+//!
+//! `contract_frames` binds approvals, task evidence, and call invariants to
+//! the same recorded invocations for delivery and merge queue judgment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +18,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{NodePath, OutputName, RunId, StepId, StepKind, TaskId};
+use yunta_domain::scheduler::retains_checks;
 use yunta_domain::workflow::{Concurrency, NodeKind, OutputType, PermissionsMode, TaskPlanSource};
 use yunta_exec::judge::{CheckSpec, CheckStatus, JudgmentPhase};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -2271,7 +2275,9 @@ struct Frame<'a> {
 }
 
 type Frames<'a> = BTreeMap<Option<NodePath>, Frame<'a>>;
-type Applied<'a> = (NodePath, TaskContract<'a>, super::CriterionEvidence);
+/// An approved proposal can be implemented without a task session.
+/// Only an executed contract has closing evidence.
+type Applied<'a> = (NodePath, TaskContract<'a>, Option<super::CriterionEvidence>);
 
 fn contract_frames<'a>(
     engine: &Engine,
@@ -2328,11 +2334,9 @@ fn contract_frames<'a>(
         } else {
             (&root, root_checked.as_ref(), true)
         };
-        let node = wf
-            .workflow
-            .nodes
-            .get(&local)
-            .ok_or_else(|| format!("Unknown call {path}"))?;
+        if !wf.workflow.nodes.contains_key(&local) {
+            return Err(format!("Unknown call {path}"));
+        }
         // Entry conditions can change as the child edits. A live invocation
         // owns its checks until it returns, just as it owns scheduler control.
         let live = root.active_calls.contains_key(path);
@@ -2340,15 +2344,13 @@ fn contract_frames<'a>(
             excluded.insert(path.clone());
             continue;
         }
-        let on_walk = live
-            || (enclosing_on_walk
-                && (node.common.standby
-                    || !yunta_domain::scheduler::excluded_reasons(s, wf)
-                        .contains_key(&NodePath::from_node(&local))));
         let frame = rec
             .frame
             .as_ref()
             .ok_or_else(|| format!("Missing call frame for {path}"))?;
+        let entered = events.partition_point(|event| event.seq.get() < frame.entered_seq);
+        let on_walk = live
+            || (enclosing_on_walk && retains_checks(s, wf, &local, events.split_at(entered).0));
         let mut ancestors = Vec::new();
         let mut cursor = parent;
         while let Some(prefix) = cursor {
@@ -2387,7 +2389,35 @@ fn contract_frames<'a>(
     Ok(frames)
 }
 
-fn current(frame: &Frame<'_>, doc: &BoundDocument) -> bool {
+/// Completed calls supply invariants at publication. The caller separately
+/// checks the active call stack. Each retained path has a single invocation.
+pub(crate) fn completed_invariants(
+    engine: &Engine,
+    root: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+) -> Result<Vec<(String, yunta_domain::workflow::Workflow)>, String> {
+    Ok(contract_frames(engine, root, events, checked)?
+        .into_iter()
+        .filter_map(|(path, frame)| {
+            let path = path?;
+            if !frame.on_walk
+                || root.active_calls.contains_key(&path)
+                || !frame
+                    .checked
+                    .workflow
+                    .nodes
+                    .values()
+                    .any(|n| n.is_invariant())
+            {
+                return None;
+            }
+            Some((path.to_string(), frame.checked.into_owned().workflow))
+        })
+        .collect())
+}
+
+fn current(frame: &Frame<'_>, doc: &BoundDocument, history: &[Event]) -> bool {
     if !frame
         .docs
         .iter()
@@ -2398,8 +2428,7 @@ fn current(frame: &Frame<'_>, doc: &BoundDocument) -> bool {
     let PlanSource::NodeOutput(node, _) = &doc.source else {
         return true;
     };
-    let local = NodePath::from_node(&node.leaf());
-    !yunta_domain::scheduler::excluded_reasons(&frame.state, &frame.checked).contains_key(&local)
+    retains_checks(&frame.state, &frame.checked, &node.leaf(), history)
 }
 
 /// Resolve the plan in the proof writer's original invocation, before any
@@ -2433,7 +2462,7 @@ fn proof_source(
         .into_iter()
         .find(|d| d.source == source && d.kind == DocumentKind::Tasks)
         .ok_or_else(|| format!("Missing published plan for the proof at {author}"))?;
-    Ok(current(frame, &plan).then_some(plan))
+    Ok(current(frame, &plan, events).then_some(plan))
 }
 
 /// Bind every visible plan and proof to its publication at decision open.
@@ -2511,14 +2540,10 @@ fn include_approved_plans<'a>(
         let NodeKind::Gate(g) = &def.kind else {
             continue;
         };
-        let local = NodePath::from_node(&gate.leaf());
-        if !def.common.standby
-            && yunta_domain::scheduler::excluded_reasons(&frame.state, &frame.checked)
-                .contains_key(&local)
-        {
+        let history = events.get(..opened).unwrap_or_default();
+        if !retains_checks(&frame.state, &frame.checked, &gate.leaf(), history) {
             continue;
         }
-        let history = events.get(..opened).unwrap_or_default();
         let Some(selection) = super::gate_outputs(
             engine.blobs().as_ref(),
             &frame.checked.workflow,
@@ -2549,7 +2574,7 @@ fn include_approved_plans<'a>(
             let Some(doc) = docs.iter().find(|d| d.source == source) else {
                 continue;
             };
-            if !current(frame, doc) {
+            if !current(frame, doc, history) {
                 continue;
             }
             let (source, proof) = match doc.kind {
@@ -2602,7 +2627,7 @@ fn include_approved_plans<'a>(
                     proof,
                     sequence,
                 },
-                super::CriterionEvidence::default(),
+                None,
             ));
         }
     }
@@ -2681,7 +2706,7 @@ fn applied_contracts<'a>(
             ));
         }
         let evidence = criterion_evidence(contract.history, checked, path);
-        contracts.push((path.clone(), contract, evidence));
+        contracts.push((path.clone(), contract, Some(evidence)));
     }
     if point == Checkpoint::Delivery {
         for event in events
@@ -2721,6 +2746,7 @@ fn applied_contracts<'a>(
 #[derive(Clone, Default)]
 pub(crate) struct TaskChecks {
     pub(crate) proofs: ProofFiles,
+    pub(crate) pending_proofs: Vec<(CheckSpec, Vec<String>)>,
     pub(crate) specs: Vec<CheckSpec>,
     pub(crate) gone: Vec<(String, String, String, String)>,
     pub(crate) waived: BTreeSet<String>,
@@ -2765,7 +2791,9 @@ pub(super) fn applied_checks(
             }
         }
     }
-    for (index_in_run, (owner, contract, evidence)) in contracts.iter().enumerate() {
+    let no_evidence = super::CriterionEvidence::default();
+    for (index_in_run, (owner, contract, closing)) in contracts.iter().enumerate() {
+        let evidence = closing.as_ref().unwrap_or(&no_evidence);
         for task in &contract.plan.tasks {
             if let Some(spec) = contract
                 .spec
@@ -2802,8 +2830,13 @@ pub(super) fn applied_checks(
                 }
                 name
             };
-            for mut spec in task_check_specs(task, config, contract.spec.as_ref()) {
+            for (mut spec, files) in
+                super::closing::task_checks_with_files(task, config, contract.spec.as_ref())
+            {
                 spec.id = bind(spec.id, spec.is_guard);
+                if closing.is_none() && !spec.is_guard && spec.requires_base_proof {
+                    checks.pending_proofs.push((spec.clone(), files));
+                }
                 checks.specs.push(spec);
             }
             for (id, needle, glob, proves) in task_gone_specs(task) {
@@ -3707,7 +3740,7 @@ nodes:
 version: 1
 defaults: {runner: worker, on_failure: {"*": ask}}
 nodes:
-  plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0', outputs: {tasks: tasks}}
+  plan: {kind: agent, prompt: Plan, when: 'count(run.changed) == 0 && open("major") == 0', outputs: {tasks: tasks}}
   approve: {kind: gate, shows: ["nodes.plan.tasks?"], options: [{id: ok, label: Approve}]}
   proofs: {kind: agent, prompt: Prove, after: [approve, plan], outputs: {checks: spec}}
   verify: {kind: gate, shows: [nodes.proofs.checks], options: [{id: ok, label: Verify}]}
@@ -3742,6 +3775,13 @@ nodes:
         assert_eq!(checks.specs.len(), 2);
         let mut excluded = state.clone();
         excluded.changed_paths.insert("changed".into());
+        let retained = delivery_tasks(&engine, &excluded, &events, &checked, &cfg).unwrap();
+        assert_eq!(retained.specs.len(), 2);
+        assert!(!retained.proofs.is_empty());
+        excluded.open_findings.insert(
+            yunta_domain::id::FindingId::example(),
+            yunta_domain::document::FindingSeverity::Major,
+        );
         let inactive = delivery_tasks(&engine, &excluded, &events, &checked, &cfg).unwrap();
         assert!(inactive.proofs.is_empty() && inactive.specs.is_empty());
         // The proof author reads plan, even when another author publishes

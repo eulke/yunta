@@ -182,10 +182,21 @@ pub trait ValueEnv {
 pub struct MapValueEnv {
     pub values: BTreeMap<String, ExprValue>,
     pub findings: Vec<FindingSeverity>,
+    /// A skipped producer has no outputs, including exports whose names only
+    /// become available when a call starts.
+    pub absent_nodes: BTreeSet<String>,
 }
 
 impl ValueEnv for MapValueEnv {
     fn get_ref(&self, path: &RefPath) -> Option<ExprValue> {
+        if path.root == "nodes"
+            && path
+                .segments
+                .first()
+                .is_some_and(|id| self.absent_nodes.contains(id))
+        {
+            return Some(ExprValue::Absent);
+        }
         let full = path.to_string();
         if let Some(val) = self.values.get(&full) {
             return Some(val.clone());

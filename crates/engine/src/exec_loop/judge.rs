@@ -896,9 +896,10 @@ pub async fn execute_delivery_judge(
         tasks:
             super::tasks::TaskChecks {
                 proofs,
+                pending_proofs,
                 gone: gone_criteria,
                 waived: accepted_contested,
-                red_on_base: prior_red_on_base,
+                red_on_base: mut prior_red_on_base,
                 specs: task_specs,
             },
         missing,
@@ -946,6 +947,23 @@ pub async fn execute_delivery_judge(
             )
         })
     });
+    let missing = if missing.is_none() && !pending_proofs.is_empty() {
+        let base = super::closing::ProofBase {
+            run_id,
+            config: &state.config,
+            commit: &state.base_sha,
+            candidate: &judge_tree_path,
+        };
+        match Box::pin(base.verify_pending(engine, &pending_proofs)).await {
+            Ok(()) => {
+                prior_red_on_base.extend(pending_proofs.into_iter().map(|(spec, _)| spec.id));
+                None
+            }
+            Err(cause) => Some(cause),
+        }
+    } else {
+        missing
+    };
     let mut results = Vec::new();
     let mut all_passed = missing.is_none();
     if let Some(cause) = missing {
