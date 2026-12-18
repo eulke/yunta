@@ -1026,6 +1026,9 @@ pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
     pub sandbox: String,
+    /// Active provider gateway label (`"<id> (<origin>, <access>)"`) when routed through a gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 /// Exposure unresolved when a receipt is issued. A missing observation is unknown.

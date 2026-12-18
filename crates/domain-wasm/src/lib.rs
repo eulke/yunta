@@ -137,6 +137,8 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                         hosts: Vec::new(),
                         env: BTreeMap::new(),
                         secrets: Vec::new(),
+                        gateway: None,
+                        source_scope: None,
                     },
                 );
             }

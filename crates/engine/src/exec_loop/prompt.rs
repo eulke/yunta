@@ -3514,6 +3514,8 @@ nodes:
                 hosts: vec!["api.example.com".to_string()],
                 env: BTreeMap::new(),
                 secrets: Vec::new(),
+                gateway: None,
+                source_scope: None,
             },
         );
         let resolved = resolve_single_runner("custom", &pid, None, None, &cfg);
@@ -3571,6 +3573,7 @@ nodes:
                 requested_model: None,
                 runner_name: None,
                 resume_handle: None,
+                gateway: None,
             },
         ];
         for (id, path) in [(&one, "denied"), (&two, "allowed")] {
@@ -3669,6 +3672,7 @@ nodes:
                     requested_model: None,
                     runner_name: None,
                     resume_handle: Some("handle-reopen".into()),
+                    gateway: None,
                 },
             ),
             mk(
@@ -3716,6 +3720,7 @@ nodes:
                     requested_model: None,
                     runner_name: None,
                     resume_handle: Some("handle-q".into()),
+                    gateway: None,
                 },
             ),
             mk(
@@ -3829,6 +3834,7 @@ nodes:
                     requested_model: None,
                     runner_name: None,
                     resume_handle: Some("handle-t2".into()),
+                    gateway: None,
                 },
             ),
             mk(

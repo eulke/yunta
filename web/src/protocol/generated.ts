@@ -197,6 +197,16 @@ export type CapKind = "tokens" | "wall_time" | "visits" | "depth" | "memory" | "
 
 export type Capability = "remote" | "web" | "schedules" | "webhooks" | "policy" | "gateway" | "cluster" | "merge_queue" | "environments" | "initiatives" | "metrics" | "learning" | "knowledge";
 
+export type CliGatewayResolution = {
+  kind: "unique";
+  provider: ProviderId;
+  source_scope?: ConfigScope | null | undefined;
+} | {
+  kind: "ambiguous";
+  profiles: Array<ProviderId>;
+  source_scope?: ConfigScope | null | undefined;
+};
+
 export type CollisionStrategy = "fallback_template" | "fail";
 
 export type CommandName = string;
@@ -224,11 +234,18 @@ export type CompiledKnowledge = {
 export type Config = {
   adoption_level?: number | null | undefined;
   available_skills?: Array<SkillName> | undefined;
+  cli_gateway_bindings?: {
+    antigravity?: CliGatewayResolution | undefined;
+    claude?: CliGatewayResolution | undefined;
+    codex?: CliGatewayResolution | undefined;
+  };
   commands?: Record<string, CommandSpec> | undefined;
   default_ask: AskPolicy;
   default_loads: LoadsPolicy;
   env_pass?: Array<string> | undefined;
   forge: ForgeConfig;
+  gateway_violations?: Array<ConfigGatewayViolation> | undefined;
+  gateways?: Record<string, GatewayConfig> | undefined;
   guards?: Array<CommandName> | undefined;
   hooks: HooksConfig;
   ingestion_routes?: Array<IngestionRouteRule> | undefined;
@@ -260,6 +277,13 @@ export type ConfigCheckParams = {
   source?: string | null | undefined;
 };
 
+export type ConfigGatewayViolation = {
+  message: string;
+  project_scoped?: boolean | undefined;
+  provider: ProviderId;
+  rule: string;
+};
+
 export type ConfigGetParams = {
   project?: string | null | undefined;
   scope?: string | null | undefined;
@@ -273,6 +297,8 @@ export type ConfigSaveParams = {
   scope: string;
   source: string;
 };
+
+export type ConfigScope = "machine" | "organization" | "person" | "project" | "run_flags";
 
 export type ConfigSourceView = {
   revision?: string | null | undefined;
@@ -620,6 +646,7 @@ export type EventBody = {
   workflow_pack?: string | null | undefined;
   workflow_pack_digest?: Digest | null | undefined;
 } | {
+  gateway?: string | null | undefined;
   kind: "session_opened";
   model: string;
   node: NodePath;
@@ -1082,6 +1109,36 @@ export type ForgeConfig = {
   repo?: string | null | undefined;
   title?: string | null | undefined;
   token?: SecretSource | null | undefined;
+};
+
+export type GatewayAccess = "public" | "private";
+
+export type GatewayAuthConfig = {
+  env?: string | null | undefined;
+  secret: SecretName;
+  strip_keychain?: boolean | undefined;
+};
+
+export type GatewayConfig = {
+  access?: GatewayAccess | undefined;
+  auth?: GatewayAuthConfig | null | undefined;
+  base_url_env?: string | null | undefined;
+  ca_bundle?: string | null | undefined;
+  direct_egress?: boolean | undefined;
+  source_scope?: ConfigScope | null | undefined;
+  url: GatewayUrl;
+};
+
+export type GatewayId = string;
+
+export type GatewayUrl = {
+  literal: string;
+} | {
+  env: string;
+} | {
+  file: string;
+} | {
+  exec: Array<string>;
 };
 
 export type GcParams = {
@@ -1677,6 +1734,7 @@ export type OptionId = string;
 export type OrgPolicy = {
   actor_attribution_ceiling?: ActorAttributionCeiling | undefined;
   adoption_max_level?: number | undefined;
+  allow_personal_private_gateways?: boolean | undefined;
   ask_floor?: Array<string> | undefined;
   daily_spend_ceiling_cents?: number | null | undefined;
   environments_registries_allow?: Array<string> | undefined;
@@ -1966,8 +2024,15 @@ export type ProviderConfig = {
   cli?: KnownCli | null | undefined;
   command?: Array<string> | undefined;
   env?: Record<string, string> | undefined;
+  gateway?: ProviderGatewayRef | null | undefined;
   hosts?: Array<string> | undefined;
   secrets?: Array<SecretName> | undefined;
+  source_scope?: ConfigScope | null | undefined;
+};
+
+export type ProviderGatewayRef = {
+  id: GatewayId;
+  path?: string | null | undefined;
 };
 
 export type ProviderId = string;
@@ -2051,6 +2116,7 @@ export type Receipt = {
 };
 
 export type ReceiptSession = {
+  gateway?: string | null | undefined;
   model: string;
   provider: ProviderId;
   sandbox: string;

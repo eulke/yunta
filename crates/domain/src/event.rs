@@ -760,6 +760,9 @@ pub enum EventBody {
         /// Runner name that opened this session when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner_name: Option<crate::id::RunnerName>,
+        /// Active provider gateway label (`"<id> (<origin>, <access>)"`) when routed through a gateway.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway: Option<String>,
     },
     /// Concrete model identifier resolved asynchronously by a provider after session open.
     SessionModelResolved {

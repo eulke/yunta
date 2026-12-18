@@ -581,6 +581,12 @@ define_kebab_id!(
     "claude"
 );
 define_kebab_id!(
+    GatewayId,
+    "Identifier of a configured provider gateway.",
+    true,
+    "corp"
+);
+define_kebab_id!(
     McpServerName,
     "Identifier of a configured MCP server.",
     true,

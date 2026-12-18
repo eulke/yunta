@@ -3220,6 +3220,7 @@ async fn run_assigned_session(
                     requested_model: runner.model.clone(),
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
+                    gateway: None,
                 },
             )];
             if let Some(model) = initial_resolved_model.as_ref() {
@@ -3654,6 +3655,7 @@ mod tests {
                 requested_model: None,
                 review_role: Some(owner.clone()),
                 runner_name: Some(owner.clone()),
+                gateway: None,
             },
         );
         let instruction = Digest::example();
