@@ -4372,6 +4372,7 @@ impl FactoryWorkspaceView {
                 };
                 let origin = gw.origin.as_deref().unwrap_or(match gw.state {
                     GatewayStatusState::Dynamic => "dynamic (resolved at launch)",
+                    GatewayStatusState::Configured => "managed",
                     _ => "unavailable",
                 });
                 let mut gw_box = div()

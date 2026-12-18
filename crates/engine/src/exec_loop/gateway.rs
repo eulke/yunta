@@ -369,12 +369,20 @@ pub async fn resolve_provider_gateway(
         }
         #[cfg(target_os = "linux")]
         if !external_sandbox && parsed_url.port < 1024 {
-            return Err(ProtocolError::refused(
-                "gateway_privileged_loopback_port",
+            let msg = if is_remote {
+                format!(
+                    "gateway `{}` targets a privileged loopback port forbidden under Linux confinement",
+                    gw_ref.id
+                )
+            } else {
                 format!(
                     "gateway `{}` loopback port {} requires privileged binding under Linux confinement; use port >= 1024",
                     gw_ref.id, parsed_url.port
-                ),
+                )
+            };
+            return Err(ProtocolError::refused(
+                "gateway_privileged_loopback_port",
+                msg,
             ));
         }
         #[cfg(not(target_os = "linux"))]
@@ -1060,11 +1068,15 @@ pub fn static_provider_gateway_status(
     is_remote: bool,
 ) -> Option<ProviderGatewayStatusView> {
     if let Some(url) = builtin_gateway_url {
-        let origin = url::Url::parse(url).ok().and_then(|u| {
-            let host = u.host_str()?;
-            let port = u.port_or_known_default()?;
-            Some(format!("{}://{host}:{port}", u.scheme()))
-        });
+        let origin = if is_remote {
+            None
+        } else {
+            url::Url::parse(url).ok().and_then(|u| {
+                let host = u.host_str()?;
+                let port = u.port_or_known_default()?;
+                Some(format!("{}://{host}:{port}", u.scheme()))
+            })
+        };
         return Some(ProviderGatewayStatusView {
             id: "yunta-server".to_string(),
             origin,
@@ -1103,7 +1115,7 @@ pub fn static_provider_gateway_status(
         {
             if let Some(ref env_name) = auth.env {
                 if !matches!(
-                    env_name.to_ascii_uppercase().as_str(),
+                    env_name.as_str(),
                     "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN"
                 ) {
                     return Some(ProviderGatewayStatusView {

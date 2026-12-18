@@ -2907,8 +2907,10 @@ impl Dispatcher {
                                 gateway: Some(label),
                                 ..
                             } => {
-                                *label =
-                                    redact_session_gateway_label_for_remote(label, &dynamic_gws);
+                                *label = redact_session_gateway_label_for_remote(
+                                    label,
+                                    dynamic_gws.as_ref(),
+                                );
                             }
                             _ => {}
                         }
@@ -2930,12 +2932,7 @@ impl Dispatcher {
                 )?;
                 let mut receipt = eng.get_receipt(&p.run_id)?;
                 if auth.remote {
-                    let dynamic_gws = dynamic_gateway_ids_for_run(&eng, &p.run_id);
-                    for s in &mut receipt.sessions {
-                        if let Some(ref mut label) = s.gateway {
-                            *label = redact_session_gateway_label_for_remote(label, &dynamic_gws);
-                        }
-                    }
+                    redact_receipt_gateways_for_remote(&eng, &p.run_id, &mut receipt);
                 }
                 to_val(receipt)
             }
@@ -2967,7 +2964,13 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "verify run")?;
-                to_val(eng.verify_run(&p.run_id)?)
+                let mut report = eng.verify_run(&p.run_id)?;
+                if auth.remote {
+                    if let Some(ref mut receipt) = report.receipt {
+                        redact_receipt_gateways_for_remote(&eng, &p.run_id, receipt);
+                    }
+                }
+                to_val(report)
             }
             "decision.list" => {
                 let mut p: DecisionListParams = parse_params(params)?;
@@ -9349,37 +9352,45 @@ fn load_remote_workflow_draft_view_sync(
 fn dynamic_gateway_ids_for_run(
     eng: &yunta_engine::engine::Engine,
     run_id: &RunId,
-) -> std::collections::BTreeSet<String> {
-    let Ok((first_page, _)) = eng.events_for_run_page(run_id, 0, Some(1)) else {
-        return std::collections::BTreeSet::new();
-    };
-    first_page
-        .into_iter()
-        .find_map(|ev| match ev.body {
-            yunta_domain::event::EventBody::RunCreated { config, .. } => Some(
-                config
-                    .gateways
-                    .iter()
-                    .filter(|(_, gw)| {
-                        !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_))
-                    })
-                    .map(|(gid, _)| gid.to_string())
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .unwrap_or_default()
+) -> Option<std::collections::BTreeSet<String>> {
+    let (first_page, _) = eng.events_for_run_page(run_id, 0, Some(1)).ok()?;
+    first_page.into_iter().find_map(|ev| match ev.body {
+        yunta_domain::event::EventBody::RunCreated { config, .. } => Some(
+            config
+                .gateways
+                .iter()
+                .filter(|(_, gw)| !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_)))
+                .map(|(gid, _)| gid.to_string())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+fn redact_receipt_gateways_for_remote(
+    eng: &yunta_engine::engine::Engine,
+    run_id: &RunId,
+    receipt: &mut yunta_domain::document::Receipt,
+) {
+    let dynamic_gws = dynamic_gateway_ids_for_run(eng, run_id);
+    for s in &mut receipt.sessions {
+        if let Some(ref mut label) = s.gateway {
+            *label = redact_session_gateway_label_for_remote(label, dynamic_gws.as_ref());
+        }
+    }
 }
 
 fn redact_session_gateway_label_for_remote(
     label: &str,
-    dynamic_gateways: &std::collections::BTreeSet<String>,
+    dynamic_gateways: Option<&std::collections::BTreeSet<String>>,
 ) -> String {
     let Some((id, rest)) = label.split_once(" (") else {
         return label.to_string();
     };
     let is_builtin = id == "yunta-server";
-    if !is_builtin && !dynamic_gateways.contains(id) {
+    // Fail closed when `RunCreated` could not be read: redact every session gateway origin.
+    let should_redact = is_builtin || dynamic_gateways.is_none_or(|set| set.contains(id));
+    if !should_redact {
         return label.to_string();
     }
     let trimmed = rest.trim_end_matches(')');

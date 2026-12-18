@@ -645,3 +645,124 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
         Some("config_project_provider_bypasses_gateway")
     );
 }
+
+#[tokio::test]
+async fn box_run_with_provider_honors_providers_allow_with_models_allow_and_remote_builtin_redaction(
+) {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir_all(project.join(".yunta")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(project.join("README.md"), "# repo\n").unwrap();
+    std::fs::write(project.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        person.join("config.yaml"),
+        r#"
+version: 1
+secrets:
+  TOK:
+    env: TEST_TOK
+gateways:
+  corp:
+    url: "https://gw.example.com"
+    access: public
+  badcase:
+    url: "https://gw2.example.com"
+    access: public
+    auth:
+      secret: TOK
+      env: anthropic_auth_token
+providers:
+  claude-corp:
+    cli: claude
+    gateway: corp
+  claude-badcase:
+    cli: claude
+    gateway: badcase
+"#,
+    )
+    .unwrap();
+    init_git_repo(&project, &scratch);
+
+    let engine = Engine::open(
+        project.clone(),
+        person,
+        data,
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+
+    // Exact uppercase match for built-in Claude `auth.env` in `provider.status`:
+    // lowercase `anthropic_auth_token` must report `Invalid` (consistent with `config.check`).
+    let cfg = engine.load_config();
+    let statuses = engine.provider_statuses_for_caller(&cfg, false);
+    let bad = statuses
+        .iter()
+        .find(|p| p.id == "claude-badcase")
+        .expect("claude-badcase status");
+    assert_eq!(
+        bad.gateway.as_ref().map(|g| g.state),
+        Some(GatewayStatusState::Invalid),
+        "lowercase Claude auth.env must report Invalid in provider.status: {:?}",
+        bad.gateway
+    );
+
+    // Built-in `yunta-server` gateway reports `direct_egress: true` and redacts `origin` remotely.
+    engine.set_builtin_gateway_info_hook(Arc::new(|kind| {
+        if kind == "claude" {
+            Some("http://127.0.0.1:43210".to_string())
+        } else {
+            None
+        }
+    }));
+    let local_status = engine.provider_statuses_for_caller(&cfg, false);
+    let local_gw = local_status
+        .iter()
+        .find(|p| p.id == "claude-corp")
+        .and_then(|p| p.gateway.as_ref())
+        .expect("local built-in gateway status");
+    assert_eq!(local_gw.id, "yunta-server");
+    assert!(local_gw.direct_egress);
+    assert_eq!(local_gw.origin.as_deref(), Some("http://127.0.0.1:43210"));
+
+    let remote_status = engine.provider_statuses_for_caller(&cfg, true);
+    let remote_gw = remote_status
+        .iter()
+        .find(|p| p.id == "claude-corp")
+        .and_then(|p| p.gateway.as_ref())
+        .expect("remote built-in gateway status");
+    assert_eq!(remote_gw.id, "yunta-server");
+    assert_eq!(remote_gw.state, GatewayStatusState::Configured);
+    assert!(
+        remote_gw.origin.is_none(),
+        "remote provider.status must redact built-in loopback gateway origin: {remote_gw:?}"
+    );
+
+    // Clear built-in hook and enforce `OrgPolicy` with BOTH `providers_allow` and `models_allow`:
+    // `box.run --provider claude-corp` must succeed (NOT fail with `policy_model_pin_required`),
+    // while an excluded provider must fail with `policy_provider_denied`.
+    engine.set_builtin_gateway_info_hook(Arc::new(|_| None));
+    engine.set_active_policy(Some(OrgPolicy {
+        providers_allow: vec!["claude-corp".to_string()],
+        models_allow: vec!["claude-sonnet-4-6".to_string()],
+        ..OrgPolicy::default()
+    }));
+    let allowed = engine
+        .box_run_with_provider(&["true".to_string()], Some("claude-corp"), true, false)
+        .await
+        .expect("box.run --provider allowed under providers_allow even when models_allow is set");
+    assert_eq!(allowed.exit_code, Some(0));
+
+    let denied = engine
+        .box_run_with_provider(&["true".to_string()], Some("codex"), true, false)
+        .await
+        .expect_err("box.run --provider excluded from providers_allow must fail");
+    assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+}

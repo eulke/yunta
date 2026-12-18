@@ -449,6 +449,7 @@ pub(super) async fn handle_doctor(
                     };
                     let fallback_origin = match gw.state {
                         yunta_protocol::views::GatewayStatusState::Dynamic => "dynamic",
+                        yunta_protocol::views::GatewayStatusState::Configured => "managed",
                         _ => "unavailable",
                     };
                     out.push_str(&super::tsv_line(&[

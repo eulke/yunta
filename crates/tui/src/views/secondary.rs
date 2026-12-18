@@ -1157,6 +1157,7 @@ fn render_provider_catalog_detail(
             };
             let origin = gw.origin.as_deref().unwrap_or(match gw.state {
                 GatewayStatusState::Dynamic => "dynamic",
+                GatewayStatusState::Configured => "managed",
                 _ => "unavailable",
             });
             let (state_label, state_tone) = match gw.state {

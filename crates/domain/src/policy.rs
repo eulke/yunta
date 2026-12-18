@@ -306,14 +306,11 @@ impl OrgPolicy {
         }
     }
 
-    /// Checks whether `provider` and optional `model` pin are permitted by `providers_allow`
-    /// and `models_allow`. When `models_allow` is non-empty, `model: None` (automatic) is refused
-    /// fail-closed with `policy_model_pin_required`.
-    pub fn check_provider_and_model(
-        &self,
-        provider: &str,
-        model: Option<&str>,
-    ) -> Result<(), (&'static str, String)> {
+    /// Checks whether `provider` is permitted by `providers_allow` without requiring a model pin.
+    ///
+    /// Used by provider-only entrypoints such as `box.run --provider` and `provider.models`
+    /// catalog discovery that do not run a model turn.
+    pub fn check_provider(&self, provider: &str) -> Result<(), (&'static str, String)> {
         if !self.providers_allow.is_empty() && !self.providers_allow.iter().any(|p| p == provider) {
             return Err((
                 "policy_provider_denied",
@@ -323,6 +320,18 @@ impl OrgPolicy {
                 ),
             ));
         }
+        Ok(())
+    }
+
+    /// Checks whether `provider` and optional `model` pin are permitted by `providers_allow`
+    /// and `models_allow`. When `models_allow` is non-empty, `model: None` (automatic) is refused
+    /// fail-closed with `policy_model_pin_required`.
+    pub fn check_provider_and_model(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<(), (&'static str, String)> {
+        self.check_provider(provider)?;
         if !self.models_allow.is_empty() {
             let Some(pinned) = model.map(str::trim).filter(|m| !m.is_empty()) else {
                 return Err((

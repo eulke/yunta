@@ -22,14 +22,16 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{
-    BoxRunParams, ConfigCheckParams, ConfigGetParams, PreflightMode, Role, RunEventsParams,
-    RunPreflightParams, RunRequest,
+    BoxRunParams, ConfigCheckParams, ConfigGetParams, PolicySaveParams, PreflightMode, Role,
+    RunEventsParams, RunIdParams, RunPreflightParams, RunRequest,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{Page, PreflightIssueKind, PreflightReport, WorkflowCheckView};
+use yunta_protocol::views::{
+    Page, PreflightIssueKind, PreflightReport, VerifyReport, WorkflowCheckView,
+};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
-use yunta_store::traits::EventStore as _;
+use yunta_store::traits::{BlobStore as _, EventStore as _};
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -379,7 +381,7 @@ nodes:
             &local_admin,
             "run.events",
             json!(RunEventsParams {
-                run_id: sess_run_id,
+                run_id: sess_run_id.clone(),
                 cursor: Some("1".into()),
                 limit: Some(50),
             }),
@@ -401,6 +403,134 @@ nodes:
         vec![
             "dyn (https://secret-internal.corp:8443, private)".to_string(),
             "yunta-server (http://127.0.0.1:41234, private)".to_string(),
+        ]
+    );
+
+    // Finalize `sess_run_id` with a persisted receipt blob and verify BOTH `run.receipt` and
+    // `run.verify` redact dynamic and built-in gateway origins for remote callers while keeping
+    // them visible locally.
+    let receipt_obj = yunta_domain::document::Receipt {
+        pending_usage: Default::default(),
+        run: sess_run_id.clone(),
+        through: seq1.next().next(),
+        log_digest: yunta_domain::id::Digest::of_bytes(b"log"),
+        delivered_commit: None,
+        accepted_without_evidence: Vec::new(),
+        sessions: vec![
+            yunta_domain::document::ReceiptSession {
+                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                model: "sonnet".into(),
+                sandbox: "external".into(),
+                gateway: Some("dyn (https://secret-internal.corp:8443, private)".into()),
+            },
+            yunta_domain::document::ReceiptSession {
+                provider: yunta_domain::id::ProviderId::parse("claude").unwrap(),
+                model: "sonnet".into(),
+                sandbox: "external".into(),
+                gateway: Some("yunta-server (http://127.0.0.1:41234, private)".into()),
+            },
+        ],
+        tokens: yunta_domain::document::TokenTotals::default(),
+        cited_objects: Vec::new(),
+        knowledge_pins: Vec::new(),
+        workflow_outputs: BTreeMap::new(),
+        created_at: Timestamp::from_millis(1_760_000_003_000),
+    };
+    let receipt_digest = engine
+        .blobs()
+        .put(&serde_json::to_vec(&receipt_obj).unwrap(), 65_536)
+        .unwrap();
+    engine
+        .store_arc()
+        .append(&Event {
+            run: sess_run_id.clone(),
+            seq: seq1.next().next().next(),
+            at: Timestamp::from_millis(1_760_000_003_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: EventBody::RunFinished {
+                outcome: yunta_domain::event::RunOutcome::NoChanges,
+                receipt: receipt_digest,
+            },
+        })
+        .unwrap();
+    let remote_receipt: yunta_domain::document::Receipt = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &remote_admin,
+            "run.receipt",
+            json!(RunIdParams {
+                run_id: sess_run_id.clone(),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let remote_receipt_gws: Vec<Option<String>> = remote_receipt
+        .sessions
+        .iter()
+        .map(|s| s.gateway.clone())
+        .collect();
+    assert_eq!(
+        remote_receipt_gws,
+        vec![
+            Some("dyn (dynamic, private)".to_string()),
+            Some("yunta-server (private)".to_string()),
+        ]
+    );
+    let remote_verify: VerifyReport = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &remote_admin,
+            "run.verify",
+            json!(RunIdParams {
+                run_id: sess_run_id.clone(),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let remote_verify_gws: Vec<Option<String>> = remote_verify
+        .receipt
+        .expect("verify report includes receipt")
+        .sessions
+        .iter()
+        .map(|s| s.gateway.clone())
+        .collect();
+    assert_eq!(
+        remote_verify_gws,
+        vec![
+            Some("dyn (dynamic, private)".to_string()),
+            Some("yunta-server (private)".to_string()),
+        ],
+        "run.verify must redact dynamic and built-in gateway origins for remote callers"
+    );
+    let local_verify: VerifyReport = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &local_admin,
+            "run.verify",
+            json!(RunIdParams {
+                run_id: sess_run_id,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let local_verify_gws: Vec<Option<String>> = local_verify
+        .receipt
+        .expect("local verify report includes receipt")
+        .sessions
+        .iter()
+        .map(|s| s.gateway.clone())
+        .collect();
+    assert_eq!(
+        local_verify_gws,
+        vec![
+            Some("dyn (https://secret-internal.corp:8443, private)".to_string()),
+            Some("yunta-server (http://127.0.0.1:41234, private)".to_string()),
         ]
     );
 
@@ -519,4 +649,258 @@ nodes:
             .contains(&format!("http://127.0.0.1:{dead_port}")),
         "expected ANTHROPIC_BASE_URL from box.run --provider: {box_val}"
     );
+}
+
+#[tokio::test]
+async fn server_and_engine_policy_agree_on_canonical_gateway_provider_id_in_providers_allow() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    // Organization binds custom profile `claude-corp` (`cli: claude`, `gateway: corp`).
+    std::fs::write(
+        data.join("org-config.yaml"),
+        r#"
+version: 1
+gateways:
+  corp:
+    url: "https://gw.example.com"
+    access: public
+providers:
+  claude-corp:
+    cli: claude
+    gateway: corp
+"#,
+    )
+    .unwrap();
+
+    // Project runner references bare `provider: claude`, which resolves to canonical `claude-corp`.
+    init_git_repo(
+        &project,
+        r#"
+version: 1
+runners:
+  dev:
+    provider: claude
+  other:
+    provider: codex
+commands:
+  ok:
+    cmd: "true"
+"#,
+        &[
+            (
+                "cmd-wf",
+                r#"
+version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check:
+    kind: command
+    run: ok
+"#,
+            ),
+            (
+                "agent-wf",
+                r#"
+version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Go }
+  work:
+    kind: agent
+    after: [approve]
+    runner: dev
+    permissions: read
+    prompt: "hello"
+    criteria:
+      - expect: 'open("major") == 0'
+        proves: No major findings remain
+"#,
+            ),
+        ],
+    );
+
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person,
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp =
+        Arc::new(Dispatcher::new(engine.clone(), data.join("d.sock"), "admin".into()).unwrap());
+    let local_admin = AuthContext::local_admin("alice".into());
+
+    // Save an active OrgPolicy via `policy.save` permitting ONLY canonical `claude-corp`:
+    // BOTH server `PolicyStore` AND engine policy must admit bare `provider: claude`.
+    let pol = OrgPolicy {
+        providers_allow: vec!["claude-corp".to_string()],
+        ..OrgPolicy::default()
+    };
+    rpc_call(
+        &disp,
+        &local_admin,
+        "policy.save",
+        json!(PolicySaveParams {
+            policy: pol,
+            ttl_ms: None,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // `run.preflight` on `agent-wf` (using `dev -> claude -> claude-corp`) must pass policy!
+    let preflight: PreflightReport = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &local_admin,
+            "run.preflight",
+            json!(RunPreflightParams {
+                run: RunRequest {
+                    workflow: "agent-wf".into(),
+                    request: None,
+                    inputs: BTreeMap::new(),
+                    project: None,
+                    base: None,
+                    runners: BTreeMap::new(),
+                    gates: BTreeMap::new(),
+                    ask_always: false,
+                    with_changes: false,
+                    idempotency_key: None,
+                },
+                mode: PreflightMode::Readiness,
+            }),
+        )
+        .await
+        .expect(
+            "server policy must not refuse canonical `claude-corp` when runner names bare `claude`",
+        ),
+    )
+    .unwrap();
+    assert!(
+        !preflight
+            .errors
+            .iter()
+            .any(|e| e.contains("policy_provider_denied")),
+        "canonical gateway-bound provider must satisfy providers_allow: {:?}",
+        preflight.errors
+    );
+
+    // `run.start` on `agent-wf` (whose `work` node uses `dev -> claude -> claude-corp`, pausing
+    // at `approve` gate) passes both server and engine policy consistently, while overriding
+    // `work` to `other` (`codex`) is refused with `policy_provider_denied`.
+    let started = rpc_call(
+        &disp,
+        &local_admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "agent-wf".into(),
+            request: None,
+            inputs: BTreeMap::new(),
+            project: None,
+            base: None,
+            runners: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            ask_always: false,
+            with_changes: false,
+            idempotency_key: None,
+        }),
+    )
+    .await;
+    assert!(
+        started.is_ok(),
+        "run.start with runner `dev` (`claude` -> `claude-corp`) must pass providers_allow: {started:?}"
+    );
+
+    let denied_runner = rpc_call(
+        &disp,
+        &local_admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "agent-wf".into(),
+            request: None,
+            inputs: BTreeMap::new(),
+            project: None,
+            base: None,
+            runners: BTreeMap::from([(
+                "work".to_string(),
+                yunta_domain::id::RunnerName::parse("other").unwrap(),
+            )]),
+            gates: BTreeMap::new(),
+            ask_always: false,
+            with_changes: false,
+            idempotency_key: None,
+        }),
+    )
+    .await
+    .expect_err("excluded runner `other` (`codex`) must be refused by policy");
+    assert_eq!(
+        denied_runner.rule.as_deref(),
+        Some("policy_provider_denied")
+    );
+
+    // Bare runner override `claude` resolves to canonical `claude-corp` in server policy (reaching
+    // `unknown_runner` rather than `policy_provider_denied`), whereas bare `codex` is refused by
+    // server policy immediately.
+    let bare_claude = rpc_call(
+        &disp,
+        &local_admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "agent-wf".into(),
+            request: None,
+            inputs: BTreeMap::new(),
+            project: None,
+            base: None,
+            runners: BTreeMap::from([(
+                "work".to_string(),
+                yunta_domain::id::RunnerName::parse("claude").unwrap(),
+            )]),
+            gates: BTreeMap::new(),
+            ask_always: false,
+            with_changes: false,
+            idempotency_key: None,
+        }),
+    )
+    .await
+    .expect_err("undeclared runner override `claude` fails runner lookup after passing policy");
+    assert_eq!(bare_claude.rule.as_deref(), Some("unknown_runner"));
+
+    let denied = rpc_call(
+        &disp,
+        &local_admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "agent-wf".into(),
+            request: None,
+            inputs: BTreeMap::new(),
+            project: None,
+            base: None,
+            runners: BTreeMap::from([(
+                "work".to_string(),
+                yunta_domain::id::RunnerName::parse("codex").unwrap(),
+            )]),
+            gates: BTreeMap::new(),
+            ask_always: false,
+            with_changes: false,
+            idempotency_key: None,
+        }),
+    )
+    .await
+    .expect_err("excluded bare provider `codex` must be refused by policy");
+    assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
 }

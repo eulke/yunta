@@ -2259,8 +2259,8 @@ base_url = "https://meta.internal./api"
         // Fake `codex` app-server responder: proves BOTH halves of external non-loopback private
         // gateway discovery:
         // 1. `discover_codex_models_confined` does not abort early with "no permitted hosts".
-        // 2. The bound `EgressProxy` admits `CONNECT ai-gateway.corp.internal:8443` past policy/allowlist
-        //    (failing only at upstream DNS with 502, NOT 403 Forbidden), while still rejecting an
+        // 2. The bound `EgressProxy` admits `CONNECT ai-gateway.corp.invalid:8443` past policy/allowlist
+        //    (failing only at upstream DNS NXDOMAIN with 502, NOT 403 Forbidden), while still rejecting an
         //    unrelated host with 403 Forbidden.
         let fake_codex = bin_dir.join("codex");
         let script = r#"#!/usr/bin/env python3
@@ -2273,14 +2273,15 @@ u = urlparse(proxy_url)
 auth = base64.b64encode(f"{u.username}:{u.password}".encode()).decode()
 
 def connect_status(host_port):
-    s = socket.create_connection((u.hostname, u.port), timeout=3)
+    s = socket.create_connection((u.hostname, u.port), timeout=5)
+    s.settimeout(5)
     req = f"CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
     s.sendall(req.encode())
     line = s.recv(4096).decode("utf-8", "replace").splitlines()[0]
     s.close()
     return line
 
-gw_status = connect_status("ai-gateway.corp.internal:8443")
+gw_status = connect_status("ai-gateway.corp.invalid:8443")
 assert "403" not in gw_status, f"private gateway endpoint was rejected by proxy: {gw_status}"
 other_status = connect_status("api.openai.com:443")
 assert "403" in other_status, f"suppressed host should be rejected with 403: {other_status}"
@@ -2314,7 +2315,7 @@ for raw in sys.stdin:
             gateway: Some(CodexGatewayDiscoveryConfig {
                 codex_override: CodexGatewayOverride {
                     provider_key: "yunta_gw_nonlo".into(),
-                    base_url: "https://ai-gateway.corp.internal:8443/api".into(),
+                    base_url: "https://ai-gateway.corp.invalid:8443/api".into(),
                     env_key: Some("OPENAI_API_KEY".into()),
                 },
                 env: BTreeMap::from([("OPENAI_API_KEY".into(), "gw-secret".into())]),
@@ -2324,7 +2325,7 @@ for raw in sys.stdin:
                 suppressed_builtin_hosts: vec!["api.openai.com".into(), "chatgpt.com".into()],
                 private_endpoints: BTreeSet::new(),
                 external_non_loopback_private_endpoints: BTreeSet::from([(
-                    "ai-gateway.corp.internal".into(),
+                    "ai-gateway.corp.invalid".into(),
                     8443,
                 )]),
                 allowed_public_endpoints: BTreeSet::new(),

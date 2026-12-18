@@ -1578,6 +1578,7 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
                     };
                     let origin = gw.origin.as_deref().unwrap_or(match gw.state {
                         GatewayStatusState::Dynamic => "dynamic",
+                        GatewayStatusState::Configured => "managed",
                         _ => "unavailable",
                     });
                     let (gw_tone, gw_state) = match gw.state {

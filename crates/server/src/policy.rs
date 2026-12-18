@@ -888,17 +888,29 @@ impl PolicyManager {
                         for fb in &runner.fallback {
                             queue.push_back(fb.as_str().to_string());
                         }
-                        if let Err((rule, msg)) = policy.check_provider_and_model(
-                            runner.provider.as_str(),
-                            runner.model.as_deref(),
-                        ) {
+                        let effective_provider = config
+                            .resolve_provider_config(&runner.provider)
+                            .ok()
+                            .flatten()
+                            .map(|(cid, _)| cid.as_str())
+                            .unwrap_or(runner.provider.as_str());
+                        if let Err((rule, msg)) = policy
+                            .check_provider_and_model(effective_provider, runner.model.as_deref())
+                        {
                             return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                         }
                     } else if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty()
                     {
                         // Fail closed on bare-provider runner names (e.g. `run.resume --runner codex`)
                         // or unknown runner names instead of silently skipping policy checks.
-                        if let Err((rule, msg)) = policy.check_provider_and_model(&name, None) {
+                        let effective_provider = yunta_domain::id::ProviderId::parse(&name)
+                            .ok()
+                            .and_then(|pid| config.resolve_provider_config(&pid).ok().flatten())
+                            .map(|(cid, _)| cid.as_str())
+                            .unwrap_or(name.as_str());
+                        if let Err((rule, msg)) =
+                            policy.check_provider_and_model(effective_provider, None)
+                        {
                             return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                         }
                     }
@@ -906,8 +918,14 @@ impl PolicyManager {
             }
             None => {
                 for runner in config.runners.values() {
-                    if let Err((rule, msg)) = policy
-                        .check_provider_and_model(runner.provider.as_str(), runner.model.as_deref())
+                    let effective_provider = config
+                        .resolve_provider_config(&runner.provider)
+                        .ok()
+                        .flatten()
+                        .map(|(cid, _)| cid.as_str())
+                        .unwrap_or(runner.provider.as_str());
+                    if let Err((rule, msg)) =
+                        policy.check_provider_and_model(effective_provider, runner.model.as_deref())
                     {
                         return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                     }

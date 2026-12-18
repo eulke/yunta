@@ -5668,7 +5668,7 @@ impl Engine {
                                     .and_then(|()| {
                                         if let Some(ref pol) = active_policy {
                                             if let Err((rule, msg)) =
-                                                pol.check_provider_and_model(provider_id, None)
+                                                pol.check_provider(provider_id)
                                             {
                                                 return Err(ProtocolError::refused(rule, msg));
                                             }
@@ -8173,8 +8173,7 @@ impl Engine {
             let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
                 .map_err(|m| ProtocolError::invalid("unknown_provider", m))?;
             if let Some(ref org) = active_policy {
-                if let Err((rule, msg)) = org.check_provider_and_model(canonical_id.as_str(), None)
-                {
+                if let Err((rule, msg)) = org.check_provider(canonical_id.as_str()) {
                     return Err(ProtocolError::refused(rule, msg));
                 }
             }
