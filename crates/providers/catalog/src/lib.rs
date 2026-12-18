@@ -111,7 +111,9 @@ macro_rules! catalog {
         $(mod $other;)*
 
         /// Known built-in provider CLI identifier.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+        )]
         #[serde(rename_all = "snake_case")]
         pub enum KnownCli { $first, $($cli,)* }
 

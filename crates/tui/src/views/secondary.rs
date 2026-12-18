@@ -1147,6 +1147,37 @@ fn render_provider_catalog_detail(
         for chunk in hard_wrap_tokens(&format!("Hosts: {hosts}"), inner_w) {
             lines.push(Line::from(Span::styled(chunk, theme.muted())));
         }
+        if let Some(ref gw) = p.gateway {
+            use yunta_domain::config::GatewayAccess;
+            use yunta_protocol::views::GatewayStatusState;
+
+            let access = match gw.access {
+                GatewayAccess::Public => "public",
+                GatewayAccess::Private => "private",
+            };
+            let origin = gw.origin.as_deref().unwrap_or(match gw.state {
+                GatewayStatusState::Dynamic => "dynamic",
+                GatewayStatusState::Configured => "managed",
+                _ => "unavailable",
+            });
+            let (state_label, state_tone) = match gw.state {
+                GatewayStatusState::Configured => ("configured", Tone::Success),
+                GatewayStatusState::Dynamic => ("dynamic", Tone::Info),
+                GatewayStatusState::Invalid => ("invalid", Tone::Danger),
+                GatewayStatusState::PolicyDenied => ("policy_denied", Tone::Danger),
+            };
+            for chunk in hard_wrap_tokens(
+                &format!("Gateway: {} ({origin}, {access}) [{state_label}]", gw.id),
+                inner_w,
+            ) {
+                lines.push(Line::from(Span::styled(chunk, theme.tone(state_tone))));
+            }
+            if let Some(ref detail) = gw.detail {
+                for chunk in hard_wrap_tokens(&format!("Gateway detail: {detail}"), inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+                }
+            }
+        }
     } else {
         lines.push(Line::from(Span::styled(
             truncate_to_width(id, inner_w, theme.ellipsis()),

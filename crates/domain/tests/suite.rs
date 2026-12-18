@@ -1525,6 +1525,8 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             hosts: vec![],
             env: BTreeMap::new(),
             secrets: vec![],
+            gateway: None,
+            source_scope: None,
         },
     );
     cfg.runners.insert(
@@ -1749,6 +1751,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".to_string(),
             sandbox: "seatbelt".to_string(),
+            gateway: None,
         }],
         tokens: TokenTotals {
             uncached_input: 100,

@@ -490,6 +490,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             session_dir: None,
             cache_templates: None,
             marker_dir: None,

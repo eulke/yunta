@@ -91,6 +91,35 @@ Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an op
 
 A named profile in `providers:` takes precedence over a built-in name. A profile with `cli: claude` uses Claude's model families and effort levels. A profile with `acp:` uses the specified agent's command and permissions, even if you call it `claude`. Only the built-in Codex command runs a live model probe.
 
+### Provider gateways (`gateways:` and `providers.<id>.gateway`)
+
+Trusted configuration layers (`machine`, `organization`, and `person`) can declare named entries under `gateways:` and bind providers to them with `providers.<id>.gateway` (either a gateway id string or `{ id, path }`):
+
+```yaml
+gateways:
+  corp:
+    url: "http://127.0.0.1:18787"
+    access: private          # public (default) | private
+    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
+    direct_egress: false     # default: false
+    base_url_env: "ANTHROPIC_BASE_URL"
+    auth:
+      secret: CORP_GATEWAY_TOKEN
+      env: "ANTHROPIC_AUTH_TOKEN"
+      strip_keychain: true   # default: true when auth is set
+
+providers:
+  claude:
+    cli: claude
+    gateway: corp
+```
+
+- `url` accepts a literal `http://` or `https://` string or a host-resolved `{ env }`, `{ file }`, or `{ exec }` source. Embedded userinfo, query strings, and fragments are rejected.
+- `access: public` forbids RFC1918, loopback, link-local, `.local`, and cloud metadata endpoints. `access: private` allows RFC1918, internal DNS, and canonical loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) while keeping cloud metadata and unspecified addresses unconditionally blocked.
+- Strict four-tier precedence (`machine > organization > person > project`) locks gateway definitions, referenced upper-layer secrets, gateway-bound provider profiles, and built-in CLI bindings. Project `.yunta/config.yaml` cannot define `gateways:`, bind `providers.<id>.gateway`, override trusted gateway-bound profiles, or shadow a gateway-bound built-in CLI.
+- When multiple non-equivalent gateway profiles for the same built-in CLI exist at the highest trusted tier, runners must name an explicit profile id rather than the bare CLI name.
+- `OrgPolicy.allow_personal_private_gateways` (default `true`) lets organizations forbid `person`-scoped `access: private` gateways while preserving pre-existing signed policy bundles.
+
 `yunta provider status` shows each runner's selection under its provider profile. If project pins match an earlier starter template, `yunta doctor`, preflight and `yunta run` show a warning. A match can also be intentional. Review the affected runners with `yunta migrate`. To switch **all matching project pins** to automatic selection, run `yunta migrate --apply --id config.project.auto_models` or choose **Apply migration** in Settings. To keep some matches, edit only the runners you want to change instead. Starting a run leaves the file untouched.
 
 Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.

@@ -537,12 +537,18 @@ fn append_preflight_lines(
                                 theme.tone(Tone::Accent),
                             )));
                         }
-                        PreflightIssueKind::NoProvidersAvailable => {
+                        PreflightIssueKind::NoProvidersAvailable
+                        | PreflightIssueKind::GatewayUnavailable { .. } => {
                             for chunk in hard_wrap_tokens(&issue.message, inner_w) {
                                 lines.push(Line::from(Span::styled(
                                     chunk,
                                     theme.tone(Tone::Warning),
                                 )));
+                            }
+                            if !issue.fix.is_empty() {
+                                for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
+                                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                                }
                             }
                             lines.push(Line::from(Span::styled(
                                 truncate_to_width("[P] Check Providers", inner_w, theme.ellipsis()),

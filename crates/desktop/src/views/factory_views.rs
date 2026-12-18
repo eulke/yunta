@@ -1502,6 +1502,9 @@ impl FactoryWorkspaceView {
             }
             PreflightIssueKind::BaseRefInvalid => "Invalid base git reference".to_string(),
             PreflightIssueKind::MaintenanceRequired => "Daemon maintenance required".to_string(),
+            PreflightIssueKind::GatewayUnavailable { provider, gateway } => {
+                format!("Gateway `{gateway}` unavailable for `{provider}`")
+            }
         };
 
         card = card
@@ -1531,7 +1534,10 @@ impl FactoryWorkspaceView {
         let effective_remediation = issue.remediation.clone().or(match &issue.kind {
             PreflightIssueKind::ProjectNotInitialized => Some(RemediationAction::InitProject),
             PreflightIssueKind::MaintenanceRequired => Some(RemediationAction::RunMigrate),
-            PreflightIssueKind::NoProvidersAvailable => Some(RemediationAction::CheckProviders),
+            PreflightIssueKind::NoProvidersAvailable
+            | PreflightIssueKind::GatewayUnavailable { .. } => {
+                Some(RemediationAction::CheckProviders)
+            }
             _ => None,
         });
 
@@ -4338,6 +4344,82 @@ impl FactoryWorkspaceView {
                                 }),
                         ),
                 );
+            if let Some(ref gw) = prov.gateway {
+                use yunta_domain::config::GatewayAccess;
+                use yunta_protocol::views::GatewayStatusState;
+
+                let access = match gw.access {
+                    GatewayAccess::Public => "public",
+                    GatewayAccess::Private => "private",
+                };
+                let (gw_state_label, gw_bg, gw_fg) = match gw.state {
+                    GatewayStatusState::Configured => (
+                        "configured",
+                        theme.tone_success_bg(),
+                        theme.tone_success_fg(),
+                    ),
+                    GatewayStatusState::Dynamic => {
+                        ("dynamic", theme.tone_info_bg(), theme.tone_info_fg())
+                    }
+                    GatewayStatusState::Invalid => {
+                        ("invalid", theme.tone_danger_bg(), theme.tone_danger_fg())
+                    }
+                    GatewayStatusState::PolicyDenied => (
+                        "policy denied",
+                        theme.tone_danger_bg(),
+                        theme.tone_danger_fg(),
+                    ),
+                };
+                let origin = gw.origin.as_deref().unwrap_or(match gw.state {
+                    GatewayStatusState::Dynamic => "dynamic (resolved at launch)",
+                    GatewayStatusState::Configured => "managed",
+                    _ => "unavailable",
+                });
+                let mut gw_box = div()
+                    .pt(theme.space(surco_tokens::Space::Xs))
+                    .border_t_1()
+                    .border_color(theme.border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(surco_tokens::Space::Xxs))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space(surco_tokens::Space::Xs))
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(format!(
+                                        "gateway: {} ({origin}, {access})",
+                                        gw.id
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .px(theme.space(surco_tokens::Space::Xs))
+                                    .py(gpui::px(1.0))
+                                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                    .bg(gw_bg)
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                    .text_color(gw_fg)
+                                    .child(gw_state_label),
+                            ),
+                    );
+                if let Some(ref detail) = gw.detail {
+                    gw_box = gw_box.child(
+                        div()
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(theme.tone_danger_fg())
+                            .child(SharedString::from(detail.clone())),
+                    );
+                }
+                card = card.child(gw_box);
+            }
             if let Some(cat) = catalog_opt {
                 card = card.child(render_provider_catalog_block(&cat, theme));
             }

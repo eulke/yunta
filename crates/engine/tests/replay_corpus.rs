@@ -384,6 +384,7 @@ nodes:
                 runner_name: Some(role.clone()),
                 provider: ProviderId::example(),
                 resume_handle: None,
+                gateway: None,
             },
         );
         push(&mut events, charge(session.clone(), amount));

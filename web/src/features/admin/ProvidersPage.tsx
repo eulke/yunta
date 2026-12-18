@@ -6,8 +6,48 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { type SemanticTone, TonePill } from "../../components/ui";
-import type { ModelDiscoverySource, ProviderModelCatalogView } from "../../protocol/generated";
+import type {
+  GatewayStatusState,
+  ModelDiscoverySource,
+  ProviderGatewayStatusView,
+  ProviderModelCatalogView,
+} from "../../protocol/generated";
 import { useMaintenanceState, useProviderModels, useProviders } from "../../protocol/queries";
+
+const GATEWAY_STATE_META: Record<GatewayStatusState, { label: string; tone: SemanticTone }> = {
+  configured: { label: "Configured", tone: "success" },
+  dynamic: { label: "Dynamic", tone: "info" },
+  invalid: { label: "Invalid", tone: "danger" },
+  policy_denied: { label: "Policy denied", tone: "danger" },
+};
+
+function ProviderGatewayBlock({ gateway }: { gateway: ProviderGatewayStatusView }) {
+  const stateMeta = GATEWAY_STATE_META[gateway.state];
+  return (
+    <div className="space-y-1.5 border-t border-border-subtle pt-2.5 min-w-0">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-caption font-medium text-ink-muted mr-1">Gateway</span>
+        <span className="font-mono text-caption text-ink-primary">{gateway.id}</span>
+        <TonePill tone={stateMeta.tone}>{stateMeta.label}</TonePill>
+        <TonePill tone="neutral">{gateway.access}</TonePill>
+      </div>
+      <p className="text-caption text-ink-muted break-words">
+        Origin:{" "}
+        <span className="font-mono text-ink-body break-all">
+          {gateway.origin ??
+            (gateway.state === "dynamic"
+              ? "dynamic (resolved at launch)"
+              : gateway.state === "configured"
+                ? "managed"
+                : "unavailable")}
+        </span>
+      </p>
+      {gateway.detail ? (
+        <p className="text-caption text-tone-danger-fg break-words">{gateway.detail}</p>
+      ) : null}
+    </div>
+  );
+}
 
 const DISCOVERY_SOURCE_META: Record<ModelDiscoverySource, { label: string; tone: SemanticTone }> = {
   live: { label: "Live", tone: "success" },
@@ -139,6 +179,8 @@ export function ProvidersPage() {
                         {provider.hosts.length > 0 ? provider.hosts.join(", ") : "none"}
                       </dd>
                     </dl>
+
+                    {provider.gateway ? <ProviderGatewayBlock gateway={provider.gateway} /> : null}
 
                     {catalog ? <ProviderModelCatalogBlock catalog={catalog} /> : null}
                   </section>

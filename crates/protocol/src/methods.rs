@@ -1428,6 +1428,9 @@ pub struct GcParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoxRunParams {
     pub command: Vec<String>,
+    /// Optional provider profile whose network gateway confinement is applied without secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// Result of `box.run`.

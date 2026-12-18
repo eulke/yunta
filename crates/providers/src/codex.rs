@@ -190,6 +190,72 @@ impl Drop for CodexControl {
     }
 }
 
+/// Stable Codex `model_provider` key used for `yunta-server`'s built-in key-through-gateway.
+pub const BUILTIN_CODEX_GATEWAY_KEY: &str = "yunta_gw_builtin";
+
+/// Number of lowercase hex characters taken from the SHA-256 hash when building a deterministic
+/// Codex gateway `model_provider` table key (`48` bits avoids accidental collision with user keys
+/// while staying compact and identical across restarts for native `thread/resume`).
+const CODEX_GATEWAY_KEY_HEX_LEN: usize = 12;
+
+/// Computes the deterministic TOML bare `model_provider` key (`yunta_gw_<12hex>`) for an external
+/// `(canonical_provider_id, gateway_id)` pair so native Codex `thread/resume` stays stable across
+/// process restarts while avoiding collisions with user tables in `~/.codex/config.toml`.
+#[must_use]
+pub fn deterministic_codex_gateway_key(provider_id: &str, gateway_id: &str) -> String {
+    let input = format!("{provider_id}\0{gateway_id}");
+    let digest = yunta_domain::id::Digest::of_bytes(input.as_bytes());
+    let hex = digest.hex();
+    let prefix = hex.get(..CODEX_GATEWAY_KEY_HEX_LEN).unwrap_or(hex);
+    format!("yunta_gw_{prefix}")
+}
+
+/// Appends TOML-escaped Codex `-c` flags configuring a dedicated `model_provider` gateway table
+/// after any caller `extra_args`.
+pub fn append_codex_gateway_args(args: &mut Vec<String>, gw: &crate::port::CodexGatewayOverride) {
+    let key = &gw.provider_key;
+    let pairs: Vec<(String, toml::Value)> = {
+        let mut out = vec![
+            (
+                "model_provider".to_string(),
+                toml::Value::String(key.clone()),
+            ),
+            (
+                format!("model_providers.{key}.name"),
+                toml::Value::String("Yunta Gateway".to_string()),
+            ),
+            (
+                format!("model_providers.{key}.base_url"),
+                toml::Value::String(gw.base_url.clone()),
+            ),
+            (
+                format!("model_providers.{key}.wire_api"),
+                toml::Value::String("responses".to_string()),
+            ),
+        ];
+        if let Some(ref env_key) = gw.env_key {
+            out.push((
+                format!("model_providers.{key}.env_key"),
+                toml::Value::String(env_key.clone()),
+            ));
+            out.push((
+                format!("model_providers.{key}.requires_openai_auth"),
+                toml::Value::Boolean(false),
+            ));
+        } else {
+            out.push((
+                format!("model_providers.{key}.requires_openai_auth"),
+                toml::Value::Boolean(true),
+            ));
+        }
+        out
+    };
+    for (k, v) in pairs {
+        args.push("-c".to_string());
+        args.push(format_codex_toml_override(&k, v));
+    }
+}
+
 /// Formats one Codex CLI `-c key=value` override using [`toml::Value`] so paths
 /// with quotes, spaces, or backslashes serialize as valid TOML literals.
 fn format_codex_toml_override(key: &str, value: toml::Value) -> String {
@@ -232,6 +298,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     }
 
     args.extend(spec.extra_args.iter().cloned());
+    if let Some(ref gw) = spec.codex_gateway {
+        append_codex_gateway_args(&mut args, gw);
+    }
 
     let program = crate::discovery::resolve_session_program(
         spec.program_override.as_deref(),
@@ -644,8 +713,26 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             if let Some(ref effort) = spec.effort {
                 map.insert("effort".to_string(), json!(effort));
             }
-            rpc.call("thread/resume", Value::Object(map), timeout)
-                .await?
+            let resp = rpc
+                .call("thread/resume", Value::Object(map), timeout)
+                .await?;
+            if let Some(ref gw) = spec.codex_gateway {
+                let resumed_provider = resp
+                    .get("modelProvider")
+                    .or_else(|| resp.get("thread").and_then(|t| t.get("modelProvider")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(mp) = resumed_provider {
+                    if mp != gw.provider_key {
+                        return Err(ProviderError::Protocol(format!(
+                            "codex thread/resume returned modelProvider `{mp}`, expected active gateway `{}`",
+                            gw.provider_key
+                        )));
+                    }
+                }
+            }
+            resp
         } else {
             let mut map = serde_json::Map::new();
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
@@ -1782,5 +1869,181 @@ mod tests {
             &mut pending,
         );
         assert_eq!(str_ok, PermissionDecision::Allow);
+    }
+
+    #[test]
+    fn deterministic_codex_gateway_key_and_c_flags_format_cleanly() {
+        let k1 = deterministic_codex_gateway_key("codex-corp", "corp");
+        let k2 = deterministic_codex_gateway_key("codex-corp", "corp");
+        let k3 = deterministic_codex_gateway_key("codex-eu", "corp");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k1.starts_with("yunta_gw_"));
+        assert!(k1.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+
+        let mut args_auth = vec!["-c".to_string(), "model_provider=\"evil\"".to_string()];
+        append_codex_gateway_args(
+            &mut args_auth,
+            &crate::port::CodexGatewayOverride {
+                provider_key: k1.clone(),
+                base_url: "http://127.0.0.1:18787/api".to_string(),
+                env_key: Some("OPENAI_API_KEY".to_string()),
+            },
+        );
+        assert!(args_auth
+            .iter()
+            .any(|a| a == &format!("model_provider=\"{k1}\"")));
+        assert!(args_auth
+            .iter()
+            .any(|a| a == &format!("model_providers.{k1}.env_key=\"OPENAI_API_KEY\"")));
+        assert!(args_auth
+            .iter()
+            .any(|a| a == &format!("model_providers.{k1}.requires_openai_auth=false")));
+
+        let mut args_no_auth = Vec::new();
+        append_codex_gateway_args(
+            &mut args_no_auth,
+            &crate::port::CodexGatewayOverride {
+                provider_key: BUILTIN_CODEX_GATEWAY_KEY.to_string(),
+                base_url: "http://127.0.0.1:18787/api".to_string(),
+                env_key: None,
+            },
+        );
+        assert!(args_no_auth
+            .iter()
+            .any(|a| a == "model_providers.yunta_gw_builtin.requires_openai_auth=true"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_gateway_thread_resume_accepts_matching_provider_and_rejects_mismatch() {
+        use crate::declaration::ProviderDeclaration;
+        use crate::port::{
+            CodexGatewayOverride, DefaultPolicyBroker, ProviderRuntime, SessionSpec,
+        };
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempfile::TempDir;
+        use yunta_domain::config::KnownCli;
+        use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
+
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+
+        let fake_codex = tmp.path().join("fake-codex.py");
+        std::fs::write(
+            &fake_codex,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+mp = os.environ.get("MOCK_MODEL_PROVIDER", "")
+nested = os.environ.get("MOCK_NESTED", "0") == "1"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"serverInfo": {"name": "fake"}}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": "thr-1", "modelProvider": mp}, "model": "gpt-5"}}), flush=True)
+    elif method == "thread/resume":
+        if nested:
+            res = {"thread": {"id": msg["params"]["threadId"], "modelProvider": mp}, "model": "gpt-5"}
+        else:
+            res = {"thread": {"id": msg["params"]["threadId"]}, "modelProvider": mp, "model": "gpt-5"}
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gw_key = deterministic_codex_gateway_key("codex-corp", "corp");
+        let make_spec = |sess_name: &str, resume: Option<String>, mock_mp: &str, nested: bool| {
+            let sess_dir = tmp.path().join(sess_name);
+            let mut env = BTreeMap::new();
+            env.insert("MOCK_MODEL_PROVIDER".into(), mock_mp.to_string());
+            env.insert("MOCK_NESTED".into(), if nested { "1" } else { "0" }.into());
+            SessionSpec {
+                session_id: sess_name.into(),
+                step_id: None,
+                provider: ProviderDeclaration::from(KnownCli::Codex),
+                program_override: Some(fake_codex.clone()),
+                extra_args: Vec::new(),
+                model: None,
+                effort: None,
+                system_prompt: None,
+                tree: tree.clone(),
+                session_dir: sess_dir.clone(),
+                confinement: Confinement {
+                    tree: tree.clone(),
+                    writable: vec![tree.clone(), sess_dir.clone()],
+                    protected: Vec::new(),
+                    unreadable: Vec::new(),
+                    readable: Vec::new(),
+                    network: Network::None,
+                    sockets: Vec::new(),
+                    env_endpoints: Vec::new(),
+                    env,
+                    limits: ResourceLimits::default(),
+                    loopback_ipc: false,
+                    denied_loopback_ports: Vec::new(),
+                    pinned_loopback: Vec::new(),
+                    readonly_file_overlays: Vec::new(),
+                    external: true,
+                    helper_binary: None,
+                    session_dir: Some(sess_dir),
+                    cache_templates: None,
+                    marker_dir: None,
+                },
+                mcp_socket: None,
+                yunta_binary: None,
+                skills: Vec::new(),
+                load_person_config: false,
+                claude_gateway: None,
+                codex_gateway: Some(CodexGatewayOverride {
+                    provider_key: gw_key.clone(),
+                    base_url: "http://127.0.0.1:18787/api".into(),
+                    env_key: Some("OPENAI_API_KEY".into()),
+                }),
+                resume_handle: resume,
+                policy: Arc::new(
+                    DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),
+                ),
+                redactor: SecretRedactor::new(Vec::new()),
+            }
+        };
+
+        // 1. Fresh start, then second-process resume with matching deterministic key succeeds.
+        let s1 = CodexAppServerDriver
+            .open(make_spec("s1", None, &gw_key, false))
+            .await
+            .unwrap();
+        let handle = s1.control.resume_handle().unwrap();
+        s1.control.close().await.unwrap();
+
+        let s2 = CodexAppServerDriver
+            .open(make_spec("s2", Some(handle.clone()), &gw_key, true))
+            .await
+            .unwrap();
+        assert_eq!(s2.control.resume_handle().as_deref(), Some(handle.as_str()));
+        s2.control.close().await.unwrap();
+
+        // 2. Top-level or nested `modelProvider: "openai"` mismatch fails closed so caller falls back.
+        let err_top = CodexAppServerDriver
+            .open(make_spec("s3", Some(handle.clone()), "openai", false))
+            .await
+            .err()
+            .expect("top-level mismatch must fail");
+        assert!(err_top.to_string().contains("modelProvider"));
+
+        let err_nested = CodexAppServerDriver
+            .open(make_spec("s4", Some(handle), "openai", true))
+            .await
+            .err()
+            .expect("nested mismatch must fail");
+        assert!(err_nested.to_string().contains("modelProvider"));
     }
 }

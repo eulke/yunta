@@ -1204,24 +1204,27 @@ pub fn render_receipt_pr_document(
     }
 
     if !receipt.sessions.is_empty() {
+        let has_gateway = receipt.sessions.iter().any(|s| s.gateway.is_some());
         let rows: Vec<TableRow> = receipt
             .sessions
             .iter()
             .map(|s| {
-                TableRow::new(vec![
+                let mut cells = vec![
                     cell_strong(s.provider.as_str()),
                     cell_plain(&s.model),
                     cell_plain(&s.sandbox),
-                ])
+                ];
+                if has_gateway {
+                    cells.push(cell_plain(s.gateway.as_deref().unwrap_or("direct")));
+                }
+                TableRow::new(cells)
             })
             .collect();
-        doc = doc.with(section(
-            "Sessions",
-            vec![table_block(
-                vec![col_left("Provider"), col_left("Model"), col_left("Sandbox")],
-                rows,
-            )],
-        ));
+        let mut cols = vec![col_left("Provider"), col_left("Model"), col_left("Sandbox")];
+        if has_gateway {
+            cols.push(col_left("Gateway"));
+        }
+        doc = doc.with(section("Sessions", vec![table_block(cols, rows)]));
     }
 
     let total_input = receipt
@@ -1524,6 +1527,14 @@ pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Bl
     use yunta_domain::config::ModelSelection;
     let mut blocks = vec![provider_status_table(providers)];
     for provider in providers {
+        if let Some(ref gw) = provider.gateway {
+            if let Some(ref detail) = gw.detail {
+                blocks.push(problem_callout(
+                    format!("{} gateway `{}`", provider.id, gw.id),
+                    Some(detail),
+                ));
+            }
+        }
         for (runner, selection) in &provider.runner_models {
             let description = match selection {
                 ModelSelection::Auto => "auto (provider default)".to_string(),
@@ -1541,6 +1552,10 @@ pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Bl
 }
 
 fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
+    use yunta_domain::config::GatewayAccess;
+    use yunta_protocol::views::GatewayStatusState;
+
+    let has_gateway = providers.iter().any(|p| p.gateway.is_some());
     let rows = providers
         .iter()
         .map(|p| {
@@ -1549,23 +1564,50 @@ fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
             } else {
                 ("missing", Tone::Muted)
             };
-            TableRow::new(vec![
+            let mut cells = vec![
                 cell_strong(&p.id),
                 cell_toned(tone, state),
                 cell_plain(&p.binary),
                 cell_plain(p.hosts.join(", ")),
-            ])
+            ];
+            if has_gateway {
+                if let Some(ref gw) = p.gateway {
+                    let access = match gw.access {
+                        GatewayAccess::Public => "public",
+                        GatewayAccess::Private => "private",
+                    };
+                    let origin = gw.origin.as_deref().unwrap_or(match gw.state {
+                        GatewayStatusState::Dynamic => "dynamic",
+                        GatewayStatusState::Configured => "managed",
+                        _ => "unavailable",
+                    });
+                    let (gw_tone, gw_state) = match gw.state {
+                        GatewayStatusState::Configured => (Tone::Success, "configured"),
+                        GatewayStatusState::Dynamic => (Tone::Info, "dynamic"),
+                        GatewayStatusState::Invalid => (Tone::Danger, "invalid"),
+                        GatewayStatusState::PolicyDenied => (Tone::Danger, "policy_denied"),
+                    };
+                    cells.push(cell_toned(
+                        gw_tone,
+                        format!("{} ({origin}, {access}, {gw_state})", gw.id),
+                    ));
+                } else {
+                    cells.push(cell_plain("direct"));
+                }
+            }
+            TableRow::new(cells)
         })
         .collect();
-    table_block(
-        vec![
-            col_left("Provider"),
-            col_left("State"),
-            col_left("Binary"),
-            col_left("Hosts"),
-        ],
-        rows,
-    )
+    let mut cols = vec![
+        col_left("Provider"),
+        col_left("State"),
+        col_left("Binary"),
+        col_left("Hosts"),
+    ];
+    if has_gateway {
+        cols.push(col_left("Gateway"));
+    }
+    table_block(cols, rows)
 }
 
 /// Renders a structured [`ProtocolError`] with its rule and actionable fix.

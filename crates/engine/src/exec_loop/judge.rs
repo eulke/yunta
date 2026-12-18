@@ -2346,6 +2346,7 @@ fn build_and_store_receipt(
                 session,
                 provider,
                 model,
+                gateway,
                 ..
             } => {
                 if seen_sessions.insert(session.clone()) {
@@ -2354,6 +2355,7 @@ fn build_and_store_receipt(
                         provider: provider.clone(),
                         model: model.clone(),
                         sandbox: sandbox_label.clone(),
+                        gateway: gateway.clone(),
                     });
                 }
             }

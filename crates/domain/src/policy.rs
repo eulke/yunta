@@ -156,10 +156,18 @@ pub struct OrgPolicy {
     /// When `true`, refuses permanent run deletion or pruning (`run.delete`, `run.prune`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immutable_run_retention: bool,
+    /// Governs whether personal (`person` scope) `access: private` provider gateways are permitted.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_personal_private_gateways: bool,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 const fn default_max_adoption() -> u8 {
@@ -208,6 +216,7 @@ impl Default for OrgPolicy {
             environments_registries_allow: Vec::new(),
             merge_queue_direct_push_allowed: false,
             immutable_run_retention: false,
+            allow_personal_private_gateways: true,
         }
     }
 }
@@ -292,7 +301,26 @@ impl OrgPolicy {
             merge_queue_direct_push_allowed: self.merge_queue_direct_push_allowed
                 && lower.merge_queue_direct_push_allowed,
             immutable_run_retention: self.immutable_run_retention || lower.immutable_run_retention,
+            allow_personal_private_gateways: self.allow_personal_private_gateways
+                && lower.allow_personal_private_gateways,
         }
+    }
+
+    /// Checks whether `provider` is permitted by `providers_allow` without requiring a model pin.
+    ///
+    /// Used by provider-only entrypoints such as `box.run --provider` and `provider.models`
+    /// catalog discovery that do not run a model turn.
+    pub fn check_provider(&self, provider: &str) -> Result<(), (&'static str, String)> {
+        if !self.providers_allow.is_empty() && !self.providers_allow.iter().any(|p| p == provider) {
+            return Err((
+                "policy_provider_denied",
+                format!(
+                    "provider `{provider}` is not allowed by organization policy (allowed: {})",
+                    self.providers_allow.join(", ")
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Checks whether `provider` and optional `model` pin are permitted by `providers_allow`
@@ -303,15 +331,7 @@ impl OrgPolicy {
         provider: &str,
         model: Option<&str>,
     ) -> Result<(), (&'static str, String)> {
-        if !self.providers_allow.is_empty() && !self.providers_allow.iter().any(|p| p == provider) {
-            return Err((
-                "policy_provider_denied",
-                format!(
-                    "provider `{provider}` is not allowed by organization policy (allowed: {})",
-                    self.providers_allow.join(", ")
-                ),
-            ));
-        }
+        self.check_provider(provider)?;
         if !self.models_allow.is_empty() {
             let Some(pinned) = model.map(str::trim).filter(|m| !m.is_empty()) else {
                 return Err((
@@ -345,11 +365,20 @@ impl OrgPolicy {
 }
 
 /// Returns `true` when `host` matches a policy deny `pattern` (exact match, `*`, `*.suffix`,
-/// or glob `*` wildcard, case-insensitive with trailing DNS dots stripped).
+/// or glob `*` wildcard, case-insensitive with surrounding IPv6 brackets and trailing DNS dots
+/// stripped).
 #[must_use]
 pub fn host_matches_deny_pattern(host: &str, pattern: &str) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let normalize = |raw: &str| {
+        let trimmed = raw.trim().trim_end_matches('.');
+        let unbracketed = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        unbracketed.trim_end_matches('.').to_ascii_lowercase()
+    };
+    let h = normalize(host);
+    let p = normalize(pattern);
     if h.is_empty() || p.is_empty() {
         return false;
     }
@@ -993,5 +1022,68 @@ mod tests {
         assert!(policy.is_host_denied("data.exfil.invalid"));
         assert!(policy.is_host_denied("blocked-east.example"));
         assert!(!policy.is_host_denied("api.anthropic.com"));
+
+        // Bracketed IPv6 literals normalize identically to bare IPv6 hosts.
+        assert!(host_matches_deny_pattern("::1", "[::1]"));
+        assert!(host_matches_deny_pattern("[::1]", "::1"));
+        assert!(host_matches_deny_pattern("[::1]", "[::1]"));
+    }
+
+    #[test]
+    fn allow_personal_private_gateways_preserves_existing_signed_bundles_and_clamps() {
+        let org_forbid = OrgPolicy {
+            allow_personal_private_gateways: false,
+            ..OrgPolicy::default()
+        };
+        let lower_allow = OrgPolicy {
+            allow_personal_private_gateways: true,
+            ..OrgPolicy::default()
+        };
+        assert!(
+            !org_forbid
+                .clamp_lower(&lower_allow)
+                .allow_personal_private_gateways
+        );
+        assert!(
+            !lower_allow
+                .clamp_lower(&org_forbid)
+                .allow_personal_private_gateways
+        );
+        assert!(
+            lower_allow
+                .clamp_lower(&OrgPolicy::default())
+                .allow_personal_private_gateways
+        );
+
+        // Default `true` is omitted from serialized JSON so pre-existing bundles signed without
+        // this field keep identical canonical JSON and valid Ed25519 signatures.
+        let default_json = serde_json::to_value(OrgPolicy::default()).expect("serialize default");
+        assert!(default_json
+            .as_object()
+            .expect("object")
+            .get("allow_personal_private_gateways")
+            .is_none());
+
+        let kp = PolicyKeyPair::from_seed("k-existing", [0x24; 32]);
+        let pk = kp.public_key_bytes();
+        let existing_bundle = kp.sign_bundle(OrgPolicy::default(), 1_000, 9_000);
+        assert!(!existing_bundle
+            .signed_payload_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("allow_personal_private_gateways"));
+        let stripped = SignedPolicyBundle {
+            signed_payload_json: None,
+            ..existing_bundle
+        };
+        assert!(verify_policy_bundle(&stripped, &pk, 2_000).is_ok());
+
+        let restricted_bundle = kp.sign_bundle(org_forbid, 1_000, 9_000);
+        assert!(restricted_bundle
+            .signed_payload_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("\"allow_personal_private_gateways\":false"));
+        assert!(verify_policy_bundle(&restricted_bundle, &pk, 2_000).is_ok());
     }
 }

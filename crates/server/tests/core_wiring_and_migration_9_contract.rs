@@ -2885,6 +2885,7 @@ nodes:
         "box.run",
         json!(BoxRunParams {
             command: vec!["echo".into(), "secret".into(), "payload".into()],
+            provider: None,
         }),
     )
     .await

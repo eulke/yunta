@@ -839,6 +839,7 @@ nodes:
             hosts: vec!["api.anthropic.com".to_string()],
             loopback_ipc: false,
             runner_models: Default::default(),
+            gateway: None,
         },
         ProviderStatusView {
             id: "codex".to_string(),
@@ -847,6 +848,7 @@ nodes:
             hosts: vec!["api.openai.com".to_string()],
             loopback_ipc: true,
             runner_models: Default::default(),
+            gateway: None,
         },
     ];
 

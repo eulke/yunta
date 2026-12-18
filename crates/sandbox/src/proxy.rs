@@ -31,7 +31,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use url::Url;
-use yunta_domain::rag::is_non_global_ip;
+use yunta_domain::rag::{
+    is_any_loopback_ip, is_canonical_loopback_host, is_non_global_ip,
+    is_unconditionally_forbidden_ip,
+};
 
 use crate::confinement::{ProxyEndpoint, SandboxError};
 
@@ -94,6 +97,16 @@ pub struct ProxyConfig {
     /// Exact `(host, port)` private endpoints (such as an active model gateway listener) permitted
     /// without opening other ports on the same host.
     pub private_endpoints: BTreeSet<(String, u16)>,
+    /// Exact `(host, port)` external non-loopback private gateway endpoints that must never
+    /// resolve to any loopback address (mitigating DNS rebinding onto host loopback services
+    /// without breaking local built-in gateway or test `private_hosts`).
+    pub external_non_loopback_private_endpoints: BTreeSet<(String, u16)>,
+    /// Exact `(host, port)` public gateway endpoints permitted on non-standard ports (`1..=65535`)
+    /// while keeping `allow_private = false` (RFC1918, loopback, link-local, and metadata stay denied).
+    pub allowed_public_endpoints: BTreeSet<(String, u16)>,
+    /// Host loopback ports unconditionally refused by the proxy (such as the daemon listener
+    /// and other runs' Compose forwarders) even when targeting a private endpoint.
+    pub denied_loopback_ports: BTreeSet<u16>,
     /// Optional local test override mapping `host -> SocketAddr` so unit tests need zero external DNS.
     pub host_overrides: BTreeMap<String, SocketAddr>,
     /// Optional multi-address test override mapping `host -> Vec<SocketAddr>` (exercises IPv6->IPv4 fallback).
@@ -187,7 +200,41 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 /// CGNAT, NAT64, IPv4-mapped, ULA, benchmarking, documentation, unspecified, or
 /// multicast CIDR range (delegates to [`yunta_domain::rag::is_non_global_ip`]).
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    is_non_global_ip(ip)
+    is_unconditionally_forbidden_ip(ip) || is_non_global_ip(ip)
+}
+
+fn normalize_host_for_match(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_ip_denied_by_hosts(ip: IpAddr, denied_hosts: &BTreeSet<String>) -> bool {
+    if denied_hosts.is_empty() {
+        return false;
+    }
+    let ip_str = ip.to_string();
+    if denied_hosts
+        .iter()
+        .any(|d| yunta_domain::policy::host_matches_deny_pattern(&ip_str, d))
+    {
+        return true;
+    }
+    if let IpAddr::V6(v6) = ip {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            let v4_str = v4.to_string();
+            if denied_hosts
+                .iter()
+                .any(|d| yunta_domain::policy::host_matches_deny_pattern(&v4_str, d))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Validates that `port` conforms to the egress proxy port policy:
@@ -506,7 +553,7 @@ async fn handle_proxy_request(
         }
     };
 
-    let normalized_host = target.host.trim().trim_end_matches('.').to_string();
+    let normalized_host = normalize_host_for_match(&target.host);
     let is_denied = cfg
         .denied_hosts
         .iter()
@@ -519,30 +566,36 @@ async fn handle_proxy_request(
         );
     }
 
-    let is_private_endpoint = cfg.private_endpoints.iter().any(|(h, p)| {
-        *p == target.port
-            && h.trim()
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&normalized_host)
-    });
+    let is_private_endpoint = cfg
+        .private_endpoints
+        .iter()
+        .chain(cfg.external_non_loopback_private_endpoints.iter())
+        .any(|(h, p)| *p == target.port && normalize_host_for_match(h) == normalized_host);
+    let is_allowed_public_endpoint = cfg
+        .allowed_public_endpoints
+        .iter()
+        .any(|(h, p)| *p == target.port && normalize_host_for_match(h) == normalized_host);
     let is_allowed = is_private_endpoint
-        || cfg.allowed_hosts.iter().any(|a| {
-            a.trim()
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&normalized_host)
-        });
+        || is_allowed_public_endpoint
+        || cfg
+            .allowed_hosts
+            .iter()
+            .any(|a| normalize_host_for_match(a) == normalized_host);
     if !cfg.allow_open_public && !is_allowed {
         record_denied(&stats);
         return text_response(StatusCode::FORBIDDEN, "host not in session allowlist\n");
     }
 
-    let allow_private = is_private_endpoint
-        || cfg.private_hosts.iter().any(|p| {
-            p.trim()
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&normalized_host)
-        });
-    if !validate_port_policy(is_connect, target.port, allow_private) {
+    let is_private_host = cfg
+        .private_hosts
+        .iter()
+        .any(|p| normalize_host_for_match(p) == normalized_host);
+    let allow_private = is_private_endpoint || is_private_host;
+    if !validate_port_policy(
+        is_connect,
+        target.port,
+        allow_private || is_allowed_public_endpoint,
+    ) {
         record_denied(&stats);
         return text_response(
             StatusCode::FORBIDDEN,
@@ -556,7 +609,8 @@ async fn handle_proxy_request(
     if !allow_private {
         if let Some(ref upstream_raw) = cfg.upstream_proxy {
             if let Err((status, body)) =
-                validate_upstream_target_ssrf(&normalized_host, target.port).await
+                validate_upstream_target_ssrf(&normalized_host, target.port, &cfg.denied_hosts)
+                    .await
             {
                 record_denied(&stats);
                 return text_response(status, body);
@@ -578,7 +632,16 @@ async fn handle_proxy_request(
         }
     }
 
-    let target_addrs = match resolve_targets(&target.host, target.port, allow_private, &cfg).await {
+    let target_addrs = match resolve_targets(
+        &normalized_host,
+        target.port,
+        allow_private,
+        is_private_endpoint,
+        is_private_host,
+        &cfg,
+    )
+    .await
+    {
         Ok(addrs) => addrs,
         Err((status, body)) => {
             record_denied(&stats);
@@ -813,6 +876,7 @@ async fn forward_plain_http(
 async fn validate_upstream_target_ssrf(
     normalized_host: &str,
     port: u16,
+    denied_hosts: &BTreeSet<String>,
 ) -> Result<(), (StatusCode, &'static str)> {
     let stripped = normalized_host
         .trim_start_matches('[')
@@ -824,6 +888,12 @@ async fn validate_upstream_target_ssrf(
                 "private or metadata IP destination forbidden\n",
             ));
         }
+        if is_ip_denied_by_hosts(ip, denied_hosts) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "host denied by organization policy\n",
+            ));
+        }
         return Ok(());
     }
     // Parse with WHATWG `url::Host` to normalize non-canonical IPv4/IPv6 literals
@@ -831,19 +901,33 @@ async fn validate_upstream_target_ssrf(
     // that raw `CONNECT` authorities pass without URL normalization; fail closed on invalid hosts.
     let domain = match url::Host::parse(normalized_host) {
         Ok(url::Host::Ipv4(v4)) => {
-            if is_forbidden_ip(IpAddr::V4(v4)) {
+            let ip = IpAddr::V4(v4);
+            if is_forbidden_ip(ip) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "private or metadata IP destination forbidden\n",
                 ));
             }
+            if is_ip_denied_by_hosts(ip, denied_hosts) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "host denied by organization policy\n",
+                ));
+            }
             return Ok(());
         }
         Ok(url::Host::Ipv6(v6)) => {
-            if is_forbidden_ip(IpAddr::V6(v6)) {
+            let ip = IpAddr::V6(v6);
+            if is_forbidden_ip(ip) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "private or metadata IP destination forbidden\n",
+                ));
+            }
+            if is_ip_denied_by_hosts(ip, denied_hosts) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "host denied by organization policy\n",
                 ));
             }
             return Ok(());
@@ -861,7 +945,9 @@ async fn validate_upstream_target_ssrf(
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower == "metadata.google.internal"
+        || lower.ends_with(".metadata.google.internal")
         || lower == "metadata.goog"
+        || lower.ends_with(".metadata.goog")
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -874,6 +960,12 @@ async fn validate_upstream_target_ssrf(
                 return Err((
                     StatusCode::FORBIDDEN,
                     "resolved private or metadata IP destination forbidden\n",
+                ));
+            }
+            if is_ip_denied_by_hosts(addr.ip(), denied_hosts) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "resolved IP denied by organization policy\n",
                 ));
             }
         }
@@ -1278,37 +1370,115 @@ async fn copy_bidirectional_counted<A, B>(
     }
 }
 
+fn validate_resolved_addr(
+    normalized_host: &str,
+    port: u16,
+    addr: SocketAddr,
+    allow_private: bool,
+    is_private_endpoint: bool,
+    is_private_host: bool,
+    cfg: &ProxyConfig,
+) -> Result<(), (StatusCode, &'static str)> {
+    let ip = addr.ip();
+    if is_unconditionally_forbidden_ip(ip) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "metadata or unspecified IP destination blocked\n",
+        ));
+    }
+    if !allow_private && is_forbidden_ip(ip) {
+        return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
+    }
+    let is_loopback = is_any_loopback_ip(ip);
+    if is_loopback
+        && (cfg.denied_loopback_ports.contains(&port)
+            || cfg.denied_loopback_ports.contains(&addr.port()))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "loopback port denied by confinement policy\n",
+        ));
+    }
+    let is_external_non_loopback_private = cfg
+        .external_non_loopback_private_endpoints
+        .iter()
+        .any(|(h, p)| *p == port && normalize_host_for_match(h) == normalized_host);
+    if is_external_non_loopback_private && is_loopback {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "external private gateway cannot resolve to loopback\n",
+        ));
+    }
+    if is_private_endpoint
+        && !is_private_host
+        && is_canonical_loopback_host(normalized_host)
+        && !is_loopback
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "loopback gateway host must resolve to loopback\n",
+        ));
+    }
+    if is_ip_denied_by_hosts(ip, &cfg.denied_hosts) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "resolved IP denied by organization policy\n",
+        ));
+    }
+    Ok(())
+}
+
 async fn resolve_targets(
-    host: &str,
+    normalized_host: &str,
     port: u16,
     allow_private: bool,
+    is_private_endpoint: bool,
+    is_private_host: bool,
     cfg: &ProxyConfig,
 ) -> Result<Vec<SocketAddr>, (StatusCode, &'static str)> {
-    if let Some(override_addrs) = cfg.host_override_addrs.get(host) {
+    if let Some(override_addrs) = cfg.host_override_addrs.get(normalized_host) {
         if override_addrs.is_empty() {
             return Err((StatusCode::BAD_GATEWAY, "no DNS addresses\n"));
         }
-        for addr in override_addrs {
-            if !allow_private && is_forbidden_ip(addr.ip()) {
-                return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
-            }
+        for &addr in override_addrs {
+            validate_resolved_addr(
+                normalized_host,
+                port,
+                addr,
+                allow_private,
+                is_private_endpoint,
+                is_private_host,
+                cfg,
+            )?;
         }
         return Ok(override_addrs.clone());
     }
-    if let Some(&override_addr) = cfg.host_overrides.get(host) {
-        if !allow_private && is_forbidden_ip(override_addr.ip()) {
-            return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
-        }
+    if let Some(&override_addr) = cfg.host_overrides.get(normalized_host) {
+        validate_resolved_addr(
+            normalized_host,
+            port,
+            override_addr,
+            allow_private,
+            is_private_endpoint,
+            is_private_host,
+            cfg,
+        )?;
         return Ok(vec![override_addr]);
     }
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs = tokio::net::lookup_host((normalized_host, port))
         .await
         .map_err(|_| (StatusCode::BAD_GATEWAY, "DNS lookup failed\n"))?;
     let mut validated = Vec::new();
     for addr in addrs {
-        if !allow_private && is_forbidden_ip(addr.ip()) {
-            return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
-        }
+        validate_resolved_addr(
+            normalized_host,
+            port,
+            addr,
+            allow_private,
+            is_private_endpoint,
+            is_private_host,
+            cfg,
+        )?;
         if !validated.contains(&addr) {
             validated.push(addr);
         }
@@ -2106,5 +2276,165 @@ mod tests {
             "CONNECT tunnel must account tx+rx bytes atomically before teardown (got {recorded})"
         );
         let _ = echo_task.await;
+    }
+
+    #[tokio::test]
+    async fn gateway_proxy_hardening_enforces_public_ports_dns_rebinding_loopback_and_denied_ips() {
+        let mut cfg = ProxyConfig {
+            token: "tok-gw".to_string(),
+            allowed_public_endpoints: BTreeSet::from([("gw.example.com".to_string(), 8443)]),
+            private_endpoints: BTreeSet::from([
+                ("corp.internal".to_string(), 8443),
+                ("localhost".to_string(), 18787),
+                ("debian-builtin.local".to_string(), 9443),
+            ]),
+            external_non_loopback_private_endpoints: BTreeSet::from([(
+                "corp.internal".to_string(),
+                8443,
+            )]),
+            denied_loopback_ports: BTreeSet::from([19000]),
+            denied_hosts: BTreeSet::from(["10.0.0.5".to_string()]),
+            ..ProxyConfig::default()
+        };
+
+        // 1. Public custom-port endpoint allows port 8443 on global IP, denies RFC1918.
+        assert!(validate_resolved_addr(
+            "gw.example.com",
+            8443,
+            "93.184.216.34:8443".parse().unwrap(),
+            false,
+            false,
+            false,
+            &cfg
+        )
+        .is_ok());
+        assert!(validate_resolved_addr(
+            "gw.example.com",
+            8443,
+            "10.0.0.9:8443".parse().unwrap(),
+            false,
+            false,
+            false,
+            &cfg
+        )
+        .is_err());
+
+        // 2. Cloud metadata & unspecified IPs stay blocked even when `allow_private == true`.
+        for bad in [
+            "169.254.169.254:80",
+            "100.100.100.200:80",
+            "0.0.0.0:80",
+            "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+        ] {
+            assert!(
+                validate_resolved_addr(
+                    "corp.internal",
+                    8443,
+                    bad.parse().unwrap(),
+                    true,
+                    true,
+                    false,
+                    &cfg,
+                )
+                .is_err(),
+                "`{bad}` must remain unconditionally blocked"
+            );
+        }
+
+        // 3. External non-loopback private gateway cannot DNS-rebind to host loopback,
+        //    while built-in non-external private endpoints on Debian `127.0.1.1` stay allowed.
+        assert!(validate_resolved_addr(
+            "corp.internal",
+            8443,
+            "127.0.0.1:8443".parse().unwrap(),
+            true,
+            true,
+            false,
+            &cfg,
+        )
+        .is_err());
+        assert!(validate_resolved_addr(
+            "debian-builtin.local",
+            9443,
+            "127.0.1.1:9443".parse().unwrap(),
+            true,
+            true,
+            false,
+            &cfg,
+        )
+        .is_ok());
+
+        // 4. Denied loopback ports are rejected even on private loopback endpoints.
+        assert!(validate_resolved_addr(
+            "localhost",
+            19000,
+            "127.0.0.1:19000".parse().unwrap(),
+            true,
+            true,
+            false,
+            &cfg,
+        )
+        .is_err());
+
+        // 5. `/etc/hosts` hijack of `localhost` to a non-loopback IP is rejected.
+        assert!(validate_resolved_addr(
+            "localhost",
+            18787,
+            "10.0.0.9:18787".parse().unwrap(),
+            true,
+            true,
+            false,
+            &cfg,
+        )
+        .is_err());
+
+        // 6. Resolved IPv4-mapped IPv6 address matches IPv4 `denied_hosts` entry.
+        assert!(validate_resolved_addr(
+            "corp.internal",
+            8443,
+            "[::ffff:10.0.0.5]:8443".parse().unwrap(),
+            true,
+            true,
+            false,
+            &cfg,
+        )
+        .is_err());
+        assert!(validate_resolved_addr(
+            "corp.internal",
+            8443,
+            "10.0.0.6:8443".parse().unwrap(),
+            true,
+            true,
+            false,
+            &cfg,
+        )
+        .is_ok());
+
+        // 7. `validate_upstream_target_ssrf` also enforces `denied_hosts` on IP literals.
+        cfg.denied_hosts.insert("93.184.216.34".to_string());
+        assert!(
+            validate_upstream_target_ssrf("93.184.216.34", 443, &cfg.denied_hosts)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_upstream_target_ssrf("[::ffff:93.184.216.34]", 443, &cfg.denied_hosts)
+                .await
+                .is_err()
+        );
+        // 8. Metadata subdomains are rejected symmetrically with exact metadata hosts.
+        assert!(validate_upstream_target_ssrf(
+            "sub.metadata.google.internal",
+            80,
+            &cfg.denied_hosts
+        )
+        .await
+        .is_err());
+        assert!(
+            validate_upstream_target_ssrf("sub.metadata.goog", 80, &cfg.denied_hosts)
+                .await
+                .is_err()
+        );
     }
 }

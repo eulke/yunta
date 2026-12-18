@@ -50,6 +50,19 @@ pub struct EnvEndpoint {
     pub loopback_port: Option<u16>,
 }
 
+/// Pinned host loopback endpoint allowed for a configured local provider gateway.
+///
+/// On macOS Seatbelt, `port` emits an exact `(allow network-outbound (remote ip "localhost:<port>"))`
+/// rule (never bypassing [`Confinement::denied_loopback_ports`]). On Linux `bwrap --unshare-net`,
+/// `socket_path` names the host [`crate::loopback_bridge::LoopbackBridge`] Unix socket bridged by
+/// `yunta sandbox-helper` onto the matching loopback port inside the namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedLoopbackEndpoint {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<PathBuf>,
+}
+
 /// Resource limits enforced by the session watchdog.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ResourceLimits {
@@ -89,6 +102,13 @@ pub struct Confinement {
     /// (for example the daemon's own local web server and other runs' Compose forwarders).
     #[serde(default)]
     pub denied_loopback_ports: Vec<u16>,
+    /// Exact pinned host loopback ports allowed for local provider gateways.
+    #[serde(default)]
+    pub pinned_loopback: Vec<PinnedLoopbackEndpoint>,
+    /// Read-only `(source_regular_file, target_path)` file overlays mounted on Linux `bwrap`
+    /// with highest priority (for example binding a `{}` stub over an existing host `.claude.json`).
+    #[serde(default)]
+    pub readonly_file_overlays: Vec<(PathBuf, PathBuf)>,
     /// Explicit machine-layer declaration that an outer VM/container confines Yunta.
     pub external: bool,
     /// Optional path to `yunta` binary for Linux `sandbox-helper` wrapping.

@@ -168,6 +168,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             resume_handle: None,
             requested_model: None,
             runner_name: None,
+            gateway: None,
         },
         EventBody::TurnStarted {
             session: session.clone(),

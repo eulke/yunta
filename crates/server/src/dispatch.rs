@@ -580,6 +580,12 @@ impl Dispatcher {
             // best-effort: stale crash-recovery sweep ignores unreadable entries.
             let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
         }
+        // Sweep any leftover `claude-gateway-settings.json` files under `<data_dir>/r` across
+        // all Unix platforms so an abrupt crash never leaves session gateway settings on disk.
+        #[cfg(unix)]
+        {
+            yunta_providers::claude::sweep_stale_claude_gateway_settings(engine.data_dir());
+        }
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -687,6 +693,17 @@ impl Dispatcher {
         let gateway = Arc::clone(&self.gateway);
         let policy = Arc::clone(&self.policy);
         let gw_base = format!("{}/gateway", server_base_url.trim_end_matches('/'));
+        let gateway_info = Arc::clone(&self.gateway);
+        let gw_base_info = gw_base.clone();
+        self.engine
+            .set_builtin_gateway_info_hook(Arc::new(move |provider_kind| {
+                let cfg = gateway_info.snapshot();
+                if cfg.enabled && cfg.serves_provider_kind(provider_kind) {
+                    Some(gw_base_info.clone())
+                } else {
+                    None
+                }
+            }));
         self.engine.set_gateway_token_hook(Arc::new(
             move |run_id, _session_id, project_id, actor_id, provider_kind, max_tokens, ttl_ms| {
                 let cfg = gateway.snapshot();
@@ -2552,6 +2569,45 @@ impl Dispatcher {
                         }
                         report.ok = false;
                     }
+                    let probe_runners: Vec<yunta_domain::id::RunnerName> = runners
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(|s| yunta_domain::id::RunnerName::parse(s).ok())
+                        .collect();
+                    let builtin_hook = target_engine.builtin_gateway_info_hook();
+                    let effective_pol = self
+                        .policy
+                        .active_policy()
+                        .or_else(|| target_engine.active_policy());
+                    let gw_issues = yunta_engine::exec_loop::gateway::probe_preflight_gateways(
+                        &cfg,
+                        &probe_runners,
+                        effective_pol.as_ref(),
+                        &target_engine.all_denied_loopback_ports(),
+                        builtin_hook.as_deref(),
+                        target_engine.is_external_sandbox(),
+                        auth.remote,
+                    )
+                    .await;
+                    for issue in gw_issues {
+                        let dup = report
+                            .issues
+                            .iter()
+                            .any(|existing| existing.kind == issue.kind);
+                        if !dup {
+                            let code = match &issue.kind {
+                                PreflightIssueKind::PolicyDenied { rule } => rule.as_str(),
+                                PreflightIssueKind::GatewayUnavailable { .. } => {
+                                    "gateway_unavailable"
+                                }
+                                _ => "gateway",
+                            };
+                            report.errors.push(format!("[{code}] {}", issue.message));
+                            report.issues.push(issue);
+                            report.ok = false;
+                        }
+                    }
                 }
                 to_val(report)
             }
@@ -2838,7 +2894,28 @@ impl Dispatcher {
                         "`limit` must be at least 1 when specified",
                     ));
                 }
-                let (items, has_more) = eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
+                let (mut items, has_more) =
+                    eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
+                if auth.remote {
+                    let dynamic_gws = dynamic_gateway_ids_for_run(&eng, &p.run_id);
+                    for ev in &mut items {
+                        match &mut ev.body {
+                            yunta_domain::event::EventBody::RunCreated { config, .. } => {
+                                **config = config.redacted_for_remote_wire();
+                            }
+                            yunta_domain::event::EventBody::SessionOpened {
+                                gateway: Some(label),
+                                ..
+                            } => {
+                                *label = redact_session_gateway_label_for_remote(
+                                    label,
+                                    dynamic_gws.as_ref(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let next_cursor = if has_more {
                     items.last().map(|ev| ev.seq.get().to_string())
                 } else {
@@ -2853,7 +2930,11 @@ impl Dispatcher {
                     &p.run_id,
                     "read receipt for run",
                 )?;
-                to_val(eng.get_receipt(&p.run_id)?)
+                let mut receipt = eng.get_receipt(&p.run_id)?;
+                if auth.remote {
+                    redact_receipt_gateways_for_remote(&eng, &p.run_id, &mut receipt);
+                }
+                to_val(receipt)
             }
             "run.stats" => {
                 let p: RunStatsParams = parse_params(params)?;
@@ -2883,7 +2964,13 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "verify run")?;
-                to_val(eng.verify_run(&p.run_id)?)
+                let mut report = eng.verify_run(&p.run_id)?;
+                if auth.remote {
+                    if let Some(ref mut receipt) = report.receipt {
+                        redact_receipt_gateways_for_remote(&eng, &p.run_id, receipt);
+                    }
+                }
+                to_val(report)
             }
             "decision.list" => {
                 let mut p: DecisionListParams = parse_params(params)?;
@@ -3707,13 +3794,14 @@ impl Dispatcher {
                 let (include_project, target_engine) =
                     self.resolve_optional_project_engine(auth, local_ctx)?;
                 let config = if include_project {
-                    target_engine
+                    (*target_engine
                         .load_config_report_scoped(!auth.remote)
-                        .effective
+                        .effective)
+                        .clone()
                 } else {
-                    Arc::default()
+                    target_engine.load_trusted_config_scoped(!auth.remote)
                 };
-                to_val(target_engine.provider_statuses_for(&config))
+                to_val(target_engine.provider_statuses_for_caller(&config, auth.remote))
             }
             "provider.models" => {
                 // Only local callers and unscoped remote `Admin` callers may trigger host Codex
@@ -3808,8 +3896,13 @@ impl Dispatcher {
                         revision,
                     })
                 } else {
-                    let cfg = target_engine.load_config().redacted_for_wire();
-                    to_val(cfg)
+                    let cfg = target_engine.load_config_scoped(!auth.remote);
+                    let redacted = if auth.remote {
+                        cfg.redacted_for_remote_wire()
+                    } else {
+                        cfg.redacted_for_wire()
+                    };
+                    to_val(redacted)
                 }
             }
             "config.check" => {
@@ -3972,6 +4065,60 @@ impl Dispatcher {
                                 column: sanitized.column,
                                 length: sanitized.length,
                             });
+                        }
+                    }
+                    // Always run cross-layer gateway validation and active OrgPolicy gateway rules
+                    // in merged-config mode regardless of `p.scope`.
+                    if let Err(issue) = yunta_domain::config::validate_effective_config_gateways(
+                        &report.effective,
+                        None,
+                    ) {
+                        diagnostics.push(WorkflowDiagnosticView {
+                            rule: issue.rule.to_string(),
+                            message: issue.message,
+                            fix: issue.fix.unwrap_or_else(|| {
+                                "fix gateway configuration and re-run `yunta check --config`"
+                                    .to_string()
+                            }),
+                            line: None,
+                            column: None,
+                            length: None,
+                        });
+                    }
+                    if let Some(pol) = self
+                        .policy
+                        .active_policy()
+                        .or_else(|| target_engine.active_policy())
+                    {
+                        for (gw_id, gw) in &report.effective.gateways {
+                            let parsed = match &gw.url {
+                                yunta_domain::config::GatewayUrl::Literal(raw) => {
+                                    yunta_domain::config::parse_and_validate_gateway_url(
+                                        raw, gw.access,
+                                    )
+                                    .ok()
+                                }
+                                _ => None,
+                            };
+                            if let Err(err) =
+                                yunta_engine::exec_loop::gateway::evaluate_gateway_policy(
+                                    gw_id.as_str(),
+                                    gw,
+                                    parsed.as_ref(),
+                                    &pol,
+                                    auth.remote,
+                                )
+                            {
+                                diagnostics.push(WorkflowDiagnosticView {
+                                    rule: err.rule.unwrap_or_else(|| "policy_gateway".to_string()),
+                                    message: err.fix,
+                                    fix: "update gateway configuration or contact an organization administrator"
+                                        .to_string(),
+                                    line: None,
+                                    column: None,
+                                    length: None,
+                                });
+                            }
                         }
                     }
                     if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
@@ -4486,14 +4633,21 @@ impl Dispatcher {
                 let p: BoxRunParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
-                let cfg = target_engine.load_config();
+                let cfg = target_engine.load_config_scoped(!auth.remote);
                 self.policy.check_box_run_allowed(
                     &cfg,
                     target_engine.is_external_sandbox(),
                     auth.remote,
                     now_epoch_ms(),
                 )?;
-                let mut res = target_engine.box_run(&p.command).await?;
+                let mut res = target_engine
+                    .box_run_with_provider(
+                        &p.command,
+                        p.provider.as_deref(),
+                        !auth.remote,
+                        auth.remote,
+                    )
+                    .await?;
                 let redactor = self.redactor();
                 res.stdout = redactor.redact(&res.stdout);
                 res.stderr = redactor.redact(&res.stderr);
@@ -9193,6 +9347,63 @@ fn load_remote_workflow_draft_view_sync(
         inputs,
         gates,
     }))
+}
+
+fn dynamic_gateway_ids_for_run(
+    eng: &yunta_engine::engine::Engine,
+    run_id: &RunId,
+) -> Option<std::collections::BTreeSet<String>> {
+    let (first_page, _) = eng.events_for_run_page(run_id, 0, Some(1)).ok()?;
+    first_page.into_iter().find_map(|ev| match ev.body {
+        yunta_domain::event::EventBody::RunCreated { config, .. } => Some(
+            config
+                .gateways
+                .iter()
+                .filter(|(_, gw)| !matches!(gw.url, yunta_domain::config::GatewayUrl::Literal(_)))
+                .map(|(gid, _)| gid.to_string())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+fn redact_receipt_gateways_for_remote(
+    eng: &yunta_engine::engine::Engine,
+    run_id: &RunId,
+    receipt: &mut yunta_domain::document::Receipt,
+) {
+    let dynamic_gws = dynamic_gateway_ids_for_run(eng, run_id);
+    for s in &mut receipt.sessions {
+        if let Some(ref mut label) = s.gateway {
+            *label = redact_session_gateway_label_for_remote(label, dynamic_gws.as_ref());
+        }
+    }
+}
+
+fn redact_session_gateway_label_for_remote(
+    label: &str,
+    dynamic_gateways: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let Some((id, rest)) = label.split_once(" (") else {
+        return label.to_string();
+    };
+    let is_builtin = id == "yunta-server";
+    // Fail closed when `RunCreated` could not be read: redact every session gateway origin.
+    let should_redact = is_builtin || dynamic_gateways.is_none_or(|set| set.contains(id));
+    if !should_redact {
+        return label.to_string();
+    }
+    let trimmed = rest.trim_end_matches(')');
+    let access = trimmed
+        .rsplit_once(", ")
+        .map(|(_, a)| a.trim())
+        .filter(|a| !a.is_empty());
+    match (is_builtin, access) {
+        (true, Some(a)) => format!("{id} ({a})"),
+        (true, None) => id.to_string(),
+        (false, Some(a)) => format!("{id} (dynamic, {a})"),
+        (false, None) => format!("{id} (dynamic)"),
+    }
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {

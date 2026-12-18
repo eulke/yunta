@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{Config, KnownCli};
+use yunta_domain::config::{Config, KnownCli, ProviderLookupError};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
@@ -23,6 +23,7 @@ use yunta_domain::workflow::{
 };
 use yunta_exec::command::run_confined_command;
 use yunta_exec::prompt::{compile_visit_prompt, HandoverDigest, PromptLayers};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::NoteAnswerView;
 use yunta_providers::declaration::{ProviderDeclaration, ProviderKind};
 use yunta_providers::skills::{SkillLoadMode, SkillSpec};
@@ -65,7 +66,7 @@ pub(crate) fn resolve_runner_chain(
     events: &[Event],
     node: &NodePath,
     node_runner: Option<&RunnerName>,
-) -> Vec<ResolvedRunner> {
+) -> Result<Vec<ResolvedRunner>, ProtocolError> {
     // Only the interrupted visit owns a resume override. A newer resume
     // without a runner clears it even if an older resume names one.
     let resume_override = events.iter().rposition(|e| matches!(e.body, EventBody::RunResumed { .. }))
@@ -91,9 +92,19 @@ pub(crate) fn resolve_runner_chain(
             names.push(primary.clone());
         }
     }
+    let mut seeded_default_runner = false;
     if names.is_empty() {
         if let Some(first) = state.config.runners.keys().next() {
             names.push(first.clone());
+        } else {
+            let default_rn = RunnerName::parse(KnownCli::DEFAULT.profile().id).map_err(|err| {
+                ProtocolError::invalid(
+                    "unknown_provider",
+                    format!("default provider identifier is invalid: {err}"),
+                )
+            })?;
+            names.push(default_rn);
+            seeded_default_runner = true;
         }
     }
 
@@ -117,33 +128,31 @@ pub(crate) fn resolve_runner_chain(
                 rc.model.clone(),
                 rc.effort.clone(),
                 &state.config,
-            ));
+            )?);
         } else {
-            let pid = ProviderId::parse(rn.as_str()).unwrap_or_else(|_| {
-                ProviderId::parse(KnownCli::DEFAULT.profile().id)
-                    .unwrap_or_else(|_| ProviderId::example())
-            });
+            let pid = ProviderId::parse(rn.as_str()).map_err(|_| {
+                ProtocolError::invalid(
+                    "unknown_provider",
+                    format!(
+                        "runner `{rn}` is not a configured runner or valid provider identifier"
+                    ),
+                )
+            })?;
+            let display_name = if seeded_default_runner {
+                "default"
+            } else {
+                rn.as_str()
+            };
             expanded.push(resolve_single_runner(
-                rn.as_str(),
+                display_name,
                 &pid,
                 None,
                 None,
                 &state.config,
-            ));
+            )?);
         }
     }
-    if expanded.is_empty() {
-        let pid = ProviderId::parse(KnownCli::DEFAULT.profile().id)
-            .unwrap_or_else(|_| ProviderId::example());
-        expanded.push(resolve_single_runner(
-            "default",
-            &pid,
-            None,
-            None,
-            &state.config,
-        ));
-    }
-    expanded
+    Ok(expanded)
 }
 
 fn resolve_single_runner(
@@ -152,9 +161,28 @@ fn resolve_single_runner(
     model: Option<String>,
     effort: Option<String>,
     config: &Config,
-) -> ResolvedRunner {
-    let pcfg = config.providers.get(provider_id);
-    let decl = ProviderDeclaration::resolve(provider_id.as_str(), pcfg);
+) -> Result<ResolvedRunner, ProtocolError> {
+    let resolved = config
+        .resolve_provider_config(provider_id)
+        .map_err(|err| match err {
+            ProviderLookupError::UnknownProvider(id) => ProtocolError::invalid(
+                "unknown_provider",
+                format!("provider `{id}` is not configured and is not a built-in CLI"),
+            ),
+            ProviderLookupError::AmbiguousCliGateway { cli, profiles } => ProtocolError::invalid(
+                "ambiguous_cli_gateway_binding",
+                format!(
+                    "built-in CLI `{cli}` has multiple gateway-bound profiles ({}); reference a profile explicitly",
+                    profiles.join(", ")
+                ),
+            ),
+        })?;
+    let (canonical_id, pcfg) = match resolved {
+        Some((cid, cfg)) => (cid.clone(), Some(cfg)),
+        None => (provider_id.clone(), None),
+    };
+    let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
+        .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
     let mut program_override = None;
     let mut extra_args = Vec::new();
     let mut provider_env = BTreeMap::new();
@@ -170,9 +198,9 @@ fn resolve_single_runner(
         provider_secrets = pcfg.secrets.clone();
     }
     let kind = decl.kind;
-    ResolvedRunner {
+    Ok(ResolvedRunner {
         name: name.to_string(),
-        provider_id: provider_id.clone(),
+        provider_id: canonical_id,
         kind,
         declaration: decl,
         model,
@@ -181,7 +209,7 @@ fn resolve_single_runner(
         extra_args,
         provider_env,
         provider_secrets,
-    }
+    })
 }
 
 fn value_env_for_task(
@@ -3377,7 +3405,7 @@ runners:
             ),
         ] {
             let runner = RunnerName::parse(name).unwrap();
-            let chain = resolve_runner_chain(&state, &[], &node, Some(&runner));
+            let chain = resolve_runner_chain(&state, &[], &node, Some(&runner)).unwrap();
             assert_eq!(
                 task_effort(&chain[0], Some(&simple), false).as_deref(),
                 narrow,
@@ -3430,7 +3458,8 @@ runners:
             &events,
             &node,
             Some(&RunnerName::parse("native").unwrap()),
-        );
+        )
+        .unwrap();
         assert_eq!(
             task_effort(&chain[0], Some(&complex), false).as_deref(),
             Some("medium")
@@ -3490,7 +3519,8 @@ nodes:
                     runner.model_selection(&cfg),
                     yunta_domain::config::ModelSelection::ExplicitPin { .. }
                 ));
-                let resolved = resolve_single_runner("dev", &runner.provider, None, None, &cfg);
+                let resolved =
+                    resolve_single_runner("dev", &runner.provider, None, None, &cfg).unwrap();
                 assert_eq!(resolved.kind, ProviderKind::Acp);
                 assert_eq!(resolved.declaration.builtin, None);
                 assert_eq!(resolved.declaration.binary, "custom");
@@ -3514,9 +3544,11 @@ nodes:
                 hosts: vec!["api.example.com".to_string()],
                 env: BTreeMap::new(),
                 secrets: Vec::new(),
+                gateway: None,
+                source_scope: None,
             },
         );
-        let resolved = resolve_single_runner("custom", &pid, None, None, &cfg);
+        let resolved = resolve_single_runner("custom", &pid, None, None, &cfg).unwrap();
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");
@@ -3571,6 +3603,7 @@ nodes:
                 requested_model: None,
                 runner_name: None,
                 resume_handle: None,
+                gateway: None,
             },
         ];
         for (id, path) in [(&one, "denied"), (&two, "allowed")] {
@@ -3669,6 +3702,7 @@ nodes:
                     requested_model: None,
                     runner_name: None,
                     resume_handle: Some("handle-reopen".into()),
+                    gateway: None,
                 },
             ),
             mk(
@@ -3716,6 +3750,7 @@ nodes:
                     requested_model: None,
                     runner_name: None,
                     resume_handle: Some("handle-q".into()),
+                    gateway: None,
                 },
             ),
             mk(
@@ -3829,6 +3864,7 @@ nodes:
                     requested_model: None,
                     runner_name: None,
                     resume_handle: Some("handle-t2".into()),
+                    gateway: None,
                 },
             ),
             mk(

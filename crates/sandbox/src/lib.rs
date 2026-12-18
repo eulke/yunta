@@ -12,6 +12,7 @@
 //! - `proxy`: Per-session authenticated HTTP/CONNECT egress proxy with private-IP blocking.
 //! - `process`: Process-group spawning, graceful/forced teardown, `YUNTA_SESSION` mark sweeping, and watchdog sampling.
 //! - `helper`: Linux `--unshare-net` loopback-to-Unix-socket proxy bridge (`yunta sandbox-helper`).
+//! - `loopback_bridge`: Host-side Unix-socket-to-loopback TCP bridge for pinned Linux gateways.
 //! - `probe`: Cached host confinement verification and actionable remediation reporting.
 
 pub mod bwrap;
@@ -22,6 +23,8 @@ pub mod confinement;
 pub mod env;
 pub mod hardlink;
 pub mod helper;
+#[cfg(unix)]
+pub mod loopback_bridge;
 pub mod probe;
 pub mod process;
 pub mod proxy;

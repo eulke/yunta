@@ -108,6 +108,13 @@
     "ReceiptSession": {
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
+        "gateway": {
+          "description": "Active provider gateway label (`\"<id> (<origin>, <access>)\"`) when routed through a gateway.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "model": {
           "type": "string"
         },

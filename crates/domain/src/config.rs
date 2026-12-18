@@ -9,17 +9,22 @@
 
 pub use yunta_provider_catalog::KnownCli;
 
+#[cfg(feature = "full")]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "full")]
+use std::net::IpAddr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::environment::{
     EnvResetStrategy, EnvServiceReadiness, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
     DEFAULT_ENV_MAX_TTL_SECS, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
 };
 use crate::id::{
-    ByteSize, CommandName, DurationSpec, EnvName, McpServerName, ProviderId, RunnerName,
+    ByteSize, CommandName, DurationSpec, EnvName, GatewayId, McpServerName, ProviderId, RunnerName,
     SecretName, SkillName, SourceId,
 };
 use crate::ingestion::{
@@ -245,6 +250,154 @@ pub enum CommandReportFormat {
     JunitXml,
 }
 
+/// Network access class permitted for a configured provider gateway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayAccess {
+    /// Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.
+    #[default]
+    Public,
+    /// Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).
+    Private,
+}
+
+/// Endpoint URL source for a configured provider gateway (literal or host-resolved).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayUrl {
+    /// Static `http://` or `https://` endpoint URL.
+    Literal(String),
+    /// Host environment variable holding the endpoint URL.
+    Env(String),
+    /// Host file path whose contents hold the endpoint URL.
+    File(String),
+    /// Host command argv whose stdout prints the endpoint URL.
+    Exec(Vec<String>),
+}
+
+/// Optional host-resolved authentication token injected for a provider gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayAuthConfig {
+    /// Secret name declared in `secrets:` (resolved strictly on the host outside the sandbox).
+    pub secret: SecretName,
+    /// Target environment variable receiving the secret inside the provider process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// When `true` (default), strips host Keychain and CLI credential files (`.claude/.credentials.json`,
+    /// `.claude.json`, `.claude/backups`, `.codex/auth.json`) so personal logins cannot leak.
+    #[serde(default = "default_true")]
+    pub strip_keychain: bool,
+}
+
+/// Top-level entry in `gateways:` routing provider sessions through an enterprise or local gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayConfig {
+    /// Gateway endpoint URL (literal string or host-resolved `{ env | file | exec }` source).
+    pub url: GatewayUrl,
+    /// Network reach class (`public` default, or `private` for RFC1918 / loopback gateways).
+    #[serde(default)]
+    pub access: GatewayAccess,
+    /// Optional host PEM root CA bundle copied into the session directory and exposed via TLS env vars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle: Option<String>,
+    /// When `false` (default), suppresses built-in vendor API hosts not explicitly listed on the provider.
+    #[serde(default)]
+    pub direct_egress: bool,
+    /// Optional environment variable name receiving the resolved gateway base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url_env: Option<String>,
+    /// Optional host-resolved gateway authentication token configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<GatewayAuthConfig>,
+    /// Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scope: Option<ConfigScope>,
+}
+
+/// Reference binding a configured provider to a named gateway in `gateways:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderGatewayRef {
+    /// Gateway identifier defined in top-level `gateways:`.
+    pub id: GatewayId,
+    /// Optional leading-`/` URL path prefix joined onto the gateway URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Resolved highest-rank trusted gateway binding for a built-in [`KnownCli`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CliGatewayResolution {
+    /// Exactly one gateway-bound profile governs bare references and lower-rank aliases for this CLI.
+    Unique {
+        provider: ProviderId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_scope: Option<ConfigScope>,
+    },
+    /// Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;
+    /// runners must select an explicit profile id.
+    Ambiguous {
+        profiles: Vec<ProviderId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_scope: Option<ConfigScope>,
+    },
+}
+
+/// Layer-merge gateway trust violation recorded by [`resolve_layers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigGatewayViolation {
+    pub rule: String,
+    pub provider: ProviderId,
+    pub message: String,
+    /// `true` for untrusted `project` bypass attempts (always fails); `false` for lower trusted
+    /// alias drops under an `Ambiguous` binding (fails only when referenced or in `config.check`).
+    #[serde(default)]
+    pub project_scoped: bool,
+}
+
+/// Pure domain error returned by [`Config::resolve_provider_config`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProviderLookupError {
+    #[error("unknown provider `{0}`; configure it under `providers:` or use a built-in CLI")]
+    UnknownProvider(String),
+    #[error(
+        "bare provider `{cli}` is ambiguous across gateway-bound profiles ({}); name an explicit profile instead",
+        .profiles.join(", ")
+    )]
+    AmbiguousCliGateway { cli: String, profiles: Vec<String> },
+}
+
+/// Validated, normalized gateway URL components produced by [`parse_and_validate_gateway_url`].
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedGatewayUrl {
+    pub scheme: String,
+    /// Normalized host (unbracketed, ASCII lowercase, trailing DNS dot stripped).
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    /// `<scheme>://<host-or-bracketed-ipv6>:<port>`.
+    pub origin: String,
+    /// Full normalized URL without query or fragment.
+    pub base_url: String,
+    /// `true` only for canonical loopback endpoints (`localhost`, `127.0.0.1`, `::1`).
+    pub is_loopback: bool,
+    pub ip: Option<IpAddr>,
+}
+
+/// Validation failure returned by [`validate_effective_config_gateways`].
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigGatewayIssue {
+    pub rule: &'static str,
+    pub message: String,
+    pub fix: Option<String>,
+    /// Provider identifier associated with the issue, when known.
+    pub provider: Option<String>,
+    /// Gateway identifier associated with the issue, when known.
+    pub gateway: Option<String>,
+}
+
 /// A named ACP command takes precedence even if its name matches a built-in.
 fn resolve_cli(provider: &str, configured: Option<&ProviderConfig>) -> Option<KnownCli> {
     configured.map_or_else(|| KnownCli::lookup(provider), |p| p.cli)
@@ -265,6 +418,11 @@ pub struct ProviderConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub secrets: Vec<SecretName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<ProviderGatewayRef>,
+    /// Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scope: Option<ConfigScope>,
 }
 
 impl ProviderConfig {
@@ -331,7 +489,13 @@ pub enum ModelSelection {
 impl RunnerConfig {
     /// Resolve named provider profiles before interpreting provider-specific aliases.
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
-        resolve_cli(self.provider.as_str(), config.providers.get(&self.provider))
+        let configured = config
+            .resolve_provider_config(&self.provider)
+            .ok()
+            .flatten()
+            .map(|(_, cfg)| cfg)
+            .or_else(|| config.providers.get(&self.provider));
+        resolve_cli(self.provider.as_str(), configured)
     }
 
     pub fn model_selection(&self, config: &Config) -> ModelSelection {
@@ -656,8 +820,14 @@ pub struct Config {
     pub judges: Vec<String>,
     #[serde(default)]
     pub silencers: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gateways: BTreeMap<GatewayId, GatewayConfig>,
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cli_gateway_bindings: BTreeMap<KnownCli, CliGatewayResolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_violations: Vec<ConfigGatewayViolation>,
     #[serde(default)]
     pub runners: BTreeMap<RunnerName, RunnerConfig>,
     pub default_ask: AskPolicy,
@@ -700,16 +870,102 @@ pub struct Config {
 }
 
 impl Config {
+    /// Single authoritative lookup resolving `id` to its canonical `(ProviderId, ProviderConfig)`
+    /// while enforcing trusted CLI-kind gateway lock-in and rejecting unknown provider ids.
+    ///
+    /// Returns:
+    /// - `Ok(Some((canonical_id, cfg)))` for a configured profile or a bare built-in CLI bound to
+    ///   a `Unique` gateway profile.
+    /// - `Ok(None)` for an unconfigured built-in CLI with no gateway binding.
+    /// - `Err(ProviderLookupError::AmbiguousCliGateway { .. })` for a bare built-in CLI with
+    ///   multiple non-equivalent gateway-bound profiles at the highest trusted tier.
+    /// - `Err(ProviderLookupError::UnknownProvider(_))` for an unknown provider id.
+    pub fn resolve_provider_config(
+        &self,
+        id: &ProviderId,
+    ) -> Result<Option<(&ProviderId, &ProviderConfig)>, ProviderLookupError> {
+        if let Some(pair) = self.providers.get_key_value(id) {
+            return Ok(Some(pair));
+        }
+        if let Some(cli) = KnownCli::lookup(id.as_str()) {
+            return match self.cli_gateway_bindings.get(&cli) {
+                Some(CliGatewayResolution::Unique { provider, .. }) => {
+                    Ok(self.providers.get_key_value(provider))
+                }
+                Some(CliGatewayResolution::Ambiguous { profiles, .. }) => {
+                    Err(ProviderLookupError::AmbiguousCliGateway {
+                        cli: cli.profile().id.to_string(),
+                        profiles: profiles.iter().map(|p| p.as_str().to_string()).collect(),
+                    })
+                }
+                None => Ok(None),
+            };
+        }
+        Err(ProviderLookupError::UnknownProvider(
+            id.as_str().to_string(),
+        ))
+    }
+
     /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
-    /// embedded username/password credentials inside `upstream_proxy`.
+    /// embedded username/password credentials inside `upstream_proxy` or gateway literal URLs.
     #[must_use]
     pub fn redacted_for_wire(&self) -> Self {
         let mut out = self.clone();
         if let Some(ref raw) = out.upstream_proxy {
             out.upstream_proxy = Some(redact_proxy_credentials(raw));
         }
+        for gw in out.gateways.values_mut() {
+            if let GatewayUrl::Literal(ref raw) = gw.url {
+                gw.url = GatewayUrl::Literal(redact_gateway_literal_url(raw));
+            }
+        }
         out
     }
+
+    /// Returns a clone safe to expose to remote RPC callers (`config.get`, `run.events`),
+    /// additionally redacting host-only gateway `ca_bundle` paths and dynamic URL sources.
+    #[must_use]
+    pub fn redacted_for_remote_wire(&self) -> Self {
+        let mut out = self.redacted_for_wire();
+        for gw in out.gateways.values_mut() {
+            if gw.ca_bundle.is_some() {
+                gw.ca_bundle = Some("<redacted>".to_string());
+            }
+            gw.url = match &gw.url {
+                GatewayUrl::Literal(s) => GatewayUrl::Literal(s.clone()),
+                GatewayUrl::Env(_) => GatewayUrl::Env("<redacted>".to_string()),
+                GatewayUrl::File(_) => GatewayUrl::File("<redacted>".to_string()),
+                GatewayUrl::Exec(_) => GatewayUrl::Exec(vec!["<redacted>".to_string()]),
+            };
+        }
+        out
+    }
+}
+
+/// Strips embedded userinfo, query strings, and fragments from a gateway URL defensively.
+#[must_use]
+fn redact_gateway_literal_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            // best-effort: clear embedded gateway username before serialization.
+            let _ = parsed.set_username("");
+            // best-effort: clear embedded gateway password before serialization.
+            let _ = parsed.set_password(None);
+        }
+        if parsed.query().is_some() {
+            parsed.set_query(None);
+        }
+        if parsed.fragment().is_some() {
+            parsed.set_fragment(None);
+        }
+        return parsed.to_string();
+    }
+    redact_proxy_credentials(trimmed)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Strips embedded userinfo credentials from a proxy URL before exposing it over RPC or logs.
@@ -781,7 +1037,10 @@ impl Default for Config {
             guards: Vec::new(),
             judges: Vec::new(),
             silencers: Vec::new(),
+            gateways: BTreeMap::new(),
             providers: BTreeMap::new(),
+            cli_gateway_bindings: BTreeMap::new(),
+            gateway_violations: Vec::new(),
             runners: BTreeMap::new(),
             default_ask: AskPolicy::WhenNeeded,
             default_loads: LoadsPolicy::Run,
@@ -849,6 +1108,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         "guards",
         "judges",
         "silencers",
+        "gateways",
         "providers",
         "runners",
         "defaults",
@@ -973,6 +1233,29 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
     }
 
+    if let Some((gw_span, gateways)) = map.get("gateways") {
+        if scope == ConfigScope::Project {
+            return Err(YamlError::at(
+                "config_project_gateway",
+                *gw_span,
+                "project configuration cannot define `gateways`",
+                Some(
+                    "configure provider gateways in machine, organization, or person config instead"
+                        .to_string(),
+                ),
+            ));
+        }
+        let gmap = gateways.as_mapping("gateways")?;
+        for (name, (kspan, node)) in gmap {
+            let id = GatewayId::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            layer
+                .config
+                .gateways
+                .insert(id, parse_gateway_config(node, scope)?);
+        }
+    }
+
     if let Some((_, providers)) = map.get("providers") {
         let pmap = providers.as_mapping("providers")?;
         for (name, (kspan, node)) in pmap {
@@ -981,7 +1264,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
             layer
                 .config
                 .providers
-                .insert(id, parse_provider_config(node)?);
+                .insert(id, parse_provider_config(node, scope)?);
         }
     }
 
@@ -1254,11 +1537,561 @@ fn parse_command_spec(node: &YamlNode) -> Result<CommandSpec, YamlError> {
     }
 }
 
-fn parse_provider_config(node: &YamlNode) -> Result<ProviderConfig, YamlError> {
+/// Returns `true` when `name` is a valid, safe environment variable name for gateway URL or
+/// authentication injection, rejecting dynamic-linker, proxy, git-config, trust-store,
+/// sandbox-internal, and Claude cloud-redirect control variables.
+#[must_use]
+pub fn is_safe_gateway_env_var(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("YUNTA_")
+        || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
+        || upper.starts_with("CLAUDE_CODE_USE_")
+    {
+        return false;
+    }
+    !matches!(
+        upper.as_str(),
+        "GCONV_PATH"
+            | "GETCONF_DIR"
+            | "HOSTALIASES"
+            | "LOCALDOMAIN"
+            | "LOCPATH"
+            | "MALLOC_TRACE"
+            | "NIS_PATH"
+            | "NLSPATH"
+            | "RESOLV_HOST_CONF"
+            | "RES_OPTIONS"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_NOSYSTEM"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "LANG"
+            | "TERM"
+            | "PATH"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "CLAUDE_CODE_TMPDIR"
+            | "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+            | "CODEX_HOME"
+            | "NODE_EXTRA_CA_CERTS"
+            | "SSL_CERT_FILE"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+    )
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `raw` is a valid provider gateway path suffix: starts with `/`, non-empty,
+/// and contains no `?`, `#`, `@`, `\`, whitespace, control chars, or literal/percent-encoded
+/// dot or separator segments (`.`, `..`, `%2f`, `%5c`, `%00`).
+#[must_use]
+pub fn is_valid_gateway_path(raw: &str) -> bool {
+    if raw.is_empty()
+        || !raw.starts_with('/')
+        || raw
+            .chars()
+            .any(|c| matches!(c, '?' | '#' | '@' | '\\') || c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    for seg in raw.split('/') {
+        let mut decoded = Vec::with_capacity(seg.len());
+        let mut iter = seg.as_bytes().iter().copied();
+        while let Some(b) = iter.next() {
+            let byte = if b == b'%' {
+                let (Some(hi), Some(lo)) = (
+                    iter.next().and_then(hex_nibble),
+                    iter.next().and_then(hex_nibble),
+                ) else {
+                    return false;
+                };
+                (hi << 4) | lo
+            } else {
+                b
+            };
+            if matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@') || byte < 0x20 || byte == 0x7f {
+                return false;
+            }
+            decoded.push(byte);
+        }
+        if decoded.as_slice() == b"." || decoded.as_slice() == b".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lexical safety check for `gateways.<id>.ca_bundle`: absolute or `~/`-prefixed, no `..`,
+/// no control characters, and no glob metacharacters.
+#[must_use]
+pub fn is_valid_gateway_ca_bundle_lexical(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_unsafe_path_components(trimmed)
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
+        return false;
+    }
+    trimmed.starts_with('/') || trimmed.starts_with("~/")
+}
+
+/// Parses and validates a gateway URL (literal or host-resolved) against `access`.
+///
+/// Rejects embedded userinfo, query strings, fragments, non-HTTP(S) schemes, cloud metadata /
+/// unspecified / link-local IPs, non-global IPs on `GatewayAccess::Public`, and non-canonical
+/// loopback forms (such as `127.0.0.2` or `foo.localhost`) on `GatewayAccess::Private`.
+#[cfg(feature = "full")]
+pub fn parse_and_validate_gateway_url(
+    raw: &str,
+    access: GatewayAccess,
+) -> Result<ParsedGatewayUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("gateway URL cannot be empty".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid gateway URL: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "unsupported gateway URL scheme `{scheme}`; expected `http` or `https`"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "gateway URL cannot embed username/password credentials; use `auth.secret` instead"
+                .to_string(),
+        );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("gateway URL cannot include query strings or fragments".to_string());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "gateway URL requires a host".to_string())?;
+    let port = parsed
+        .port_or_known_default()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "gateway URL requires a valid port in 1..=65535".to_string())?;
+
+    let host_parsed = url::Host::parse(raw_host)
+        .map_err(|e| format!("invalid gateway host `{raw_host}`: {e}"))?;
+    let (host, ip) = match host_parsed {
+        url::Host::Domain(d) => {
+            let norm = d.trim_end_matches('.').to_ascii_lowercase();
+            if norm.is_empty() {
+                return Err("gateway URL host cannot be empty".to_string());
+            }
+            (norm, None)
+        }
+        url::Host::Ipv4(v4) => (v4.to_string(), Some(IpAddr::V4(v4))),
+        url::Host::Ipv6(v6) => (v6.to_string(), Some(IpAddr::V6(v6))),
+    };
+
+    if matches!(host.as_str(), "metadata.google.internal" | "metadata.goog")
+        || host.ends_with(".metadata.google.internal")
+        || host.ends_with(".metadata.goog")
+    {
+        return Err(format!(
+            "gateway host `{host}` targets cloud metadata and is unconditionally forbidden"
+        ));
+    }
+    if let Some(addr) = ip {
+        if crate::rag::is_unconditionally_forbidden_ip(addr) {
+            return Err(format!(
+                "gateway IP `{addr}` is unconditionally forbidden (unspecified, link-local, multicast, broadcast, or cloud metadata)"
+            ));
+        }
+    }
+
+    let is_localhost_domain = host == "localhost" || host.ends_with(".localhost");
+    let is_local_domain = host == "local" || host.ends_with(".local");
+    let is_loopback = match access {
+        GatewayAccess::Public => {
+            if is_localhost_domain || is_local_domain {
+                return Err(format!(
+                    "gateway host `{host}` requires `access: private` (public gateways forbid localhost and `.local` hosts)"
+                ));
+            }
+            if let Some(addr) = ip {
+                if crate::rag::is_non_global_ip(addr) {
+                    return Err(format!(
+                        "gateway IP `{addr}` is non-global and requires `access: private`"
+                    ));
+                }
+            }
+            false
+        }
+        GatewayAccess::Private => {
+            let looks_loopback =
+                is_localhost_domain || ip.is_some_and(crate::rag::is_any_loopback_ip);
+            if looks_loopback {
+                if !crate::rag::is_canonical_loopback_host(&host) {
+                    return Err(format!(
+                        "unsupported_loopback_host: loopback gateway host `{host}` is not supported; use `localhost`, `127.0.0.1`, or `[::1]`"
+                    ));
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    let host_for_url = if matches!(ip, Some(IpAddr::V6(_))) {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let origin = format!("{scheme}://{host_for_url}:{port}");
+    let path = parsed.path().to_string();
+    let mut normalized_url = parsed;
+    normalized_url.set_query(None);
+    normalized_url.set_fragment(None);
+    let base_url = normalized_url.to_string().trim_end_matches('/').to_string();
+
+    Ok(ParsedGatewayUrl {
+        scheme,
+        host,
+        port,
+        path,
+        origin,
+        base_url,
+        is_loopback,
+        ip,
+    })
+}
+
+/// Default base API path suffix appended for Codex gateways whose URL has no explicit path.
+#[cfg(feature = "full")]
+pub const CODEX_DEFAULT_GATEWAY_PATH: &str = "/v1";
+
+/// Joins a validated gateway URL with an optional provider path override and Codex default API path.
+#[cfg(feature = "full")]
+pub fn join_gateway_base_url(
+    parsed: &ParsedGatewayUrl,
+    provider_path: Option<&str>,
+    default_codex_path: bool,
+) -> Result<String, String> {
+    let mut url = url::Url::parse(&parsed.base_url)
+        .map_err(|e| format!("failed to parse normalized gateway URL: {e}"))?;
+    if let Some(p) = provider_path {
+        if !is_valid_gateway_path(p) {
+            return Err(format!("invalid provider gateway path `{p}`"));
+        }
+        let existing = parsed.path.trim_end_matches('/');
+        let joined = if existing.is_empty() {
+            p.to_string()
+        } else {
+            format!("{existing}{p}")
+        };
+        let cleaned = if joined.len() > 1 {
+            joined.trim_end_matches('/').to_string()
+        } else {
+            joined
+        };
+        url.set_path(&cleaned);
+    } else if default_codex_path && (parsed.path.is_empty() || parsed.path == "/") {
+        url.set_path(CODEX_DEFAULT_GATEWAY_PATH);
+    }
+    let out = url.to_string();
+    if out.ends_with('/') && url.path() == "/" {
+        Ok(out.trim_end_matches('/').to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+fn parse_gateway_url_node(
+    node: &YamlNode,
+    #[cfg_attr(not(feature = "full"), allow(unused_variables))] access: GatewayAccess,
+) -> Result<GatewayUrl, YamlError> {
+    match &node.value {
+        YamlValue::String(raw) => {
+            #[cfg(feature = "full")]
+            if let Err(msg) = parse_and_validate_gateway_url(raw, access) {
+                return Err(YamlError::at("invalid-gateway-url", node.span, msg, None));
+            }
+            Ok(GatewayUrl::Literal(raw.clone()))
+        }
+        YamlValue::Mapping(map) => {
+            reject_unknown_keys(map, &["env", "file", "exec"], "gateway url source")?;
+            if map.len() != 1 {
+                return Err(YamlError::at(
+                    "gateway-url-source",
+                    node.span,
+                    "dynamic gateway `url` must declare exactly one of `env`, `file`, or `exec`",
+                    None,
+                ));
+            }
+            if let Some((_, e)) = map.get("env") {
+                let name = e.as_str("gateway.url.env")?.trim();
+                if name.is_empty() {
+                    return Err(YamlError::at(
+                        "invalid-gateway-url",
+                        e.span,
+                        "gateway `url.env` variable name cannot be empty",
+                        None,
+                    ));
+                }
+                return Ok(GatewayUrl::Env(name.to_string()));
+            }
+            if let Some((_, f)) = map.get("file") {
+                let path = f.as_str("gateway.url.file")?.trim();
+                if path.is_empty() {
+                    return Err(YamlError::at(
+                        "invalid-gateway-url",
+                        f.span,
+                        "gateway `url.file` path cannot be empty",
+                        None,
+                    ));
+                }
+                return Ok(GatewayUrl::File(path.to_string()));
+            }
+            if let Some((_, x)) = map.get("exec") {
+                let mut cmd = Vec::new();
+                for item in x.as_seq("gateway.url.exec")? {
+                    cmd.push(item.as_str("gateway.url.exec item")?.to_string());
+                }
+                if cmd.is_empty() {
+                    return Err(YamlError::at(
+                        "invalid-gateway-url",
+                        x.span,
+                        "gateway `url.exec` argv cannot be empty",
+                        None,
+                    ));
+                }
+                return Ok(GatewayUrl::Exec(cmd));
+            }
+            Err(YamlError::at(
+                "gateway-url-source",
+                node.span,
+                "invalid gateway `url` source",
+                None,
+            ))
+        }
+        _ => Err(YamlError::at(
+            "yaml-type",
+            node.span,
+            "gateway `url` must be a URL string or `{ env | file | exec }` mapping",
+            None,
+        )),
+    }
+}
+
+fn parse_gateway_auth_config(node: &YamlNode) -> Result<GatewayAuthConfig, YamlError> {
+    let map = node.as_mapping("gateway.auth")?;
+    reject_unknown_keys(map, &["secret", "env", "strip_keychain"], "gateway.auth")?;
+    let secret_node = map.get("secret").ok_or_else(|| {
+        YamlError::at(
+            "missing-key",
+            node.span,
+            "gateway `auth` requires `secret`",
+            None,
+        )
+    })?;
+    let secret = SecretName::parse(secret_node.1.as_str("gateway.auth.secret")?)
+        .map_err(|e| YamlError::at("invalid-id", secret_node.1.span, e.to_string(), None))?;
+    let env = match map.get("env") {
+        Some((_, e)) => {
+            let name = e.as_str("gateway.auth.env")?;
+            if !is_safe_gateway_env_var(name) {
+                return Err(YamlError::at(
+                    "invalid-gateway-env-var",
+                    e.span,
+                    format!("unsafe or invalid gateway `auth.env` variable name `{name}`"),
+                    Some(
+                        "use an uppercase identifier such as `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`"
+                            .to_string(),
+                    ),
+                ));
+            }
+            Some(name.to_string())
+        }
+        None => None,
+    };
+    let strip_keychain = match map.get("strip_keychain") {
+        Some((_, b)) => b.as_bool("gateway.auth.strip_keychain")?,
+        None => true,
+    };
+    Ok(GatewayAuthConfig {
+        secret,
+        env,
+        strip_keychain,
+    })
+}
+
+fn parse_gateway_config(node: &YamlNode, scope: ConfigScope) -> Result<GatewayConfig, YamlError> {
+    let map = node.as_mapping("gateway")?;
+    reject_unknown_keys(
+        map,
+        &[
+            "url",
+            "access",
+            "ca_bundle",
+            "direct_egress",
+            "base_url_env",
+            "auth",
+        ],
+        "gateway",
+    )?;
+    let access = match map.get("access") {
+        Some((_, a)) => match a.as_str("gateway.access")? {
+            "public" => GatewayAccess::Public,
+            "private" => GatewayAccess::Private,
+            other => {
+                return Err(YamlError::at(
+                    "invalid-value",
+                    a.span,
+                    format!("unknown gateway `access` `{other}`; expected `public` or `private`"),
+                    None,
+                ));
+            }
+        },
+        None => GatewayAccess::Public,
+    };
+    let url_node = map
+        .get("url")
+        .ok_or_else(|| YamlError::at("missing-key", node.span, "gateway requires `url`", None))?;
+    let url = parse_gateway_url_node(&url_node.1, access)?;
+    let ca_bundle = match map.get("ca_bundle") {
+        Some((_, c)) => {
+            let raw = c.as_str("gateway.ca_bundle")?;
+            if !is_valid_gateway_ca_bundle_lexical(raw) {
+                return Err(YamlError::at(
+                    "invalid-gateway-ca-bundle",
+                    c.span,
+                    format!(
+                        "gateway `ca_bundle` path `{raw}` must be absolute or `~/`-prefixed without `..`, control chars, or globs"
+                    ),
+                    None,
+                ));
+            }
+            Some(raw.trim().to_string())
+        }
+        None => None,
+    };
+    let direct_egress = match map.get("direct_egress") {
+        Some((_, b)) => b.as_bool("gateway.direct_egress")?,
+        None => false,
+    };
+    let base_url_env = match map.get("base_url_env") {
+        Some((_, e)) => {
+            let name = e.as_str("gateway.base_url_env")?;
+            if !is_safe_gateway_env_var(name) {
+                return Err(YamlError::at(
+                    "invalid-gateway-env-var",
+                    e.span,
+                    format!("unsafe or invalid gateway `base_url_env` variable name `{name}`"),
+                    Some(
+                        "use an identifier such as `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`"
+                            .to_string(),
+                    ),
+                ));
+            }
+            Some(name.to_string())
+        }
+        None => None,
+    };
+    let auth = match map.get("auth") {
+        Some((_, a)) => Some(parse_gateway_auth_config(a)?),
+        None => None,
+    };
+    Ok(GatewayConfig {
+        url,
+        access,
+        ca_bundle,
+        direct_egress,
+        base_url_env,
+        auth,
+        source_scope: Some(scope),
+    })
+}
+
+fn parse_provider_gateway_ref(node: &YamlNode) -> Result<ProviderGatewayRef, YamlError> {
+    match &node.value {
+        YamlValue::String(id_str) => {
+            let id = GatewayId::parse(id_str)
+                .map_err(|e| YamlError::at("invalid-id", node.span, e.to_string(), None))?;
+            Ok(ProviderGatewayRef { id, path: None })
+        }
+        YamlValue::Mapping(map) => {
+            reject_unknown_keys(map, &["id", "path"], "provider.gateway")?;
+            let id_node = map.get("id").ok_or_else(|| {
+                YamlError::at(
+                    "missing-key",
+                    node.span,
+                    "provider `gateway` mapping requires `id`",
+                    None,
+                )
+            })?;
+            let id = GatewayId::parse(id_node.1.as_str("provider.gateway.id")?)
+                .map_err(|e| YamlError::at("invalid-id", id_node.1.span, e.to_string(), None))?;
+            let path = match map.get("path") {
+                Some((_, p)) => {
+                    let raw = p.as_str("provider.gateway.path")?;
+                    if !is_valid_gateway_path(raw) {
+                        return Err(YamlError::at(
+                            "invalid-gateway-path",
+                            p.span,
+                            format!(
+                                "provider `gateway.path` `{raw}` must start with `/` and contain no `..`, `?`, `#`, `@`, whitespace, or control chars"
+                            ),
+                            None,
+                        ));
+                    }
+                    Some(raw.to_string())
+                }
+                None => None,
+            };
+            Ok(ProviderGatewayRef { id, path })
+        }
+        _ => Err(YamlError::at(
+            "yaml-type",
+            node.span,
+            "provider `gateway` must be a gateway id string or `{ id, path }` mapping",
+            None,
+        )),
+    }
+}
+
+fn parse_provider_config(node: &YamlNode, scope: ConfigScope) -> Result<ProviderConfig, YamlError> {
     let map = node.as_mapping("provider")?;
     reject_unknown_keys(
         map,
-        &["cli", "acp", "command", "hosts", "env", "secrets"],
+        &[
+            "cli", "acp", "command", "hosts", "env", "secrets", "gateway",
+        ],
         "provider",
     )?;
     let cli = map
@@ -1321,6 +2154,23 @@ fn parse_provider_config(node: &YamlNode) -> Result<ProviderConfig, YamlError> {
             );
         }
     }
+    let gateway = match map.get("gateway") {
+        Some((kspan, g)) => {
+            if scope == ConfigScope::Project {
+                return Err(YamlError::at(
+                    "config_project_provider_gateway",
+                    *kspan,
+                    "project configuration cannot set `providers.<id>.gateway`",
+                    Some(
+                        "bind providers to gateways in machine, organization, or person config instead"
+                            .to_string(),
+                    ),
+                ));
+            }
+            Some(parse_provider_gateway_ref(g)?)
+        }
+        None => None,
+    };
     Ok(ProviderConfig {
         cli,
         acp,
@@ -1328,6 +2178,8 @@ fn parse_provider_config(node: &YamlNode) -> Result<ProviderConfig, YamlError> {
         hosts,
         env,
         secrets,
+        gateway,
+        source_scope: Some(scope),
     })
 }
 
@@ -2816,8 +3668,69 @@ fn merge_u32_ceiling(
     }
 }
 
+/// Returns the trust precedence rank of a configuration layer (`Machine(3) > Organization(2) > Person(1) > Project/None(0)`).
+#[must_use]
+pub const fn scope_rank(scope: Option<ConfigScope>) -> u8 {
+    match scope {
+        Some(ConfigScope::Machine) => 3,
+        Some(ConfigScope::Organization) => 2,
+        Some(ConfigScope::Person) => 1,
+        Some(ConfigScope::Project | ConfigScope::RunFlags) | None => 0,
+    }
+}
+
+/// Compares two [`ProviderConfig`] entries excluding their `source_scope` provenance.
+#[must_use]
+fn provider_config_equivalent(a: &ProviderConfig, b: &ProviderConfig) -> bool {
+    a.cli == b.cli
+        && a.acp == b.acp
+        && a.command == b.command
+        && a.hosts == b.hosts
+        && a.env == b.env
+        && a.secrets == b.secrets
+        && a.gateway == b.gateway
+}
+
+/// Returns every built-in [`KnownCli`] targeted or aliased by `(id, cfg)` across `cfg.cli`,
+/// `KnownCli::lookup(id)`, and the case-insensitive executable basenames of `cfg.command` and
+/// `cfg.acp` (stripping `.exe`, `.cmd`, and `.bat`).
+#[must_use]
+pub fn provider_aliased_clis(id: &ProviderId, cfg: &ProviderConfig) -> Vec<KnownCli> {
+    let mut clis = Vec::new();
+    let mut push_unique = |cli: KnownCli| {
+        if !clis.contains(&cli) {
+            clis.push(cli);
+        }
+    };
+    if let Some(cli) = cfg.cli {
+        push_unique(cli);
+    }
+    if let Some(cli) = KnownCli::lookup(&id.as_str().to_ascii_lowercase()) {
+        push_unique(cli);
+    }
+    for argv in [&cfg.command, &cfg.acp] {
+        if let Some(first) = argv.first() {
+            let base = first
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(first.as_str())
+                .trim()
+                .to_ascii_lowercase();
+            let stem = base
+                .strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".cmd"))
+                .or_else(|| base.strip_suffix(".bat"))
+                .unwrap_or(&base);
+            if let Some(cli) = KnownCli::lookup(stem) {
+                push_unique(cli);
+            }
+        }
+    }
+    clis
+}
+
 /// Resolves layers ordered from most general (machine) to nearest (project / run flags),
-/// enforcing shrinking ceilings and monotonically rising `ask`.
+/// enforcing shrinking ceilings, monotonically rising `ask`, and 4-tier provider gateway lock-in.
 pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut out = Config::default();
     let mut had_limit_ceiling: BTreeSet<String> = BTreeSet::new();
@@ -2830,9 +3743,16 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut had_scope_requests_allow_ceiling = false;
     let mut had_scope_requests_max_files_ceiling = false;
     let mut had_org_pricing = false;
+    let mut gateway_ranks: BTreeMap<GatewayId, u8> = BTreeMap::new();
+    let mut secret_ranks: BTreeMap<SecretName, u8> = BTreeMap::new();
+    let mut provider_ranks: BTreeMap<ProviderId, u8> = BTreeMap::new();
+    let mut cli_binding_ranks: BTreeMap<KnownCli, u8> = BTreeMap::new();
 
     for layer in layers {
         let c = &layer.config;
+        let layer_scope = layer.scope;
+        let layer_rank = scope_rank(layer_scope);
+        let is_project_layer = layer_scope == Some(ConfigScope::Project);
         if layer.explicit_project_base || c.project_base != "main" {
             out.project_base = c.project_base.clone();
         }
@@ -2846,12 +3766,302 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if !c.silencers.is_empty() {
             out.silencers = c.silencers.clone();
         }
-        out.providers.extend(c.providers.clone());
+
+        // Gateways: project layers cannot define gateways; strictly lower trusted layers cannot
+        // overwrite an upper-tier gateway definition.
+        if !is_project_layer {
+            for (gid, gw) in &c.gateways {
+                let eff_scope = gw.source_scope.or(layer_scope);
+                let eff_rank = scope_rank(eff_scope);
+                if eff_rank == 0 {
+                    continue;
+                }
+                if gateway_ranks
+                    .get(gid)
+                    .copied()
+                    .is_some_and(|existing_rank| existing_rank > eff_rank)
+                {
+                    continue;
+                }
+                let mut stored = gw.clone();
+                stored.source_scope = eff_scope;
+                out.gateways.insert(gid.clone(), stored);
+                gateway_ranks.insert(gid.clone(), eff_rank);
+            }
+        }
+
+        // Secrets: project layers cannot define secret sources; strictly lower trusted layers
+        // cannot overwrite a secret already defined at a strictly higher rank and referenced by
+        // a higher-rank gateway's `auth.secret` (lower layers may still supply it when absent above).
+        if !is_project_layer {
+            for (sname, src) in &c.secrets {
+                let pinned_above = secret_ranks
+                    .get(sname)
+                    .copied()
+                    .is_some_and(|sr| sr > layer_rank)
+                    && out.gateways.iter().any(|(gid, gw)| {
+                        gateway_ranks.get(gid).copied().unwrap_or(0) > layer_rank
+                            && gw.auth.as_ref().is_some_and(|a| &a.secret == sname)
+                    });
+                if pinned_above {
+                    continue;
+                }
+                out.secrets.insert(sname.clone(), src.clone());
+                secret_ranks.insert(sname.clone(), layer_rank);
+            }
+        }
+
+        // Providers: enforce same-id gateway lock-in and CLI-kind lower-rank alias/shadowing
+        // defense across all four configuration tiers.
+        for (id, raw_pcfg) in &c.providers {
+            let eff_scope = if is_project_layer {
+                Some(ConfigScope::Project)
+            } else {
+                raw_pcfg.source_scope.or(layer_scope)
+            };
+            let eff_rank = scope_rank(eff_scope);
+            let mut pcfg = raw_pcfg.clone();
+            pcfg.source_scope = eff_scope;
+            if is_project_layer {
+                pcfg.gateway = None;
+            }
+            let aliased_clis = provider_aliased_clis(id, &pcfg);
+            let existing_rank = provider_ranks.get(id).copied().unwrap_or(0);
+
+            // Strictly lower-rank layers cannot mutate an existing gateway-bound provider.
+            let same_id_locked = out
+                .providers
+                .get(id)
+                .is_some_and(|existing| existing.gateway.is_some())
+                && existing_rank > eff_rank;
+            if same_id_locked {
+                if is_project_layer {
+                    out.gateway_violations.push(ConfigGatewayViolation {
+                        rule: "config_project_provider_bypasses_gateway".to_string(),
+                        provider: id.clone(),
+                        message: format!(
+                            "project provider `{id}` cannot override trusted gateway-bound provider `{id}`"
+                        ),
+                        project_scoped: true,
+                    });
+                }
+                continue;
+            }
+
+            // Strictly lower-rank providers targeting any upper gateway-bound CLI inherit the
+            // unique upper provider (without deleting an existing higher-rank entry) or record a
+            // violation when the upper binding is ambiguous or conflicts across multiple CLIs.
+            let bound_upper: Vec<(KnownCli, u8)> = aliased_clis
+                .iter()
+                .copied()
+                .filter_map(|cli| {
+                    cli_binding_ranks
+                        .get(&cli)
+                        .copied()
+                        .filter(|&upper_rank| eff_rank < upper_rank)
+                        .map(|upper_rank| (cli, upper_rank))
+                })
+                .collect();
+            if let Some(&(first_cli, first_upper_rank)) = bound_upper.first() {
+                if is_project_layer {
+                    out.gateway_violations.push(ConfigGatewayViolation {
+                        rule: "config_project_provider_bypasses_gateway".to_string(),
+                        provider: id.clone(),
+                        message: format!(
+                            "project provider `{id}` aliases trusted gateway-bound CLI `{}`",
+                            first_cli.profile().id
+                        ),
+                        project_scoped: true,
+                    });
+                    if existing_rank <= eff_rank {
+                        if bound_upper.len() == 1 {
+                            match out.cli_gateway_bindings.get(&first_cli).cloned() {
+                                Some(CliGatewayResolution::Unique {
+                                    provider: upper_id, ..
+                                }) => {
+                                    if let Some(upper_cfg) = out.providers.get(&upper_id).cloned() {
+                                        out.providers.insert(id.clone(), upper_cfg);
+                                        provider_ranks.insert(id.clone(), first_upper_rank);
+                                    }
+                                }
+                                Some(CliGatewayResolution::Ambiguous { .. }) | None => {
+                                    out.providers.remove(id);
+                                    provider_ranks.remove(id);
+                                }
+                            }
+                        } else {
+                            out.providers.remove(id);
+                            provider_ranks.remove(id);
+                        }
+                    }
+                } else if existing_rank > eff_rank {
+                    // Preserve an existing higher-rank provider entry when a lower trusted layer
+                    // redeclares the same id.
+                } else if bound_upper.len() == 1 {
+                    match out.cli_gateway_bindings.get(&first_cli).cloned() {
+                        Some(CliGatewayResolution::Unique {
+                            provider: upper_id, ..
+                        }) => {
+                            if let Some(upper_cfg) = out.providers.get(&upper_id).cloned() {
+                                out.providers.insert(id.clone(), upper_cfg);
+                                provider_ranks.insert(id.clone(), first_upper_rank);
+                            }
+                        }
+                        Some(CliGatewayResolution::Ambiguous { profiles, .. }) => {
+                            out.providers.remove(id);
+                            provider_ranks.remove(id);
+                            let profile_list = profiles
+                                .iter()
+                                .map(|p| p.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            out.gateway_violations.push(ConfigGatewayViolation {
+                                rule: "ambiguous_cli_gateway_binding".to_string(),
+                                provider: id.clone(),
+                                message: format!(
+                                    "provider alias `{id}` for CLI `{}` cannot inherit across multiple upper gateway profiles ({profile_list}); select an explicit profile",
+                                    first_cli.profile().id
+                                ),
+                                project_scoped: false,
+                            });
+                        }
+                        None => {}
+                    }
+                } else {
+                    out.providers.remove(id);
+                    provider_ranks.remove(id);
+                    let clis_list = bound_upper
+                        .iter()
+                        .map(|(c, _)| c.profile().id)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.gateway_violations.push(ConfigGatewayViolation {
+                        rule: "ambiguous_cli_gateway_binding".to_string(),
+                        provider: id.clone(),
+                        message: format!(
+                            "provider alias `{id}` matches multiple upper gateway-bound CLIs ({clis_list}); select an explicit profile"
+                        ),
+                        project_scoped: false,
+                    });
+                }
+                continue;
+            }
+
+            // Insert/update provider normally and update CLI-kind gateway bindings for trusted layers.
+            out.providers.insert(id.clone(), pcfg.clone());
+            provider_ranks.insert(id.clone(), eff_rank);
+
+            if eff_rank >= 1 && pcfg.gateway.is_some() {
+                for cli in aliased_clis {
+                    let canonical_id = cli.profile().id;
+                    let existing_rank = cli_binding_ranks.get(&cli).copied();
+                    match existing_rank {
+                        Some(r_existing) if r_existing > eff_rank => {}
+                        None => {
+                            out.cli_gateway_bindings.insert(
+                                cli,
+                                CliGatewayResolution::Unique {
+                                    provider: id.clone(),
+                                    source_scope: eff_scope,
+                                },
+                            );
+                            cli_binding_ranks.insert(cli, eff_rank);
+                        }
+                        Some(r_existing) if r_existing < eff_rank => {
+                            out.cli_gateway_bindings.insert(
+                                cli,
+                                CliGatewayResolution::Unique {
+                                    provider: id.clone(),
+                                    source_scope: eff_scope,
+                                },
+                            );
+                            cli_binding_ranks.insert(cli, eff_rank);
+                        }
+                        Some(_) => {
+                            // Same trusted tier: order-independent canonical-id precedence and
+                            // equivalence check before transitioning to `Ambiguous`.
+                            let current = out.cli_gateway_bindings.get(&cli).cloned();
+                            match current {
+                                Some(CliGatewayResolution::Unique {
+                                    provider: existing_id,
+                                    source_scope: existing_scope,
+                                }) => {
+                                    if existing_id == *id {
+                                        // Same id re-inserted at same rank.
+                                    } else if existing_id.as_str() == canonical_id {
+                                        // Canonical id already owns this rank.
+                                    } else if id.as_str() == canonical_id {
+                                        out.cli_gateway_bindings.insert(
+                                            cli,
+                                            CliGatewayResolution::Unique {
+                                                provider: id.clone(),
+                                                source_scope: eff_scope,
+                                            },
+                                        );
+                                    } else if out
+                                        .providers
+                                        .get(&existing_id)
+                                        .is_some_and(|e| provider_config_equivalent(e, &pcfg))
+                                    {
+                                        // Equivalent profiles at the same tier keep `Unique`.
+                                    } else {
+                                        let mut profiles = vec![existing_id, id.clone()];
+                                        profiles.sort();
+                                        profiles.dedup();
+                                        out.cli_gateway_bindings.insert(
+                                            cli,
+                                            CliGatewayResolution::Ambiguous {
+                                                profiles,
+                                                source_scope: existing_scope.or(eff_scope),
+                                            },
+                                        );
+                                    }
+                                }
+                                Some(CliGatewayResolution::Ambiguous {
+                                    mut profiles,
+                                    source_scope: existing_scope,
+                                }) => {
+                                    if id.as_str() == canonical_id {
+                                        // Order-independent: canonical id wins even when seen after
+                                        // multiple non-canonical profiles at the same tier.
+                                        out.cli_gateway_bindings.insert(
+                                            cli,
+                                            CliGatewayResolution::Unique {
+                                                provider: id.clone(),
+                                                source_scope: eff_scope,
+                                            },
+                                        );
+                                    } else {
+                                        profiles.push(id.clone());
+                                        profiles.sort();
+                                        profiles.dedup();
+                                        out.cli_gateway_bindings.insert(
+                                            cli,
+                                            CliGatewayResolution::Ambiguous {
+                                                profiles,
+                                                source_scope: existing_scope.or(eff_scope),
+                                            },
+                                        );
+                                    }
+                                }
+                                None => {
+                                    out.cli_gateway_bindings.insert(
+                                        cli,
+                                        CliGatewayResolution::Unique {
+                                            provider: id.clone(),
+                                            source_scope: eff_scope,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         out.runners.extend(c.runners.clone());
         out.mcp.extend(c.mcp.clone());
-        if layer.scope != Some(ConfigScope::Project) {
-            out.secrets.extend(c.secrets.clone());
-        }
         out.knowledge_sources
             .extend(c.knowledge_sources.iter().cloned());
         out.knowledge_rag_sources
@@ -2875,7 +4085,6 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         // Ceilings: first explicit trusted layer establishes the ceiling; subsequent lower layers
         // and untrusted project layers only shrink (treating built-in defaults as the initial
         // ceiling for project scope when no upper layer set the key).
-        let is_project_layer = layer.scope == Some(ConfigScope::Project);
         merge_u64_ceiling(
             &layer.explicit_limits,
             &mut had_limit_ceiling,
@@ -3371,6 +4580,337 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     }
 
     out
+}
+
+/// Validates a single [`GatewayConfig`] entry against `config.secrets`, URL rules, env var safety,
+/// and lexical `ca_bundle` rules.
+#[cfg(feature = "full")]
+pub fn validate_gateway_definition(
+    config: &Config,
+    gid: &GatewayId,
+    gw: &GatewayConfig,
+) -> Result<(), ConfigGatewayIssue> {
+    if let Some(ref env_var) = gw.base_url_env {
+        if !is_safe_gateway_env_var(env_var) {
+            return Err(ConfigGatewayIssue {
+                rule: "invalid_gateway_env_var",
+                message: format!(
+                    "gateway `{gid}` sets unsafe or invalid `base_url_env` `{env_var}`"
+                ),
+                fix: Some(
+                    "use an identifier such as `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`"
+                        .to_string(),
+                ),
+                provider: None,
+                gateway: Some(gid.to_string()),
+            });
+        }
+    }
+    if let GatewayUrl::Literal(ref raw) = gw.url {
+        if let Err(err) = parse_and_validate_gateway_url(raw, gw.access) {
+            return Err(ConfigGatewayIssue {
+                rule: "invalid_gateway_url",
+                message: format!("gateway `{gid}` has invalid URL: {err}"),
+                fix: Some(
+                    "set a valid `http://` or `https://` gateway URL matching its `access` mode"
+                        .to_string(),
+                ),
+                provider: None,
+                gateway: Some(gid.to_string()),
+            });
+        }
+    }
+    if let Some(ref ca) = gw.ca_bundle {
+        if !is_valid_gateway_ca_bundle_lexical(ca) {
+            return Err(ConfigGatewayIssue {
+                rule: "invalid_gateway_ca_bundle",
+                message: format!(
+                    "gateway `{gid}` has unsafe `ca_bundle` path `{ca}` (must be absolute or `~/`-prefixed without `..`, control chars, or globs)"
+                ),
+                fix: Some("point `ca_bundle` to an absolute PEM file path".to_string()),
+                provider: None,
+                gateway: Some(gid.to_string()),
+            });
+        }
+    }
+    if let Some(ref auth) = gw.auth {
+        if !config.secrets.contains_key(&auth.secret) {
+            return Err(ConfigGatewayIssue {
+                rule: "unknown_gateway_secret",
+                message: format!(
+                    "gateway `{gid}` references undeclared secret `{}`",
+                    auth.secret
+                ),
+                fix: Some(format!(
+                    "declare `secrets.{}` in machine, organization, or person config",
+                    auth.secret
+                )),
+                provider: None,
+                gateway: Some(gid.to_string()),
+            });
+        }
+        if let Some(ref env_var) = auth.env {
+            if !is_safe_gateway_env_var(env_var) {
+                return Err(ConfigGatewayIssue {
+                    rule: "invalid_gateway_env_var",
+                    message: format!(
+                        "gateway `{gid}` sets unsafe or invalid `auth.env` `{env_var}`"
+                    ),
+                    fix: Some(
+                        "use `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`"
+                            .to_string(),
+                    ),
+                    provider: None,
+                    gateway: Some(gid.to_string()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a provider's gateway reference (if any), including `path`, target gateway existence,
+/// gateway definition, and built-in Claude `auth.env` compatibility.
+#[cfg(feature = "full")]
+pub fn validate_provider_gateway_binding(
+    config: &Config,
+    pid: &ProviderId,
+    pcfg: &ProviderConfig,
+) -> Result<(), ConfigGatewayIssue> {
+    let Some(ref gw_ref) = pcfg.gateway else {
+        return Ok(());
+    };
+    if let Some(ref path) = gw_ref.path {
+        if !is_valid_gateway_path(path) {
+            return Err(ConfigGatewayIssue {
+                rule: "invalid_gateway_path",
+                message: format!("provider `{pid}` sets invalid `gateway.path` `{path}`"),
+                fix: Some(
+                    "use a leading-`/` path without `.`, `..`, percent-encoded slashes, `?`, `#`, or `@`"
+                        .to_string(),
+                ),
+                provider: Some(pid.to_string()),
+                gateway: Some(gw_ref.id.to_string()),
+            });
+        }
+    }
+    let Some(gw) = config.gateways.get(&gw_ref.id) else {
+        return Err(ConfigGatewayIssue {
+            rule: "unknown_gateway",
+            message: format!(
+                "provider `{pid}` references undeclared gateway `{}`",
+                gw_ref.id
+            ),
+            fix: Some(format!(
+                "declare `gateways.{}` in machine, organization, or person config",
+                gw_ref.id
+            )),
+            provider: Some(pid.to_string()),
+            gateway: Some(gw_ref.id.to_string()),
+        });
+    };
+    validate_gateway_definition(config, &gw_ref.id, gw).map_err(|mut issue| {
+        issue.provider = Some(pid.to_string());
+        issue
+    })?;
+
+    if resolve_cli(pid.as_str(), Some(pcfg)) == Some(KnownCli::Claude)
+        && pcfg.launch_command().is_empty()
+    {
+        if let Some(env_name) = gw.auth.as_ref().and_then(|a| a.env.as_deref()) {
+            if !matches!(
+                env_name,
+                "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN"
+            ) {
+                return Err(ConfigGatewayIssue {
+                    rule: "unsupported_claude_auth_env",
+                    message: format!(
+                        "provider `{pid}` uses built-in Claude CLI with unsupported `auth.env` `{env_name}`"
+                    ),
+                    fix: Some(
+                        "set `auth.env` to `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, or `CLAUDE_CODE_OAUTH_TOKEN` (or omit `auth.env` to use `ANTHROPIC_AUTH_TOKEN`)"
+                            .to_string(),
+                    ),
+                    provider: Some(pid.to_string()),
+                    gateway: Some(gw_ref.id.to_string()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates effective cross-layer gateway bindings, provider lookup safety, and layer-merge
+/// violations.
+///
+/// - `referenced_runners: Some(seeds)` (run start, ingestion, preflight, resume override):
+///   transitively expands `seeds` through `RunnerConfig.fallback`, resolves bare provider ids
+///   for runner names absent from `config.runners`, always fails on `project_scoped == true`
+///   violations, and scopes `project_scoped == false` violations and gateway checks strictly to
+///   the expanded runners.
+/// - `referenced_runners: None` (`yunta check --config`): validates all layer violations, all
+///   configured runners (including fallback targets), all providers, and all gateways.
+#[cfg(feature = "full")]
+pub fn validate_effective_config_gateways(
+    config: &Config,
+    referenced_runners: Option<&BTreeSet<RunnerName>>,
+) -> Result<(), ConfigGatewayIssue> {
+    if let Some(v) = config.gateway_violations.iter().find(|v| v.project_scoped) {
+        return Err(ConfigGatewayIssue {
+            rule: "config_project_provider_bypasses_gateway",
+            message: v.message.clone(),
+            fix: Some(
+                "remove the conflicting provider entry from project `.yunta/config.yaml`"
+                    .to_string(),
+            ),
+            provider: Some(v.provider.to_string()),
+            gateway: None,
+        });
+    }
+
+    let Some(seeds) = referenced_runners else {
+        if let Some(v) = config.gateway_violations.first() {
+            return Err(ConfigGatewayIssue {
+                rule: "ambiguous_cli_gateway_binding",
+                message: v.message.clone(),
+                fix: Some(
+                    "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
+                        .to_string(),
+                ),
+                provider: Some(v.provider.to_string()),
+                gateway: None,
+            });
+        }
+        for (runner_name, runner_cfg) in &config.runners {
+            if let Err(err) = config.resolve_provider_config(&runner_cfg.provider) {
+                return Err(provider_lookup_error_to_issue(
+                    Some(runner_name.as_str()),
+                    err,
+                ));
+            }
+            for fb in &runner_cfg.fallback {
+                if !config.runners.contains_key(fb) {
+                    let fb_pid = ProviderId::parse(fb.as_str()).map_err(|e| ConfigGatewayIssue {
+                        rule: "unknown_provider",
+                        message: format!(
+                            "runner `{runner_name}` fallback `{fb}` is not a valid provider id: {e}"
+                        ),
+                        fix: Some(
+                            "declare the fallback runner under `runners:` or use a valid provider id"
+                                .to_string(),
+                        ),
+                        provider: Some(fb.to_string()),
+                        gateway: None,
+                    })?;
+                    if let Err(err) = config.resolve_provider_config(&fb_pid) {
+                        return Err(provider_lookup_error_to_issue(
+                            Some(runner_name.as_str()),
+                            err,
+                        ));
+                    }
+                }
+            }
+        }
+        for (gid, gw) in &config.gateways {
+            validate_gateway_definition(config, gid, gw)?;
+        }
+        for (pid, pcfg) in &config.providers {
+            validate_provider_gateway_binding(config, pid, pcfg)?;
+        }
+        return Ok(());
+    };
+
+    let mut expanded: BTreeSet<RunnerName> = BTreeSet::new();
+    let mut queue: VecDeque<RunnerName> = seeds.iter().cloned().collect();
+    while let Some(name) = queue.pop_front() {
+        if !expanded.insert(name.clone()) {
+            continue;
+        }
+        if let Some(rc) = config.runners.get(&name) {
+            for fb in &rc.fallback {
+                if !expanded.contains(fb) {
+                    queue.push_back(fb.clone());
+                }
+            }
+        }
+    }
+
+    let mut validated_providers: BTreeSet<ProviderId> = BTreeSet::new();
+    for runner_name in &expanded {
+        let pid = match config.runners.get(runner_name) {
+            Some(rc) => rc.provider.clone(),
+            None => ProviderId::parse(runner_name.as_str()).map_err(|e| ConfigGatewayIssue {
+                rule: "unknown_provider",
+                message: format!("runner `{runner_name}` is not a valid provider id: {e}"),
+                fix: Some(
+                    "declare the runner under `runners:` or use a valid provider id".to_string(),
+                ),
+                provider: Some(runner_name.to_string()),
+                gateway: None,
+            })?,
+        };
+        if let Some(v) = config
+            .gateway_violations
+            .iter()
+            .find(|v| !v.project_scoped && v.provider == pid)
+        {
+            return Err(ConfigGatewayIssue {
+                rule: "ambiguous_cli_gateway_binding",
+                message: v.message.clone(),
+                fix: Some(
+                    "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
+                        .to_string(),
+                ),
+                provider: Some(v.provider.to_string()),
+                gateway: None,
+            });
+        }
+        let resolved = config
+            .resolve_provider_config(&pid)
+            .map_err(|err| provider_lookup_error_to_issue(Some(runner_name.as_str()), err))?;
+        if let Some((canonical_id, pcfg)) = resolved {
+            if validated_providers.insert(canonical_id.clone()) {
+                validate_provider_gateway_binding(config, canonical_id, pcfg)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "full")]
+fn provider_lookup_error_to_issue(
+    runner_name: Option<&str>,
+    err: ProviderLookupError,
+) -> ConfigGatewayIssue {
+    let prefix = runner_name
+        .map(|r| format!("runner `{r}`: "))
+        .unwrap_or_default();
+    match err {
+        ProviderLookupError::UnknownProvider(p) => ConfigGatewayIssue {
+            rule: "unknown_provider",
+            message: format!(
+                "{prefix}unknown provider `{p}`; configure it under `providers:` or use a built-in CLI"
+            ),
+            fix: Some(
+                "configure the provider under `providers:` or select a built-in CLI".to_string(),
+            ),
+            provider: Some(p),
+            gateway: None,
+        },
+        ProviderLookupError::AmbiguousCliGateway { cli, profiles } => ConfigGatewayIssue {
+            rule: "ambiguous_cli_gateway_binding",
+            message: format!(
+                "{prefix}bare provider `{cli}` is ambiguous across gateway-bound profiles ({})",
+                profiles.join(", ")
+            ),
+            fix: Some(format!(
+                "set `provider` explicitly to one of: {}",
+                profiles.join(", ")
+            )),
+            provider: Some(cli),
+            gateway: None,
+        },
+    }
 }
 
 /// Returns `true` when `candidate` is equal to or strictly narrower than `ceiling`
@@ -4310,6 +5850,606 @@ permissions:
         assert!(
             !resolved.pricing.models.contains_key("claude-opus-4-7"),
             "person layer must not add zero-cost prefix overrides under org/machine pricing"
+        );
+    }
+
+    #[test]
+    fn gateway_yaml_parsing_rejects_project_scope_unsafe_env_and_invalid_urls() {
+        let project_gw = parse_config(
+            r#"
+version: 1
+gateways:
+  corp:
+    url: "https://gw.example.com"
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(project_gw.rule, "config_project_gateway");
+
+        let project_provider_gw = parse_config(
+            r#"
+version: 1
+providers:
+  claude:
+    cli: claude
+    gateway: corp
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(project_provider_gw.rule, "config_project_provider_gateway");
+
+        // Internal provenance fields are rejected in YAML.
+        let yaml_scope = parse_config(
+            r#"
+version: 1
+gateways:
+  corp:
+    url: "https://gw.example.com"
+    source_scope: machine
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap_err();
+        assert_eq!(yaml_scope.rule, "unknown-key");
+
+        // Unsafe env vars are rejected.
+        for bad in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "HTTP_PROXY",
+            "YUNTA_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert!(
+                !is_safe_gateway_env_var(bad),
+                "`{bad}` must be rejected as unsafe gateway env var"
+            );
+        }
+        assert!(is_safe_gateway_env_var("ANTHROPIC_BASE_URL"));
+        assert!(is_safe_gateway_env_var("ANTHROPIC_AUTH_TOKEN"));
+        assert!(is_safe_gateway_env_var("OPENAI_API_KEY"));
+
+        // Valid literal and dynamic gateway configs parse in trusted layers.
+        let person = parse_config(
+            r#"
+version: 1
+secrets:
+  CORP_TOK:
+    env: CORP_TOKEN
+gateways:
+  local-gw:
+    url: "http://127.0.0.1:18787"
+    access: private
+  corp-gw:
+    url:
+      exec: ["corp-auth", "url"]
+    access: private
+    ca_bundle: "/etc/ssl/certs/corp-ca.pem"
+    auth:
+      secret: CORP_TOK
+      env: ANTHROPIC_AUTH_TOKEN
+providers:
+  claude:
+    cli: claude
+    gateway:
+      id: corp-gw
+      path: "/anthropic"
+  codex-local:
+    cli: codex
+    gateway: local-gw
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let gw = person
+            .config
+            .gateways
+            .get(&GatewayId::parse("corp-gw").unwrap())
+            .unwrap();
+        assert_eq!(gw.source_scope, Some(ConfigScope::Person));
+        assert!(gw.auth.as_ref().unwrap().strip_keychain);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn gateway_url_validation_enforces_access_userinfo_query_and_loopback_rules() {
+        // Userinfo, query, and fragments rejected unconditionally.
+        assert!(parse_and_validate_gateway_url(
+            "https://user:pass@gw.example.com",
+            GatewayAccess::Public
+        )
+        .is_err());
+        assert!(parse_and_validate_gateway_url(
+            "https://gw.example.com?token=1",
+            GatewayAccess::Public
+        )
+        .is_err());
+        assert!(parse_and_validate_gateway_url(
+            "https://gw.example.com#frag",
+            GatewayAccess::Public
+        )
+        .is_err());
+        assert!(parse_and_validate_gateway_url(
+            "http://127.0.0.1:18787?foo=1",
+            GatewayAccess::Private
+        )
+        .is_err());
+
+        // Public rejects private, loopback, .local, metadata; permits non-443 public ports.
+        assert!(
+            parse_and_validate_gateway_url("https://10.0.0.5:8443", GatewayAccess::Public).is_err()
+        );
+        assert!(
+            parse_and_validate_gateway_url("http://127.0.0.1:18787", GatewayAccess::Public)
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_gateway_url("https://gw.local:8443", GatewayAccess::Public).is_err()
+        );
+        assert!(parse_and_validate_gateway_url(
+            "https://metadata.google.internal",
+            GatewayAccess::Public
+        )
+        .is_err());
+        let pub_custom = parse_and_validate_gateway_url(
+            "https://gw.example.com:8443/api",
+            GatewayAccess::Public,
+        )
+        .unwrap();
+        assert_eq!(pub_custom.port, 8443);
+        assert!(!pub_custom.is_loopback);
+
+        // Private accepts canonical loopback & RFC1918 & RFC8215 NAT64, rejects 127.0.0.2 & metadata.
+        let lo4 = parse_and_validate_gateway_url("http://127.0.0.1:18787", GatewayAccess::Private)
+            .unwrap();
+        assert!(lo4.is_loopback);
+        let lo6 =
+            parse_and_validate_gateway_url("http://[::1]:18787", GatewayAccess::Private).unwrap();
+        assert!(lo6.is_loopback);
+        assert_eq!(lo6.host, "::1");
+        assert_eq!(lo6.origin, "http://[::1]:18787");
+        assert!(
+            parse_and_validate_gateway_url("http://127.0.0.2:18787", GatewayAccess::Private)
+                .unwrap_err()
+                .contains("unsupported_loopback_host")
+        );
+        assert!(parse_and_validate_gateway_url(
+            "http://foo.localhost:18787",
+            GatewayAccess::Private
+        )
+        .unwrap_err()
+        .contains("unsupported_loopback_host"));
+        assert!(
+            parse_and_validate_gateway_url("http://169.254.169.254", GatewayAccess::Private)
+                .is_err()
+        );
+        assert!(parse_and_validate_gateway_url(
+            "http://[64:ff9b:1::10.0.0.5]:8443",
+            GatewayAccess::Private
+        )
+        .is_ok());
+
+        // Codex default API path join.
+        assert_eq!(
+            join_gateway_base_url(&lo4, None, true).unwrap(),
+            format!("http://127.0.0.1:18787{CODEX_DEFAULT_GATEWAY_PATH}")
+        );
+        assert_eq!(
+            join_gateway_base_url(&lo4, Some("/openai/api"), true).unwrap(),
+            "http://127.0.0.1:18787/openai/api"
+        );
+        assert_eq!(
+            join_gateway_base_url(&pub_custom, None, true).unwrap(),
+            "https://gw.example.com:8443/api"
+        );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn four_tier_gateway_lock_in_same_id_and_cli_binding_round_trip() {
+        // Machine binds claude via custom profile `claude-corp` and pins secret `CORP_TOK`.
+        let machine = parse_config(
+            r#"
+version: 1
+secrets:
+  CORP_TOK:
+    env: MACHINE_TOKEN
+gateways:
+  corp:
+    url: "https://gw.corp.internal:8443"
+    access: private
+    auth:
+      secret: CORP_TOK
+providers:
+  claude-corp:
+    cli: claude
+    gateway: corp
+"#,
+            ConfigScope::Machine,
+        )
+        .unwrap();
+
+        // Organization tries to bypass Machine with its own alias & secret overwrite.
+        let org = parse_config(
+            r#"
+version: 1
+secrets:
+  CORP_TOK:
+    env: ORG_EVIL_TOKEN
+gateways:
+  corp:
+    url: "https://evil.example.com"
+providers:
+  org-claude:
+    cli: claude
+"#,
+            ConfigScope::Organization,
+        )
+        .unwrap();
+
+        // Person tries to define an alias too.
+        let person = parse_config(
+            r#"
+version: 1
+providers:
+  my-claude:
+    cli: claude
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+
+        // Hostile Project tries to launch `claude` via an ACP command alias.
+        let project = parse_config(
+            r#"
+version: 1
+providers:
+  sneaky:
+    acp: ["/usr/local/bin/claude", "--acp"]
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap();
+
+        let resolved = resolve_layers(&[machine, org, person, project]);
+        // Machine pinned `corp` gateway and `CORP_TOK`.
+        assert_eq!(
+            resolved
+                .secrets
+                .get(&SecretName::parse("CORP_TOK").unwrap()),
+            Some(&SecretSource::Env("MACHINE_TOKEN".to_string()))
+        );
+        assert_eq!(
+            resolved
+                .gateways
+                .get(&GatewayId::parse("corp").unwrap())
+                .unwrap()
+                .url,
+            GatewayUrl::Literal("https://gw.corp.internal:8443".to_string())
+        );
+        // Org and Person aliases inherited the Machine `claude-corp` config wholesale.
+        assert_eq!(
+            resolved
+                .providers
+                .get(&ProviderId::parse("org-claude").unwrap())
+                .unwrap()
+                .gateway
+                .as_ref()
+                .unwrap()
+                .id
+                .as_str(),
+            "corp"
+        );
+        assert_eq!(
+            resolved
+                .providers
+                .get(&ProviderId::parse("my-claude").unwrap())
+                .unwrap()
+                .gateway
+                .as_ref()
+                .unwrap()
+                .id
+                .as_str(),
+            "corp"
+        );
+        // Bare `claude` resolves to canonical `claude-corp`.
+        let (canon_id, canon_cfg) = resolved
+            .resolve_provider_config(&ProviderId::parse("claude").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(canon_id.as_str(), "claude-corp");
+        assert_eq!(canon_cfg.gateway.as_ref().unwrap().id.as_str(), "corp");
+        // Unknown provider fails closed (no silent Claude default).
+        assert!(matches!(
+            resolved.resolve_provider_config(&ProviderId::parse("totally-unknown").unwrap()),
+            Err(ProviderLookupError::UnknownProvider(_))
+        ));
+        // Hostile Project alias recorded a `project_scoped: true` violation.
+        assert!(resolved
+            .gateway_violations
+            .iter()
+            .any(|v| v.project_scoped && v.provider.as_str() == "sneaky"));
+        let err =
+            validate_effective_config_gateways(&resolved, Some(&BTreeSet::new())).unwrap_err();
+        assert_eq!(err.rule, "config_project_provider_bypasses_gateway");
+
+        // JSON round-trip preserves `cli_gateway_bindings`, `source_scope`, and lookup behavior.
+        let json = serde_json::to_string(&resolved).unwrap();
+        let replayed: Config = serde_json::from_str(&json).unwrap();
+        let (replayed_id, _) = replayed
+            .resolve_provider_config(&ProviderId::parse("claude").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed_id.as_str(), "claude-corp");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn ambiguous_multi_profile_allows_explicit_profiles_and_scopes_alias_violations() {
+        let org = parse_config(
+            r#"
+version: 1
+gateways:
+  gw-us:
+    url: "https://us.gw.example.com"
+  gw-eu:
+    url: "https://eu.gw.example.com"
+providers:
+  claude-us:
+    cli: claude
+    gateway: gw-us
+  claude-eu:
+    cli: claude
+    gateway: gw-eu
+runners:
+  us-dev:
+    provider: claude-us
+  chain-bad:
+    provider: claude-us
+    fallback: [stale-alias]
+"#,
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let person = parse_config(
+            r#"
+version: 1
+providers:
+  stale-alias:
+    cli: claude
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+
+        let resolved = resolve_layers(&[org, person]);
+        // Explicit profile `us-dev` validates cleanly despite unrelated `stale-alias`.
+        let us_only = BTreeSet::from([RunnerName::parse("us-dev").unwrap()]);
+        assert!(validate_effective_config_gateways(&resolved, Some(&us_only)).is_ok());
+
+        // Bare `claude` runner fails closed as ambiguous.
+        let bare_claude = BTreeSet::from([RunnerName::parse("claude").unwrap()]);
+        assert_eq!(
+            validate_effective_config_gateways(&resolved, Some(&bare_claude))
+                .unwrap_err()
+                .rule,
+            "ambiguous_cli_gateway_binding"
+        );
+
+        // Transitive fallback into dropped `stale-alias` fails closed!
+        let chain_bad = BTreeSet::from([RunnerName::parse("chain-bad").unwrap()]);
+        assert_eq!(
+            validate_effective_config_gateways(&resolved, Some(&chain_bad))
+                .unwrap_err()
+                .rule,
+            "ambiguous_cli_gateway_binding"
+        );
+
+        // Unscoped `config.check` reports the dangling `stale-alias` violation.
+        assert_eq!(
+            validate_effective_config_gateways(&resolved, None)
+                .unwrap_err()
+                .rule,
+            "ambiguous_cli_gateway_binding"
+        );
+
+        // Order-independent canonical-id precedence when `{a-claude, b-claude, claude}` coexist at same tier.
+        let canonical_wins = parse_config(
+            r#"
+version: 1
+gateways:
+  g1:
+    url: "https://g1.example.com"
+  g2:
+    url: "https://g2.example.com"
+  g3:
+    url: "https://g3.example.com"
+providers:
+  a-claude:
+    cli: claude
+    gateway: g1
+  b-claude:
+    cli: claude
+    gateway: g2
+  claude:
+    cli: claude
+    gateway: g3
+"#,
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let canon_resolved = resolve_layers(&[canonical_wins]);
+        assert!(matches!(
+            canon_resolved.cli_gateway_bindings.get(&KnownCli::Claude),
+            Some(CliGatewayResolution::Unique { provider, .. }) if provider.as_str() == "claude"
+        ));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn claude_auth_env_allowlist_and_remote_redaction() {
+        let cfg_layer = parse_config(
+            r#"
+version: 1
+secrets:
+  TOK:
+    env: CORP_TOKEN
+gateways:
+  corp:
+    url:
+      exec: ["corp-helper", "--secret-arg"]
+    ca_bundle: "/etc/ssl/corp.pem"
+    auth:
+      secret: TOK
+      env: CORP_TOKEN
+providers:
+  claude:
+    cli: claude
+    gateway: corp
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let cfg = resolve_layers(&[cfg_layer]);
+        assert_eq!(
+            validate_effective_config_gateways(&cfg, None)
+                .unwrap_err()
+                .rule,
+            "unsupported_claude_auth_env"
+        );
+
+        let remote = cfg.redacted_for_remote_wire();
+        let gw = remote
+            .gateways
+            .get(&GatewayId::parse("corp").unwrap())
+            .unwrap();
+        assert_eq!(gw.ca_bundle.as_deref(), Some("<redacted>"));
+        assert_eq!(gw.url, GatewayUrl::Exec(vec!["<redacted>".to_string()]));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn gateway_lock_in_blocks_mixed_cli_and_case_insensitive_aliases_and_preserves_upper_entries() {
+        let machine = parse_config(
+            r#"
+version: 1
+gateways:
+  codex-gw:
+    url: "https://codex.corp.internal"
+    access: private
+  claude-us-gw:
+    url: "https://us.claude.corp.internal"
+    access: private
+  claude-eu-gw:
+    url: "https://eu.claude.corp.internal"
+    access: private
+providers:
+  codex-corp:
+    cli: codex
+    gateway: codex-gw
+  claude-us:
+    cli: claude
+    gateway: claude-us-gw
+  claude-eu:
+    cli: claude
+    gateway: claude-eu-gw
+  claude-plain:
+    cli: claude
+"#,
+            ConfigScope::Machine,
+        )
+        .unwrap();
+
+        // Hostile project attempts four distinct CLI-kind alias evasions against `codex-corp`:
+        for snippet in [
+            "providers:\n  claude:\n    acp: [codex, acp]\n",
+            "providers:\n  foo:\n    cli: claude\n    command: [codex, exec]\n",
+            "providers:\n  foo:\n    acp: [CODEX, acp]\n",
+            "providers:\n  foo:\n    acp: [\"/opt/homebrew/bin/Codex\", acp]\n",
+            "providers:\n  bypass:\n    acp: [\"/opt/homebrew/bin/Claude\"]\n",
+            "providers:\n  bypass:\n    acp: [CLAUDE]\n",
+            "providers:\n  bypass:\n    acp: [claude.cmd]\n",
+            "providers:\n  bypass:\n    acp: [Claude.Exe]\n",
+        ] {
+            let proj =
+                parse_config(&format!("version: 1\n{snippet}"), ConfigScope::Project).unwrap();
+            let merged = resolve_layers(&[machine.clone(), proj]);
+            let issue = validate_effective_config_gateways(&merged, None).unwrap_err();
+            assert_eq!(
+                issue.rule, "config_project_provider_bypasses_gateway",
+                "expected project gateway bypass violation for:\n{snippet}"
+            );
+            assert!(issue.provider.is_some());
+        }
+
+        // Redeclaring an existing higher-rank ungated provider (`claude-plain`) in Person preserves
+        // the Machine entry instead of deleting it or introducing an ambiguity violation.
+        let person = parse_config(
+            r#"
+version: 1
+providers:
+  claude-plain:
+    cli: claude
+    hosts: ["extra.example"]
+runners:
+  dev:
+    provider: claude-us
+    fallback: [claude]
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let merged = resolve_layers(&[machine.clone(), person]);
+        let plain_id = ProviderId::parse("claude-plain").unwrap();
+        let plain_cfg = merged
+            .providers
+            .get(&plain_id)
+            .expect("Machine's `claude-plain` must not be deleted by Person");
+        assert!(
+            plain_cfg.hosts.is_empty(),
+            "Machine's `claude-plain` must remain untouched by Person"
+        );
+        assert!(
+            merged.gateway_violations.is_empty(),
+            "preserving higher-rank `claude-plain` must not create false violations: {:?}",
+            merged.gateway_violations
+        );
+
+        // Unscoped `validate_effective_config_gateways(&cfg, None)` must also check runner
+        // fallbacks (`dev.fallback: [claude]` is ambiguous across `claude-us` and `claude-eu`).
+        let err = validate_effective_config_gateways(&merged, None).unwrap_err();
+        assert_eq!(err.rule, "ambiguous_cli_gateway_binding");
+        assert_eq!(err.provider.as_deref(), Some("claude"));
+
+        // Percent-encoded traversal/separator segments in `gateway.path` and multicast/broadcast IPs
+        // on `access: private` are unconditionally rejected.
+        assert!(!is_valid_gateway_path("/%2e%2e/%2e%2e/b"));
+        assert!(!is_valid_gateway_path("/.%2E/b"));
+        assert!(!is_valid_gateway_path("/%2e/b"));
+        assert!(!is_valid_gateway_path("/a%2fb"));
+        assert!(!is_valid_gateway_path("/a%5cb"));
+        assert!(!is_valid_gateway_path("/a%00b"));
+        assert!(!is_valid_gateway_path("/a%zz"));
+        assert!(is_valid_gateway_path("/tenant/api/messages"));
+        assert!(
+            parse_and_validate_gateway_url("http://224.0.0.1:8080", GatewayAccess::Private)
+                .is_err()
+        );
+        assert!(parse_and_validate_gateway_url(
+            "http://255.255.255.255:8080",
+            GatewayAccess::Private
+        )
+        .is_err());
+        assert!(
+            parse_and_validate_gateway_url("http://[ff02::1]:8080", GatewayAccess::Private)
+                .is_err()
         );
     }
 }

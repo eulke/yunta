@@ -41,10 +41,15 @@ use crate::exec_loop::closing::{
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_policy_and_extra_private, build_session_confinement,
+    bind_session_proxy_with_gateway_extras, build_session_confinement,
     exemptible_protected_patterns, expand_protected_paths_with_judges,
-    hard_unconditional_protected_patterns, resolve_declared_secrets_with_patterns,
-    SessionConfinementInput,
+    hard_unconditional_protected_patterns, host_home_dir, resolve_declared_secrets_with_patterns,
+    SessionConfinementInput, SessionProxyGatewayExtras,
+};
+use crate::exec_loop::gateway::{
+    apply_ca_bundle_to_confinement, build_claude_gateway_settings, build_codex_gateway_override,
+    normalize_gateway_host, prepare_gateway_credential_isolation, prepare_session_ca_bundle,
+    resolve_provider_gateway, GatewayIsolationExtras,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -543,7 +548,7 @@ pub async fn execute_run_agent(
         }
         for (role, profile) in seats.iter().zip(&agent_node.runners) {
             // A single resume override cannot represent several independent roles.
-            let mut chain = resolve_runner_chain(state, &[], &node, Some(profile));
+            let mut chain = resolve_runner_chain(state, &[], &node, Some(profile))?;
             if agent_node.independence != Independence::Session {
                 let identity = chain.first().and_then(|r| match agent_node.independence {
                     Independence::Provider => {
@@ -845,7 +850,7 @@ pub async fn execute_run_agent(
             .as_ref()
             .or_else(|| agent_node.runners.first())
             .or(checked.workflow.defaults.runner.as_ref()),
-    );
+    )?;
 
     let outcome = Box::pin(run_confined_session(
         engine,
@@ -1042,6 +1047,8 @@ pub(crate) struct OpenTaskSession {
     redactor: yunta_sandbox::env::SecretRedactor,
     session: Session,
     proxy: Option<EgressProxy>,
+    #[cfg(unix)]
+    loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge>,
     _tool_server: RunToolServer,
     tool_state: Arc<Mutex<SessionToolState>>,
     steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
@@ -1804,6 +1811,10 @@ impl OpenTaskSession {
         if let Some(p) = self.proxy.take() {
             p.close().await;
         }
+        #[cfg(unix)]
+        for bridge in std::mem::take(&mut self.loopback_bridges) {
+            bridge.close().await;
+        }
         drop(self._tool_server);
     }
 
@@ -1835,6 +1846,10 @@ impl OpenTaskSession {
         } else {
             Vec::new()
         };
+        #[cfg(unix)]
+        for bridge in std::mem::take(&mut self.loopback_bridges) {
+            bridge.close().await;
+        }
         drop(self._tool_server);
         let mut batch = vec![(
             Actor::engine(),
@@ -1880,6 +1895,10 @@ impl OpenTaskSession {
         let _ = self.session.control.close().await;
         if let Some(p) = self.proxy.take() {
             p.close().await;
+        }
+        #[cfg(unix)]
+        for bridge in std::mem::take(&mut self.loopback_bridges) {
+            bridge.close().await;
         }
         drop(self._tool_server);
         engine.append_next_event(
@@ -2945,6 +2964,9 @@ async fn run_assigned_session(
             let session_ttl_ms = i64::try_from(limit_secs.saturating_mul(1_000))
                 .unwrap_or(DEFAULT_GATEWAY_TTL_MS)
                 .max(DEFAULT_GATEWAY_TTL_MS);
+            // Compute denied loopback ports first; exempt ONLY the built-in gateway port when
+            // built-in `yunta-server` key-through-gateway supersedes external gateways.
+            let mut denied_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
             let gateway_cred = engine.mint_gateway_session_token(
                 &inv.run_id,
                 &session_id,
@@ -2955,39 +2977,167 @@ async fn run_assigned_session(
                 session_ttl_ms,
             );
             let mut extra_private_endpoints: Vec<(String, u16)> = Vec::new();
+            let mut external_non_loopback_private_endpoints: Vec<(String, u16)> = Vec::new();
+            let mut extra_public_endpoints: Vec<(String, u16)> = Vec::new();
+            let mut extra_denied_hosts: BTreeSet<String> = BTreeSet::new();
             let mut session_secret_vals = engine.collect_redaction_secrets();
             session_secret_vals.extend(resolved_secrets.values().cloned());
+            let mut session_gateway_label: Option<String> = None;
+
             if let Some((ref gw_url, _, ref jwt)) = gateway_cred {
                 if let Ok(parsed) = url::Url::parse(gw_url) {
                     if let (Some(host), Some(port)) =
                         (parsed.host_str(), parsed.port_or_known_default())
                     {
-                        extra_private_endpoints.push((
-                            host.trim_start_matches('[')
-                                .trim_end_matches(']')
-                                .to_string(),
-                            port,
-                        ));
+                        let norm_host = normalize_gateway_host(host);
+                        extra_private_endpoints.push((norm_host.clone(), port));
+                        if yunta_domain::rag::is_canonical_loopback_host(&norm_host) {
+                            denied_ports.retain(|&p| p != port);
+                        }
+                        let origin = format!("{}://{host}:{port}", parsed.scheme());
+                        session_gateway_label = Some(format!("yunta-server ({origin}, private)"));
                     }
                 }
                 if !jwt.is_empty() {
                     session_secret_vals.push(jwt.clone());
                 }
             }
-            // Bind per-session egress proxy using live host `upstream_proxy` credentials
-            // (redacted in persisted `RunCreated.config` so event logs never hold passwords).
+
+            // When the built-in gateway does not supersede, resolve any configured external
+            // provider gateway.
+            let external_gateway = if gateway_cred.is_none() {
+                let resolved_cfg = inv
+                    .state
+                    .config
+                    .resolve_provider_config(&runner.provider_id)
+                    .map_err(|err| match err {
+                        yunta_domain::config::ProviderLookupError::UnknownProvider(id) => {
+                            ProtocolError::invalid(
+                                "unknown_provider",
+                                format!("provider `{id}` is not configured and is not a built-in CLI"),
+                            )
+                        }
+                        yunta_domain::config::ProviderLookupError::AmbiguousCliGateway {
+                            cli,
+                            profiles,
+                        } => ProtocolError::invalid(
+                            "ambiguous_cli_gateway_binding",
+                            format!(
+                                "built-in CLI `{cli}` has multiple gateway-bound profiles ({}); reference a profile explicitly",
+                                profiles.join(", ")
+                            ),
+                        ),
+                    })?;
+                if let Some((_, pcfg)) = resolved_cfg {
+                    resolve_provider_gateway(
+                        pcfg,
+                        &runner.declaration,
+                        &inv.state.config,
+                        active_policy.as_ref(),
+                        &denied_ports,
+                        engine.is_external_sandbox(),
+                        true,
+                        engine.is_remote_mode(),
+                    )
+                    .await?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ref ext_gw) = external_gateway {
+                if let Some(ref auth) = ext_gw.auth {
+                    session_secret_vals.push(auth.secret_value.clone());
+                    engine.remember_redaction_secrets([auth.secret_value.clone()]);
+                }
+                match ext_gw.access {
+                    yunta_domain::config::GatewayAccess::Private => {
+                        if ext_gw.parsed_url.is_loopback {
+                            extra_private_endpoints
+                                .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
+                        } else {
+                            external_non_loopback_private_endpoints
+                                .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
+                        }
+                    }
+                    yunta_domain::config::GatewayAccess::Public => {
+                        extra_public_endpoints
+                            .push((ext_gw.parsed_url.host.clone(), ext_gw.parsed_url.port));
+                    }
+                }
+                extra_denied_hosts.extend(ext_gw.suppressed_proxy_deny_hosts.iter().cloned());
+                session_gateway_label = Some(ext_gw.audit_label.clone());
+            }
+
+            // Build `effective_declaration`, strip suppressed hosts and credentials, and stage
+            // session-local CA bundles BEFORE proxy bind.
+            let host_home = host_home_dir();
+            let mut effective_declaration = runner.declaration.clone();
+            if let Some(ref ext_gw) = external_gateway {
+                if !ext_gw.suppressed_builtin_hosts.is_empty() {
+                    effective_declaration.hosts.retain(|h| {
+                        !ext_gw
+                            .suppressed_builtin_hosts
+                            .contains(&normalize_gateway_host(h))
+                    });
+                }
+            }
+            let strip_keychain = gateway_cred.is_some()
+                || external_gateway.as_ref().is_some_and(|g| g.strip_keychain);
+            let isolation_extras = if strip_keychain {
+                prepare_gateway_credential_isolation(
+                    &mut effective_declaration,
+                    &host_home,
+                    &sess_dir,
+                )
+                .await?
+            } else {
+                GatewayIsolationExtras::default()
+            };
+            let staged_ca_bundle = if let Some(raw_ca) = external_gateway
+                .as_ref()
+                .and_then(|g| g.ca_bundle_raw.as_deref())
+            {
+                Some(
+                    prepare_session_ca_bundle(
+                        raw_ca,
+                        &sess_dir,
+                        &inv.state.config,
+                        &host_home,
+                        engine.data_dir(),
+                        engine.project_root(),
+                        &inv.tree,
+                        engine.is_remote_mode(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+
+            // Bind per-session egress proxy using `effective_declaration`, live host
+            // `upstream_proxy` credentials, gateway endpoints, suppressed hosts, and denied ports.
             let mut proxy_config = inv.state.config.clone();
             if let Some(live_proxy) = engine.load_config().upstream_proxy {
                 proxy_config.upstream_proxy = Some(live_proxy);
             }
-            let proxy = bind_session_proxy_with_policy_and_extra_private(
+            let proxy = bind_session_proxy_with_gateway_extras(
                 &sess_dir,
                 super::confinement::proxy_password()?,
-                Some(&runner.declaration),
+                Some(&effective_declaration),
                 inv.network.as_ref(),
                 &proxy_config,
                 &inv.mcp_hosts,
-                &extra_private_endpoints,
+                &SessionProxyGatewayExtras {
+                    extra_private_endpoints: &extra_private_endpoints,
+                    external_non_loopback_private_endpoints:
+                        &external_non_loopback_private_endpoints,
+                    extra_public_endpoints: &extra_public_endpoints,
+                    extra_denied_hosts: &extra_denied_hosts,
+                    denied_loopback_ports: &denied_ports,
+                },
                 engine.is_external_sandbox(),
                 active_policy.as_ref(),
             )
@@ -3000,20 +3150,74 @@ async fn run_assigned_session(
             );
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
-            let helper_bin = super::confinement::resolve_helper_binary();
-            let mut effective_declaration = runner.declaration.clone();
-            if gateway_cred.is_some() {
-                // In key-through-gateway mode, strip macOS Keychain access from the provider
-                // declaration so `~/Library/Keychains` remains strictly unreadable.
-                let is_keychain_path = |p: &String| {
-                    p == "Library/Keychains" || p == "Library/Preferences/com.apple.security.plist"
-                };
-                effective_declaration
-                    .readable
-                    .retain(|p| !is_keychain_path(p));
-                effective_declaration.state.retain(|p| !is_keychain_path(p));
+            // Bind pinned loopback gateway endpoint (and host-side LoopbackBridge on Linux bwrap).
+            let mut pinned_loopback: Vec<yunta_sandbox::confinement::PinnedLoopbackEndpoint> =
+                Vec::new();
+            #[cfg(target_os = "linux")]
+            let mut loopback_bridges: Vec<
+                yunta_sandbox::loopback_bridge::LoopbackBridge,
+            > = Vec::new();
+            #[cfg(all(unix, not(target_os = "linux")))]
+            let loopback_bridges: Vec<yunta_sandbox::loopback_bridge::LoopbackBridge> = Vec::new();
+            if let Some(ref ext_gw) = external_gateway {
+                if ext_gw.parsed_url.is_loopback {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if engine.is_external_sandbox() {
+                            pinned_loopback.push(
+                                yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+                                    port: ext_gw.parsed_url.port,
+                                    socket_path: None,
+                                },
+                            );
+                        } else {
+                            match yunta_sandbox::loopback_bridge::LoopbackBridge::bind(
+                                &sess_dir,
+                                ext_gw.parsed_url.port,
+                                ext_gw.loopback_targets.clone(),
+                                &denied_ports,
+                                None,
+                            ) {
+                                Ok(bridge) => {
+                                    pinned_loopback.push(
+                                        yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+                                            port: ext_gw.parsed_url.port,
+                                            socket_path: Some(bridge.socket_path().to_path_buf()),
+                                        },
+                                    );
+                                    loopback_bridges.push(bridge);
+                                }
+                                Err(err) => {
+                                    if let Some(p) = proxy {
+                                        p.close().await;
+                                    }
+                                    for b in loopback_bridges {
+                                        b.close().await;
+                                    }
+                                    drop(tool_server);
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Internal,
+                                        Some("gateway_bridge"),
+                                        err.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        pinned_loopback.push(yunta_sandbox::confinement::PinnedLoopbackEndpoint {
+                            port: ext_gw.parsed_url.port,
+                            socket_path: None,
+                        });
+                    }
+                }
             }
-            let mut confinement = build_session_confinement(&SessionConfinementInput {
+
+            // Build `Confinement`, applying gateway endpoints, CA bundles, isolation extras, and
+            // driver-level settings.
+            let helper_bin = super::confinement::resolve_helper_binary();
+            let mut confinement = match build_session_confinement(&SessionConfinementInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
                 data_dir: engine.data_dir(),
@@ -3034,8 +3238,40 @@ async fn run_assigned_session(
                 helper_binary: helper_bin.clone(),
                 program_override: runner.program_override.as_deref(),
                 load_person_config: inv.load_person_config,
-            })
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    #[cfg(unix)]
+                    for b in loopback_bridges {
+                        b.close().await;
+                    }
+                    drop(tool_server);
+                    return Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("sandbox"),
+                        e.to_string(),
+                    ));
+                }
+            };
+
+            confinement
+                .unreadable
+                .extend(isolation_extras.extra_unreadable);
+            confinement
+                .protected
+                .extend(isolation_extras.extra_protected);
+            confinement
+                .readonly_file_overlays
+                .extend(isolation_extras.readonly_file_overlays);
+            if let Some(ref ca) = staged_ca_bundle {
+                apply_ca_bundle_to_confinement(ca, &mut confinement);
+            }
+
+            let mut claude_gateway = None;
+            let mut codex_gateway = None;
             if let Some((ref gw_url, ref gw_header, ref jwt)) = gateway_cred {
                 let gw_base = gw_url.trim_end_matches('/');
                 confinement
@@ -3056,37 +3292,87 @@ async fn run_assigned_session(
                             .env
                             .insert("ANTHROPIC_AUTH_TOKEN".to_string(), jwt.clone());
                         confinement.env.remove("ANTHROPIC_API_KEY");
+                        claude_gateway = Some(build_claude_gateway_settings(
+                            "ANTHROPIC_BASE_URL",
+                            gw_base,
+                            Some(("ANTHROPIC_AUTH_TOKEN", jwt.as_str())),
+                        ));
                     }
                     yunta_providers::declaration::ProviderKind::Codex => {
+                        let codex_base = format!(
+                            "{gw_base}{}",
+                            yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
+                        );
                         confinement
                             .env
-                            .insert("OPENAI_BASE_URL".to_string(), format!("{gw_base}/v1"));
+                            .insert("OPENAI_BASE_URL".to_string(), codex_base.clone());
                         confinement
                             .env
                             .insert("OPENAI_API_KEY".to_string(), jwt.clone());
+                        codex_gateway = Some(build_codex_gateway_override(
+                            runner.provider_id.as_str(),
+                            None,
+                            &codex_base,
+                            Some("OPENAI_API_KEY".to_string()),
+                        ));
                     }
                     yunta_providers::declaration::ProviderKind::Acp => {
+                        let acp_base = format!(
+                            "{gw_base}{}",
+                            yunta_domain::config::CODEX_DEFAULT_GATEWAY_PATH
+                        );
                         confinement
                             .env
-                            .insert("OPENAI_BASE_URL".to_string(), format!("{gw_base}/v1"));
+                            .insert("OPENAI_BASE_URL".to_string(), acp_base);
                         confinement
                             .env
                             .insert("OPENAI_API_KEY".to_string(), jwt.clone());
                     }
                 }
+            } else if let Some(ref ext_gw) = external_gateway {
+                if let Some(ref base_env) = ext_gw.base_url_env {
+                    confinement
+                        .env
+                        .insert(base_env.clone(), ext_gw.effective_base_url.clone());
+                }
+                if let Some(ref auth) = ext_gw.auth {
+                    confinement
+                        .env
+                        .insert(auth.env_var.clone(), auth.secret_value.clone());
+                }
+                match runner.kind {
+                    yunta_providers::declaration::ProviderKind::Claude => {
+                        let base_env = ext_gw
+                            .base_url_env
+                            .as_deref()
+                            .unwrap_or("ANTHROPIC_BASE_URL");
+                        let auth_pair = ext_gw
+                            .auth
+                            .as_ref()
+                            .map(|a| (a.env_var.as_str(), a.secret_value.as_str()));
+                        claude_gateway = Some(build_claude_gateway_settings(
+                            base_env,
+                            &ext_gw.effective_base_url,
+                            auth_pair,
+                        ));
+                    }
+                    yunta_providers::declaration::ProviderKind::Codex => {
+                        let env_key = ext_gw.auth.as_ref().map(|a| a.env_var.clone());
+                        codex_gateway = Some(build_codex_gateway_override(
+                            runner.provider_id.as_str(),
+                            Some(ext_gw.gateway_id.as_str()),
+                            &ext_gw.effective_base_url,
+                            env_key,
+                        ));
+                    }
+                    yunta_providers::declaration::ProviderKind::Acp => {}
+                }
             }
+
             let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
             super::confinement::apply_env_endpoints(&mut confinement, &run_env_eps, &run_env_vars);
-            let mut denied_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
-            let allowed_gw_ports: Vec<u16> = extra_private_endpoints
-                .iter()
-                .filter(|(host, _)| {
-                    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-                })
-                .map(|(_, port)| *port)
-                .collect();
-            denied_ports.retain(|p| !allowed_gw_ports.contains(p));
             confinement.denied_loopback_ports = denied_ports;
+            confinement.pinned_loopback = pinned_loopback;
             #[cfg(target_os = "linux")]
             if !engine.is_external_sandbox() {
                 let decl_for_dirs = effective_declaration.clone();
@@ -3106,7 +3392,7 @@ async fn run_assigned_session(
             let session_spec = SessionSpec {
                 session_id: session_id.to_string(),
                 step_id: Some(format!("{}@{}", inv.node, inv.visit)),
-                provider: runner.declaration.clone(),
+                provider: effective_declaration.clone(),
                 program_override: runner.program_override.clone(),
                 extra_args: runner.extra_args.clone(),
                 model: runner.model.clone(),
@@ -3119,6 +3405,8 @@ async fn run_assigned_session(
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
                 load_person_config: inv.load_person_config,
+                claude_gateway,
+                codex_gateway,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -3130,6 +3418,10 @@ async fn run_assigned_session(
                     let _ = s.control.close().await;
                     if let Some(p) = proxy {
                         p.close().await;
+                    }
+                    #[cfg(unix)]
+                    for b in loopback_bridges {
+                        b.close().await;
                     }
                     drop(tool_server);
                     pending_degraded_why = Some(format!(
@@ -3152,6 +3444,10 @@ async fn run_assigned_session(
                     if let Some(p) = proxy {
                         p.close().await;
                     }
+                    #[cfg(unix)]
+                    for b in loopback_bridges {
+                        b.close().await;
+                    }
                     drop(tool_server);
                     pending_degraded_why = Some(format!(
                     "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
@@ -3171,6 +3467,10 @@ async fn run_assigned_session(
                 Err(err) => {
                     if let Some(p) = proxy {
                         p.close().await;
+                    }
+                    #[cfg(unix)]
+                    for b in loopback_bridges {
+                        b.close().await;
                     }
                     drop(tool_server);
                     if engine.is_shutting_down() {
@@ -3220,6 +3520,7 @@ async fn run_assigned_session(
                     requested_model: runner.model.clone(),
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
+                    gateway: session_gateway_label,
                 },
             )];
             if let Some(model) = initial_resolved_model.as_ref() {
@@ -3249,6 +3550,10 @@ async fn run_assigned_session(
                 if let Some(p) = proxy {
                     p.close().await;
                 }
+                #[cfg(unix)]
+                for b in loopback_bridges {
+                    b.close().await;
+                }
                 drop(tool_server);
                 if engine.is_shutting_down() || err.rule.as_deref() == Some("daemon_shutting_down")
                 {
@@ -3273,6 +3578,10 @@ async fn run_assigned_session(
                     let _ = session.control.close().await;
                     if let Some(p) = proxy {
                         p.close().await;
+                    }
+                    #[cfg(unix)]
+                    for b in loopback_bridges {
+                        b.close().await;
                     }
                     drop(tool_server);
                     if engine.is_shutting_down()
@@ -3315,6 +3624,8 @@ async fn run_assigned_session(
                 redactor: session_redactor,
                 session,
                 proxy,
+                #[cfg(unix)]
+                loopback_bridges,
                 _tool_server: tool_server,
                 tool_state,
                 steer_inbox,
@@ -3654,6 +3965,7 @@ mod tests {
                 requested_model: None,
                 review_role: Some(owner.clone()),
                 runner_name: Some(owner.clone()),
+                gateway: None,
             },
         );
         let instruction = Digest::example();

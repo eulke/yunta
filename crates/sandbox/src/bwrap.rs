@@ -28,6 +28,7 @@ pub enum DevProcMode {
 
 fn needs_helper(confinement: &Confinement) -> bool {
     !confinement.env_endpoints.is_empty()
+        || !confinement.pinned_loopback.is_empty()
         || matches!(
             confinement.network,
             Network::Proxy(ProxyEndpoint::UnixSocket { .. })
@@ -156,6 +157,10 @@ pub fn wrap_with_bin(
         },
         UnreadableDir(PathBuf),
         UnreadableFile(PathBuf),
+        ReadonlyOverlay {
+            source: PathBuf,
+            target: PathBuf,
+        },
     }
 
     impl MountOp {
@@ -167,7 +172,8 @@ pub fn wrap_with_bin(
                 | Self::ProtectedExisting(p)
                 | Self::UnreadableDir(p)
                 | Self::UnreadableFile(p) => p,
-                Self::ProtectedPlaceholder { target, .. } => target,
+                Self::ProtectedPlaceholder { target, .. }
+                | Self::ReadonlyOverlay { target, .. } => target,
             }
         }
 
@@ -178,6 +184,7 @@ pub fn wrap_with_bin(
                 Self::PinnedAncestor(_) => 2,
                 Self::ProtectedExisting(_) | Self::ProtectedPlaceholder { .. } => 3,
                 Self::UnreadableDir(_) | Self::UnreadableFile(_) => 4,
+                Self::ReadonlyOverlay { .. } => 5,
             }
         }
     }
@@ -403,6 +410,49 @@ pub fn wrap_with_bin(
         }
     }
 
+    for (source, target) in &confinement.readonly_file_overlays {
+        let src_meta =
+            std::fs::symlink_metadata(source).map_err(|err| SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "readonly overlay source `{}` cannot be inspected: {err}",
+                    source.display()
+                ),
+                remediation: "ensure the session overlay file exists as a regular non-symlink file"
+                    .to_string(),
+            })?;
+        if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+            return Err(SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "readonly overlay source `{}` must be a regular non-symlink file",
+                    source.display()
+                ),
+                remediation: "provide a regular file inside the session directory for overlays"
+                    .to_string(),
+            });
+        }
+        let canon_source = std::fs::canonicalize(source).map_err(SandboxError::Io)?;
+        let canon_target = canonicalize_best_effort(target);
+        if let Ok(tmeta) = std::fs::symlink_metadata(&canon_target) {
+            if tmeta.file_type().is_symlink() || tmeta.file_type().is_dir() {
+                return Err(SandboxError::Unavailable {
+                    backend: "bwrap",
+                    reason: format!(
+                        "readonly overlay target `{}` resolves to a symlink or directory",
+                        canon_target.display()
+                    ),
+                    remediation: "overlay targets must be canonical non-directory file paths"
+                        .to_string(),
+                });
+            }
+        }
+        ops.push(MountOp::ReadonlyOverlay {
+            source: canon_source,
+            target: canon_target,
+        });
+    }
+
     ops.sort_by(|a, b| {
         a.target()
             .components()
@@ -441,13 +491,61 @@ pub fn wrap_with_bin(
                     path_str(&p),
                 ]);
             }
+            MountOp::ReadonlyOverlay { source, target } => {
+                bwrap_args.extend([
+                    "--ro-bind".to_string(),
+                    path_str(&source),
+                    path_str(&target),
+                ]);
+            }
         }
     }
 
-    // Mount explicitly permitted Unix sockets (session socket, env sockets, Linux proxy socket).
+    // Validate pinned loopback endpoints up front (fail closed if missing helper or socket).
+    let mut pinned_forwards: Vec<(u16, PathBuf)> =
+        Vec::with_capacity(confinement.pinned_loopback.len());
+    for ep in &confinement.pinned_loopback {
+        if ep.port == 0 {
+            return Err(SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: "pinned loopback gateway port must be in 1..=65535".to_string(),
+                remediation: "configure a valid loopback gateway port".to_string(),
+            });
+        }
+        let Some(ref sock) = ep.socket_path else {
+            return Err(SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "pinned loopback port {} inside `--unshare-net` requires a host LoopbackBridge socket",
+                    ep.port
+                ),
+                remediation: "bind a host LoopbackBridge socket before launching Linux bwrap"
+                    .to_string(),
+            });
+        };
+        let canon = canonicalize_best_effort(sock);
+        if !canon.exists() {
+            return Err(SandboxError::Unavailable {
+                backend: "bwrap",
+                reason: format!(
+                    "pinned loopback bridge socket `{}` does not exist on disk",
+                    canon.display()
+                ),
+                remediation: "ensure the host LoopbackBridge stays active until the session closes"
+                    .to_string(),
+            });
+        }
+        pinned_forwards.push((ep.port, canon));
+    }
+
+    // Mount explicitly permitted Unix sockets (session socket, env sockets, pinned loopback
+    // bridges, Linux proxy socket).
     let mut all_sockets: Vec<PathBuf> = confinement.sockets.clone();
     for ep in &confinement.env_endpoints {
         all_sockets.push(ep.socket_path.clone());
+    }
+    for (_, sock) in &pinned_forwards {
+        all_sockets.push(sock.clone());
     }
     if let Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) = &confinement.network {
         all_sockets.push(socket_path.clone());
@@ -492,12 +590,14 @@ pub fn wrap_with_bin(
         }
         _ => None,
     };
-    if !confinement.env_endpoints.is_empty() && confinement.helper_binary.is_none() {
+    if (!confinement.env_endpoints.is_empty() || !confinement.pinned_loopback.is_empty())
+        && confinement.helper_binary.is_none()
+    {
         return Err(SandboxError::Unavailable {
             backend: "bwrap",
-            reason: "ephemeral environment endpoints inside `--unshare-net` require `sandbox-helper`"
+            reason: "ephemeral environment or pinned loopback endpoints inside `--unshare-net` require `sandbox-helper`"
                 .to_string(),
-            remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined environment commands".to_string(),
+            remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined commands".to_string(),
         });
     }
     if let Some(helper_bin) = &confinement.helper_binary {
@@ -515,6 +615,10 @@ pub fn wrap_with_bin(
                 let canon_sock = canonicalize_best_effort(&ep.socket_path);
                 bwrap_args.push("--env-endpoint".to_string());
                 bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
+            }
+            for (port, canon_sock) in &pinned_forwards {
+                bwrap_args.push("--loopback-forward".to_string());
+                bwrap_args.push(format!("{port}={}", path_str(canon_sock)));
             }
             bwrap_args.push("--".to_string());
         }
@@ -1254,6 +1358,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1348,6 +1454,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1541,6 +1649,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1618,6 +1728,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
@@ -1656,6 +1768,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
@@ -1779,6 +1893,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(sess),
@@ -1840,6 +1956,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1892,6 +2010,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -1967,6 +2087,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -2073,6 +2195,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2135,6 +2259,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2186,6 +2312,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session),
@@ -2236,6 +2364,8 @@ mod tests {
             limits: ResourceLimits::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -2318,5 +2448,159 @@ mod tests {
             !canon_shared.exists(),
             "final release must remove empty materialized marker directory"
         );
+    }
+
+    #[test]
+    fn bwrap_pinned_loopback_and_readonly_file_overlays_mount_in_strict_order() {
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path().join("tree");
+        let home = td.path().join("home");
+        let backups = home.join(".claude/backups");
+        let session = td.path().join("session");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+
+        let claude_json = home.join(".claude.json");
+        std::fs::write(&claude_json, r#"{"primaryApiKey":"secret"}"#).unwrap();
+        let stub = session.join("empty-claude.json");
+        std::fs::write(&stub, "{}\n").unwrap();
+
+        let bridge_sock = session.join("gw-18787.sock");
+        std::fs::write(&bridge_sock, "").unwrap();
+        let helper = td.path().join("yunta");
+        std::fs::write(&helper, "").unwrap();
+
+        let base = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
+            protected: vec![stub.clone()],
+            unreadable: vec![backups.clone()],
+            readable: vec![home.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: crate::confinement::ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            pinned_loopback: vec![crate::confinement::PinnedLoopbackEndpoint {
+                port: 18787,
+                socket_path: Some(bridge_sock.clone()),
+            }],
+            readonly_file_overlays: vec![(stub.clone(), claude_json.clone())],
+            external: false,
+            helper_binary: Some(helper.clone()),
+            session_dir: Some(session.clone()),
+            cache_templates: None,
+            marker_dir: None,
+        };
+
+        let wrapped = wrap_with_bin(
+            &base,
+            Path::new("/bin/true"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .unwrap();
+        let canon_stub = std::fs::canonicalize(&stub).unwrap();
+        let canon_claude_json = std::fs::canonicalize(&claude_json).unwrap();
+        let canon_backups = std::fs::canonicalize(&backups).unwrap();
+        let canon_sock = std::fs::canonicalize(&bridge_sock).unwrap();
+
+        let args = &wrapped.args;
+        // Overlay mounts `--ro-bind <stub> <claude_json>` and `.claude/backups` is masked via `--tmpfs`.
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == canon_stub.to_string_lossy()
+                && w[2] == canon_claude_json.to_string_lossy()
+        }));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == canon_backups.to_string_lossy()));
+        // Pinned loopback bridge socket is bind-mounted and passed to `sandbox-helper`.
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--bind"
+                && w[1] == canon_sock.to_string_lossy()
+                && w[2] == canon_sock.to_string_lossy()
+        }));
+        assert!(args.windows(2).any(|w| {
+            w[0] == "--loopback-forward"
+                && w[1] == format!("18787={}", canon_sock.to_string_lossy())
+        }));
+
+        // Missing helper binary fails closed for pinned loopback.
+        let no_helper = Confinement {
+            helper_binary: None,
+            ..base.clone()
+        };
+        assert!(wrap_with_bin(
+            &no_helper,
+            Path::new("/bin/true"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .is_err());
+
+        // Missing socket fails closed for pinned loopback.
+        let bad_sock = Confinement {
+            pinned_loopback: vec![crate::confinement::PinnedLoopbackEndpoint {
+                port: 18787,
+                socket_path: Some(session.join("missing.sock")),
+            }],
+            ..base.clone()
+        };
+        assert!(wrap_with_bin(
+            &bad_sock,
+            Path::new("/bin/true"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .is_err());
+
+        // Directory or dangling-symlink overlay target fails closed.
+        let dir_overlay = Confinement {
+            readonly_file_overlays: vec![(stub.clone(), backups.clone())],
+            ..base.clone()
+        };
+        assert!(wrap_with_bin(
+            &dir_overlay,
+            Path::new("/bin/true"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .is_err());
+
+        // Symlinked `.claude.json` pointing to a regular file canonicalizes cleanly to its target.
+        #[cfg(unix)]
+        {
+            let dotfile = td.path().join("dotfiles/claude.json");
+            std::fs::create_dir_all(dotfile.parent().unwrap()).unwrap();
+            std::fs::write(&dotfile, r#"{"primaryApiKey":"dot-secret"}"#).unwrap();
+            let link_claude_json = home.join(".claude-link.json");
+            std::os::unix::fs::symlink(&dotfile, &link_claude_json).unwrap();
+            let symlink_overlay = Confinement {
+                readonly_file_overlays: vec![(stub.clone(), link_claude_json)],
+                ..base
+            };
+            let wrapped_sym = wrap_with_bin(
+                &symlink_overlay,
+                Path::new("/bin/true"),
+                &[],
+                DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+            .unwrap();
+            let canon_dotfile = std::fs::canonicalize(&dotfile).unwrap();
+            assert!(wrapped_sym.args.windows(3).any(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == canon_stub.to_string_lossy()
+                    && w[2] == canon_dotfile.to_string_lossy()
+            }));
+        }
     }
 }

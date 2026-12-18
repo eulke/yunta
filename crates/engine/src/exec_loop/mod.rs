@@ -1,13 +1,15 @@
 //! Real execution loop modules driving `Engine::drive_run`.
 //!
 //! Shares live run spend and admission estimates (`budget`) across sessions.
-//! Splits confinement/proxy setup (`confinement`), workspace/command/delivery judgment
-//! (`judge`), prompt compilation & handover (`prompt`), closing judgment (`closing`),
-//! parallel task execution (`tasks`), and core agent sessions (`session`) into cohesive units.
+//! Splits confinement/proxy setup (`confinement`), provider gateway resolution and
+//! isolation (`gateway`), workspace/command/delivery judgment (`judge`), prompt
+//! compilation & handover (`prompt`), closing judgment (`closing`), parallel task
+//! execution (`tasks`), and core agent sessions (`session`) into cohesive units.
 
 pub(crate) mod budget;
 pub mod closing;
 pub mod confinement;
+pub mod gateway;
 pub mod judge;
 pub mod prompt;
 pub mod session;

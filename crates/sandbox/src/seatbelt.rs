@@ -43,6 +43,13 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         }
     }
 
+    let pinned_ports: BTreeSet<u16> = confinement
+        .pinned_loopback
+        .iter()
+        .map(|ep| ep.port)
+        .filter(|&port| port > 0 && !confinement.denied_loopback_ports.contains(&port))
+        .collect();
+
     if confinement.loopback_ipc {
         // macOS Seatbelt ignores per-port `(deny network-outbound (remote ip "localhost:<port>"))`
         // rules if preceded by a blanket `(deny network*)` + `(allow ... "localhost:*")`; scoping
@@ -55,7 +62,11 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         lines.push("(deny network-outbound (remote unix-socket))".to_string());
         lines.push("(deny network-outbound (remote ip \"*:*\"))".to_string());
         lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_string());
-        let mut denied_ports: BTreeSet<u16> = DENIED_HOST_LOOPBACK_PORTS.iter().copied().collect();
+        let mut denied_ports: BTreeSet<u16> = DENIED_HOST_LOOPBACK_PORTS
+            .iter()
+            .copied()
+            .filter(|port| !pinned_ports.contains(port))
+            .collect();
         denied_ports.extend(confinement.denied_loopback_ports.iter().copied());
         for port in denied_ports {
             if !own_loopback_ports.contains(&port) {
@@ -65,9 +76,15 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
             }
         }
     } else {
-        // Network: deny all by default, then allow only proxy port, env endpoints, and allowed Unix sockets.
+        // Network: deny all by default, then allow only proxy port, pinned loopback gateways,
+        // env endpoints, and allowed Unix sockets.
         lines.push("(deny network*)".to_string());
         if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
+            lines.push(format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            ));
+        }
+        for port in &pinned_ports {
             lines.push(format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))"
             ));
@@ -480,6 +497,8 @@ mod tests {
             limits: Default::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -528,6 +547,8 @@ mod tests {
             limits: Default::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -601,6 +622,8 @@ mod tests {
             limits: Default::default(),
             loopback_ipc: true,
             denied_loopback_ports: vec![19001, 54321],
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
@@ -659,6 +682,8 @@ mod tests {
             limits: Default::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -740,6 +765,8 @@ mod tests {
             limits: Default::default(),
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
+            pinned_loopback: Vec::new(),
+            readonly_file_overlays: Vec::new(),
             external: false,
             helper_binary: None,
             session_dir: None,
@@ -902,5 +929,63 @@ mod tests {
                 "case-only in-tree single-hop symlink must stay permitted on case-insensitive APFS"
             );
         }
+    }
+
+    #[test]
+    fn pinned_loopback_allows_exact_port_and_never_overrides_denied_ports() {
+        let base = Confinement {
+            tree: PathBuf::from("/tmp/work"),
+            writable: vec![PathBuf::from("/tmp/work")],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: crate::confinement::ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: vec![19000],
+            pinned_loopback: vec![
+                crate::confinement::PinnedLoopbackEndpoint {
+                    port: 18787,
+                    socket_path: None,
+                },
+                crate::confinement::PinnedLoopbackEndpoint {
+                    port: 19000,
+                    socket_path: None,
+                },
+            ],
+            readonly_file_overlays: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            cache_templates: None,
+            marker_dir: None,
+        };
+        let strict = render_profile(&base);
+        assert!(strict.contains("(allow network-outbound (remote ip \"localhost:18787\"))"));
+        assert!(!strict.contains("localhost:19000"));
+
+        // Under `loopback_ipc: true`, a pinned port (8080) is exempted from static well-known
+        // port denies, while `denied_loopback_ports` (19000) stays unconditionally denied.
+        let ipc = Confinement {
+            loopback_ipc: true,
+            pinned_loopback: vec![
+                crate::confinement::PinnedLoopbackEndpoint {
+                    port: 8080,
+                    socket_path: None,
+                },
+                crate::confinement::PinnedLoopbackEndpoint {
+                    port: 19000,
+                    socket_path: None,
+                },
+            ],
+            ..base
+        };
+        let ipc_profile = render_profile(&ipc);
+        assert!(!ipc_profile.contains("(deny network-outbound (remote ip \"localhost:8080\"))"));
+        assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:5432\"))"));
+        assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:19000\"))"));
     }
 }

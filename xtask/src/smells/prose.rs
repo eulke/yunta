@@ -90,6 +90,11 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "external Kubernetes k8s-openapi API version module path",
     ),
     (
+        "crates/domain/src/config.rs",
+        "CODEX_DEFAULT_GATEWAY_PATH",
+        "OpenAI SDK external provider base URL suffix",
+    ),
+    (
         "crates/engine/src/exec_loop/session.rs",
         "{gw_base}/v1",
         "OpenAI SDK external provider base URL suffix",

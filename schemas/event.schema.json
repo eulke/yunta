@@ -111,6 +111,68 @@
         }
       ]
     },
+    "CliGatewayResolution": {
+      "description": "Resolved highest-rank trusted gateway binding for a built-in [`KnownCli`].",
+      "oneOf": [
+        {
+          "description": "Exactly one gateway-bound profile governs bare references and lower-rank aliases for this CLI.",
+          "properties": {
+            "kind": {
+              "const": "unique",
+              "type": "string"
+            },
+            "provider": {
+              "$ref": "#/$defs/ProviderId"
+            },
+            "source_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConfigScope"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Multiple non-equivalent gateway-bound profiles share this CLI at the highest trusted tier;\nrunners must select an explicit profile id.",
+          "properties": {
+            "kind": {
+              "const": "ambiguous",
+              "type": "string"
+            },
+            "profiles": {
+              "items": {
+                "$ref": "#/$defs/ProviderId"
+              },
+              "type": "array"
+            },
+            "source_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConfigScope"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "profiles"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CommandName": {
       "description": "Identifier of a configured project command.",
       "type": "string"
@@ -193,6 +255,21 @@
           "type": "array",
           "uniqueItems": true
         },
+        "cli_gateway_bindings": {
+          "additionalProperties": false,
+          "properties": {
+            "antigravity": {
+              "$ref": "#/$defs/CliGatewayResolution"
+            },
+            "claude": {
+              "$ref": "#/$defs/CliGatewayResolution"
+            },
+            "codex": {
+              "$ref": "#/$defs/CliGatewayResolution"
+            }
+          },
+          "type": "object"
+        },
         "commands": {
           "additionalProperties": {
             "$ref": "#/$defs/CommandSpec"
@@ -215,6 +292,18 @@
         },
         "forge": {
           "$ref": "#/$defs/ForgeConfig"
+        },
+        "gateway_violations": {
+          "items": {
+            "$ref": "#/$defs/ConfigGatewayViolation"
+          },
+          "type": "array"
+        },
+        "gateways": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GatewayConfig"
+          },
+          "type": "object"
         },
         "guards": {
           "default": [],
@@ -355,6 +444,42 @@
         "forge"
       ],
       "type": "object"
+    },
+    "ConfigGatewayViolation": {
+      "description": "Layer-merge gateway trust violation recorded by [`resolve_layers`].",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "project_scoped": {
+          "default": false,
+          "description": "`true` for untrusted `project` bypass attempts (always fails); `false` for lower trusted\nalias drops under an `Ambiguous` binding (fails only when referenced or in `config.check`).",
+          "type": "boolean"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "rule": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "provider",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ConfigScope": {
+      "description": "Configuration layer precedence from most general to nearest.",
+      "enum": [
+        "machine",
+        "organization",
+        "person",
+        "project",
+        "run_flags"
+      ],
+      "type": "string"
     },
     "CriterionJudgment": {
       "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
@@ -1145,6 +1270,13 @@
         },
         {
           "properties": {
+            "gateway": {
+              "description": "Active provider gateway label (`\"<id> (<origin>, <access>)\"`) when routed through a gateway.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "session_opened",
               "type": "string"
@@ -3459,6 +3591,169 @@
       ],
       "type": "object"
     },
+    "GatewayAccess": {
+      "description": "Network access class permitted for a configured provider gateway.",
+      "oneOf": [
+        {
+          "const": "public",
+          "description": "Public internet host; refuses RFC1918, loopback, link-local, and `.local` endpoints.",
+          "type": "string"
+        },
+        {
+          "const": "private",
+          "description": "Private RFC1918, ULA, internal DNS, or canonical loopback (`localhost`, `127.0.0.1`, `::1`).",
+          "type": "string"
+        }
+      ]
+    },
+    "GatewayAuthConfig": {
+      "description": "Optional host-resolved authentication token injected for a provider gateway.",
+      "properties": {
+        "env": {
+          "description": "Target environment variable receiving the secret inside the provider process.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret": {
+          "$ref": "#/$defs/SecretName",
+          "description": "Secret name declared in `secrets:` (resolved strictly on the host outside the sandbox)."
+        },
+        "strip_keychain": {
+          "default": true,
+          "description": "When `true` (default), strips host Keychain and CLI credential files (`.claude/.credentials.json`,\n`.claude.json`, `.claude/backups`, `.codex/auth.json`) so personal logins cannot leak.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "secret"
+      ],
+      "type": "object"
+    },
+    "GatewayConfig": {
+      "description": "Top-level entry in `gateways:` routing provider sessions through an enterprise or local gateway.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/GatewayAccess",
+          "default": "public",
+          "description": "Network reach class (`public` default, or `private` for RFC1918 / loopback gateways)."
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional host-resolved gateway authentication token configuration."
+        },
+        "base_url_env": {
+          "description": "Optional environment variable name receiving the resolved gateway base URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ca_bundle": {
+          "description": "Optional host PEM root CA bundle copied into the session directory and exposed via TLS env vars.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direct_egress": {
+          "default": false,
+          "description": "When `false` (default), suppresses built-in vendor API hosts not explicitly listed on the provider.",
+          "type": "boolean"
+        },
+        "source_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
+        },
+        "url": {
+          "$ref": "#/$defs/GatewayUrl",
+          "description": "Gateway endpoint URL (literal string or host-resolved `{ env | file | exec }` source)."
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "GatewayId": {
+      "description": "Identifier of a configured provider gateway.",
+      "type": "string"
+    },
+    "GatewayUrl": {
+      "description": "Endpoint URL source for a configured provider gateway (literal or host-resolved).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Static `http://` or `https://` endpoint URL.",
+          "properties": {
+            "literal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "literal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Host environment variable holding the endpoint URL.",
+          "properties": {
+            "env": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "env"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Host file path whose contents hold the endpoint URL.",
+          "properties": {
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Host command argv whose stdout prints the endpoint URL.",
+          "properties": {
+            "exec": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "exec"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "HookFailPolicy": {
       "description": "Hook failure behavior for `before` and `after` hooks.",
       "enum": [
@@ -4375,6 +4670,16 @@
           "default": {},
           "type": "object"
         },
+        "gateway": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderGatewayRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "hosts": {
           "default": [],
           "items": {
@@ -4388,8 +4693,39 @@
             "$ref": "#/$defs/SecretName"
           },
           "type": "array"
+        },
+        "source_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Internal provenance recorded by `parse_config` / `resolve_layers` (rejected in YAML)."
         }
       },
+      "type": "object"
+    },
+    "ProviderGatewayRef": {
+      "description": "Reference binding a configured provider to a named gateway in `gateways:`.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/GatewayId",
+          "description": "Gateway identifier defined in top-level `gateways:`."
+        },
+        "path": {
+          "description": "Optional leading-`/` URL path prefix joined onto the gateway URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
       "type": "object"
     },
     "ProviderId": {

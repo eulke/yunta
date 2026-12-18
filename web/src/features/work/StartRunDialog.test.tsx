@@ -902,4 +902,48 @@ describe("StartRunDialog", () => {
     });
     expect(screen.queryByRole("button", { name: "Open Workflow Studio" })).toBeNull();
   });
+
+  it("renders gateway_unavailable preflight blocker with Open Providers action", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: WORKFLOWS } as never;
+      if (method === "run.preflight") {
+        return {
+          workflow: "ship",
+          ok: false,
+          base_sha: "abc123",
+          project_initialized: true,
+          errors: ["[gateway_unavailable] loopback gateway refused connection"],
+          warnings: [],
+          issues: [
+            {
+              kind: { code: "gateway_unavailable", provider: "claude", gateway: "corp" },
+              message: "provider `claude` loopback gateway `corp` refused connection",
+              fix: "start the local gateway listener at http://127.0.0.1:18787",
+            },
+          ],
+        } as PreflightReport as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("gateway unavailable")).toBeTruthy();
+      expect(screen.getByText("claude / corp")).toBeTruthy();
+    });
+    expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
+  });
 });
